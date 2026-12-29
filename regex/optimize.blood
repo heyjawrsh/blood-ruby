@@ -1,0 +1,556 @@
+/// What a match has to contain, found from the tree so that a search can skip ahead:
+/// `optimize_node_left` and its helpers in Onigmo's `regcomp.c`.
+namespace ruby.regex
+
+/// Least and greatest number of bytes.
+@derive(Copy, Eq)
+priv struct Reach {
+    pub min: u64 = 0
+    pub max: u64 = 0
+}
+
+@derive(Copy)
+priv struct Anchors {
+    pub left: u32 = 0
+    pub right: u32 = 0
+    /// Checks made before anything is read.
+    pub head: u32 = 0
+}
+
+/// Longest literal kept.
+priv const MAX_LITERAL: u64 = 24
+
+/// A literal the match must contain, and how far into the match it can start.
+@derive(Copy)
+priv struct Literal {
+    pub at: Reach = Reach {}
+    pub anc: Anchors = Anchors {}
+    /// The literal runs to the end of its node, so what follows can extend it.
+    pub open: bool = false
+    /// -1 unset, 0 exact, 1 folded.
+    pub fold: i32 = -1
+    pub len: u64 = 0
+    pub s: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// The bytes a match can have at some point.
+@derive(Copy)
+priv struct Bytes {
+    pub at: Reach = Reach {}
+    pub anc: Anchors = Anchors {}
+    /// How common the bytes are; 0 when there is nothing here.
+    pub value: i32 = 0
+    pub bits: [u64; 4] = [0, 0, 0, 0]
+}
+
+/// Everything known about a node.
+@derive(Copy)
+priv struct Facts {
+    pub len: Reach = Reach {}
+    pub anc: Anchors = Anchors {}
+    /// Literals at the start of the node, inside it, and in a look-ahead.
+    pub head: Literal = Literal {}
+    pub inner: Literal = Literal {}
+    pub ahead: Literal = Literal {}
+    pub bytes: Bytes = Bytes {}
+}
+
+@derive(Copy, Eq)
+priv enum HintKind {
+    Nothing
+    Exact
+    /// Folded text. With `Run` every character folds to one of its own length.
+    Folded
+    FoldedRun
+    AnyOf
+}
+
+/// What a search looks for before it starts the matcher.
+@derive(Copy)
+priv struct Hint {
+    pub kind: HintKind = .Nothing
+    pub s: [u8; 24]
+    pub len: u64 = 0
+    pub set: std.bytes.ByteSet
+    pub at: Reach = Reach {}
+    /// Shortest subject that can match.
+    pub least: u64 = 0
+    pub anchor: u32 = 0
+    /// Length of a match, for patterns tied to the end.
+    pub whole: Reach = Reach {}
+    /// `AN_BEGIN_LINE` or `AN_END_LINE` where the literal is.
+    pub line: u32 = 0
+}
+
+/// How common each ASCII byte is taken to be.
+priv const BYTE_COST: [u8; 128] = [
+    5, 1, 1, 1, 1, 1, 1, 1, 1, 10, 10, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    12, 4, 7, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5,
+    5, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 6, 5, 5, 5,
+    5, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 1,
+]
+
+priv fn byte_cost(b: u8) -> i32 { if b < 0x80 { BYTE_COST[b.to_u64()].to_i32() } else { 4 } }
+
+/// Worth of an exact distance over a vague one: 1000 / (spread + 1), as Onigmo's table rounds it.
+priv const SPREAD_WORTH: [u16; 100] = [
+    1000, 500, 333, 250, 200, 167, 143, 125, 111, 100, 91, 83, 77, 71, 67, 63, 59, 56, 53, 50,
+    48, 45, 43, 42, 40, 38, 37, 36, 34, 33, 32, 31, 30, 29, 29, 28, 27, 26, 26, 25,
+    24, 24, 23, 23, 22, 22, 21, 21, 20, 20, 20, 19, 19, 19, 18, 18, 18, 17, 17, 17,
+    16, 16, 16, 16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13,
+    12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 10, 10, 10,
+]
+
+priv fn spread_worth(r: Reach) -> i32 {
+    if r.max == FAR { return 0 }
+    let d: u64 = r.max.saturating_sub(r.min)
+    if d < 100 { SPREAD_WORTH[d].to_i32() } else { 1 }
+}
+
+/// Whether the second candidate is better than the first.
+priv fn second_wins(a: Reach, b: Reach, va: i32, vb: i32) -> bool {
+    if vb <= 0 { return false }
+    if va <= 0 { return true }
+    let x: i32 = va * spread_worth(a)
+    let y: i32 = vb * spread_worth(b)
+    if x != y { return y > x }
+    b.min < a.min
+}
+
+priv fn join_anchors(a: Anchors, b: Anchors, a_empty: bool, b_empty: bool) -> Anchors {
+    let out: Anchors = Anchors { left: a.left, head: a.head, right: b.right }
+    if a_empty {
+        let left: u32 = b.left
+        // `.*` anchors a search only when nothing before it can turn the start down.
+        if (a.head & ~AN_BEGIN_LINE) != 0 {
+            left = left & ~(AN_ANYCHAR_STAR | AN_ANYCHAR_STAR_ML)
+        } else if (a.head & AN_BEGIN_LINE) != 0 {
+            left = left & ~AN_ANYCHAR_STAR_ML
+        }
+        out.left = out.left | left
+        out.head = out.head | b.head
+    }
+    out.right = out.right | (if b_empty { a.right } else { a.right & AN_PREC_READ_NOT })
+    out
+}
+
+priv fn either_anchors(a: Anchors, b: Anchors) -> Anchors {
+    Anchors { left: a.left & b.left, right: a.right & b.right, head: a.head | b.head }
+}
+
+priv fn literal_push(enc: Encoding, mut l: Literal, s: [u8]) -> bool {
+    let p: u64 = 0
+    while p < s.len() {
+        let n: u64 = char_len(enc, s, p, s.len())
+        if l.len + n > MAX_LITERAL { return false }
+        for i in 0..n { l.s[l.len + i] = s[p + i] }
+        l.len += n
+        p += n
+    }
+    true
+}
+
+priv fn literal_join(enc: Encoding, mut a: Literal, b: Literal) {
+    if a.fold < 0 { a.fold = b.fold } else if a.fold != b.fold { return }
+    let all: bool = literal_push(enc, mut a, b.s[0..b.len])
+    a.open = all && b.open
+    a.anc = join_anchors(a.anc, b.anc, false, false)
+    if !a.open { a.anc.right = 0 }
+}
+
+priv fn literal_either(enc: Encoding, mut a: Literal, b: Literal) {
+    if a.len == 0 || b.len == 0 || a.at != b.at {
+        a = Literal {}
+        return
+    }
+    let i: u64 = 0
+    while i < a.len && i < b.len {
+        let n: u64 = char_len(enc, a.s[0..a.len], i, a.len)
+        let same: bool = i + n <= b.len
+        for j in 0..n { if same && a.s[i + j] != b.s[i + j] { same = false } }
+        if !same { break }
+        i += n
+    }
+    if !b.open || i < b.len || i < a.len { a.open = false }
+    a.len = i
+    if a.fold < 0 { a.fold = b.fold } else if b.fold >= 0 { a.fold = a.fold | b.fold }
+    a.anc = either_anchors(a.anc, b.anc)
+    if !a.open { a.anc.right = 0 }
+}
+
+/// Keep the better of two literals in `a`.
+priv fn literal_select(mut a: Literal, b: Literal) {
+    if b.len == 0 { return }
+    if a.len == 0 {
+        a = b
+        return
+    }
+    let va: i32 = a.len.to_i32()
+    let vb: i32 = b.len.to_i32()
+    if va <= 2 && vb <= 2 {
+        vb = byte_cost(a.s[0])
+        va = byte_cost(b.s[0])
+        if a.len > 1 { va += 5 }
+        if b.len > 1 { vb += 5 }
+    }
+    if a.fold <= 0 { va *= 2 }
+    if b.fold <= 0 { vb *= 2 }
+    if second_wins(a.at, b.at, va, vb) { a = b }
+}
+
+priv fn bytes_add(mut m: Bytes, b: u8) {
+    if bit_at(m.bits, b.to_u32()) { return }
+    set_bit(mut m.bits, b.to_u32())
+    m.value += byte_cost(b)
+}
+
+priv fn bytes_select(mut a: Bytes, b: Bytes) {
+    if b.value == 0 { return }
+    if a.value == 0 || second_wins(a.at, b.at, 32768 / a.value, 32768 / b.value) { a = b }
+}
+
+priv fn bytes_either(mut a: Bytes, b: Bytes) {
+    if a.value == 0 { return }
+    if b.value == 0 || a.at.max < b.at.min {
+        a = Bytes {}
+        return
+    }
+    a.at = either_reach(a.at, b.at)
+    for i in 0..4u64 { a.bits[i] = a.bits[i] | b.bits[i] }
+    a.value = 0
+    for i in 0..256u32 { if bit_at(a.bits, i) { a.value += byte_cost(i.to_u8()) } }
+    a.anc = either_anchors(a.anc, b.anc)
+}
+
+priv fn either_reach(a: Reach, b: Reach) -> Reach {
+    Reach { min: std.num.min(a.min, b.min), max: std.num.max(a.max, b.max) }
+}
+
+/// Facts about a node that starts `at` bytes into the match.
+priv fn no_facts(at: Reach) -> Facts {
+    let f: Facts = Facts {}
+    f.head.at = at
+    f.ahead.at = at
+    f.bytes.at = at
+    f
+}
+
+/// `to` then `next`, in place.
+priv fn facts_join(enc: Encoding, mut to: Facts, next: Facts) {
+    let add: Facts = next
+    to.anc = join_anchors(to.anc, add.anc, to.len.max == 0, add.len.max == 0)
+    if add.head.len > 0 && to.len.max == 0 {
+        add.head.anc = join_anchors(to.anc, add.head.anc, true, add.len.max == 0)
+    }
+    if add.bytes.value > 0 && to.len.max == 0 && add.bytes.at.max == 0 {
+        add.bytes.anc.left = add.bytes.anc.left | to.anc.left
+    }
+    let head_open: bool = to.head.open
+    let inner_open: bool = to.inner.open
+    if add.len.max != 0 {
+        to.head.open = false
+        to.inner.open = false
+    }
+    if add.head.len > 0 {
+        if head_open {
+            literal_join(enc, mut to.head, add.head)
+            add.head = Literal {}
+        } else if inner_open {
+            literal_join(enc, mut to.inner, add.head)
+            add.head = Literal {}
+        }
+    }
+    literal_select(mut to.inner, add.head)
+    literal_select(mut to.inner, add.inner)
+    if to.ahead.len > 0 {
+        if add.len.max > 0 {
+            if to.ahead.len > add.len.max {
+                let i: u64 = 0
+                while i < add.len.max {
+                    let n: u64 = char_len(enc, to.ahead.s[0..to.ahead.len], i, to.ahead.len)
+                    if i + n > add.len.max { break }
+                    i += n
+                }
+                to.ahead.len = i
+            }
+            if to.ahead.at.max == 0 {
+                literal_select(mut to.head, to.ahead)
+            } else {
+                literal_select(mut to.inner, to.ahead)
+            }
+        }
+    } else if add.ahead.len > 0 {
+        to.ahead = add.ahead
+    }
+    bytes_select(mut to.bytes, add.bytes)
+    to.len = Reach { min: far_add(to.len.min, add.len.min), max: far_add(to.len.max, add.len.max) }
+}
+
+priv fn facts_either(enc: Encoding, mut to: Facts, other: Facts) {
+    to.anc = either_anchors(to.anc, other.anc)
+    literal_either(enc, mut to.head, other.head)
+    literal_either(enc, mut to.inner, other.inner)
+    literal_either(enc, mut to.ahead, other.ahead)
+    bytes_either(mut to.bytes, other.bytes)
+    to.len = either_reach(to.len, other.len)
+}
+
+priv struct FactFrame {
+    pub id: u32
+    pub next: u32
+    pub acc: Facts
+    /// Where the node starts, and for a list where its next item does.
+    pub at: Reach
+    pub first: bool
+}
+
+/// Times a group is looked into through calls before only its length counts.
+priv const MAX_LOOKS: u8 = 5
+
+priv fn string_facts(t: Tree, n: Node, at: Reach) -> Facts {
+    let f: Facts = no_facts(at)
+    let s: [u8] = str_bytes(t, n)
+    f.len = Reach { min: s.len(), max: s.len() }
+    if has_state(n, ST_FOLDED) && has_state(n, ST_NO_OPT) {
+        let chars: u64 = char_count(t.enc, s, 0, s.len())
+        f.len = Reach { min: (chars + 2) / 3, max: chars * widest(t.enc) }
+    } else {
+        let _ = literal_push(t.enc, mut f.head, s)
+        f.head.fold = if has_state(n, ST_FOLDED) { 1 } else { 0 }
+        if s.len() > 0 {
+            bytes_add(mut f.bytes, s[0])
+            if has_state(n, ST_FOLDED) {
+                let len: u64 = char_len(t.enc, s, 0, s.len())
+                for i in fold_items(t.enc, s, 0, s.len()) {
+                    if i.took != len || i.n != 1 { continue }
+                    let b: Vec<u8> = []
+                    push_code(t.enc, mut b, i.c[0])
+                    bytes_add(mut f.bytes, b[0])
+                }
+            }
+        }
+    }
+    f.head.open = f.head.len == s.len()
+    f
+}
+
+/// Facts about a node without children.
+priv fn leaf_facts(mut t: Tree, id: u32, at: Reach) -> Facts fails { Fault } {
+    let n: Node = node_at(t, id)
+    let f: Facts = no_facts(at)
+    let wide: u64 = widest(t.enc)
+    match n.kind {
+        .Str => return string_facts(t, n, at),
+        .Class => {
+            f.len = Reach { min: 1, max: wide }
+            let c: view Class = t.classes[n.num.to_u64()]
+            if c.pairs.len() == 0 && !c.negated {
+                for i in 0..256u32 { if bit_at(c.bits, i) { bytes_add(mut f.bytes, i.to_u8()) } }
+                f.len.max = 1
+            }
+        },
+        .Word => {
+            f.len = Reach { min: 1, max: wide }
+            if wide == 1 {
+                for i in 0..256u32 {
+                    let word: bool = is_word_code(t.enc, i) && (!n.ascii || i < 0x80)
+                    if word != n.flag { bytes_add(mut f.bytes, i.to_u8()) }
+                }
+            }
+        },
+        .Any => { f.len = Reach { min: 1, max: wide } },
+        .Bref => {
+            f.len = if has_state(n, ST_RECURSION) {
+                Reach { min: 0, max: FAR }
+            } else {
+                Reach { min: match_len(mut t, id, false)?, max: match_len(mut t, id, true)? }
+            }
+        },
+        .Anchor => {
+            let kind: u32 = n.num.to_u32()
+            if (kind & (AN_BEGIN_BUF | AN_BEGIN_POSITION | AN_KEEP)) == 0 { f.anc.head = kind }
+            if (kind & (AN_BEGIN_BUF | AN_BEGIN_POSITION | AN_BEGIN_LINE | AN_LOOK_BEHIND)) != 0 { f.anc.left = kind }
+            if (kind & (AN_END_BUF | AN_SEMI_END_BUF | AN_END_LINE | AN_PREC_READ_NOT)) != 0 { f.anc.right = kind }
+        },
+        // A recursive call, or an absent group.
+        _ => { f.len = Reach { min: 0, max: FAR } },
+    }
+    f
+}
+
+priv fn repeat_facts(t: Tree, q: Node, body: Facts, at: Reach) -> Facts {
+    let f: Facts = no_facts(at)
+    if q.lower == 0 && q.upper == INFINITE {
+        let any: Node = node_at(t, q.sub)
+        if at.max == 0 && any.kind == .Any && q.greedy {
+            // `.*a` finds nothing from a later start on the same line.
+            f.anc.left = if (any.opt & OPT_MULTILINE) != 0 { AN_ANYCHAR_STAR_ML } else { AN_ANYCHAR_STAR }
+        }
+    } else if q.lower > 0 {
+        f = body
+        if body.head.len > 0 && body.head.open {
+            let i: i32 = 2
+            while i <= q.lower && f.head.len < MAX_LITERAL {
+                literal_join(t.enc, mut f.head, body.head)
+                i += 1
+            }
+            if i < q.lower { f.head.open = false }
+        }
+        if q.lower != q.upper {
+            f.head.open = false
+            f.inner.open = false
+        }
+        if q.lower > 1 { f.inner.open = false }
+    }
+    let max: u64 = if q.upper == INFINITE {
+        if body.len.max > 0 { FAR } else { 0 }
+    } else {
+        far_times(body.len.max, q.upper)
+    }
+    f.len = Reach { min: far_times(body.len.min, q.lower), max }
+    f
+}
+
+priv fn tree_facts(mut t: Tree) -> Facts fails { Fault } {
+    let stack: Vec<FactFrame> = []
+    let at: u32 = t.root
+    let here: Reach = Reach {}
+    while true {
+        spend(mut t, 8)?
+        let n: Node = node_at(t, at)
+        let into: bool = match n.kind {
+            .List | .Alt | .Repeat => true,
+            .Anchor => n.num.to_u32() == AN_PREC_READ,
+            .Call => {
+                if !has_state(n, ST_RECURSION) {
+                    at = n.sub
+                    continue
+                }
+                false
+            },
+            .Enclose => match n.enclose {
+                .Memory => {
+                    let i: u64 = at.to_u64()
+                    if n.looks <= MAX_LOOKS { t.nodes[i].looks = n.looks + 1 }
+                    n.looks < MAX_LOOKS
+                },
+                .Absent => false,
+                _ => {
+                    at = n.sub
+                    continue
+                },
+            },
+            _ => false,
+        }
+        if into {
+            stack.push(FactFrame { id: at, next: n.next, acc: no_facts(here), at: here, first: true })
+            at = n.sub
+            continue
+        }
+        let got: Facts = leaf_facts(mut t, at, here)?
+        if n.kind == .Enclose && n.enclose == .Memory {
+            got.len = Reach {
+                min: if has_state(n, ST_MIN_FIXED) { n.min } else { 0 },
+                max: if has_state(n, ST_MAX_FIXED) { n.max } else { FAR },
+            }
+        }
+        while true {
+            let .Some(up) = stack.try_pop() else { return got }
+            let u: Node = node_at(t, up.id)
+            match u.kind {
+                .List | .Alt => {
+                    if u.kind == .List {
+                        up.at = Reach { min: far_add(up.at.min, got.len.min), max: far_add(up.at.max, got.len.max) }
+                        facts_join(t.enc, mut up.acc, got)
+                    } else if up.first {
+                        up.acc = got
+                    } else {
+                        facts_either(t.enc, mut up.acc, got)
+                    }
+                    if up.next != NIL {
+                        let c: Node = node_at(t, up.next)
+                        here = up.at
+                        at = c.sub
+                        up.next = c.next
+                        up.first = false
+                        stack.push(move up)
+                        break
+                    }
+                    got = up.acc
+                },
+                .Repeat => { got = repeat_facts(t, u, got, up.at) },
+                .Anchor => {
+                    let f: Facts = up.acc
+                    f.anc.head = AN_PREC_READ
+                    if got.head.len > 0 { f.ahead = got.head } else if got.inner.len > 0 { f.ahead = got.inner }
+                    f.ahead.open = false
+                    if got.bytes.value > 0 { f.bytes = got.bytes }
+                    got = f
+                },
+                _ => {
+                    // A `.*` in a group that a back reference reads can match differently later on.
+                    if (t.backrefed & mem_bit(u.num)) != 0 {
+                        let star: u32 = AN_ANYCHAR_STAR | AN_ANYCHAR_STAR_ML
+                        if (got.anc.left & star) != 0 { got.anc.left = got.anc.left & ~star }
+                    }
+                },
+            }
+        }
+    }
+    no_facts(here)
+}
+
+/// How much of a folded literal has only characters whose spellings are equally long.
+priv fn even_folds(enc: Encoding, s: [u8]) -> u64 {
+    let p: u64 = 0
+    while p < s.len() {
+        let len: u64 = char_len(enc, s, p, s.len())
+        if folds_vary(enc, fold_items(enc, s, p, s.len()), len) { return p }
+        p += len
+    }
+    p
+}
+
+/// Choose what a search looks for (`set_optimize_info_from_tree`).
+priv fn find_hint(mut t: Tree) -> Hint fails { Fault } {
+    let f: Facts = tree_facts(mut t)?
+    let h: Hint = Hint { s: f.head.s, set: std.bytes.ByteSet.new() }
+    let left: u32 = AN_BEGIN_BUF | AN_BEGIN_POSITION | AN_ANYCHAR_STAR | AN_ANYCHAR_STAR_ML | AN_LOOK_BEHIND
+    h.anchor = f.anc.left & left
+    if (f.anc.left & (AN_LOOK_BEHIND | AN_PREC_READ_NOT)) != 0 { h.anchor = h.anchor & ~AN_ANYCHAR_STAR_ML }
+    h.anchor = h.anchor | (f.anc.right & (AN_END_BUF | AN_SEMI_END_BUF | AN_PREC_READ_NOT))
+    if (h.anchor & (AN_END_BUF | AN_SEMI_END_BUF)) != 0 { h.whole = f.len }
+
+    let lit: Literal = f.head
+    let anc: Anchors = f.anc
+    if lit.len > 0 || f.inner.len > 0 { literal_select(mut lit, f.inner) }
+    let bytes_win: bool = f.bytes.value > 0 && (lit.len == 0 || second_wins(
+        lit.at, f.bytes.at, 20 * lit.len.to_i32() * (if lit.fold > 0 { 1 } else { 2 }), 200 / f.bytes.value,
+    ))
+    if bytes_win {
+        h.kind = .AnyOf
+        h.set = std.bytes.ByteSet.from_bitmap(f.bytes.bits)
+        h.at = f.bytes.at
+        h.len = 1
+        anc = f.bytes.anc
+    } else if lit.len > 0 {
+        h.kind = .Exact
+        h.s = lit.s
+        h.len = lit.len
+        h.at = lit.at
+        anc = lit.anc
+        if lit.fold > 0 {
+            h.kind = .Folded
+            let even: u64 = even_folds(t.enc, lit.s[0..lit.len])
+            if even >= 3 {
+                h.kind = .FoldedRun
+                h.len = even
+            }
+        }
+    } else if f.len.max != 0 {
+        anc.right = 0
+    }
+    h.line = (anc.left & AN_BEGIN_LINE) | (anc.right & AN_END_LINE)
+    if h.kind != .Nothing && h.at.min != FAR { h.least = std.num.min(far_add(h.at.min, h.len), INT_MAX.to_u64()) }
+    h
+}

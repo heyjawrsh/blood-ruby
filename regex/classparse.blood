@@ -241,12 +241,12 @@ priv fn posix_bracket(mut s: Scan, mut lv: ClassLevel, icase: bool) -> bool fail
         }
     }
     let n: u64 = 0
-    while !done(s) && peek(s) != ':' && peek(s) != ']' {
+    // A longer name than this is taken as plain characters.
+    while n <= 20 && !done(s) && peek(s) != ':' && peek(s) != ']' {
         skip(mut s)
         n += 1
-        if n > 20 { break }
     }
-    if !done(s) && peek(s) == ':' {
+    if n <= 20 && !done(s) && peek(s) == ':' {
         s.at += 1
         if !done(s) && peek(s) == ']' { fail fault(.InvalidPosixBracketType) }
     }

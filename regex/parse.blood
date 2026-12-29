@@ -571,7 +571,7 @@ priv fn condition_node(mut s: Scan) -> u32 fails { Fault } {
     let c: u32 = peek(s)
     let num: i32 = 0
     let state: u32 = 0
-    if is_digit(c) {
+    if is_number(s, c) {
         let from: u64 = 0
         let to: u64 = 0
         num = scan_name(mut s, '(', mut from, mut to, true)?

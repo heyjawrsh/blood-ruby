@@ -16,31 +16,309 @@ priv fn begin(p: Program, text: [u8], mut sc: Scratch) {
     reset_memo(mut sc.memo, text.len())
 }
 
-priv fn search_forward(p: Program, t: [u8], from: u64, mut sc: Scratch) -> bool fails { MatchError } {
-    if from > t.len() { return false }
-    begin(p, t, mut sc)
-    let end: i32 = t.len().to_i32()
-    let origin: i32 = from.to_i32()
-    let s: i32 = origin
-    let before: i32 = head_before(p.enc, t, s, end)
-    while true {
-        if match_here(mut sc, p, t, s, before, origin)? { return true }
-        if s >= end { return false }
-        before = s
-        s += char_len(p.enc, t, s.to_u64(), t.len()).to_i32()
+/// Head of the character at or before `p`.
+priv fn left_head(p: Program, t: [u8], at: i64) -> i64 {
+    char_head(p.enc, t, 0, at.to_u64(), t.len()).to_i64()
+}
+
+/// Head of the character at or after `p`.
+priv fn right_head(p: Program, t: [u8], at: i64) -> i64 {
+    let q: i64 = left_head(p, t, at)
+    if q < at { q + step(p, t, q) } else { q }
+}
+
+/// Head of the character before `at`, or -1.
+priv fn prev_at(p: Program, t: [u8], at: i64) -> i64 {
+    if prev_head(p.enc, t, 0, at.to_u64(), t.len()) is .Some(q) { q.to_i64() } else { -1 }
+}
+
+/// Length of the character at `at`, at least 1 so that no loop stands still.
+@inline
+priv fn step(p: Program, t: [u8], at: i64) -> i64 {
+    std.num.max(char_len(p.enc, t, at.to_u64(), t.len()), 1).to_i64()
+}
+
+priv fn is_newline(t: [u8], at: i64) -> bool { at >= 0 && at.to_u64() < t.len() && t[at.to_u64()] == '\n' }
+
+/// `d` past `at`, but never past the end.
+priv fn ahead(t: [u8], at: i64, d: u64) -> i64 {
+    if t.len() - at.to_u64() > d { at + d.to_i64() } else { t.len().to_i64() }
+}
+
+/// Whether folded text at `p` starts with the hint's literal, reading no further than `end`.
+priv fn folded_here(p: Program, t: [u8], at: u64, end: u64) -> bool {
+    let i: u64 = 0
+    let q: u64 = at
+    while i < p.hint.len {
+        if q >= end { return false }
+        let b: u8 = t[q]
+        if b < 0x80 {
+            if lower_ascii(b) != p.hint.s[i] { return false }
+            i += 1
+            q += 1
+            continue
+        }
+        let f: FoldBytes = fold_at(p.enc, t, q, end)
+        if f.n > p.hint.len - i { return false }
+        for k in 0..f.n { if f.b[k] != p.hint.s[i + k] { return false } }
+        i += f.n
+        q += f.took
     }
+    true
+}
+
+/// First place from `from` and before `stop` where the hint is, or -1.
+priv fn find_hint_from(p: Program, t: [u8], from: i64, stop: i64) -> i64 {
+    let n: u64 = t.len()
+    let h: view Hint = p.hint
+    let a: u64 = from.to_u64()
+    if from >= stop || a + h.len > n { return -1 }
+    // Places from here on are too close to the end.
+    let last: u64 = std.num.min(stop.to_u64(), n - h.len + 1)
+    if h.kind == .Exact {
+        if a >= last { return -1 }
+        let end: u64 = last + h.len - 1
+        let q: u64 = std.bytes.find(t, a, end, h.s[0..h.len])
+        return if q < end { q.to_i64() } else { -1 }
+    }
+    if h.kind == .AnyOf {
+        if h.set.find_first(t, a) is .Some(q) { return if q < last { q.to_i64() } else { -1 } }
+        return -1
+    }
+    let q: u64 = a
+    while q < last {
+        if folded_here(p, t, q, if h.kind == .FoldedRun { q + h.len } else { n }) { return q.to_i64() }
+        q += step(p, t, q.to_i64()).to_u64()
+    }
+    -1
+}
+
+/// Last place at or before `from` and not before `low` where the hint is, or -1.
+priv fn find_hint_back(p: Program, t: [u8], from: i64, low: i64) -> i64 {
+    let n: i64 = t.len().to_i64()
+    let h: view Hint = p.hint
+    let q: i64 = from
+    if h.kind == .AnyOf {
+        if q >= n { q = prev_at(p, t, n) }
+    } else if n - h.len.to_i64() <= q {
+        q = n - h.len.to_i64()
+        if q >= 0 { q = left_head(p, t, q) }
+    }
+    while q >= low && q >= 0 {
+        let at: u64 = q.to_u64()
+        let hit: bool = match h.kind {
+            .AnyOf => h.set.contains(t[at]),
+            .Exact => std.bytes.eq(t[at..at + h.len], h.s[0..h.len]),
+            _ => folded_here(p, t, at, t.len()),
+        }
+        if hit { return q }
+        q = prev_at(p, t, q)
+    }
+    -1
+}
+
+/// Where a match can start, given where the next hint is.
+@derive(Copy)
+priv struct Window {
+    pub low: i64
+    pub high: i64
+}
+
+/// The starts that the first hint from `s` on allows (`forward_search_range`).
+priv fn window_ahead(p: Program, t: [u8], s: i64, stop: i64) -> Option<Window> {
+    let h: view Hint = p.hint
+    if h.at.min > t.len() { return .None }
+    let q: i64 = s
+    if h.at.min != 0 {
+        let past: i64 = s + h.at.min.to_i64()
+        if past >= t.len().to_i64() { return .None }
+        while q < past { q += step(p, t, q) }
+    }
+    while true {
+        q = find_hint_from(p, t, q, stop)
+        if q < 0 { return .None }
+        let good: bool = match h.line {
+            AN_BEGIN_LINE => q == 0 || is_newline(t, prev_at(p, t, q)),
+            AN_END_LINE => q == t.len().to_i64() || is_newline(t, q),
+            _ => true,
+        }
+        if good { break }
+        q += step(p, t, q)
+    }
+    if h.at.max == 0 { return .Some(Window { low: q, high: q }) }
+    let low: i64 = 0
+    if h.at.max != FAR && q.to_u64() >= h.at.max {
+        low = q - h.at.max.to_i64()
+        if low > s { low = right_head(p, t, low) }
+    }
+    .Some(Window { low, high: q - h.at.min.to_i64() })
+}
+
+/// The starts that the last hint up to `s` allows (`backward_search_range`).
+priv fn window_back(p: Program, t: [u8], s: i64, floor: i64) -> Option<Window> {
+    let h: view Hint = p.hint
+    if h.at.min > t.len() { return .None }
+    let q: i64 = s
+    while true {
+        q = find_hint_back(p, t, q, floor)
+        if q < 0 { return .None }
+        if h.line == AN_BEGIN_LINE && q != 0 {
+            let before: i64 = prev_at(p, t, q)
+            if !is_newline(t, before) {
+                q = before
+                continue
+            }
+        }
+        if h.line == AN_END_LINE && q != t.len().to_i64() && !is_newline(t, q) {
+            q = prev_at(p, t, q)
+            if q < 0 { return .None }
+            continue
+        }
+        break
+    }
+    if h.at.max == FAR { return .Some(Window { low: 0, high: s }) }
+    .Some(Window {
+        low: if q.to_u64() < h.at.max { 0 } else { q - h.at.max.to_i64() },
+        high: if q.to_u64() < h.at.min { 0 } else { right_head(p, t, q - h.at.min.to_i64()) },
+    })
+}
+
+/// Narrow `start` and `range` by what ties the pattern to a place. False when nothing can match.
+priv fn apply_anchor(p: Program, t: [u8], mut start: i64, mut range: i64) -> bool {
+    let h: view Hint = p.hint
+    let end: i64 = t.len().to_i64()
+    let onward: bool = range > start
+    if (h.anchor & AN_BEGIN_POSITION) != 0 {
+        range = if onward { start + 1 } else { start }
+        return true
+    }
+    if (h.anchor & AN_BEGIN_BUF) != 0 {
+        if onward {
+            range = 1
+            return start == 0
+        }
+        start = 0
+        return range == 0
+    }
+    if (h.anchor & (AN_END_BUF | AN_SEMI_END_BUF)) != 0 {
+        // The pattern ends at `end`, or for `\Z` before a last newline.
+        let near: i64 = end
+        if (h.anchor & AN_END_BUF) == 0 && is_newline(t, end - 1) {
+            near = end - 1
+            if near == 0 || start > near { return true }
+        }
+        if t.len() < h.whole.min { return false }
+        if onward {
+            if (near - start).to_u64() > h.whole.max {
+                start = near - h.whole.max.to_i64()
+                if start < end { start = right_head(p, t, start) }
+            }
+            if (end - (range - 1)).to_u64() < h.whole.min {
+                range = end - h.whole.min.to_i64() + 1
+                if start >= range { return false }
+            }
+            return start <= range
+        }
+        if near >= range && (near - range).to_u64() > h.whole.max { range = near - h.whole.max.to_i64() }
+        if (end - start).to_u64() < h.whole.min { start = left_head(p, t, end - h.whole.min.to_i64()) }
+        return range <= start
+    }
+    if (h.anchor & AN_ANYCHAR_STAR_ML) != 0 && onward { range = start + 1 }
+    true
+}
+
+/// Search for a match that starts between `from` and `to`, forwards or backwards.
+priv fn search_between(p: Program, t: [u8], from: u64, to: u64, mut sc: Scratch) -> bool fails { MatchError } {
+    if from > t.len() { return false }
+    let h: view Hint = p.hint
+    begin(p, t, mut sc)
+    if t.len() == 0 { return h.least == 0 && match_here(mut sc, p, t, 0, -1, 0)? }
+    let start: i64 = from.to_i64()
+    let range: i64 = to.to_i64()
+    let end: i64 = t.len().to_i64()
+    let origin: i32 = from.to_i32()
+    if h.anchor != 0 && !apply_anchor(p, t, mut start, mut range) { return false }
+    if range > start {
+        if h.kind != .Nothing && (end - start).to_u64() < h.least { return false }
+        return search_forward(p, t, start, range, origin, mut sc)?
+    }
+    if h.kind != .Nothing && (end - range).to_u64() < h.least { return false }
+    search_backward(p, t, start, range, origin, mut sc)?
+}
+
+priv fn try_at(p: Program, t: [u8], s: i64, prev: i64, origin: i32, mut sc: Scratch) -> bool fails { MatchError } {
+    match_here(mut sc, p, t, s.to_i32(), prev.to_i32(), origin)?
+}
+
+priv fn search_forward(p: Program, t: [u8], start: i64, range: i64, origin: i32, mut sc: Scratch) -> bool fails { MatchError } {
+    let h: view Hint = p.hint
+    let s: i64 = start
+    let prev: i64 = prev_at(p, t, s)
+    if h.kind != .Nothing {
+        let stop: i64 = ahead(t, range, h.at.max)
+        if h.at.max != FAR {
+            while s < range {
+                let .Some(w) = window_ahead(p, t, s, stop) else { return false }
+                if s < w.low {
+                    s = w.low
+                    prev = prev_at(p, t, s)
+                }
+                while s <= w.high {
+                    if try_at(p, t, s, prev, origin, mut sc)? { return true }
+                    prev = s
+                    s += step(p, t, s)
+                }
+            }
+            return false
+        }
+        if window_ahead(p, t, s, stop) is .None { return false }
+        if (h.anchor & AN_ANYCHAR_STAR) != 0 {
+            while s < range {
+                if try_at(p, t, s, prev, origin, mut sc)? { return true }
+                prev = s
+                s += step(p, t, s)
+                if (h.anchor & (AN_LOOK_BEHIND | AN_PREC_READ_NOT)) == 0 {
+                    // The rest of this line would give the same.
+                    while !is_newline(t, prev) && s < range {
+                        prev = s
+                        s += step(p, t, s)
+                    }
+                }
+            }
+            return false
+        }
+    }
+    while s < range {
+        if try_at(p, t, s, prev, origin, mut sc)? { return true }
+        prev = s
+        s += step(p, t, s)
+    }
+    if s == range { return try_at(p, t, s, prev, origin, mut sc)? }
     false
 }
 
-priv fn search_backward(p: Program, t: [u8], from: u64, mut sc: Scratch) -> bool fails { MatchError } {
-    begin(p, t, mut sc)
-    let end: i32 = t.len().to_i32()
-    let origin: i32 = std.num.min(from, t.len()).to_i32()
-    let s: i32 = char_head(p.enc, t, 0, origin.to_u64(), t.len()).to_i32()
-    while s >= 0 {
-        let before: i32 = head_before(p.enc, t, s, end)
-        if match_here(mut sc, p, t, s, before, origin)? { return true }
-        s = before
+priv fn search_backward(p: Program, t: [u8], start: i64, range: i64, origin: i32, mut sc: Scratch) -> bool fails { MatchError } {
+    let h: view Hint = p.hint
+    let s: i64 = start
+    if h.kind != .Nothing {
+        let floor: i64 = ahead(t, range, h.at.min)
+        if h.at.max != FAR {
+            while s >= range {
+                let .Some(w) = window_back(p, t, ahead(t, s, h.at.max), floor) else { return false }
+                if s > w.high { s = w.high }
+                while s >= w.low && s >= 0 {
+                    if try_at(p, t, s, prev_at(p, t, s), origin, mut sc)? { return true }
+                    s = prev_at(p, t, s)
+                }
+            }
+            return false
+        }
+        if window_back(p, t, t.len().to_i64(), floor) is .None { return false }
+    }
+    while s >= range && s >= 0 {
+        let prev: i64 = prev_at(p, t, s)
+        if try_at(p, t, s, prev, origin, mut sc)? { return true }
+        s = prev
     }
     false
 }

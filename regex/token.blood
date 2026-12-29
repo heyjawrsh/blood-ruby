@@ -92,16 +92,20 @@ priv fn fetch(mut s: Scan) -> u32 {
     c
 }
 
+/// Onigmo counts every Unicode digit as one here, and reads its value as if it were ASCII.
+@inline
+priv fn is_number(s: Scan, c: u32) -> bool { is_digit(c) || (c >= 0x80 && code_is(s.t.enc, c, CT_DIGIT)) }
+
 /// A decimal number, or -1 when it does not fit an `int`.
 priv fn scan_number(mut s: Scan, end: u64) -> i32 {
     let v: u32 = 0
     while s.at < end {
         let c: u32 = peek(s)
-        if !is_digit(c) { break }
+        if !is_number(s, c) { break }
         let d: u32 = c - '0'
         if (INT_MAX - d) / 10 < v { return -1 }
         v = v * 10 + d
-        s.at += 1
+        skip(mut s)
     }
     v.to_i32()
 }
@@ -499,7 +503,7 @@ priv fn scan_name(mut s: Scan, open: u32, mut from: u64, mut to: u64, numbers: b
     let sign: i32 = 1
     let bare: bool = false
     let digits: u64 = start
-    if is_digit(c) || c == '-' {
+    if is_number(s, c) || c == '-' {
         if !numbers { fail skip_bad_name(mut s, .InvalidGroupName, start, close) }
         numeric = true
         if c == '-' {
@@ -517,7 +521,7 @@ priv fn scan_name(mut s: Scan, open: u32, mut from: u64, mut to: u64, numbers: b
             break
         }
         if numeric {
-            if !is_digit(c) {
+            if !is_number(s, c) {
                 let why: Refusal = if is_word_code(s.t.enc, c) { .InvalidGroupName } else { .InvalidCharInGroupName }
                 fail skip_bad_name(mut s, why, start, close)
             }
@@ -563,7 +567,7 @@ priv fn backref_token(mut s: Scan, mut tok: Tok, open: u32) fails { Fault } {
     let c: u32 = fetch(mut s)
     if c == close { fail fault(.EmptyGroupName) }
     let bad: Option<Refusal> = .None
-    let numeric: bool = is_digit(c) || c == '-'
+    let numeric: bool = is_number(s, c) || c == '-'
     let bare: bool = c == '-'
     let digits: u64 = if bare { s.at } else { start }
     let stop: u64 = end
@@ -575,7 +579,7 @@ priv fn backref_token(mut s: Scan, mut tok: Tok, open: u32) fails { Fault } {
             break
         }
         if numeric {
-            if is_digit(c) {
+            if is_number(s, c) {
                 bare = false
             } else {
                 bad = .Some(.InvalidGroupName)
@@ -589,7 +593,7 @@ priv fn backref_token(mut s: Scan, mut tok: Tok, open: u32) fails { Fault } {
         if c == '+' || c == '-' {
             let sign: i32 = if c == '-' { -1 } else { 1 }
             if done(s) { fail name_fault(.InvalidCharInGroupName, start, stop) }
-            if is_digit(peek(s)) {
+            if is_number(s, peek(s)) {
                 let level: i32 = scan_number(mut s, end)
                 if level < 0 { fail fault(.TooBigNumber) }
                 tok.level = .Some(level * sign)

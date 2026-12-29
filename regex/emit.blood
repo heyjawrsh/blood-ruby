@@ -83,6 +83,7 @@ priv struct Program {
     pub num_mem: i32
     pub bt_start: u32
     pub bt_end: u32
+    pub hint: Hint
 }
 
 /// Operations allowed in one program.
@@ -231,12 +232,13 @@ priv struct Emitter {
 }
 
 /// Generate the program for a tree that `setup_tree` has finished.
-priv fn emit_program(move tree: Tree) -> Program fails { Fault } {
+priv fn emit_program(move tree: Tree, hint: Hint) -> Program fails { Fault } {
     let t: Tree = move tree
     measure_code(mut t)?
     let p: Program = Program {
         enc: t.enc, ops: [], text: std.mem.take(mut t.pool), sets: std.mem.take(mut t.classes),
         refs: [], ranges: [], num_null: 0, num_mem: t.num_mem, bt_start: t.bt_start, bt_end: t.bt_end,
+        hint,
     }
     let root: u32 = t.root
     let e: Emitter = Emitter { t: move t, p: move p, jobs: [], labels: [], entries: Map.new() }

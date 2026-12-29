@@ -96,7 +96,8 @@ priv fn build(text: [u8], options: Options, enc: Encoding, mut names: Vec<GroupN
         for v in n.nums { nums.push(v.to_u32()) }
         names.push(GroupName { name: n.text.clone(), numbers: move nums })
     }
-    emit_program(move tree)?
+    let hint: Hint = find_hint(mut tree)?
+    emit_program(move tree, hint)?
 }
 
 /// Number of groups, the whole match not counted.
@@ -129,7 +130,7 @@ pub fn Scratch.span(sc: Scratch, i: u64) -> Option<(u64, u64)> {
 /// caller keeps so that a scan reads the subject only once.
 pub fn Regex.search(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch) -> bool fails { MatchError } {
     prepare(mut re, text, enc, range, mut sc)?
-    search_forward(program_for(re, text, enc, range), text, from, mut sc)?
+    search_between(program_for(re, text, enc, range), text, from, text.len(), mut sc)?
 }
 
 /// Match at byte `at` and nowhere else.
@@ -145,7 +146,7 @@ pub fn Regex.match_at(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange
 /// Find the last match that starts at or before byte `from`, as `String#rindex` does.
 pub fn Regex.search_back(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch) -> bool fails { MatchError } {
     prepare(mut re, text, enc, range, mut sc)?
-    search_backward(program_for(re, text, enc, range), text, from, mut sc)?
+    search_between(program_for(re, text, enc, range), text, from, 0, mut sc)?
 }
 
 /// The encoding CRuby would match in.

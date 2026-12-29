@@ -111,6 +111,8 @@ priv struct Node {
     pub empty: u8 = 0
     /// First byte that must follow a greedy repetition, or 0.
     pub peek: u8 = 0
+    /// How often the optimizer has looked into this group.
+    pub looks: u8 = 0
     pub char_len: i32 = -1
     /// Shortest and longest match in bytes, once `ST_MIN_FIXED` and `ST_MAX_FIXED` say so.
     pub min: u64 = 0
