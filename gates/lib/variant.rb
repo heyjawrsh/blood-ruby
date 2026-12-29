@@ -14,31 +14,41 @@ module Variant
     node.compact_child_nodes.each { each_node(it, &blk) }
   end
 
-  # Same program shape with other small integers and other plain lowercase strings, or nil.
-  def program(src, rng, ints:, strings:)
+  # Same program shape with other literals of the given kinds, or nil when there are none.
+  # Every new literal has the same node type as the old one, so a variant needs nothing new from the parser.
+  def program(src, rng, kinds)
     r = P.parse(src)
     return unless r.success?
-    spots = { int: [], str: [] }
-    each_node(r.value) do |n|
-      case n
-      when P::IntegerNode then spots[:int] << n.location if n.slice.match?(/\A\d{1,2}\z/)
-      when P::StringNode then spots[:str] << n.content_loc if n.content_loc.slice.match?(/\A[a-z]{1,8}\z/)
-      end
-    end
-    edits = {}
-    if ints && !(all = spots[:int]).empty?
-      picked = all.select { rng.rand(2).zero? }
-      picked = [all.sample(random: rng)] if picked.empty?
-      picked.each { edits[it] = (it.slice.to_i + rng.rand(1..3)).to_s }
-    end
-    if strings
-      names = Hash.new { |h, k| h[k] = Array.new(k.size) { LETTERS.sample(random: rng) }.join }
-      spots[:str].each { edits[it] = names[it.slice] }
-    end
-    return if edits.empty?
+    spots = []
+    each_node(r.value) { |n| (kind, loc = literal(n)) && kinds.include?(kind) && spots << [kind, loc] }
+    return if spots.empty?
+    picked = spots.select { |kind, _| kind == :word || rng.rand(2).zero? }
+    picked = [spots.sample(random: rng)] if picked.empty?
+    names = Hash.new { |h, k| h[k] = Array.new(k.size) { LETTERS.sample(random: rng) }.join }
     out = src.b
-    edits.sort_by { |loc, _| -loc.start_offset }.each { |loc, text| out[loc.start_offset...loc.end_offset] = text }
+    picked.sort_by { |_, loc| -loc.start_offset }.each do |kind, loc|
+      old = loc.slice
+      out[loc.start_offset...loc.end_offset] = case kind
+                                               when :word then names[old] # the same word changes the same way everywhere
+                                               when :flag then old == 'true' ? 'false' : 'true'
+                                               else number(old, rng) end
+    end
     out.force_encoding(src.encoding)
+  end
+
+  def literal(n)
+    case n
+    when P::IntegerNode, P::FloatNode, P::RationalNode, P::ImaginaryNode then [:number, n.location] if n.slice.match?(/\A(?:0|[1-9]\d*)(?:\.\d+)?r?i?\z/)
+    when P::StringNode then [:word, n.content_loc] if n.content_loc.slice.match?(/\A[a-z]{1,8}\z/)
+    when P::SymbolNode then [:word, n.value_loc] if n.value_loc&.slice&.match?(/\A[a-z]{1,8}\z/)
+    when P::TrueNode, P::FalseNode then [:flag, n.location]
+    end
+  end
+
+  # small integers move by up to 3, anything longer gets another last digit
+  def number(old, rng)
+    return (old.to_i + rng.rand(1..3)).to_s if old.match?(/\A\d{1,2}\z/)
+    old.sub(/\d(?=\D*\z)/) { ((it.to_i + rng.rand(1..7)) % 9 + 1).to_s }
   end
 
   VALID = ['foo.bar(%d, :a, "b")', 'x = [%d, nil, 2.5]', 'def m(a, b = %d, *c, k: 1, **o, &blk) = a', 'if a then b else %d end',

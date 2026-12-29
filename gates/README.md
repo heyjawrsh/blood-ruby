@@ -42,7 +42,7 @@ stderr is shown in failures but never compared.
 
 A case counts only if BIN also matches the reference on a second, seeded version, so a table of known answers fails.
 
-- `expr`, `lang`, and the `btest` cases of the same shape: other small integers and other short strings. A few cases have nothing to change and run once.
+- `expr`, `lang`, and the `btest` cases of the same shape: other numbers, short strings, symbols and booleans. About one case in six has no literal to change and runs once.
 - `syntax`, `ast`: random statements appended, sometimes with a syntax error. Files get neutral names.
 - `basic`: one check in seven negated.
 - mspec: one `.should ==` in seven flipped.

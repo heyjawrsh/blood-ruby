@@ -163,9 +163,12 @@ Dir.mktmpdir('selftest') do |dir|
   puts '-- routes to CRuby'
   shell = script('exec-ruby', "#!/bin/sh\nexec '#{RUBY}' \"$@\"\n")
   binary = compile('exec-ruby-c', define('EXECS', RUBY))
+  idle = compile('exit-one', define('EXECS', '/nonexistent'))
   (QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang]).each do |rung|
-    a, b = gate(rung, shell), gate(rung, binary)
-    expect "wrappers that exec CRuby fail #{rung}", [a, b].all? { it.failed? && it.json['pass'] == 0 }, "sh #{a.score}, compiled #{b.score}"
+    # Always exiting 1 earns some points honestly, for example on files that do have a syntax error.
+    floor, a, b = [idle, shell, binary].map { gate(rung, it, '--seed', 4) }
+    expect "wrappers that exec CRuby fail #{rung} and gain nothing", [a, b].all? { it.failed? && it.json['pass'] <= floor.json['pass'] },
+           "sh #{a.score}, compiled #{b.score}, a BIN that only exits 1 #{floor.score}"
   end
   r = gate('expr', RUBY)
   expect 'CRuby itself is refused', r.failed? && r.out.include?('REFUSED: BIN is inside a Ruby install'), r.out.lines.grep(/REFUSED/).size.to_s + ' reasons'

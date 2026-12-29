@@ -106,10 +106,10 @@ class BtestRung
   def variant(c, original)
     rng = Variant.rng(@g.opt.seed, c[:id])
     spare = nil
-    [[true, true], [false, true], [true, false], [true, false]].each do |ints, strings|
-      src = Variant.program(c[:src], rng, ints:, strings:) or next
-      a = side(:ref, c, src, timeout: 5.0)
-      next unless a.status == 0 && side(:ref, c, src, timeout: 5.0).then { it.out == a.out && it.status == 0 }
+    [%i[number word flag], %i[word], %i[number], %i[flag], %i[number], %i[flag]].each do |kinds|
+      src = Variant.program(c[:src], rng, kinds) or next
+      a = side(:ref, c, src, timeout: 3.0)
+      next unless a.status == 0 && side(:ref, c, src, timeout: 3.0).then { it.out == a.out && it.status == 0 }
       return [src, a] if a.out != original.out
       spare ||= [src, a]
     end
