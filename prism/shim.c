@@ -1,4 +1,5 @@
 /* What Blood calls to parse with Prism. */
+#define _GNU_SOURCE
 #include "prism.h"
 #include "prism/internal/options.h"
 

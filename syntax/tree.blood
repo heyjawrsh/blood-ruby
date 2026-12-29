@@ -81,7 +81,6 @@ pub struct Flags { pub bits: u16 }
 
 pub fn Flags.has(f: Flags, mask: u16) -> bool { f.bits & mask != 0 }
 
-@derive(Copy)
 priv struct Row {
     node: Node
     loc: Loc

@@ -31,7 +31,8 @@ pub struct ParseOptions {
     /// Whether this is the program file. If so, a first line `#!` that does not name ruby makes the
     /// parser look for a later one that does, and it is an error if there is none.
     pub main_script: bool = false
-    /// The locals `eval` can see, outermost scope first.
+    /// The scopes around code given to `eval`, outermost first. The last one is the code's own: add
+    /// an empty `ParseScope` for it, and `depth` 1 is then the scope `eval` was called in.
     pub scopes: Vec<ParseScope> = []
 }
 

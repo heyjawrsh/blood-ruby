@@ -2209,6 +2209,7 @@ pub struct YieldNode {
 }
 
 /// Flags every node can have.
+@derive(Copy)
 pub struct NodeFlags {}
 
 /// The first node that starts its line, where a line event fires.
@@ -2218,6 +2219,7 @@ pub const NodeFlags.NEWLINE: u16 = 0x1
 pub const NodeFlags.STATIC_LITERAL: u16 = 0x2
 
 /// Flags for arguments nodes.
+@derive(Copy)
 pub struct ArgumentsNodeFlags {}
 
 /// if the arguments contain forwarding
@@ -2236,12 +2238,14 @@ pub const ArgumentsNodeFlags.CONTAINS_SPLAT: u16 = 0x20
 pub const ArgumentsNodeFlags.CONTAINS_MULTIPLE_SPLATS: u16 = 0x40
 
 /// Flags for array nodes.
+@derive(Copy)
 pub struct ArrayNodeFlags {}
 
 /// if array contains splat nodes
 pub const ArrayNodeFlags.CONTAINS_SPLAT: u16 = 0x4
 
 /// Flags for call nodes.
+@derive(Copy)
 pub struct CallNodeFlags {}
 
 /// &. operator
@@ -2257,12 +2261,14 @@ pub const CallNodeFlags.ATTRIBUTE_WRITE: u16 = 0x10
 pub const CallNodeFlags.IGNORE_VISIBILITY: u16 = 0x20
 
 /// Flags for embedded statements nodes.
+@derive(Copy)
 pub struct EmbeddedStatementsNodeFlags {}
 
 /// the interpolation contributes literal string content to the enclosing literal
 pub const EmbeddedStatementsNodeFlags.LITERAL_CONTENT: u16 = 0x4
 
 /// Flags for nodes that have unescaped content.
+@derive(Copy)
 pub struct EncodingFlags {}
 
 /// internal bytes forced the encoding to UTF-8
@@ -2272,6 +2278,7 @@ pub const EncodingFlags.FORCED_UTF8_ENCODING: u16 = 0x4
 pub const EncodingFlags.FORCED_BINARY_ENCODING: u16 = 0x8
 
 /// Flags for integer nodes that correspond to the base of the integer.
+@derive(Copy)
 pub struct IntegerBaseFlags {}
 
 /// 0b prefix
@@ -2287,6 +2294,7 @@ pub const IntegerBaseFlags.OCTAL: u16 = 0x10
 pub const IntegerBaseFlags.HEXADECIMAL: u16 = 0x20
 
 /// Flags for interpolated string nodes.
+@derive(Copy)
 pub struct InterpolatedStringNodeFlags {}
 
 /// frozen by virtue of a `frozen_string_literal: true` comment or `--enable-frozen-string-literal`; only for adjacent string literals like `'a' 'b'`
@@ -2299,18 +2307,21 @@ pub const InterpolatedStringNodeFlags.MUTABLE: u16 = 0x8
 pub const InterpolatedStringNodeFlags.LITERAL_CONTENT: u16 = 0x10
 
 /// Flags for interpolated symbol nodes.
+@derive(Copy)
 pub struct InterpolatedSymbolNodeFlags {}
 
 /// the symbol contains an embedded expression or variable
 pub const InterpolatedSymbolNodeFlags.CONTAINS_INTERPOLATION: u16 = 0x4
 
 /// Flags for interpolated xstring nodes.
+@derive(Copy)
 pub struct InterpolatedXStringNodeFlags {}
 
 /// Ruby treats the command text passed to backtick as a single string literal
 pub const InterpolatedXStringNodeFlags.LITERAL_CONTENT: u16 = 0x4
 
 /// Flags for keyword hash nodes.
+@derive(Copy)
 pub struct KeywordHashNodeFlags {}
 
 /// all entries are associations with literal symbol keys, including symbol text split by a heredoc
@@ -2320,30 +2331,35 @@ pub const KeywordHashNodeFlags.SYMBOL_KEYS: u16 = 0x4
 pub const KeywordHashNodeFlags.CONTAINS_ONLY_SPLATS: u16 = 0x8
 
 /// Flags for while and until loop nodes.
+@derive(Copy)
 pub struct LoopFlags {}
 
 /// a loop after a begin statement, so the body is executed first before the condition
 pub const LoopFlags.BEGIN_MODIFIER: u16 = 0x4
 
 /// Flags for parameter nodes.
+@derive(Copy)
 pub struct ParameterFlags {}
 
 /// a parameter name that has been repeated in the method signature
 pub const ParameterFlags.REPEATED_PARAMETER: u16 = 0x4
 
 /// Flags for parentheses nodes.
+@derive(Copy)
 pub struct ParenthesesNodeFlags {}
 
 /// parentheses that contain multiple potentially void statements
 pub const ParenthesesNodeFlags.MULTIPLE_STATEMENTS: u16 = 0x4
 
 /// Flags for range and flip-flop nodes.
+@derive(Copy)
 pub struct RangeFlags {}
 
 /// ... operator
 pub const RangeFlags.EXCLUDE_END: u16 = 0x4
 
 /// Flags for regular expression and match last line nodes.
+@derive(Copy)
 pub struct RegularExpressionFlags {}
 
 /// i - ignores the case of characters when matching
@@ -2383,6 +2399,7 @@ pub const RegularExpressionFlags.FORCED_US_ASCII_ENCODING: u16 = 0x1000
 pub const RegularExpressionFlags.CONTAINS_INTERPOLATION: u16 = 0x2000
 
 /// Flags for shareable constant nodes.
+@derive(Copy)
 pub struct ShareableConstantNodeFlags {}
 
 /// constant writes that should be modified with shareable constant value literal
@@ -2395,6 +2412,7 @@ pub const ShareableConstantNodeFlags.EXPERIMENTAL_EVERYTHING: u16 = 0x8
 pub const ShareableConstantNodeFlags.EXPERIMENTAL_COPY: u16 = 0x10
 
 /// Flags for statement lists.
+@derive(Copy)
 pub struct StatementsFlags {}
 
 /// the statement list directly contains a `BEGIN` block
@@ -2404,6 +2422,7 @@ pub const StatementsFlags.CONTAINS_PRE_EXECUTION: u16 = 0x4
 pub const StatementsFlags.LEADING_SEMICOLON: u16 = 0x8
 
 /// Flags for string nodes.
+@derive(Copy)
 pub struct StringFlags {}
 
 /// internal bytes forced the encoding to UTF-8
@@ -2419,6 +2438,7 @@ pub const StringFlags.FROZEN: u16 = 0x10
 pub const StringFlags.MUTABLE: u16 = 0x20
 
 /// Flags for symbol nodes.
+@derive(Copy)
 pub struct SymbolFlags {}
 
 /// internal bytes forced the encoding to UTF-8

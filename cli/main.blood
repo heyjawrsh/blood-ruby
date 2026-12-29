@@ -35,8 +35,10 @@ priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.synt
         },
     }
     if !parsed.errors.is_empty() {
-        let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(error_report(options.path, parsed))
-        return 1
+        // When standard error is closed, the status is all that is left to say it with.
+        return match try std.sys.Stdio.write_err_bytes_no_sigpipe(error_report(options.path, parsed)) {
+            .Ok(_) | .Err(_) => 1,
+        }
     }
     match command.action {
         .CheckSyntax => print("Syntax OK\n"),

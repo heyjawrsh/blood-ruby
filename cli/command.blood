@@ -8,6 +8,7 @@ priv struct Command {
     args: Vec<Vec<u8>> = []
 }
 
+@derive(Copy)
 priv enum Action {
     Run
     /// `-c`

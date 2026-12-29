@@ -73,11 +73,11 @@ def nodes_file
     out << "}\n"
   end
 
-  out << "\n/// Flags every node can have.\npub struct NodeFlags {}\n\n"
+  out << "\n/// Flags every node can have.\n@derive(Copy)\npub struct NodeFlags {}\n\n"
   out << "/// The first node that starts its line, where a line event fires.\npub const NodeFlags.NEWLINE: u16 = 0x1\n\n"
   out << "/// The value is known without running anything. For an interpolated literal, only the contents are.\npub const NodeFlags.STATIC_LITERAL: u16 = 0x2\n"
   CONFIG.fetch('flags').each do |group|
-    out << "\n" << doc(group.fetch('comment')) << "pub struct #{group.fetch('name')} {}\n"
+    out << "\n" << doc(group.fetch('comment')) << "@derive(Copy)\npub struct #{group.fetch('name')} {}\n"
     group.fetch('values').each_with_index do |flag, bit|
       out << "\n" << doc(flag.fetch('comment'))
       out << format("pub const %s.%s: u16 = 0x%x\n", group.fetch('name'), flag.fetch('name'), 1 << (bit + COMMON_FLAGS))
