@@ -1,0 +1,121 @@
+/// Bitwise operations and shifts, on the infinite two's complement form.
+namespace ruby.num
+
+/// `Integer#~`.
+pub fn Int.bit_not(x: Int) -> Int {
+    match x {
+        .Small(n) => .Small(~n),
+        .Big(b) => Int.from_big(b.bit_not()),
+    }
+}
+
+/// `Integer#&`.
+@inline
+pub fn Int.bit_and(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) { return .Small(x & y) }
+    on_bigs(a, b, { x, y => Int.from_big(x.bit_and(y)) })
+}
+
+/// `Integer#|`.
+@inline
+pub fn Int.bit_or(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) { return .Small(x | y) }
+    on_bigs(a, b, { x, y => Int.from_big(x.bit_or(y)) })
+}
+
+/// `Integer#^`.
+@inline
+pub fn Int.bit_xor(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) { return .Small(x ^ y) }
+    on_bigs(a, b, { x, y => Int.from_big(x.bit_xor(y)) })
+}
+
+/// `Integer#<<`. A negative count shifts right.
+pub fn Int.shl(x: Int, count: Int) -> Int fails { RubyError } {
+    if x.is_zero() { return .Small(0) }
+    match count {
+        .Small(n) => if n >= 0 { shift_left(x, n.to_u64())? } else { shift_right(x, std.i64.unsigned_abs(n)) },
+        .Big(n) => if n.is_neg() { shift_out(x) } else { fail shift_too_wide(x, n) },
+    }
+}
+
+/// `Integer#>>`. A negative count shifts left.
+pub fn Int.shr(x: Int, count: Int) -> Int fails { RubyError } {
+    if x.is_zero() { return .Small(0) }
+    match count {
+        .Small(n) => if n >= 0 { shift_right(x, n.to_u64()) } else { shift_left(x, std.i64.unsigned_abs(n))? },
+        .Big(n) => if n.is_neg() { fail shift_too_wide(x, n) } else { shift_out(x) },
+    }
+}
+
+/// What is left after every bit is shifted out: `0` or `-1`.
+priv fn shift_out(x: Int) -> Int { .Small(if x.is_negative() { -1 } else { 0 }) }
+
+/// CRuby counts the 32-bit words of the result: a count it cannot represent is a `RangeError`, and
+/// one it can represent but not allocate is a `NoMemoryError`.
+priv fn shift_too_wide(x: Int, count: std.bigint.BigInt) -> RubyError {
+    let words = count.abs().shr(5)
+    let limit: u64 = 2_305_843_009_213_693_951
+    let used: u64 = (magnitude_bits(x) + 31) / 32
+    if words.bit_len() > 63 || words.to_u64_wrapping() + used >= limit {
+        return RubyError.new(.Range, "shift width too big")
+    }
+    RubyError.no_memory()
+}
+
+/// The number of significant bits of `|x|`.
+priv fn magnitude_bits(x: Int) -> u64 {
+    match x {
+        .Small(n) => 64 - std.i64.unsigned_abs(n).leading_zeros(),
+        .Big(b) => b.bit_len(),
+    }
+}
+
+priv fn shift_left(x: Int, count: u64) -> Int fails { RubyError } {
+    if x is .Small(n) && count < 63 {
+        let shifted = n << count.to_i64()
+        if (shifted >> count.to_i64()) == n { return .Small(shifted) }
+    }
+    if count > MAX_BITS || magnitude_bits(x) + count > MAX_BITS { fail RubyError.no_memory() }
+    match x {
+        .Small(n) => Int.from_big(std.bigint.BigInt.from_i64(n).shl(count)),
+        .Big(b) => Int.from_big(b.shl(count)),
+    }
+}
+
+priv fn shift_right(x: Int, count: u64) -> Int {
+    match x {
+        .Small(n) => if count >= 63 { shift_out(x) } else { .Small(n >> count.to_i64()) },
+        .Big(b) => Int.from_big(b.shr(count)),
+    }
+}
+
+/// `Integer#bit_length`: the bits of the two's complement form without the sign bit.
+pub fn Int.bit_length(x: Int) -> u64 {
+    match x {
+        .Small(n) => 64 - (if n < 0 { ~n } else { n }).to_u64().leading_zeros(),
+        .Big(b) => {
+            let bits = b.bit_len()
+            if b.is_neg() && b.trailing_zeros() == Option<u64>.Some(bits - 1) { bits - 1 } else { bits }
+        },
+    }
+}
+
+/// `Integer#bit_count`: the number of one bits. Negative values raise `ArgumentError`.
+pub fn Int.bit_count(x: Int) -> u64 fails { RubyError } {
+    if x.is_negative() {
+        fail RubyError.new(.Argument, "bit_count is undefined for negative integers")
+    }
+    match x {
+        .Small(n) => n.to_u64().popcount(),
+        .Big(b) => {
+            let digits: [u8] = b.to_str_radix(16)
+            let total: u64 = 0
+            for c in digits {
+                let nibble: u8 = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+                total += nibble.to_u64().popcount()
+            }
+            total
+        },
+    }
+}

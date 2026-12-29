@@ -1,0 +1,148 @@
+namespace ruby.num
+
+/// The Integer written in decimal; `0` when the text is not one.
+priv fn int_of(text: str) -> Int {
+    Int.from_big(std.bigint.BigInt.parse(text) ?? std.bigint.BigInt.zero())
+}
+
+priv fn shown(x: Int) -> str { "$x" }
+
+priv fn error_text(e: RubyError) -> str { "${e.class.name()}: ${std.text.from_utf8_lossy(e.message)}" }
+
+/// The result, or the error as Ruby would report it.
+priv fn answer(result: Result<Int, RubyError>) -> str {
+    match result {
+        .Ok(x) => shown(x),
+        .Err(e) => error_text(e),
+    }
+}
+
+priv fn num_text(result: Result<Num, RubyError>) -> str {
+    match result {
+        .Ok(x) => shown_num(x),
+        .Err(e) => error_text(e),
+    }
+}
+
+priv fn shown_num(x: Num) -> str {
+    match x {
+        .Int(n) => shown(n),
+        .Float(f) => "$f",
+        .Rational { num, den } => "($num/$den)",
+        .Complex { re, im } => "$re $im",
+    }
+}
+
+test "values that fit an i64 are always small" {
+    let big = int_of("9223372036854775808")
+    assert !(big is .Small(_))
+    assert Int.sub(big, .Small(1)) is .Small(9223372036854775807)
+    assert Int.from_big(std.bigint.BigInt.from_i64(std.i64.MIN)) is .Small(-9223372036854775808)
+    assert big.neg() is .Small(-9223372036854775808)
+    assert shown(Int.from_u64(std.u64.MAX)) == "18446744073709551615"
+}
+
+test "arithmetic promotes on overflow" {
+    let top: Int = .Small(std.i64.MAX)
+    let bottom: Int = .Small(std.i64.MIN)
+    assert shown(top.add(.Small(1))) == "9223372036854775808"
+    assert shown(bottom.sub(.Small(1))) == "-9223372036854775809"
+    assert answer(try top.mul(top)) == "85070591730234615847396907784232501249"
+    assert answer(try bottom.div(.Small(-1))) == "9223372036854775808"
+    assert answer(try bottom.modulo(.Small(-1))) == "0"
+    assert answer(try bottom.remainder(.Small(-1))) == "0"
+    assert shown(bottom.abs()) == "9223372036854775808"
+}
+
+test "division floors and modulo follows the divisor" {
+    let big = int_of("100000000000000000000")
+    assert answer(try Int.div(.Small(-7), .Small(2))) == "-4"
+    assert answer(try Int.modulo(.Small(-7), .Small(2))) == "1"
+    assert answer(try Int.modulo(.Small(7), .Small(-2))) == "-1"
+    assert answer(try Int.remainder(.Small(-7), .Small(2))) == "-1"
+    assert answer(try big.div(.Small(-3))) == "-33333333333333333334"
+    assert answer(try big.modulo(.Small(-3))) == "-2"
+    assert answer(try big.neg().remainder(.Small(3))) == "-1"
+    assert answer(try Int.div(.Small(-1), big)) == "-1"
+    assert answer(try big.div(.Small(0))) == "ZeroDivisionError: divided by 0"
+    assert answer(try Int.modulo(.Small(1), .Small(0))) == "ZeroDivisionError: divided by 0"
+}
+
+test "powers give Integer, Rational or an error" {
+    assert num_text(try Int.pow(.Small(3), .Small(50))) == "717897987691852588770249"
+    assert num_text(try Int.pow(.Small(-2), .Small(-3))) == "(-1/8)"
+    assert num_text(try Int.pow(.Small(-1), int_of("1180591620717411303425"))) == "-1"
+    assert num_text(try Int.pow(.Small(0), .Small(-1))) == "ZeroDivisionError: divided by 0"
+    assert num_text(try Int.pow(.Small(2), .Small(34359738368))) == "ArgumentError: exponent is too large"
+    assert num_text(try Int.pow(.Small(2), .Small(1073741824))) == "NoMemoryError: failed to allocate memory"
+    assert answer(try Int.pow_mod(.Small(3), .Small(100), .Small(-7))) == "-3"
+    assert answer(try Int.pow_mod(.Small(3), .Small(-1), .Small(7)))
+        == "RangeError: Integer#pow() 1st argument cannot be negative when 2nd argument specified"
+}
+
+test "shifts work on two's complement and take negative counts" {
+    let huge = int_of("1361129467683753853853498429727072845824")
+    assert answer(try Int.shl(.Small(1), .Small(64))) == "18446744073709551616"
+    assert answer(try Int.shr(.Small(-5), .Small(1))) == "-3"
+    assert answer(try Int.shr(.Small(-5), huge)) == "-1"
+    assert answer(try Int.shl(.Small(5), .Small(-1))) == "2"
+    assert answer(try Int.shl(.Small(0), huge)) == "0"
+    assert answer(try Int.shl(.Small(1), huge)) == "RangeError: shift width too big"
+    assert answer(try Int.shl(.Small(1), .Small(std.i64.MAX))) == "NoMemoryError: failed to allocate memory"
+    assert shown(int_of("-18446744073709551616").bit_and(.Small(-2))) == "-18446744073709551616"
+    assert int_of("-18446744073709551616").bit_length() == 64
+    assert Int.bit_length(.Small(-256)) == 8
+}
+
+test "roots, digits and divisors" {
+    assert answer(try int_of("99999999999999999999999999999999999999").isqrt()) == "9999999999999999999"
+    assert answer(try Int.isqrt(.Small(-1))) == "Math::DomainError: Numerical argument is out of domain - \"isqrt\""
+    assert answer(try Int.lcm(.Small(-4), .Small(6))) == "12"
+    assert shown(int_of("-120000000000000000000000").gcd(.Small(90))) == "30"
+    let digits = int_of("100000000000000000001").digits(.Small(10))?
+    assert digits.len() == 21 && digits[0] is .Small(1) && digits[20] is .Small(1)
+    assert (try Int.digits(.Small(1), .Small(1))) is .Err(_)
+}
+
+test "rounding keeps CRuby's results" {
+    assert answer(try Int.round_to(.Small(25), -1, .Round(.Even))) == "20"
+    assert answer(try Int.round_to(.Small(-25), -1, .Round(.Up))) == "-30"
+    assert answer(try Int.round_to(.Small(-25), -1, .Round(.Down))) == "-20"
+    assert answer(try Int.round_to(.Small(-21), -1, .Floor)) == "-30"
+    assert answer(try Int.round_to(.Small(5), -400, .Truncate)) == "0"
+    // A CRuby 4.1.0 quirk.
+    assert answer(try int_of("-5000000000000000000").round_to(-1, .Truncate)) == "-4999999999999999990"
+}
+
+test "Float conversions are exact" {
+    let limit = int_of("18446744073709551616")
+    assert limit.cmp_f(18446744073709551616.0) is .Some(.Equal)
+    assert limit.add(.Small(1)).cmp_f(18446744073709551616.0) is .Some(.Greater)
+    assert Int.cmp_f(.Small(std.i64.MAX), 9223372036854775807.0) is .Some(.Less)
+    assert Int.cmp_f(.Small(1), std.f64.NAN) is .None
+    assert Int.cmp_f(.Small(-1), -1.5) is .Some(.Greater)
+    assert answer(try float_to_int(1e20)) == "100000000000000000000"
+    assert answer(try float_to_int(std.f64.NAN)) == "FloatDomainError: NaN"
+    assert Int.fdiv(.Small(1), .Small(3)) == 1.0 / 3.0
+    assert num_text(try float_round_to(2.675, 2, .Round(.Up))) == "2.68"
+    assert num_text(try float_round_to(2.5, 0, .Round(.Even))) == "2"
+    assert (float_mod(-7.5, 2.0) ?? 0.0) == 0.5
+    assert shown_num(float_pow(-8.0, 0.5)) == "0.0 2.8284271247461903"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn small_work(n: i64) -> i64 {
+    let total: Int = .Small(0)
+    let i: i64 = 0
+    while i < 1000 {
+        i += 1
+        let step: Int = .Small(i + n)
+        total = total.add(step).sub(.Small(1))
+        total = (total.mul(.Small(3)) ?? .Small(0)).modulo(.Small(1009)) ?? .Small(0)
+        total = total.bit_xor(step).div(.Small(2)) ?? .Small(0)
+        if total == step { total = .Small(1) }
+    }
+    total.to_i64() ?? -1
+}
+
+test "small operations do not allocate" { assert small_work(3) >= 0 }
