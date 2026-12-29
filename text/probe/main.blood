@@ -241,6 +241,33 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             ruby.text.check_symbol(bytes, .Utf8)?
             push_hex(mut output, ruby.text.symbol_inspect(bytes, .Utf8))
         },
+        "stoi" => {
+            let bytes = next_bytes(mut f)?
+            let radix = next_int(mut f)?
+            finish(f)?
+            push_int(mut output, ruby.text.string_to_i(bytes, radix.to_c_int()?)?)
+        },
+        "stof" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_float(mut output, ruby.text.string_to_f(bytes))
+        },
+        "kint" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, 0)?)
+        },
+        "kintb" => {
+            let bytes = next_bytes(mut f)?
+            let base = next_int(mut f)?
+            finish(f)?
+            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, base.to_c_int()?)?)
+        },
+        "kfloat" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_float(mut output, ruby.text.string_to_float(bytes, .Utf8)?)
+        },
         "iop" => {
             let name = next_word(mut f)?
             let a = next_int(mut f)?
@@ -308,7 +335,39 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
                 _ => fail .Malformed,
             }
         },
+        "fmt" => {
+            let format = next_bytes(mut f)?
+            let args: Vec<Argument> = []
+            while !f.done { args.push(next_argument(mut f, extra)?) }
+            for arg in args { if extra && !in_contract(arg) { fail .Malformed } }
+            let (result, _) = run_format(format, .Utf8, args, [], false)?
+            push_hex(mut output, result)
+        },
         // Beyond the contract.
+        "fmta" if extra => {
+            let encoding = next_encoding(mut f)?
+            let format = next_bytes(mut f)?
+            let args: Vec<Argument> = []
+            while !f.done { args.push(next_argument(mut f, extra)?) }
+            let (result, result_encoding) = run_format(format, encoding, args, [], false)?
+            push_hex(mut output, result)
+            output.push_byte(' ')
+            push_hex(mut output, result_encoding.name())
+        },
+        "fmth" if extra => {
+            let encoding = next_encoding(mut f)?
+            let format = next_bytes(mut f)?
+            let keys: Vec<Vec<u8>> = []
+            let values: Vec<Argument> = []
+            while !f.done {
+                keys.push(next_bytes(mut f)?)
+                values.push(next_argument(mut f, extra)?)
+            }
+            let (result, result_encoding) = run_format(format, encoding, values, keys, true)?
+            push_hex(mut output, result)
+            output.push_byte(' ')
+            push_hex(mut output, result_encoding.name())
+        },
         "fround" if extra => {
             let how = next_rounding(mut f, extra)?
             let x = next_float(mut f)?
@@ -338,6 +397,28 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             let y = next_float(mut f)?
             finish(f)?
             push_float(mut output, ruby.num.float_div(x, y))
+        },
+        "shex" if extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_int(mut output, ruby.text.string_hex(bytes))
+        },
+        "soct" if extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_int(mut output, ruby.text.string_oct(bytes))
+        },
+        "ilit" if extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let .Some(x) = ruby.text.int_literal(bytes) else { fail .Malformed }
+            push_int(mut output, x)
+        },
+        "flit" if extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let .Some(x) = ruby.text.float_literal(bytes) else { fail .Malformed }
+            push_float(mut output, x)
         },
         _ => fail .Malformed,
     }
@@ -404,4 +485,148 @@ priv fn int_unary(name: str, a: ruby.num.Int, mut output: std.bytes.Bytes)
         "to_f" => push_float(mut output, a.to_f()),
         _ => fail .Malformed,
     }
+}
+
+/// A Ruby value as an argument of `format`.
+priv enum Argument {
+    Nil
+    Int(ruby.num.Int)
+    Float(f64)
+    Str { bytes: Vec<u8>, encoding: ruby.text.Encoding }
+    Rational { num: ruby.num.Int, den: ruby.num.Int }
+}
+
+priv fn in_contract(arg: Argument) -> bool {
+    match arg {
+        .Rational { .. } => false,
+        .Str { encoding, .. } => encoding is .Utf8,
+        _ => true,
+    }
+}
+
+priv fn next_argument(mut f: Fields, extra: bool) -> Argument fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    let field = f.line[start..end]
+    if field.len() == 1 && field[0] == 'n' { return .Nil }
+    if field.len() < 2 || field[1] != ':' { fail .Malformed }
+    let text = field[2..]
+    match field[0] {
+        'i' => .Int(parse_decimal(text)?),
+        'f' => .Float(parse_bits(text)?),
+        's' => .Str { bytes: parse_hex(text)?, encoding: .Utf8 },
+        'a' if extra => .Str { bytes: parse_hex(text)?, encoding: .UsAscii },
+        'b' if extra => .Str { bytes: parse_hex(text)?, encoding: .Binary },
+        'r' if extra => {
+            let slash = text.find_byte(0, text.len(), '/')
+            if slash == text.len() { fail .Malformed }
+            let num = parse_decimal(text[0..slash])?
+            let den = parse_decimal(text[slash + 1..])?
+            let common = num.gcd(den)
+            if common.is_zero() || den.is_negative() { fail .Malformed }
+            .Rational {
+                num: num.div(common) catch { ruby.num.RubyError { .. } => fail Failure.Malformed },
+                den: den.div(common) catch { ruby.num.RubyError { .. } => fail Failure.Malformed },
+            }
+        },
+        _ => fail .Malformed,
+    }
+}
+
+/// Plays the VM: fetches and converts the arguments `ruby.text.Format` asks for. With `named`, the
+/// only argument is a Hash from `keys` to `args`.
+priv fn run_format(
+    format: [u8], encoding: ruby.text.Encoding, args: Vec<Argument>, keys: Vec<Vec<u8>>, named: bool,
+) -> (Vec<u8>, ruby.text.Encoding) fails { Failure, ruby.num.RubyError } {
+    let count: u64 = if named { 1 } else { args.len() }
+    let state = ruby.text.Format.new(format, encoding, count)
+    let found: u64 = 0
+    loop {
+        match state.next()? {
+            .Done => break,
+            .Lookup => {
+                if !named { fail ruby.text.Format.hash_required() }
+                let name = state.lookup_name()?
+                found = keys.len()
+                // The last of equal keys wins, as in a Hash. The keys are UTF-8 symbols, so in another
+                // encoding only an ASCII name can match.
+                let comparable = encoding is .Utf8 || ruby.text.is_ascii(name)
+                for i in 0..keys.len() { if comparable && keys[i] == name { found = i } }
+                if found == keys.len() { fail state.missing_key() }
+            },
+            .Value { arg, want } => {
+                let at: u64 = match arg {
+                    .Index(i) => i,
+                    .Named => found,
+                }
+                // The Hash itself was asked for, which has no conversion here.
+                if named && arg is .Index(_) { fail .Malformed }
+                if at >= args.len() { fail .Malformed }
+                put_argument(mut state, args[at], want)?
+            },
+        }
+    }
+    state.finish()
+}
+
+priv fn type_error(message: str) -> Failure { .Raised { class: "TypeError", message: std.bytes.of_str(message) } }
+
+priv fn put_argument(mut state: ruby.text.Format, arg: Argument, want: ruby.text.FormatWant)
+    fails { Failure, ruby.num.RubyError }
+{
+    match want {
+        .Count => match arg {
+            .Nil => fail type_error("no implicit conversion of nil into Integer"),
+            .Str { .. } => fail type_error("no implicit conversion of String into Integer"),
+            .Int(n) => state.put_count(n.to_c_int()?)?,
+            .Float(x) => state.put_count(ruby.num.Int.to_c_int(.Small(ruby.text.float_to_c_long(x)?))?)?,
+            .Rational { num, den } => state.put_count(truncated(num, den)?.to_c_int()?)?,
+        },
+        .Str | .Inspect => {
+            let inspect = want is .Inspect
+            match arg {
+                .Nil => state.put_str(if inspect { "nil" } else { "" }, .UsAscii)?,
+                .Int(n) => state.put_int(n)?,
+                .Float(x) => state.put_float(x)?,
+                .Str { bytes, encoding } => {
+                    if inspect {
+                        state.put_str(ruby.text.inspect(bytes, encoding), .Utf8)?
+                    } else {
+                        state.put_str(bytes, encoding)?
+                    }
+                },
+                .Rational { num, den } => {
+                    let text: Vec<u8> = []
+                    if inspect { text.push_byte('(') }
+                    push_decimal(mut text, num)
+                    text.push_byte('/')
+                    push_decimal(mut text, den)
+                    if inspect { text.push_byte(')') }
+                    state.put_str(text, .UsAscii)?
+                },
+            }
+        },
+        _ => match arg {
+            .Nil => fail type_error(match want {
+                .Integer => "can't convert nil into Integer",
+                .Char => "no implicit conversion of nil into Integer",
+                _ => "can't convert nil into Float",
+            }),
+            .Int(n) => state.put_int(n)?,
+            .Float(x) => state.put_float(x)?,
+            .Str { bytes, encoding } => state.put_str(bytes, encoding)?,
+            .Rational { num, den } => {
+                if want is .Char {
+                    state.put_char(truncated(num, den)?.to_c_int()?)?
+                } else {
+                    state.put_rational(num, den)?
+                }
+            },
+        },
+    }
+}
+
+/// `Rational#to_i`.
+priv fn truncated(num: ruby.num.Int, den: ruby.num.Int) -> ruby.num.Int fails { ruby.num.RubyError } {
+    let whole = num.abs().div(den)?
+    if num.is_negative() { whole.neg() } else { whole }
 }

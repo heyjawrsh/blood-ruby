@@ -1,0 +1,595 @@
+/// `Kernel#format`: the format string read one step at a time, so that the caller fetches and converts
+/// each argument at the moment CRuby would. Follows `rb_str_format` in CRuby's `sprintf.c`.
+///
+/// ```text
+/// let f = Format.new(source, encoding, argument_count)
+/// loop {
+///     match f.next()? {
+///         .Lookup => // find `f.lookup_name()?` in the one Hash argument, or fail f.missing_key()
+///         .Value { arg, want } => // fetch `arg`, convert it to `want`, hand it to one `put_` method
+///         .Done => break
+///     }
+/// }
+/// let (bytes, encoding) = f.finish()
+/// ```
+namespace ruby.text
+
+/// Which argument a step needs.
+@derive(Copy, Eq)
+pub enum FormatArg {
+    /// An argument by position, `0` being the first one after the format string.
+    Index(u64)
+    /// The value found for the last `Lookup` step.
+    Named
+}
+
+/// What the argument must be converted to.
+@derive(Copy, Eq)
+pub enum FormatWant {
+    /// A width or precision given as `*`: `to_int`, then [[Format.put_count]].
+    Count
+    /// `d i u b B o x X`: an Integer, Float, String or Rational as it is, else `Integer(arg)`.
+    Integer
+    /// `f`: an Integer, Rational, Float or String as it is, else `Float(arg)`.
+    Exact
+    /// `e E g G a A`: an Integer, Float, String or Rational as it is, else `Float(arg)`.
+    Float
+    /// `s`: `arg.to_s` as a String.
+    Str
+    /// `p`: `arg.inspect` as a String.
+    Inspect
+    /// `c`: a String as it is, else `to_int`, then [[Format.put_char]].
+    Char
+}
+
+/// What the caller does next.
+@derive(Copy, Eq)
+pub enum FormatStep {
+    /// Look up [[Format.lookup_name]] in the only argument. Call `next` again once it is found.
+    Lookup
+    /// Convert the argument, then call one of the `put_` methods.
+    Value { arg: FormatArg, want: FormatWant }
+    /// The format string has been read to its end.
+    Done
+}
+
+/// What a `put_` method answers.
+@derive(Copy, Eq)
+priv enum Pending {
+    Nothing
+    Width
+    Precision
+    /// A name was handed out; `true` for the `{name}` form, which formats at once.
+    Name(bool)
+    /// The conversion letter.
+    Conversion(u8)
+}
+
+/// How the arguments used so far were named; the three ways do not mix.
+@derive(Copy, Eq)
+priv enum ArgStyle {
+    /// None yet, or in order. Holds how many were taken.
+    Unnumbered(i64)
+    Numbered
+    Named
+}
+
+/// The state of one `format` call.
+pub struct Format {
+    priv source: Vec<u8>
+    priv at: u64
+    priv out: Vec<u8>
+    priv encoding: Encoding
+    priv arg_count: i64
+    priv taken: i64
+    priv style: ArgStyle
+    /// Whether `at` is inside a directive.
+    priv inside: bool
+    priv spec: Spec
+    priv has_width: bool
+    priv has_precision: bool
+    priv value: Option<FormatArg>
+    /// The last name with its brackets, as a range of `source`. Empty when the directive has none.
+    priv name_start: u64
+    priv name_end: u64
+    priv pending: Pending
+}
+
+priv const INT_MAX: i64 = 2_147_483_647
+
+priv fn bad_format(message: str) -> ruby.num.RubyError { ruby.num.RubyError.new(.Argument, message) }
+
+/// Starts a `format` call with `arg_count` arguments after the format string.
+pub fn Format.new(source: [u8], encoding: Encoding, arg_count: u64) -> Format {
+    let owned: Vec<u8> = Vec.with_capacity(source.len())
+    owned.push_bytes(source)
+    Format {
+        source: owned
+        at: 0
+        out: []
+        encoding
+        arg_count: arg_count.to_i64()
+        taken: 0
+        style: .Unnumbered(0)
+        inside: false
+        spec: Spec {}
+        has_width: false
+        has_precision: false
+        value: .None
+        name_start: 0
+        name_end: 0
+        pending: .Nothing
+    }
+}
+
+/// The result and its encoding, which an argument can change.
+pub fn Format.finish(move f: Format) -> (Vec<u8>, Encoding) { (f.out, f.encoding) }
+
+/// Whether arguments were left over. Ruby warns about that when `$VERBOSE` is on, unless the only
+/// argument is a Hash.
+pub fn Format.has_unused_arguments(f: Format) -> bool { f.style is .Unnumbered(_) && f.taken < f.arg_count }
+
+/// The error for a named reference when the arguments are not exactly one Hash.
+pub fn Format.hash_required() -> ruby.num.RubyError { bad_format("one hash required") }
+
+/// The name to look up, as the bytes of a Symbol. Fails with `EncodingError` when they cannot be one.
+pub fn Format.lookup_name(f: Format) -> Vec<u8> fails { ruby.num.RubyError } {
+    let name: Vec<u8> = []
+    if f.name_end >= f.name_start + 2 { name.push_bytes(f.source[f.name_start + 1..f.name_end - 1]) }
+    check_symbol(name, f.encoding)?
+    name
+}
+
+/// The `KeyError` for a name the Hash does not have.
+pub fn Format.missing_key(f: Format) -> ruby.num.RubyError {
+    let message: Vec<u8> = std.bytes.of_str("key")
+    message.push_bytes(f.source[f.name_start..f.name_end])
+    message.push_str(" not found")
+    ruby.num.RubyError { class: .Key, message }
+}
+
+/// Takes the next argument in order.
+priv fn take_next(mut f: Format) -> FormatArg fails { ruby.num.RubyError } {
+    let index = f.taken + 1
+    match f.style {
+        .Numbered => fail bad_format("unnumbered($index) mixed with numbered"),
+        .Named => fail bad_format("unnumbered($index) mixed with named"),
+        .Unnumbered(_) => {},
+    }
+    f.style = .Unnumbered(index)
+    f.taken = index
+    if index > f.arg_count { fail bad_format("too few arguments") }
+    .Index((index - 1).to_u64())
+}
+
+/// Takes the argument `index$` names.
+priv fn take_numbered(mut f: Format, index: i64) -> FormatArg fails { ruby.num.RubyError } {
+    if f.style is .Unnumbered(last) && last > 0 {
+        fail bad_format("numbered($index) after unnumbered($last)")
+    }
+    if f.style is .Named { fail bad_format("numbered($index) after named") }
+    if index < 1 { fail bad_format("invalid index - $index$$") }
+    f.style = .Numbered
+    if index > f.arg_count { fail bad_format("too few arguments") }
+    .Index((index - 1).to_u64())
+}
+
+/// Reads digits as a C `int`. `what` names the field in the error for a larger one.
+priv fn read_number(mut f: Format, what: str) -> i64 fails { ruby.num.RubyError } {
+    let value: i64 = 0
+    while f.at < f.source.len() && f.source[f.at] >= '0' && f.source[f.at] <= '9' {
+        value = value * 10 + (f.source[f.at] - '0').to_i64()
+        if value > INT_MAX { fail bad_format("$what too big") }
+        f.at += 1
+    }
+    if f.at >= f.source.len() { fail bad_format("malformed format string - %*[0-9]") }
+    value
+}
+
+priv fn check_flag(f: Format) fails { ruby.num.RubyError } {
+    if f.has_width { fail bad_format("flag after width") }
+    if f.has_precision { fail bad_format("flag after precision") }
+}
+
+priv fn check_width(f: Format) fails { ruby.num.RubyError } {
+    if f.has_width { fail bad_format("width given twice") }
+    if f.has_precision { fail bad_format("width after precision") }
+}
+
+/// The argument for a `*`, with `at` on the star; moves past the star and any `N$`.
+priv fn read_star(mut f: Format, what: str) -> FormatStep fails { ruby.num.RubyError } {
+    f.at += 1
+    let after = f.at
+    let index = read_number(mut f, what)?
+    let arg = if f.source[f.at] == '$' {
+        f.at += 1
+        take_numbered(mut f, index)?
+    } else {
+        f.at = after
+        take_next(mut f)?
+    }
+    .Value { arg, want: .Count }
+}
+
+/// Reads `<name>` or `{name}` at `at`.
+priv fn read_name(mut f: Format) -> FormatStep fails { ruby.num.RubyError } {
+    let start = f.at
+    let braces = f.source[start] == '{'
+    let close: u8 = if braces { '}' } else { '>' }
+    let end = start
+    while end < f.source.len() && f.source[end] != close { end = char_end(f.source, end, f.encoding) }
+    if end >= f.source.len() { fail bad_format("malformed name - unmatched parenthesis") }
+    end += 1
+    let problem: Vec<u8> = std.bytes.of_str("named")
+    problem.push_bytes(f.source[start..end])
+    if f.name_end > f.name_start {
+        problem.push_str(" after <")
+        problem.push_bytes(f.source[f.name_start + 1..f.name_end - 1])
+        problem.push_byte('>')
+        fail ruby.num.RubyError { class: .Argument, message: problem }
+    }
+    if f.style is .Unnumbered(last) && last > 0 {
+        problem.push_str(" after unnumbered($last)")
+        fail ruby.num.RubyError { class: .Argument, message: problem }
+    }
+    if f.style is .Numbered {
+        problem.push_str(" after numbered")
+        fail ruby.num.RubyError { class: .Argument, message: problem }
+    }
+    f.style = .Named
+    f.name_start = start
+    f.name_end = end
+    f.at = end
+    f.pending = .Name(braces)
+    .Lookup
+}
+
+/// Copies text up to the next directive. Answers `false` at the end of the format string.
+priv fn copy_text(mut f: Format) -> bool fails { ruby.num.RubyError } {
+    let end = f.source.view_of().find_byte(f.at, f.source.len(), '%')
+    if end + 1 == f.source.len() {
+        fail bad_format("incomplete format specifier; use %% (double %) instead")
+    }
+    f.out.push_bytes(f.source[f.at..end])
+    f.at = end
+    if end == f.source.len() { return false }
+    f.at += 1
+    f.inside = true
+    f.spec = Spec {}
+    f.has_width = false
+    f.has_precision = false
+    f.value = .None
+    f.name_start = 0
+    f.name_end = 0
+    true
+}
+
+priv fn end_directive(mut f: Format) {
+    f.inside = false
+    f.pending = .Nothing
+}
+
+/// Reads on until an argument is needed or the format string ends. Fails where CRuby raises.
+pub fn Format.next(mut f: Format) -> FormatStep fails { ruby.num.RubyError } {
+    if f.pending is .Name(braces) {
+        f.pending = .Nothing
+        f.value = .Some(.Named)
+        if braces {
+            f.pending = .Conversion('s')
+            return .Value { arg: .Named, want: .Str }
+        }
+    }
+    loop {
+        if !f.inside && !copy_text(mut f)? { return .Done }
+        let c = byte_or_nul(f.source, f.at)
+        match c {
+            ' ' | '#' | '+' | '-' | '0' => {
+                check_flag(f)?
+                match c {
+                    ' ' => { f.spec.space = true },
+                    '#' => { f.spec.sharp = true },
+                    '+' => { f.spec.plus = true },
+                    '-' => { f.spec.minus = true },
+                    _ => { f.spec.zero = true },
+                }
+                f.at += 1
+            },
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                let number = read_number(mut f, "width")?
+                if f.source[f.at] == '$' {
+                    if f.value is .Some(_) { fail bad_format("value given twice - $number$$") }
+                    f.value = .Some(take_numbered(mut f, number)?)
+                    f.at += 1
+                } else {
+                    check_width(f)?
+                    f.spec.width = number
+                    f.has_width = true
+                }
+            },
+            '<' | '{' => return read_name(mut f)?,
+            '*' => {
+                check_width(f)?
+                f.has_width = true
+                f.pending = .Width
+                return read_star(mut f, "width")?
+            },
+            '.' => {
+                if f.has_precision { fail bad_format("precision given twice") }
+                f.has_precision = true
+                f.at += 1
+                if byte_or_nul(f.source, f.at) == '*' {
+                    f.pending = .Precision
+                    return read_star(mut f, "prec")?
+                }
+                f.spec.precision = read_number(mut f, "precision")?
+            },
+            '%' => {
+                let s = f.spec
+                if s.space || s.sharp || s.plus || s.minus || s.zero || f.has_width || f.has_precision {
+                    fail bad_format("invalid format character - %")
+                }
+                f.out.push_byte('%')
+                f.at += 1
+                end_directive(mut f)
+            },
+            _ => {
+                let want: FormatWant = match c {
+                    'd' | 'i' | 'u' | 'b' | 'B' | 'o' | 'x' | 'X' => .Integer,
+                    'f' => .Exact,
+                    'e' | 'E' | 'g' | 'G' | 'a' | 'A' => .Float,
+                    's' => .Str,
+                    'p' => .Inspect,
+                    'c' => .Char,
+                    _ => fail malformed(c),
+                }
+                let arg = match f.value {
+                    .Some(found) => found,
+                    .None => take_next(mut f)?,
+                }
+                f.at += 1
+                f.pending = .Conversion(c)
+                return .Value { arg, want }
+            },
+        }
+    }
+}
+
+priv fn malformed(c: u8) -> ruby.num.RubyError {
+    let message: Vec<u8> = std.bytes.of_str("malformed format string")
+    if c >= 0x20 && c < 0x7f {
+        message.push_str(" - %")
+        message.push_byte(c)
+    }
+    ruby.num.RubyError { class: .Argument, message }
+}
+
+/// The value of a `*`.
+pub fn Format.put_count(mut f: Format, count: i32) fails { ruby.num.RubyError } {
+    let value = count.to_i64()
+    if f.pending is .Width {
+        if value < 0 {
+            f.spec.minus = true
+            value = -value
+            if value > INT_MAX { fail bad_format("width too big") }
+        }
+        f.spec.width = value
+    } else if value >= 0 {
+        // A negative precision counts as none.
+        f.spec.precision = value
+    }
+    f.pending = .Nothing
+}
+
+/// An Integer argument.
+pub fn Format.put_int(mut f: Format, x: ruby.num.Int) fails { ruby.num.RubyError } {
+    let .Conversion(letter) = f.pending else { return }
+    match letter {
+        'f' => push_formatted_ratio(mut f.out, x, .Small(1), f.spec)?,
+        'e' | 'E' | 'g' | 'G' | 'a' | 'A' => push_formatted_float(mut f.out, x.to_f(), letter, f.spec),
+        'c' => return f.put_char(x.to_c_int()?)?,
+        's' | 'p' => return f.put_str(int_to_s(x, 10)?, .UsAscii)?,
+        _ => push_formatted_int(mut f.out, x, letter, f.spec)?,
+    }
+    end_directive(mut f)
+}
+
+/// A Float argument. The integer conversions drop its fraction.
+pub fn Format.put_float(mut f: Format, x: f64) fails { ruby.num.RubyError } {
+    let .Conversion(letter) = f.pending else { return }
+    match letter {
+        'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => push_formatted_float(mut f.out, x, letter, f.spec),
+        'c' => return f.put_char(ruby.num.Int.to_c_int(.Small(float_to_c_long(x)?))?)?,
+        's' | 'p' => return f.put_str(float_to_s(x), .UsAscii)?,
+        _ => push_formatted_int(mut f.out, ruby.num.float_to_int(x)?, letter, f.spec)?,
+    }
+    end_directive(mut f)
+}
+
+/// A Rational argument for a numeric conversion, in lowest terms with a positive denominator.
+pub fn Format.put_rational(mut f: Format, num: ruby.num.Int, den: ruby.num.Int) fails { ruby.num.RubyError } {
+    let .Conversion(letter) = f.pending else { return }
+    match letter {
+        'f' => push_formatted_ratio(mut f.out, num, den, f.spec)?,
+        'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
+            // `Float(rational)` divides two Floats; `Rational#to_f` would be more exact.
+            push_formatted_float(mut f.out, ruby.num.float_div(num.to_f(), den.to_f()), letter, f.spec)
+        },
+        _ => {
+            let whole = num.abs().div(den)?
+            return f.put_int(if num.is_negative() { whole.neg() } else { whole })?
+        },
+    }
+    end_directive(mut f)
+}
+
+/// A String argument, or the result of `to_s` or `inspect`. The numeric conversions read it as
+/// `Integer()` or `Float()` does.
+pub fn Format.put_str(mut f: Format, bytes: [u8], encoding: Encoding) fails { ruby.num.RubyError } {
+    let .Conversion(letter) = f.pending else { return }
+    match letter {
+        's' | 'p' | 'c' => {},
+        'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => return f.put_float(string_to_float(bytes, encoding)?)?,
+        _ => return f.put_int(string_to_integer(bytes, encoding, 0)?)?,
+    }
+    f.encoding = join_encoding(f.out, f.encoding, bytes, encoding)?
+    let limit = if letter == 'c' { 1 } else { f.spec.precision }
+    let end = bytes.len()
+    let padding: i64 = 0
+    if limit >= 0 || f.has_width {
+        let count: i64 = 0
+        let at: u64 = 0
+        while at < bytes.len() && (limit < 0 || count < limit) {
+            at = char_end(bytes, at, f.encoding)
+            count += 1
+        }
+        end = at
+        padding = f.spec.width - count
+        if padding > 0 && end.to_i64() > INT_MAX - padding { fail bad_format("width too big") }
+    }
+    if !f.spec.minus { push_fill(mut f.out, ' ', padding) }
+    f.out.push_bytes(bytes[0..end])
+    if f.spec.minus { push_fill(mut f.out, ' ', padding) }
+    end_directive(mut f)
+}
+
+/// A character code for `%c`.
+pub fn Format.put_char(mut f: Format, code: i32) fails { ruby.num.RubyError } {
+    let .Conversion(_) = f.pending else { return }
+    if code < 0 { fail bad_format("invalid character") }
+    let c = code.to_u32()
+    let char: Vec<u8> = []
+    if f.encoding is .Utf8 {
+        if c > 0x10ffff { fail bad_format("invalid character") }
+        push_code_point(mut char, c)
+    } else {
+        if c > 0xff { fail ruby.num.RubyError.new(.Range, "$c out of char range") }
+        if c > 0x7f { f.encoding = .Binary }
+        char.push_byte(c.to_u8())
+    }
+    let padding = f.spec.width - 1
+    if padding > 0 && char.len().to_i64() > INT_MAX - padding { fail bad_format("width too big") }
+    if !f.spec.minus { push_fill(mut f.out, ' ', padding) }
+    f.out.push_bytes(char)
+    if f.spec.minus { push_fill(mut f.out, ' ', padding) }
+    end_directive(mut f)
+}
+
+/// Appends the UTF-8 form of a code point up to U+10FFFF. Surrogates get their three bytes, as in
+/// CRuby.
+priv fn push_code_point(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+        return
+    }
+    if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+    } else {
+        if c < 0x10000 {
+            out.push_byte((0xe0 | (c >> 12)).to_u8())
+        } else {
+            out.push_byte((0xf0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 63)).to_u8())
+}
+
+/// A Float as a C `long`, as CRuby's `NUM2LONG` converts it: the fraction is dropped.
+pub fn float_to_c_long(x: f64) -> i64 fails { ruby.num.RubyError } {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { return x.to_i64() }
+    let message: Vec<u8> = std.bytes.of_str("float ")
+    push_formatted_float(mut message, x, 'g', Spec { precision: 10 })
+    message.push_str(" out of range of integer")
+    fail ruby.num.RubyError { class: .Range, message }
+}
+
+/// Appends an Integer converted by `letter`, one of `d i u b B o x X`.
+priv fn push_formatted_int(mut out: Vec<u8>, x: ruby.num.Int, letter: u8, spec: Spec) fails { ruby.num.RubyError } {
+    let radix: i32 = match letter {
+        'b' | 'B' => 2,
+        'o' => 8,
+        'x' | 'X' => 16,
+        _ => 10,
+    }
+    let negative = x.is_negative()
+    // Without a sign flag, a negative value in radix 2, 8 or 16 prints as two's complement with `..`
+    // standing for the endless leading digits.
+    let dots = negative && radix != 10 && !spec.plus && !spec.space
+    let digits: Vec<u8> = []
+    if dots { push_twos_complement(mut digits, x, radix)? } else { push_int(mut digits, x.abs(), radix)? }
+    let sign: u8 = if dots {
+        0
+    } else if negative {
+        '-'
+    } else if spec.plus {
+        '+'
+    } else if spec.space {
+        ' '
+    } else {
+        0
+    }
+    let width = spec.width - (if sign != 0 { 1 } else { 0 }) - (if dots { 2 } else { 0 })
+    let has_precision = spec.precision >= 0
+    let precision = spec.precision - (if dots { 2 } else { 0 })
+    if letter == 'X' { for c in mut digits { if c >= 'a' { c -= 32 } } }
+    let count = digits.len().to_i64()
+    let zero = count == 1 && digits[0] == '0'
+    let prefix: str = if !spec.sharp || (zero && letter != 'o') {
+        ""
+    } else {
+        match letter {
+            'o' => if dots || (!zero && has_precision && precision > count) { "" } else { "0" },
+            'x' => "0x",
+            'X' => "0X",
+            'b' => "0b",
+            'B' => "0B",
+            _ => "",
+        }
+    }
+    if prefix == "0" && zero {
+        // The prefix is the zero.
+        count = 0
+        if has_precision { precision -= 1 }
+    }
+    width -= prefix.len().to_i64()
+    if spec.zero && !spec.minus && !has_precision {
+        precision = width
+        width = 0
+    } else {
+        if precision < count {
+            if prefix.len() == 0 && precision == 0 && zero { count = 0 }
+            precision = count
+        }
+        width -= precision
+    }
+    if !spec.minus { push_fill(mut out, ' ', width) }
+    if sign != 0 { out.push_byte(sign) }
+    out.push_str(prefix)
+    if dots { out.push_str("..") }
+    if dots {
+        let top: u8 = match letter {
+            'X' => 'F',
+            'x' => 'f',
+            'o' => '7',
+            _ => '1',
+        }
+        push_fill(mut out, top, precision - count)
+    } else if !spec.minus || has_precision {
+        push_fill(mut out, '0', precision - count)
+    }
+    out.push_bytes(digits[0..count.to_u64()])
+    if spec.minus { push_fill(mut out, ' ', width) }
+}
+
+/// Appends the digits of a negative `x` in two's complement, starting with one digit of sign bits.
+priv fn push_twos_complement(mut out: Vec<u8>, x: ruby.num.Int, radix: i32) fails { ruby.num.RubyError } {
+    let shift: u64 = match radix {
+        2 => 1,
+        8 => 3,
+        _ => 4,
+    }
+    let count = (x.bit_length() + shift - 1) / shift + 1
+    let modulus = ruby.num.Int.shl(.Small(1), ruby.num.Int.from_u64(count * shift))?
+    push_int(mut out, x.add(modulus), radix)?
+}
