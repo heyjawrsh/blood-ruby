@@ -1,0 +1,52 @@
+/// `ruby.prism`: the parser CRuby 4.1.0 uses, in C, behind `ruby.syntax.Parser`. The only package
+/// with C in it. See `vendor/README.md` for where the sources come from.
+Package {
+    name: "ruby.prism"
+    caps: []
+    deps: [Dep { name: "ruby.syntax" }]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: ["ruby_prism_*"]
+        common: Link {
+            c_sources: [
+                "shim.c"
+                "vendor/generated/prism/diagnostic.c"
+                "vendor/generated/prism/node.c"
+                "vendor/generated/prism/serialize.c"
+                "vendor/generated/prism/tokens.c"
+                "vendor/prism/arena.c"
+                "vendor/prism/bignum.c"
+                "vendor/prism/buffer.c"
+                "vendor/prism/char.c"
+                "vendor/prism/comments.c"
+                "vendor/prism/constant_pool.c"
+                "vendor/prism/double.c"
+                "vendor/prism/encoding.c"
+                "vendor/prism/errors_format.c"
+                "vendor/prism/integer.c"
+                "vendor/prism/line_offset_list.c"
+                "vendor/prism/list.c"
+                "vendor/prism/memchr.c"
+                "vendor/prism/memequal.c"
+                "vendor/prism/options.c"
+                "vendor/prism/parser.c"
+                "vendor/prism/prism.c"
+                "vendor/prism/regexp.c"
+                "vendor/prism/source.c"
+                "vendor/prism/static_literals.c"
+                "vendor/prism/string_query.c"
+                "vendor/prism/stringy.c"
+                "vendor/prism/strncasecmp.c"
+                "vendor/prism/strpbrk.c"
+                "vendor/prism/xxh3.c"
+            ]
+            include_dirs: ["vendor/generated", "vendor", "vendor/prism"]
+            // Prism ends the process when memory runs out, a size overflows or an assertion fails.
+            // These send it to the shim instead, which gives the parse up.
+            c_flags: [
+                "-std=gnu11", "-O2", "-Dabort=ruby_prism_give_up",
+                "-D__assert_rtn=ruby_prism_assert_failed", "-D__assert_fail=ruby_prism_assert_failed",
+            ]
+        }
+    }
+}

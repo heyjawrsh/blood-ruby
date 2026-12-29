@@ -1,0 +1,10 @@
+/// `ruby.cli`: the `blood-ruby` program.
+Package {
+    name: "ruby.cli"
+    entry: "ruby.cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "ruby.prism", allow_ffi: true }
+        Dep { name: "ruby.syntax" }
+    ]
+}

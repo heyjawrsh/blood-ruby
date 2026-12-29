@@ -1,0 +1,55 @@
+/// How a parser fills a tree. The loader uses these, and so will the Blood parser. Push children
+/// before their parent.
+namespace ruby.syntax
+
+/// `.None` once the tree holds as many nodes as ids can address.
+pub fn Tree.push(mut t: Tree, node: Node, loc: Loc, flags: Flags, node_id: u32) -> Option<NodeId> {
+    let .Some(raw) = next_index(t.rows.len()) else { return .None }
+    t.rows.push(Row { node, loc, node_id, flags })
+    .Some(NodeId { raw })
+}
+
+pub fn Tree.push_nodes(mut t: Tree, ids: [NodeId]) -> Option<NodeList> {
+    let .Some((start, count)) = span(t.node_lists.len(), ids.len()) else { return .None }
+    for id in ids { t.node_lists.push(id) }
+    .Some(NodeList { start, count })
+}
+
+pub fn Tree.push_constants(mut t: Tree, ids: [ConstantId]) -> Option<ConstantList> {
+    let .Some((start, count)) = span(t.constant_lists.len(), ids.len()) else { return .None }
+    for id in ids { t.constant_lists.push(id) }
+    .Some(ConstantList { start, count })
+}
+
+/// Adds a name to the pool. The caller keeps names unique.
+pub fn Tree.push_constant(mut t: Tree, name: [u8]) -> Option<ConstantId> {
+    let .Some(raw) = next_index(t.constant_pool.len()) else { return .None }
+    let .Some(text) = t.push_text(name) else { return .None }
+    t.constant_pool.push(text)
+    .Some(ConstantId { raw })
+}
+
+pub fn Tree.push_text(mut t: Tree, bytes: [u8]) -> Option<Text> {
+    let .Some((start, count)) = span(t.bytes.len(), bytes.len()) else { return .None }
+    t.bytes.push_bytes(bytes)
+    .Some(Text { start, count })
+}
+
+/// `words` is the magnitude, lowest word first.
+pub fn Tree.push_integer(mut t: Tree, negative: bool, words: [u32]) -> Option<Integer> {
+    let used = words.len()
+    while used > 0 && words[used - 1] == 0 { used -= 1 }
+    let .Some((start, count)) = span(t.words.len(), used) else { return .None }
+    for word in words[0..used] { t.words.push(word) }
+    .Some(Integer { start, count, negative: negative && used > 0 })
+}
+
+priv fn next_index(len: u64) -> Option<std.NonMaxU32> {
+    if len >= std.u32.MAX.to_u64() { .None } else { std.NonMaxU32.new(len.to_u32()) }
+}
+
+/// The start and length of `count` more items after `len`, when both ends fit in a `u32`.
+priv fn span(len: u64, count: u64) -> Option<(u32, u32)> {
+    let limit = std.u32.MAX.to_u64()
+    if len > limit || count > limit - len { .None } else { .Some((len.to_u32(), count.to_u32())) }
+}

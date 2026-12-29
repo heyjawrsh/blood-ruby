@@ -1,0 +1,308 @@
+/// Decodes what Prism 2.3.0 serializes. Prism's `docs/serialization.md` describes the format.
+///
+/// The input is not trusted: every read is checked, and bytes that do not add up are a `LoadError`.
+namespace ruby.syntax
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    /// The bytes do not start with `PRISM`.
+    NotPrism
+    /// Written by another version of Prism, whose format is different.
+    WrongVersion
+    /// Written without locations.
+    NoLocations
+    /// Cut short or damaged, noticed at this offset.
+    Malformed { at: u64 }
+}
+
+/// Stands before the children of a node whose body a loader may skip.
+priv const LAZY_MARKER: u8 = 0xff
+
+priv struct Decoder {
+    at: u64
+    source_len: u64
+    /// Its `bytes` are the input, so names and strings are spans of that and are not copied.
+    tree: Tree
+    /// Loaded nodes that have no parent yet. An absent optional child is `.None`.
+    stack: Vec<Option<NodeId>>
+}
+
+/// Loads the serialized parse of a source that is `source_len` bytes long. The tree keeps `bytes`.
+/// Comment attachments are checked but not kept.
+pub fn load(move bytes: Vec<u8>, source_len: u64) -> ParseResult fails { LoadError } {
+    if bytes.len() > std.u32.MAX.to_u64() { fail .Malformed(std.u32.MAX.to_u64()) }
+    let d = Decoder { at: 0, source_len, tree: Tree { bytes, ..Tree.new() }, stack: [] }
+    if !std.bytes.eq(read_bytes(mut d, 5) ?? b"", b"PRISM") { fail .NotPrism }
+    if !std.bytes.eq(read_bytes(mut d, 3) ?? b"", b"\x02\x03\x00") { fail .WrongVersion }
+    if read_byte(mut d)? != 0 { fail .NoLocations }
+
+    let encoding = read_name(mut d)?
+    let folded = read_varuint(mut d)?
+    let half = (folded >> 1).to_i32()
+    let first_line = if folded & 1 == 1 { -half - 1 } else { half }
+    let checksum = read_u64(mut d)?
+    let lines = Lines.new(first_line, read_line_starts(mut d)?)
+    let comments = read_comments(mut d)?
+    let magic_comments = read_magic_comments(mut d)?
+    let data_loc = read_optional_loc(mut d)?
+    let errors = read_errors(mut d)?
+    let warnings = read_warnings(mut d)?
+    let continuable = read_bool(mut d)?
+
+    let pool_at = read_u32(mut d)?.to_u64()
+    let pool_count = read_varuint(mut d)?.to_u64()
+    let nodes_at = d.at
+    if pool_at < nodes_at { fail malformed(d) }
+    d.at = pool_at
+    read_constant_pool(mut d, pool_count)?
+    d.at = nodes_at
+    let root = read_nodes(mut d, pool_at)?
+    ParseResult {
+        tree: d.tree, root, encoding, lines, comments, magic_comments, data_loc, errors, warnings,
+        continuable, checksum,
+    }
+}
+
+priv fn malformed(d: Decoder) -> LoadError { .Malformed(d.at) }
+
+/// Reads node records up to `end`. They are in postfix order, so a node's children are on top of
+/// the stack when its own record comes.
+priv fn read_nodes(mut d: Decoder, end: u64) -> NodeId fails { LoadError } {
+    while d.at < end {
+        let tag = read_byte(mut d)?
+        if tag == 0 {
+            d.stack.push(.None)
+        } else if tag == LAZY_MARKER {
+            let _ = read_bytes(mut d, 8)?
+        } else {
+            let node_id = read_varuint(mut d)?
+            let loc = read_loc(mut d)?
+            let bits = read_varuint(mut d)?
+            if bits > 0xffff { fail malformed(d) }
+            let node = read_node(mut d, tag)?
+            let .Some(id) = d.tree.push(node, loc, Flags { bits: bits.to_u16() }, node_id) else { fail malformed(d) }
+            d.stack.push(.Some(id))
+        }
+    }
+    if d.at != end || d.stack.len() != 1 { fail malformed(d) }
+    let root = pop_node(mut d)?
+    if d.tree.node(root) is .ProgramNode(_) { root } else { fail malformed(d) }
+}
+
+/// The names follow the pool's entries back to back, then one zero byte ends the input.
+priv fn read_constant_pool(mut d: Decoder, count: u64) fails { LoadError } {
+    let entries_at = d.at
+    let _ = read_bytes(mut d, count * 8)?
+    let names_at = d.at
+    let names_end = d.tree.bytes.len()
+    let total: u64 = 0
+    for i in 0..count {
+        let at = std.bytes.load_u32_le(d.tree.bytes, entries_at + i * 8).to_u64()
+        let len = std.bytes.load_u32_le(d.tree.bytes, entries_at + i * 8 + 4).to_u64()
+        if at < names_at || at + len > names_end { fail malformed(d) }
+        total += len
+        if total > names_end - names_at { fail malformed(d) }
+        d.tree.constant_pool.push(Text { start: at.to_u32(), count: len.to_u32() })
+    }
+    if names_at + total + 1 != names_end || d.tree.bytes[names_end - 1] != 0 { fail malformed(d) }
+}
+
+priv fn read_line_starts(mut d: Decoder) -> Vec<u32> fails { LoadError } {
+    let starts: Vec<u32> = []
+    let next: u64 = 0
+    for _ in 0..read_varuint(mut d)? {
+        let start = read_varuint(mut d)?
+        if start < next || (starts.is_empty() && start != 0) { fail malformed(d) }
+        next = start.to_u64() + 1
+        starts.push(start)
+    }
+    if starts.is_empty() { fail malformed(d) }
+    starts
+}
+
+priv fn read_comments(mut d: Decoder) -> Vec<Comment> fails { LoadError } {
+    let comments: Vec<Comment> = []
+    for _ in 0..read_varuint(mut d)? {
+        let kind = match read_byte(mut d)? {
+            0 => CommentKind.Inline,
+            1 => CommentKind.EmbDoc,
+            _ => fail malformed(d),
+        }
+        comments.push(Comment { kind, loc: read_loc(mut d)? })
+    }
+    for _ in 0..read_varuint(mut d)? {
+        let _ = read_varuint(mut d)?
+        for _ in 0..read_varuint(mut d)? {
+            if read_varuint(mut d)? >= comments.len() { fail malformed(d) }
+        }
+    }
+    comments
+}
+
+priv fn read_magic_comments(mut d: Decoder) -> Vec<MagicComment> fails { LoadError } {
+    let comments: Vec<MagicComment> = []
+    for _ in 0..read_varuint(mut d)? {
+        let key = read_loc(mut d)?
+        comments.push(MagicComment { key, value: read_loc(mut d)? })
+    }
+    comments
+}
+
+priv fn read_errors(mut d: Decoder) -> Vec<ParseError> fails { LoadError } {
+    let errors: Vec<ParseError> = []
+    for _ in 0..read_varuint(mut d)? {
+        let id = read_varuint(mut d)?
+        let message = read_string(mut d)?.to_vec()
+        let loc = read_loc(mut d)?
+        let level = match read_byte(mut d)? {
+            0 => ErrorLevel.Syntax,
+            1 => ErrorLevel.Argument,
+            2 => ErrorLevel.Load,
+            3 => ErrorLevel.Stack,
+            4 => ErrorLevel.EncodingCompatibility,
+            _ => fail malformed(d),
+        }
+        errors.push(ParseError { id, message, loc, level })
+    }
+    errors
+}
+
+priv fn read_warnings(mut d: Decoder) -> Vec<ParseWarning> fails { LoadError } {
+    let warnings: Vec<ParseWarning> = []
+    for _ in 0..read_varuint(mut d)? {
+        let id = read_varuint(mut d)?
+        let message = read_string(mut d)?.to_vec()
+        let loc = read_loc(mut d)?
+        let level = if read_bool(mut d)? { WarningLevel.Verbose } else { WarningLevel.Default }
+        warnings.push(ParseWarning { id, message, loc, level })
+    }
+    warnings
+}
+
+// Fields. `nodes_load.blood` calls these in the order the fields are written.
+
+priv fn read_byte(mut d: Decoder) -> u8 fails { LoadError } {
+    if d.at >= d.tree.bytes.len() { fail malformed(d) }
+    let byte = d.tree.bytes[d.at]
+    d.at += 1
+    byte
+}
+
+priv fn read_bytes(mut d: Decoder, count: u64) -> [u8] fails { LoadError } {
+    if d.at > d.tree.bytes.len() || count > d.tree.bytes.len() - d.at { fail malformed(d) }
+    let from = d.at
+    d.at += count
+    d.tree.bytes[from..from + count]
+}
+
+priv fn read_bool(mut d: Decoder) -> bool fails { LoadError } {
+    match read_byte(mut d)? {
+        0 => false,
+        1 => true,
+        _ => fail malformed(d),
+    }
+}
+
+priv fn read_varuint(mut d: Decoder) -> u32 fails { LoadError } {
+    let value: u64 = 0
+    for i in 0u64..5 {
+        let byte = read_byte(mut d)?.to_u64()
+        value |= (byte & 0x7f) << (i * 7)
+        if byte < 0x80 {
+            if value > std.u32.MAX.to_u64() { fail malformed(d) }
+            return value.to_u32()
+        }
+    }
+    fail malformed(d)
+}
+
+priv fn read_u32(mut d: Decoder) -> u32 fails { LoadError } { std.bytes.load_u32_le(read_bytes(mut d, 4)?, 0) }
+
+priv fn read_u64(mut d: Decoder) -> u64 fails { LoadError } { std.bytes.load_u64_le(read_bytes(mut d, 8)?, 0) }
+
+priv fn read_double(mut d: Decoder) -> f64 fails { LoadError } { std.f64.from_bits(read_u64(mut d)?) }
+
+priv fn read_string(mut d: Decoder) -> [u8] fails { LoadError } {
+    let count = read_varuint(mut d)?.to_u64()
+    read_bytes(mut d, count)?
+}
+
+priv fn read_name(mut d: Decoder) -> str fails { LoadError } {
+    let bytes = read_string(mut d)?
+    if !std.bytes.is_ascii(bytes) { fail malformed(d) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn read_text(mut d: Decoder) -> Text fails { LoadError } {
+    let count = read_varuint(mut d)?
+    let start = d.at.to_u32()
+    let _ = read_bytes(mut d, count.to_u64())?
+    Text { start, count }
+}
+
+priv fn read_loc(mut d: Decoder) -> Loc fails { LoadError } {
+    let start = read_varuint(mut d)?
+    let length = read_varuint(mut d)?
+    let .Some(loc) = Loc.new(start, length) else { fail malformed(d) }
+    if loc.end() > d.source_len { fail malformed(d) }
+    loc
+}
+
+priv fn read_optional_loc(mut d: Decoder) -> Option<Loc> fails { LoadError } {
+    if read_bool(mut d)? { .Some(read_loc(mut d)?) } else { .None }
+}
+
+priv fn read_optional_constant(mut d: Decoder) -> Option<ConstantId> fails { LoadError } {
+    let number = read_varuint(mut d)?.to_u64()
+    if number == 0 { return .None }
+    let .Some(id) = d.tree.constant_at(number - 1) else { fail malformed(d) }
+    .Some(id)
+}
+
+priv fn read_constant(mut d: Decoder) -> ConstantId fails { LoadError } {
+    let .Some(id) = read_optional_constant(mut d)? else { fail malformed(d) }
+    id
+}
+
+priv fn read_constants(mut d: Decoder) -> ConstantList fails { LoadError } {
+    let ids: Vec<ConstantId> = []
+    for _ in 0..read_varuint(mut d)? { ids.push(read_constant(mut d)?) }
+    let .Some(list) = d.tree.push_constants(ids) else { fail malformed(d) }
+    list
+}
+
+priv fn read_integer(mut d: Decoder) -> Integer fails { LoadError } {
+    let negative = read_bool(mut d)?
+    let words: Vec<u32> = []
+    for _ in 0..read_varuint(mut d)? { words.push(read_varuint(mut d)?) }
+    let .Some(integer) = d.tree.push_integer(negative, words) else { fail malformed(d) }
+    integer
+}
+
+// Children, taken off the stack last field first.
+
+priv fn pop_optional_node(mut d: Decoder) -> Option<NodeId> fails { LoadError } {
+    if d.stack.is_empty() { fail malformed(d) }
+    let top = d.stack.len() - 1
+    let id = d.stack[top]
+    d.stack.truncate(top)
+    id
+}
+
+priv fn pop_node(mut d: Decoder) -> NodeId fails { LoadError } {
+    let .Some(id) = pop_optional_node(mut d)? else { fail malformed(d) }
+    id
+}
+
+priv fn pop_nodes(mut d: Decoder, count: u32) -> NodeList fails { LoadError } {
+    if count > d.stack.len() { fail malformed(d) }
+    let from = d.stack.len() - count.to_u64()
+    let ids: Vec<NodeId> = []
+    for i in from..d.stack.len() {
+        let .Some(id) = d.stack[i] else { fail malformed(d) }
+        ids.push(id)
+    }
+    d.stack.truncate(from)
+    let .Some(list) = d.tree.push_nodes(ids) else { fail malformed(d) }
+    list
+}

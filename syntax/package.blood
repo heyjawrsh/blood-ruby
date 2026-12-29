@@ -1,0 +1,6 @@
+/// `ruby.syntax`: the Ruby 4.1 syntax tree, the loader for Prism's serialized form, and the
+/// `Parser` service the rest of the interpreter parses through.
+Package {
+    name: "ruby.syntax"
+    caps: []
+}

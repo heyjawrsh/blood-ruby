@@ -1,0 +1,38 @@
+/// What the program prints about a parse.
+namespace ruby.cli
+
+/// One line for each error: `PATH:LINE: MESSAGE (CLASS)`.
+priv fn error_report(path: [u8], parsed: ruby.syntax.ParseResult) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for error in parsed.errors {
+        out.push_bytes(path)
+        out.push(':')
+        out.push_i64(parsed.lines.line(error.loc.start()))
+        out.push_str(": ")
+        out.push_bytes(error.message)
+        out.push_str(match error.level {
+            .Syntax => " (SyntaxError)\n",
+            .Argument => " (ArgumentError)\n",
+            .Load => " (LoadError)\n",
+            .Stack => " (SystemStackError)\n",
+            .EncodingCompatibility => " (Encoding::CompatibilityError)\n",
+        })
+    }
+    out
+}
+
+/// `TYPE COUNT` for each node type in the tree, in byte order of the type names.
+priv fn ast_stats(tree: ruby.syntax.Tree) -> Vec<u8> {
+    let counts: Vec<u64> = Vec.filled(ruby.syntax.NODE_TYPE_NAMES.len(), 0)
+    for i in 0..tree.len() {
+        if tree.id_at(i) is .Some(id) { counts[tree.node(id).type_number().to_u64()] += 1 }
+    }
+    let lines: Vec<str> = []
+    for i in 0..counts.len() {
+        if counts[i] > 0 { lines.push("${ruby.syntax.NODE_TYPE_NAMES[i]} ${counts[i]}\n") }
+    }
+    lines.sort()
+    let out: Vec<u8> = []
+    for line in lines { out.push_str(line) }
+    out
+}

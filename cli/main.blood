@@ -1,0 +1,74 @@
+/// The `blood-ruby` program.
+namespace ruby.cli
+
+priv const VERSION: str = "blood-ruby 0.1.0 (ruby 4.1.0)"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<Vec<u8>> = []
+    for arg in std.os.args_bytes() { args.push(arg.view_of().to_vec()) }
+    let command = read_command(args) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("blood-ruby: $message (RuntimeError)")
+            return 1
+        },
+    }
+    provide { ruby.prism.Native, ruby.prism.Live } { run(command) }
+}
+
+priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.syntax.Parser } {
+    if command.action is .Version { return print("$VERSION\n") }
+    let source = read_program(command.program) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("blood-ruby: ${kind.message()} -- $path (LoadError)")
+            return 1
+        },
+    }
+    let options = program_options(command)
+    let parsed = ruby.syntax.Parser.parse(source, options) catch {
+        ruby.syntax.ParseFailure.TooLarge => {
+            std.sys.Stdio.eprintln("blood-ruby: the program is too large to parse (NoMemoryError)")
+            return 1
+        },
+        ruby.syntax.ParseFailure.Internal => {
+            std.sys.Stdio.eprintln("blood-ruby: the parser failed, this is a bug in blood-ruby (fatal)")
+            return 1
+        },
+    }
+    if !parsed.errors.is_empty() {
+        let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(error_report(options.path, parsed))
+        return 1
+    }
+    match command.action {
+        .CheckSyntax => print("Syntax OK\n"),
+        .AstStats => print(ast_stats(parsed.tree)),
+        .Run | .Version => {
+            std.sys.Stdio.eprintln("blood-ruby: evaluation is not implemented yet")
+            1
+        },
+    }
+}
+
+/// Writes to standard output. The exit status: 1 when it could not be written.
+priv fn print(text: [u8]) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_no_sigpipe(text)) is .Ok(_) { 0 } else { 1 }
+}
+
+priv fn read_program(program: Program) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match program {
+        .File(path) => std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))?,
+        .Inline(code) => code.clone(),
+        .Stdin => std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec(),
+    }
+}
+
+/// The options `ruby` itself uses, except that `--ast-stats` reads a file as `Prism.parse` does.
+priv fn program_options(command: Command) -> ruby.syntax.ParseOptions {
+    let main_script = !(command.action is .AstStats)
+    match command.program {
+        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script },
+        .Inline(_) => ruby.syntax.ParseOptions {
+            path: b"-e", main_script, command_line: ruby.syntax.ParseOptions.COMMAND_LINE_E,
+        },
+        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script },
+    }
+}

@@ -1,0 +1,173 @@
+/// The syntax tree: rows in one arena, addressed by `NodeId`. The shape is Prism's, field for field
+/// (`nodes.blood`, generated from its `config.yml`).
+///
+/// Read a node by matching on it: `match tree.node(id) { .CallNode(n) => ..., ... }`. Payloads are
+/// Copy and hold ids and spans only; `nodes`, `constant`, `constants`, `text` and `integer_*` turn
+/// those into data. Ids and spans belong to the tree that made them: used on another tree they can
+/// be out of range, and that traps.
+///
+/// Children are pushed before their parent, so a child's id is always lower and the root is last.
+/// Depth is not bounded: `a.b.c...` nests once per call, so a walk that recurses has to count.
+namespace ruby.syntax
+
+/// Index of a node in its tree. `Option<NodeId>` is also 4 bytes.
+@derive(Copy, Eq, Ord, Hash)
+pub struct NodeId { priv raw: std.NonMaxU32 }
+
+/// For side tables that hold one entry per node, `Tree.len` long.
+pub fn NodeId.index(id: NodeId) -> u64 { id.raw.to_u64() }
+
+/// Index of a name in the tree's constant pool. Equal names have equal ids within one tree.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ConstantId { priv raw: std.NonMaxU32 }
+
+/// For side tables that hold one entry per constant, `Tree.constant_count` long.
+pub fn ConstantId.index(id: ConstantId) -> u64 { id.raw.to_u64() }
+
+/// A slice of the source: byte offset and length. `Option<Loc>` is also 8 bytes. The end never
+/// overflows a `u32`.
+@derive(Copy, Eq)
+pub struct Loc { priv packed: std.NonMaxU64 }
+
+/// `.None` when the end does not fit in a `u32`.
+pub fn Loc.new(start: u32, length: u32) -> Option<Loc> {
+    if start.to_u64() + length.to_u64() > std.u32.MAX.to_u64() { return .None }
+    let .Some(packed) = std.NonMaxU64.new((start.to_u64() << 32) | length.to_u64()) else { return .None }
+    .Some(Loc { packed })
+}
+
+pub fn Loc.start(l: Loc) -> u32 { (packed(l) >> 32).to_u32() }
+
+pub fn Loc.length(l: Loc) -> u32 { packed(l).to_u32() }
+
+pub fn Loc.end(l: Loc) -> u32 { l.start() + l.length() }
+
+priv fn packed(l: Loc) -> u64 { let raw: u64 = l.packed; raw }
+
+/// A run of ids, read with `Tree.nodes`.
+@derive(Copy, Eq)
+pub struct NodeList { priv start: u32, priv count: u32 }
+
+pub fn NodeList.len(l: NodeList) -> u64 { l.count.to_u64() }
+
+pub fn NodeList.is_empty(l: NodeList) -> bool { l.count == 0 }
+
+/// A run of names, read with `Tree.constants`.
+@derive(Copy, Eq)
+pub struct ConstantList { priv start: u32, priv count: u32 }
+
+pub fn ConstantList.len(l: ConstantList) -> u64 { l.count.to_u64() }
+
+pub fn ConstantList.is_empty(l: ConstantList) -> bool { l.count == 0 }
+
+/// Bytes of a string field, read with `Tree.text`. Any bytes, not only UTF-8.
+@derive(Copy, Eq)
+pub struct Text { priv start: u32, priv count: u32 }
+
+pub fn Text.len(t: Text) -> u64 { t.count.to_u64() }
+
+pub fn Text.is_empty(t: Text) -> bool { t.count == 0 }
+
+/// An integer literal of any size, read with `Tree.integer_i64` or `Tree.integer_words`.
+@derive(Copy, Eq)
+pub struct Integer { priv start: u32, priv count: u32, priv negative: bool }
+
+pub fn Integer.is_negative(i: Integer) -> bool { i.negative }
+
+/// Prism's flag bits for one node. The masks are constants on the flag groups in `nodes.blood`:
+/// `tree.flags(id).has(CallNodeFlags.SAFE_NAVIGATION)`.
+@derive(Copy, Eq)
+pub struct Flags { pub bits: u16 }
+
+pub fn Flags.has(f: Flags, mask: u16) -> bool { f.bits & mask != 0 }
+
+@derive(Copy)
+priv struct Row {
+    node: Node
+    loc: Loc
+    node_id: u32
+    flags: Flags
+}
+
+pub struct Tree {
+    priv rows: Vec<Row>
+    priv node_lists: Vec<NodeId>
+    priv constant_lists: Vec<ConstantId>
+    priv constant_pool: Vec<Text>
+    priv bytes: Vec<u8>
+    priv words: Vec<u32>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { rows: [], node_lists: [], constant_lists: [], constant_pool: [], bytes: [], words: [] }
+}
+
+/// Number of nodes.
+pub fn Tree.len(t: Tree) -> u64 { t.rows.len() }
+
+pub fn Tree.is_empty(t: Tree) -> bool { t.rows.is_empty() }
+
+/// The id of the `index`th node, children before parents.
+pub fn Tree.id_at(t: Tree, index: u64) -> Option<NodeId> {
+    if index >= t.rows.len() { return .None }
+    let .Some(raw) = next_index(index) else { return .None }
+    .Some(NodeId { raw })
+}
+
+pub fn Tree.node(t: Tree, id: NodeId) -> Node { t.rows[id.index()].node }
+
+pub fn Tree.loc(t: Tree, id: NodeId) -> Loc { t.rows[id.index()].loc }
+
+pub fn Tree.flags(t: Tree, id: NodeId) -> Flags { t.rows[id.index()].flags }
+
+/// The number Prism gives the node (`Node#node_id`), stable between parses of the same source. Not
+/// an index into this tree.
+pub fn Tree.node_id(t: Tree, id: NodeId) -> u32 { t.rows[id.index()].node_id }
+
+pub fn Tree.nodes(t: Tree, list: NodeList) -> [NodeId] {
+    let from = list.start.to_u64()
+    t.node_lists.view_of()[from..from + list.len()]
+}
+
+pub fn Tree.constants(t: Tree, list: ConstantList) -> [ConstantId] {
+    let from = list.start.to_u64()
+    t.constant_lists.view_of()[from..from + list.len()]
+}
+
+/// The name's bytes, in the source's encoding.
+pub fn Tree.constant(t: Tree, id: ConstantId) -> [u8] { t.text(t.constant_pool[id.index()]) }
+
+pub fn Tree.constant_count(t: Tree) -> u64 { t.constant_pool.len() }
+
+/// The id of the `index`th constant.
+pub fn Tree.constant_at(t: Tree, index: u64) -> Option<ConstantId> {
+    if index >= t.constant_pool.len() { return .None }
+    let .Some(raw) = next_index(index) else { return .None }
+    .Some(ConstantId { raw })
+}
+
+pub fn Tree.text(t: Tree, text: Text) -> [u8] {
+    let from = text.start.to_u64()
+    t.bytes.view_of()[from..from + text.len()]
+}
+
+/// The magnitude as base 2**32 digits, lowest first, without leading zeros. Empty for zero.
+pub fn Tree.integer_words(t: Tree, i: Integer) -> [u32] {
+    let from = i.start.to_u64()
+    t.words.view_of()[from..from + i.count.to_u64()]
+}
+
+/// The value, or `.None` when it needs more than 64 bits.
+pub fn Tree.integer_i64(t: Tree, i: Integer) -> Option<i64> {
+    let words = t.integer_words(i)
+    if words.len() > 2 { return .None }
+    let magnitude: u64 = 0
+    if words.len() > 0 { magnitude = words[0].to_u64() }
+    if words.len() > 1 { magnitude |= words[1].to_u64() << 32 }
+    let limit: u64 = 1 << 63
+    if i.negative {
+        if magnitude > limit { return .None }
+        return .Some(magnitude.wrapping_neg().to_i64())
+    }
+    if magnitude >= limit { .None } else { .Some(magnitude.to_i64()) }
+}

@@ -1,0 +1,6 @@
+/// `ruby.vm`: the interpreter. Empty for now.
+Package {
+    name: "ruby.vm"
+    caps: []
+    deps: [Dep { name: "ruby.syntax" }]
+}
