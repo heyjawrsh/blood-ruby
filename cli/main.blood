@@ -1,7 +1,7 @@
 /// The `blood-ruby` program.
 namespace ruby.cli
 
-priv const VERSION: str = "blood-ruby 0.1.0 (ruby 4.1.0)"
+priv const VERSION: str = "blood-ruby 0.0.1 (ruby 4.1.0)"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args: Vec<Vec<u8>> = []
