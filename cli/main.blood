@@ -16,7 +16,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.syntax.Parser } {
-    if command.action is .Version { return print("$VERSION\n") }
+    if command.version {
+        let status = print("$VERSION\n")
+        if command.action is .Run && command.program is .Stdin { return status }
+    }
     let source = read_program(command.program) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("blood-ruby: ${kind.message()} -- $path (LoadError)")
@@ -43,7 +46,7 @@ priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.synt
     match command.action {
         .CheckSyntax => print("Syntax OK\n"),
         .AstStats => print(ast_stats(parsed.tree)),
-        .Run | .Version => {
+        .Run => {
             std.sys.Stdio.eprintln("blood-ruby: evaluation is not implemented yet")
             1
         },

@@ -3,6 +3,8 @@ namespace ruby.cli
 
 priv struct Command {
     action: Action = .Run
+    /// `-v`: print the version first. That is all when there is no program.
+    version: bool = false
     program: Program = .Stdin
     /// The program's own arguments, `ARGV`.
     args: Vec<Vec<u8>> = []
@@ -15,8 +17,6 @@ priv enum Action {
     CheckSyntax
     /// `--ast-stats`
     AstStats
-    /// `-v` with no program
-    Version
 }
 
 priv enum Program {
@@ -59,11 +59,10 @@ priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
     let program = if move inline is .Some(code) {
         Program.Inline(code)
     } else if at >= args.len() {
-        if version { action = .Version }
         Program.Stdin
     } else {
         at += 1
         if std.bytes.eq(args[at - 1], b"-") { Program.Stdin } else { Program.File(args[at - 1].clone()) }
     }
-    Command { action, program, args: args[at..].to_vec() }
+    Command { action, version, program, args: args[at..].to_vec() }
 }

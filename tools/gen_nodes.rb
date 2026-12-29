@@ -53,7 +53,8 @@ def doc(text) = text.strip.lines.map { |line| "/// #{line}".rstrip + "\n" }.join
 def nodes_file
   out = HEADER + <<~BLOOD
     /// The #{NODES.size} node types, their fields and their flags, named as in Prism. The comment on a child
-    /// field says which nodes it can hold in a tree without errors.
+    /// field says which nodes it can hold in a tree without errors. `config.yml` has an example for
+    /// every field.
     namespace ruby.syntax
 
   BLOOD
