@@ -1,0 +1,7 @@
+/// `ruby.text`: formatting and parsing of numbers and strings exactly as CRuby 4.1.0 prints and
+/// reads them. Pure Blood.
+Package {
+    name: "ruby.text"
+    caps: []
+    deps: [Dep { name: "ruby.num" }]
+}

@@ -1,0 +1,27 @@
+namespace ruby.text
+
+test "String#inspect escapes by encoding" {
+    assert shown(inspect(b"a\"\\\n\x07\x1b#{#$#a", .Utf8)) == r##""a\"\\\n\a\e\#{\#$#a""##
+    assert shown(inspect("é\u{85}\u{7f}\u{378}\u{10ffff}", .Utf8)) == r#""é\u0085\u007F\u0378\u{10FFFF}""#
+    assert shown(inspect(b"\xff\xe3\x81z", .Utf8)) == r#""\xFF\xE3\x81z""#
+    assert shown(inspect("é", .UsAscii)) == r#""\xC3\xA9""#
+    assert shown(inspect("é\u{7f}", .Binary)) == r#""\xC3\xA9\x7F""#
+}
+
+test "String#dump is ASCII only" {
+    assert shown(dump("é\u{1f600}\u{7f}#@", .Utf8)) == r##""\u00E9\u{1F600}\x7F\#@""##
+    assert shown(dump(b"\xc3\xa9", .Binary)) == r#""\xC3\xA9""#
+}
+
+test "Symbol#inspect quotes names that are not symbols" {
+    for name in ["a", "a?", "a=", "A!", "@a", "@@a", "$$a", "$$1", "$$-w", "$$0", "[]=", "<=>", "!", "-@", "é", "É="] {
+        assert is_plain_symbol(name, .Utf8)
+    }
+    for name in ["", "a b", "1", "@", "@1", "$$", "$$01", "a?=", "@a=", "=", "&&", "a-b", "\u{378}", "a\u{7f}"] {
+        assert !is_plain_symbol(name, .Utf8)
+    }
+    assert shown(symbol_inspect("a b", .Utf8)) == ":\"a b\""
+    assert !is_plain_symbol("é", .Binary)
+    let refused = try check_symbol(b"\xff", .Utf8)
+    assert refused is .Err(e) && shown(e.message) == "invalid symbol in encoding UTF-8 :\"\\xFF\""
+}

@@ -1,0 +1,97 @@
+/// The encodings a Ruby string can carry here, and how bytes split into characters.
+namespace ruby.text
+
+/// The encoding tag of a string. The bytes need not be valid in it.
+@derive(Copy, Eq)
+pub enum Encoding {
+    Utf8
+    UsAscii
+    Binary
+}
+
+/// The name in error messages, such as `BINARY (ASCII-8BIT)`.
+pub fn Encoding.label(encoding: Encoding) -> str {
+    match encoding {
+        .Utf8 => "UTF-8",
+        .UsAscii => "US-ASCII",
+        .Binary => "BINARY (ASCII-8BIT)",
+    }
+}
+
+/// Whether every byte is ASCII.
+pub fn is_ascii(bytes: [u8]) -> bool {
+    for b in bytes { if b >= 0x80 { return false } }
+    true
+}
+
+/// The character at `at` and its length in bytes, or `.None` when the bytes there are not a
+/// character of `encoding`. `at` must be inside `bytes`.
+priv fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> {
+    if at >= bytes.len() { return .None }
+    let first = bytes[at]
+    if first < 0x80 || encoding is .Binary { return .Some((first.to_u32(), 1)) }
+    if encoding is .UsAscii { return .None }
+    try {
+        let found = std.bytes.decode_utf8_at(bytes, at)?
+        let c: u32 = found.c
+        .Some((c, found.len))
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// Where the character at `at` ends. A byte that is not part of a character counts as one.
+priv fn char_end(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
+    match char_at(bytes, at, encoding) {
+        .Some((_, len)) => at + len,
+        .None => at + 1,
+    }
+}
+
+/// `String#length` for possibly broken bytes.
+pub fn char_count(bytes: [u8], encoding: Encoding) -> u64 {
+    if !(encoding is .Utf8) { return bytes.len() }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        at = char_end(bytes, at, encoding)
+        count += 1
+    }
+    count
+}
+
+/// Whether the bytes are valid in `encoding`: `String#valid_encoding?`.
+pub fn is_valid(bytes: [u8], encoding: Encoding) -> bool {
+    match encoding {
+        .Utf8 => bytes.is_valid_utf8(),
+        .UsAscii => is_ascii(bytes),
+        .Binary => true,
+    }
+}
+
+/// The encoding of `a` joined with `b`, as `rb_enc_check` picks it.
+/// Fails with `Encoding::CompatibilityError` when they cannot be joined.
+pub fn join_encoding(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encoding) -> Encoding
+    fails { ruby.num.RubyError }
+{
+    if a_encoding == b_encoding || b.len() == 0 { return a_encoding }
+    if a.len() == 0 { return if is_ascii(b) { a_encoding } else { b_encoding } }
+    if is_ascii(b) { return a_encoding }
+    if is_ascii(a) { return b_encoding }
+    fail ruby.num.RubyError.new(
+        .Compatibility,
+        "incompatible character encodings: ${a_encoding.label()} and ${b_encoding.label()}",
+    )
+}
+
+/// Whether CRuby prints the code point as it is. Unlike in `inspect`, U+0085 counts as printable.
+priv fn is_printable(c: u32) -> bool {
+    if c < 0x80 { return c >= 0x20 && c < 0x7f }
+    if c == 0x85 { return true }
+    // The last range that starts at or before `c`.
+    let low: u64 = 0
+    let high = PRINTABLE.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if PRINTABLE[middle * 2] <= c { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && c <= PRINTABLE[low * 2 - 1]
+}

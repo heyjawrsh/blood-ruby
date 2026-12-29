@@ -1,0 +1,29 @@
+namespace ruby.text
+
+priv fn shown(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn float_text(x: f64) -> str { shown(float_to_s(x)) }
+
+test "Float#to_s switches layout where CRuby does" {
+    assert float_text(0.0) == "0.0"
+    assert float_text(-0.0) == "-0.0"
+    assert float_text(100.0) == "100.0"
+    assert float_text(1e15) == "1.0e+15"
+    assert float_text(999999999999999.9) == "999999999999999.9"
+    assert float_text(123456789012345.0) == "123456789012345.0"
+    assert float_text(0.0001) == "0.0001"
+    assert float_text(0.00001) == "1.0e-05"
+    assert float_text(1.5e-7) == "1.5e-07"
+    assert float_text(5e-324) == "5.0e-324"
+    assert float_text(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert float_text(std.f64.NEG_INFINITY) == "-Infinity"
+    assert float_text(std.f64.NAN) == "NaN"
+}
+
+test "Integer#to_s in any radix" {
+    assert shown(int_to_s(.Small(std.i64.MIN), 2)?)
+        == "-1000000000000000000000000000000000000000000000000000000000000000"
+    assert shown(int_to_s(.Small(35), 36)?) == "z"
+    assert shown(int_to_s(ruby.num.mul_small(std.i64.MAX, -2), 16)?) == "-fffffffffffffffe"
+    assert (try int_to_s(.Small(0), 1)) is .Err(_)
+}
