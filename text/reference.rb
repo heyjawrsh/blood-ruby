@@ -171,8 +171,9 @@ end
 $stdin.binmode
 $stdout.binmode
 output = +""
-$stdin.each_line("\n", chomp: true) do |line|
-  op, *fields = line.split(" ", -1)
+$stdin.each_line("\n") do |line|
+  line.delete_suffix!("\n")
+  op, *fields = line.split(/ /, -1) # A " " separator would split on tabs too.
   output << begin
     show(evaluate(op, fields))
   rescue Malformed

@@ -163,6 +163,10 @@ def rand_format
   end.b
 end
 
+# Exactly halfway between two subnormal floats, and just off it.
+SUBNORMAL_TIES = [0, 1, 2, 3, 5, 15, *[20, 21, 22, 23, 31, 32, 33, 40, 51, 52].flat_map { [2**_1 - 1, 2**_1 + 1, 2**_1 - 3] }, *Array.new(200) { R.rand(2**R.rand(1..52)) }]
+  .flat_map { |m| n = (2 * m + 1) * 5**1075; ["#{n}e-1075", "#{n * 10 + 1}e-1076", "#{n * 10 - 1}e-1076"] }.map(&:b).freeze
+
 def bits(x) = [x].pack("G").unpack1("H*")
 def hex(s) = s.empty? ? "-" : s.unpack1("H*")
 
@@ -258,7 +262,7 @@ op("kintb") do
 end
 %w[stof kfloat].each do |name|
   op(name) do
-    (NUMBERS + H_STRINGS).each { puts "#{name} #{hex(_1)}" }
+    (NUMBERS + H_STRINGS + SUBNORMAL_TIES).each { puts "#{name} #{hex(_1)}" }
     60_000.times { puts "#{name} #{hex(rand_number)}" }
   end
 end

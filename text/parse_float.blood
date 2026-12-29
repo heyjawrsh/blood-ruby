@@ -197,10 +197,35 @@ priv fn strtod(text: [u8], start: u64) -> (f64, u64) {
     }
     if empty { return nothing }
     if digits.len() == 0 { return (zero, at) }
+    let count = digits.len()
+    let power = exponent - scale.to_i64()
     digits.push_byte('e')
-    digits.push_i64(exponent - scale.to_i64())
-    let value = std.num.parse_f64_bytes(digits) ?? 0.0;
+    digits.push_i64(power)
+    let value = std.num.parse_f64_bytes(digits) ?? 0.0
+    if count > MIN_TIE_DIGITS && is_low_tie(digits[0..count], power, value) { value -= TINY };
     (if negative { -value } else { value }, at)
+}
+
+/// The smallest Float above zero.
+priv const TINY: f64 = 5e-324
+
+/// A value halfway between two subnormal Floats takes more digits than this to write.
+priv const MIN_TIE_DIGITS: u64 = 700
+
+/// Whether the number is exactly halfway below the subnormal `rounded` and CRuby rounds it down.
+/// Its `strtod` does not round such a tie to even: it goes down unless the lower Float is all ones in
+/// at least 22 bits.
+priv fn is_low_tie(digits: [u8], power: i64, rounded: f64) -> bool {
+    let upper = rounded.to_bits()
+    if upper == 0 || upper >= (1u64 << 52) || (upper & 1) != 0 || power >= 0 { return false }
+    if upper >= (1u64 << 22) && (upper & (upper - 1)) == 0 { return false }
+    // Halfway means `digits * 10**power == (2 * upper - 1) * 2**-1075`. `strtod` cuts exponents off at
+    // -19999, so a smaller power means that zeros follow the point, and those have few digits.
+    if power < -20100 { return false }
+    let text = std.bytes.to_str(digits) catch { std.Malformed { .. } => return false }
+    let whole = std.bigint.BigInt.parse_radix(text, 10) catch { std.Malformed { .. } => return false }
+    let scale = std.bigint.BigInt.from_u64(10).pow((-power).to_u32())
+    whole.shl(1075) == std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(2 * upper - 1), scale)
 }
 
 /// The digits after `0x`. Each step rounds as CRuby's does.

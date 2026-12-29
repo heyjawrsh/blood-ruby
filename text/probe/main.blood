@@ -189,7 +189,7 @@ priv fn push_num(mut output: std.bytes.Bytes, x: ruby.num.Num) {
         .Complex { re, im } => {
             let text: Vec<u8> = b"("
             ruby.text.push_float(mut text, re)
-            if (im.to_bits() >> 63) == 0 { text.push_byte('+') } else { text.push_byte('-') }
+            text.push_byte(if (im.to_bits() >> 63) != 0 && !im.is_nan() { '-' } else { '+' })
             ruby.text.push_float(mut text, im.abs())
             if im.is_nan() || im.is_infinite() { text.push_byte('*') }
             text.push_str("i)")
