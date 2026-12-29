@@ -1,18 +1,19 @@
 /// Reads `PATTERN FLAGS SUBJECT` lines, strings in hex, and prints what matching gives: `E` for a
 /// refused pattern, `N`, `X` for an error while matching, `B` when the steps ran out, or `M` with
-/// the byte offsets of every group.
+/// the byte offsets of every group. With `--messages`, `E` is followed by the message in hex.
 namespace ruby.regex.probe
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1u64 << 32)?
     let text: [u8] = input.view_of()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let messages: bool = std.os.args().len() > 0
     let sc: ruby.regex.Scratch = ruby.regex.Scratch.new()
     let at: u64 = 0
     while at < text.len() {
         let end: u64 = at
         while end < text.len() && text[end] != '\n' { end += 1 }
-        answer(text[at..end], mut out, mut sc)
+        answer(text[at..end], messages, mut out, mut sc)
         at = end + 1
         if out.len() > 1u64 << 16 {
             std.sys.Stdio.write_out(out)?
@@ -44,7 +45,7 @@ priv fn unhex(s: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn answer(line: [u8], mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
+priv fn answer(line: [u8], messages: bool, mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
     let at: u64 = 0
     let p: (u64, u64) = word(line, mut at)
     let f: (u64, u64) = word(line, mut at)
@@ -58,8 +59,13 @@ priv fn answer(line: [u8], mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch)
     let pattern: Vec<u8> = unhex(line[p.0..p.1])
     let subject: Vec<u8> = unhex(line[s.0..s.1])
     let re: ruby.regex.Regex = ruby.regex.Regex.compile(pattern, options, .Utf8) catch {
-        _ => {
-            out.push_str("E\n")
+        e => {
+            out.push_byte('E')
+            if messages {
+                out.push_byte(' ')
+                for b in e.message(pattern, options, .Utf8) { out.push_hex(b.to_u64(), 2, .Lower) }
+            }
+            out.push_byte('\n')
             return
         },
     }

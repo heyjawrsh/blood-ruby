@@ -2,6 +2,6 @@
 Package {
     name: "ruby.regex.probe"
     entry: "ruby.regex.probe.main"
-    caps: [.Stdio]
+    caps: [.Env, .Stdio]
     deps: [Dep { name: "ruby.regex", source: .Path { path: ".." }, caps: [] }]
 }
