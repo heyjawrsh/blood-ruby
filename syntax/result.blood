@@ -1,0 +1,157 @@
+/// What a parse gives back, and the service it goes through.
+namespace ruby.syntax
+
+/// The parser. The interpreter only asks for this service, so Prism behind it can be replaced by a
+/// parser written in Blood.
+pub service Parser {
+    fn parse(source: [u8], options: ParseOptions) -> ParseResult fails { ParseFailure }
+}
+
+/// The parser produced no result at all. A syntax error is not a failure: it is in
+/// `ParseResult.errors`.
+@derive(Copy, Eq, Show)
+pub enum ParseFailure {
+    /// The source is 4 GiB or more, or memory ran out.
+    TooLarge
+    /// The parser broke. A bug in this program.
+    Internal
+}
+
+pub struct ParseOptions {
+    /// What `__FILE__` gives.
+    pub path: Vec<u8> = []
+    /// Number of the first line.
+    pub line: i32 = 1
+    /// Name of the source's encoding when no magic comment sets one. Empty for UTF-8.
+    pub encoding: str = ""
+    /// `--enable-frozen-string-literal` and `--disable-frozen-string-literal`.
+    pub frozen_string_literal: Option<bool> = .None
+    /// `ParseOptions.COMMAND_LINE_*` bits.
+    pub command_line: u8 = 0
+    /// Whether this is the program file. If so, a first line `#!` that does not name ruby makes the
+    /// parser look for a later one that does, and it is an error if there is none.
+    pub main_script: bool = false
+    /// The scopes around code given to `eval`, outermost first. The last one is the code's own: add
+    /// an empty `ParseScope` for it, and `depth` 1 is then the scope `eval` was called in.
+    pub scopes: Vec<ParseScope> = []
+}
+
+pub const ParseOptions.COMMAND_LINE_A: u8 = 0x1
+pub const ParseOptions.COMMAND_LINE_E: u8 = 0x2
+pub const ParseOptions.COMMAND_LINE_L: u8 = 0x4
+pub const ParseOptions.COMMAND_LINE_N: u8 = 0x8
+pub const ParseOptions.COMMAND_LINE_P: u8 = 0x10
+pub const ParseOptions.COMMAND_LINE_X: u8 = 0x20
+
+pub struct ParseScope {
+    pub locals: Vec<Vec<u8>> = []
+    /// `ParseScope.FORWARDING_*` bits: which anonymous parameters the scope can pass on.
+    pub forwarding: u8 = 0
+}
+
+pub const ParseScope.FORWARDING_POSITIONALS: u8 = 0x1
+pub const ParseScope.FORWARDING_KEYWORDS: u8 = 0x2
+pub const ParseScope.FORWARDING_BLOCK: u8 = 0x4
+pub const ParseScope.FORWARDING_ALL: u8 = 0x8
+
+pub struct ParseResult {
+    pub tree: Tree
+    /// Always a `ProgramNode`. With errors, the tree has `ErrorRecoveryNode`s and must not be run.
+    pub root: NodeId
+    /// Name of the source's encoding, such as `UTF-8`.
+    pub encoding: str
+    pub lines: Lines
+    pub comments: Vec<Comment>
+    pub magic_comments: Vec<MagicComment>
+    /// From `__END__` to the end of the source.
+    pub data_loc: Option<Loc>
+    pub errors: Vec<ParseError>
+    pub warnings: Vec<ParseWarning>
+    /// Whether more input could make a source with errors valid.
+    pub continuable: bool
+    /// Prism's checksum of the source up to and including the `__END__` line.
+    pub checksum: u64
+}
+
+/// Turns byte offsets into line numbers.
+pub struct Lines {
+    priv first: i32
+    /// Offset of each line's first byte, ascending, starting with 0.
+    priv starts: Vec<u32>
+}
+
+/// `starts` must be ascending and start with 0.
+pub fn Lines.new(first: i32, move starts: Vec<u32>) -> Lines { Lines { first, starts } }
+
+/// The line number that `offset` is on. Past the end counts as the last line.
+pub fn Lines.line(l: Lines, offset: u32) -> i64 { l.first.to_i64() + l.row(offset).to_i64() }
+
+/// Bytes between the start of the line and `offset`.
+pub fn Lines.column(l: Lines, offset: u32) -> u32 { offset - l.start(offset) }
+
+/// Offset of the first byte of the line that `offset` is on.
+pub fn Lines.start(l: Lines, offset: u32) -> u32 { l.starts.get_cloned(l.row(offset)) ?? 0 }
+
+pub fn Lines.count(l: Lines) -> u64 { l.starts.len() }
+
+priv fn Lines.row(l: Lines, offset: u32) -> u64 {
+    let low: u64 = 0
+    let high = l.starts.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if l.starts[middle] <= offset { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}
+
+@derive(Copy, Eq)
+pub struct Comment { pub kind: CommentKind, pub loc: Loc }
+
+@derive(Copy, Eq)
+pub enum CommentKind {
+    /// `# ...`
+    Inline
+    /// `=begin` to `=end`
+    EmbDoc
+}
+
+@derive(Copy, Eq)
+pub struct MagicComment { pub key: Loc, pub value: Loc }
+
+pub struct ParseError {
+    /// Prism's number for the message, an index into `errors` in its `config.yml`.
+    pub id: u32
+    pub message: Vec<u8>
+    pub loc: Loc
+    pub level: ErrorLevel
+}
+
+/// The exception class an error raises.
+@derive(Copy, Eq)
+pub enum ErrorLevel {
+    /// `SyntaxError`
+    Syntax
+    /// `ArgumentError`
+    Argument
+    /// `LoadError`
+    Load
+    /// `SystemStackError`
+    Stack
+    /// `Encoding::CompatibilityError`
+    EncodingCompatibility
+}
+
+pub struct ParseWarning {
+    /// Prism's number for the message. Warnings are numbered after the errors.
+    pub id: u32
+    pub message: Vec<u8>
+    pub loc: Loc
+    pub level: WarningLevel
+}
+
+@derive(Copy, Eq)
+pub enum WarningLevel {
+    Default
+    /// Only with `-w`.
+    Verbose
+}

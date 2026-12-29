@@ -1,0 +1,159 @@
+namespace ruby.prism
+
+priv fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult needs { ruby.syntax.Parser } fails { ruby.syntax.ParseFailure } {
+    ruby.syntax.Parser.parse(source, options)?
+}
+
+/// The type names of the nodes, children first.
+priv fn types(parsed: ruby.syntax.ParseResult) -> str {
+    let tree = parsed.tree
+    let names: Vec<str> = []
+    for i in 0..tree.len() {
+        if tree.id_at(i) is .Some(id) {
+            names.push(ruby.syntax.NODE_TYPE_NAMES[tree.node(id).type_number().to_u64()].clone())
+        }
+    }
+    std.text.join(names, " ")
+}
+
+test "a program parses to Prism's tree" {
+    provide { Native, Live } {
+        let parsed = parse("a = 1\na + 2\n", .{})?
+        assert types(parsed) == "integer_node local_variable_write_node local_variable_read_node integer_node arguments_node call_node statements_node program_node"
+        assert parsed.errors.is_empty() && parsed.encoding == "UTF-8" && parsed.lines.count() == 3
+    }
+}
+
+test "syntax errors come with a message, a place and a level" {
+    provide { Native, Live } {
+        let parsed = parse("x = 1\nfoo(\n", .{})?
+        assert parsed.errors.len() > 0 && parsed.continuable
+        assert parsed.errors[0].level is .Syntax && !parsed.errors[0].message.is_empty()
+        assert parsed.lines.line(parsed.errors[0].loc.start()) == 2
+    }
+}
+
+test "a source of any bytes parses" {
+    provide { Native, Live } {
+        assert parse("", .{})?.errors.is_empty()
+        assert !parse(b"\xff\xfe(\x00\x80", .{})?.errors.is_empty()
+        let latin = parse(b"# encoding: iso-8859-1\n\"\xe9\"\n", .{})?
+        assert latin.errors.is_empty() && latin.encoding == "ISO-8859-1" && latin.magic_comments.len() == 1
+    }
+}
+
+test "the options reach the parser" {
+    provide { Native, Live } {
+        let parsed = parse("__FILE__\n__LINE__", .{ path: b"dir/\xff.rb", line: 40 })?
+        assert parsed.lines.line(0) == 40
+        let .Some(id) = parsed.tree.id_at(0) else { assert false; return }
+        let .SourceFileNode(file) = parsed.tree.node(id) else { assert false; return }
+        assert parsed.tree.text(file.filepath) == b"dir/\xff.rb"
+
+        assert parse("'a'", .{ encoding: "EUC-JP" })?.encoding == "EUC-JP"
+        for on in [true, false] {
+            let frozen = parse("'a'", .{ frozen_string_literal: .Some(on) })?
+            let .Some(string) = frozen.tree.id_at(0) else { assert false; return }
+            assert frozen.tree.flags(string).has(ruby.syntax.StringFlags.FROZEN) == on
+            assert frozen.tree.flags(string).has(ruby.syntax.StringFlags.MUTABLE) != on
+        }
+        assert types(parse("1", .{ command_line: ruby.syntax.ParseOptions.COMMAND_LINE_N })?).contains("while_node")
+        assert parse("#!/bin/sh\n1", .{})?.errors.is_empty()
+        let script = parse("#!/bin/sh\n1", .{ main_script: true })?
+        assert script.errors.len() == 1 && script.errors[0].level is .Load
+    }
+}
+
+test "eval sees the locals and the anonymous parameters around it" {
+    provide { Native, Live } {
+        let method = ruby.syntax.ParseScope { locals: [b"a"], forwarding: ruby.syntax.ParseScope.FORWARDING_POSITIONALS }
+        let block = ruby.syntax.ParseScope { locals: [b"b"] }
+        let parsed = parse("a; b; f(*)", .{ scopes: [method, block, .{}] })?
+        assert parsed.errors.is_empty()
+        let .Some(a) = parsed.tree.id_at(0) else { assert false; return }
+        let .Some(b) = parsed.tree.id_at(1) else { assert false; return }
+        assert parsed.tree.node(a) is .LocalVariableReadNode(read) && read.depth == 2
+        assert parsed.tree.node(b) is .LocalVariableReadNode(read) && read.depth == 1
+        assert !parse("f(*)", .{})?.errors.is_empty()
+    }
+}
+
+test "nesting deeper than the stack is an error" {
+    provide { Native, Live } {
+        for opening in ["(", "[", "{a:", "f(", "\"#{", "if a;", "->{"] {
+            let source: Vec<u8> = []
+            for _ in 0..12_000 { source.push_str(opening) }
+            assert !parse(source, .{})?.errors.is_empty()
+        }
+    }
+}
+
+test "a chain of any length parses" {
+    provide { Native, Live } {
+        let source: Vec<u8> = b"a"
+        for _ in 0..100_000 { source.push_str(".b") }
+        assert parse(source, .{})?.tree.len() == 100_003
+    }
+}
+
+/// Visits a tree from the root. Every node must be reached exactly once.
+priv fn assert_whole(parsed: ruby.syntax.ParseResult) {
+    let tree = parsed.tree
+    let pending: Vec<ruby.syntax.NodeId> = [parsed.root]
+    let reached: u64 = 0
+    while (try pending.pop()).ok() is .Some(id) {
+        reached += 1
+        assert tree.loc(id).end() >= tree.loc(id).start()
+        tree.push_children(id, mut pending)
+    }
+    assert reached == tree.len()
+}
+
+/// Ruby files of this repository, serialized.
+priv fn real_files() -> Vec<(Vec<u8>, u64)> needs { Native, std.sys.Fs } fails { std.sys.IoError, ruby.syntax.ParseFailure } {
+    let files: Vec<(Vec<u8>, u64)> = []
+    for path in ["prism/vendor/prism/templates/template.rb", "tools/gen_nodes.rb"] {
+        let source = std.sys.Fs.read(path)?
+        files.push((serialize(source, .{})?, source.len()))
+    }
+    files
+}
+
+test "real files load whole" {
+    provide { std.sys.Host, Native } {
+        for (bytes, source_len) in real_files()? {
+            let parsed = ruby.syntax.load(bytes.clone(), source_len)?
+            assert parsed.errors.is_empty() && parsed.tree.len() > 500
+            assert_whole(parsed)
+        }
+    }
+}
+
+test "cut short real files are errors" {
+    provide { std.sys.Host, Native } {
+        for (bytes, source_len) in real_files()? {
+            for i in 0u64..400 {
+                let cut = bytes.view_of()[0..bytes.len() * i / 400].to_vec()
+                assert (try ruby.syntax.load(move cut, source_len)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "damaged real files are errors or whole trees" {
+    provide { std.sys.Host, Native } {
+        for (bytes, source_len) in real_files()? {
+            let trees: u64 = 0
+            for i in 0u64..400 {
+                let damaged = bytes.clone()
+                // One to three flipped bits, spread over the file.
+                for n in 0..i % 3 + 1 { damaged[(i * 7919 + n * 104_729) % bytes.len()] ^= 1 << (i / 3 % 8).to_u8() }
+                if (try ruby.syntax.load(move damaged, source_len)) is .Ok(parsed) {
+                    trees += 1
+                    assert_whole(parsed)
+                }
+            }
+            assert trees > 0 && trees < 400
+        }
+    }
+}

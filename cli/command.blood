@@ -1,0 +1,68 @@
+/// Reads the command line.
+namespace ruby.cli
+
+priv struct Command {
+    action: Action = .Run
+    /// `-v`: print the version first. That is all when there is no program.
+    version: bool = false
+    program: Program = .Stdin
+    /// The program's own arguments, `ARGV`.
+    args: Vec<Vec<u8>> = []
+}
+
+@derive(Copy)
+priv enum Action {
+    Run
+    /// `-c`
+    CheckSyntax
+    /// `--ast-stats`
+    AstStats
+}
+
+priv enum Program {
+    File(Vec<u8>)
+    /// `-e`, its values joined by newlines
+    Inline(Vec<u8>)
+    Stdin
+}
+
+@derive(Show)
+priv struct UsageError { message: str }
+
+priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
+    let action = Action.Run
+    let version = false
+    let inline: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = std.text.from_utf8_lossy(args[at])
+        if arg == "-" || !arg.starts_with("-") { break }
+        at += 1
+        if arg == "--" { break }
+        match arg {
+            "-c" => action = .CheckSyntax,
+            "--ast-stats" => action = .AstStats,
+            "-v" | "--version" => version = true,
+            // Warnings are not printed yet, so their level does not matter.
+            "-w" | "-W" | "-W0" | "-W1" | "-W2" => {},
+            "-e" => {
+                if at >= args.len() { fail UsageError { message: "no code specified for -e" } }
+                let code = if move inline is .Some(earlier) { earlier } else { [] }
+                code.push_bytes(args[at])
+                code.push('\n')
+                inline = .Some(code)
+                at += 1
+            },
+            _ => fail UsageError { message: "invalid option $arg" },
+        }
+    }
+    let program = if move inline is .Some(code) {
+        Program.Inline(code)
+    } else if at >= args.len() {
+        Program.Stdin
+    } else {
+        at += 1
+        if std.bytes.eq(args[at - 1], b"-") { Program.Stdin } else { Program.File(args[at - 1].clone()) }
+    }
+    Command { action, version, program, args: args[at..].to_vec() }
+}

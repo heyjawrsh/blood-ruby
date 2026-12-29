@@ -1,0 +1,61 @@
+namespace ruby.syntax
+
+test "optional ids and locations take no extra space" {
+    assert std.mem.size_of<Option<NodeId>>() == 4
+    assert std.mem.size_of<Option<ConstantId>>() == 4
+    assert std.mem.size_of<Option<Loc>>() == 8
+    assert std.mem.size_of<Node>() <= 88
+}
+
+test "a location ends within 32 bits" {
+    assert Loc.new(std.u32.MAX, 0) is .Some(l) && l.start() == std.u32.MAX && l.end() == std.u32.MAX
+    assert Loc.new(0, std.u32.MAX) is .Some(l) && l.start() == 0 && l.length() == std.u32.MAX
+    assert Loc.new(std.u32.MAX, 1) is .None
+}
+
+priv fn i64_of(negative: bool, words: [u32]) -> Option<i64> {
+    let tree = Tree.new()
+    if tree.push_integer(negative, words) is .Some(i) { tree.integer_i64(i) } else { .None }
+}
+
+test "integers fit an i64 up to both of its limits" {
+    assert i64_of(false, []) == .Some(0)
+    assert i64_of(true, [7]) == .Some(-7)
+    assert i64_of(false, [std.u32.MAX, 0x7fff_ffff]) == .Some(std.i64.MAX)
+    assert i64_of(false, [0, 0x8000_0000]) is .None
+    assert i64_of(true, [0, 0x8000_0000]) == .Some(std.i64.MIN)
+    assert i64_of(true, [1, 0x8000_0000]) is .None
+    assert i64_of(false, [0, 0, 1]) is .None
+}
+
+test "an integer drops leading zero words and the sign of zero" {
+    let tree = Tree.new()
+    let .Some(five) = tree.push_integer(false, [5, 0, 0]) else { assert false; return }
+    assert tree.integer_words(five) == [5]
+    let .Some(zero) = tree.push_integer(true, [0, 0]) else { assert false; return }
+    assert tree.integer_words(zero).is_empty() && !zero.is_negative()
+}
+
+test "a tree built by hand reads back" {
+    let tree = Tree.new()
+    let .Some(loc) = Loc.new(0, 3) else { assert false; return }
+    let .Some(name) = tree.push_constant(b"a") else { assert false; return }
+    let .Some(nil_id) = tree.push(.NilNode, loc, Flags { bits: 0 }, 1) else { assert false; return }
+    let write = LocalVariableWriteNode { name, depth: 0, name_loc: loc, value: nil_id, operator_loc: loc }
+    let .Some(id) = tree.push(.LocalVariableWriteNode(write), loc, Flags { bits: NodeFlags.NEWLINE }, 2) else { assert false; return }
+    let children: Vec<NodeId> = []
+    tree.push_children(id, mut children)
+    assert children == [nil_id] && nil_id < id
+    assert tree.node_id(id) == 2 && NODE_TYPE_NAMES[tree.node(id).type_number().to_u64()] == "local_variable_write_node"
+    let .Some(names) = tree.push_constants([name, name]) else { assert false; return }
+    assert tree.constants(names).len() == 2
+    let .Some(nodes) = tree.push_nodes([nil_id, id]) else { assert false; return }
+    assert tree.nodes(nodes) == [nil_id, id]
+}
+
+test "lines count from the first line number" {
+    let lines = Lines.new(-1, [0, 4, 5])
+    assert lines.line(0) == -1 && lines.line(3) == -1 && lines.line(4) == 0
+    assert lines.line(5) == 1 && lines.line(900) == 1
+    assert lines.start(3) == 0 && lines.column(3) == 3 && lines.column(7) == 2
+}

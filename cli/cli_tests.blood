@@ -1,0 +1,65 @@
+namespace ruby.cli
+
+/// Runs the program on the words of `args` with `code` in `t.rb`. Gives the status and both outputs.
+priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.syntax.Parser } fails { std.Malformed, std.sys.IoError, UsageError } {
+    let words: Vec<Vec<u8>> = []
+    for arg in args { words.push(std.bytes.of_str(arg)) }
+    let command = read_command(words)?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("t.rb", code.to_vec())?
+        let status = run(command)
+        (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "-c accepts valid code and reports errors" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        assert outcome(["-W0", "-c", "t.rb"], "a = 1")? == (0, "Syntax OK\n", "")
+        let (status, out, err) = outcome(["-c", "t.rb"], "x\nfoo(")?
+        assert status == 1 && out == "" && err.starts_with("t.rb:2: ") && err.contains("(SyntaxError)")
+    }
+}
+
+test "--ast-stats counts nodes in byte order of their types" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let want = "call_node 2\nprogram_node 1\nstatements_node 1\n"
+        assert outcome(["--ast-stats", "t.rb"], "a; b")? == (0, want, "")
+        let (status, out, _) = outcome(["--ast-stats", "t.rb"], "a (")?
+        assert status == 1 && out == ""
+    }
+}
+
+test "running is not implemented, but its syntax errors are reported" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        assert outcome(["t.rb", "-c"], "a")? == (1, "", "blood-ruby: evaluation is not implemented yet\n")
+        assert outcome(["-e", "a", "-w", "-e", "b"], "")? == (1, "", "blood-ruby: evaluation is not implemented yet\n")
+        let (status, _, err) = outcome(["-e", "a", "-e", ")"], "")?
+        assert status == 1 && err.starts_with("-e:2: ")
+    }
+}
+
+test "a missing file is a load error" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let (status, out, err) = outcome(["-c", "gone.rb"], "")?
+        assert status == 1 && out == "" && err == "blood-ruby: No such file or directory -- gone.rb (LoadError)\n"
+    }
+}
+
+test "-v names the program and the Ruby version" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let line = "blood-ruby 0.0.1 (ruby 4.1.0)\n"
+        assert outcome(["-v"], "")? == (0, line.clone(), "")
+        assert outcome(["-v", "-c", "t.rb"], "1")? == (0, "${line}Syntax OK\n", "")
+    }
+}
+
+test "options end at the program, and the rest are its arguments" {
+    let command = read_command([b"-c", b"--", b"-x.rb", b"-c", b"\xff"])?
+    assert command.program is .File(path) && path == b"-x.rb"
+    assert command.args.len() == 2 && command.args[1] == b"\xff"
+}
+
+test "bad options are usage errors" {
+    assert (try read_command([b"-e"])) is .Err(_)
+    assert (try read_command([b"--nope"])) is .Err(_)
+}

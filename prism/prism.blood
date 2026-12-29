@@ -1,0 +1,67 @@
+/// Parses with Prism. Provide `Native` and `Live` together where the program starts, and parse
+/// through `ruby.syntax.Parser`.
+namespace ruby.prism
+
+/// The calls into C, in `shim.c`.
+pub shareable extern service Native {
+    priv fn parse(source: [u8], options: [u8]) -> Option<Buffer> = "ruby_prism_parse"
+    priv fn length(buffer: Buffer) -> std.ffi.CSize = "ruby_prism_length"
+    priv fn copy(buffer: Buffer, mut out: [u8]) = "ruby_prism_copy"
+    priv fn free(buffer: Buffer) = "ruby_prism_free"
+}
+
+/// A `pm_buffer_t *`.
+@derive(Copy)
+@repr(transparent)
+priv struct Buffer { priv raw: u64 }
+
+pub layer Live: ruby.syntax.Parser needs { Native } {
+    fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure } {
+        let bytes = serialize(source, options)?
+        ruby.syntax.load(move bytes, source.len()) catch { _ => fail ruby.syntax.ParseFailure.Internal }
+    }
+}
+
+/// Prism's serialized parse of `source`, the input of `ruby.syntax.load`.
+pub fn serialize(source: [u8], options: ruby.syntax.ParseOptions) -> Vec<u8> needs { Native } fails { ruby.syntax.ParseFailure } {
+    let .Some(buffer) = Native.parse(source, encode(options)) else { fail .TooLarge }
+    let bytes: Vec<u8> = Vec.filled(Native.length(buffer).to_u64(), 0)
+    Native.copy(buffer, mut bytes.view_of_mut())
+    Native.free(buffer)
+    bytes
+}
+
+/// Ruby 4.1 in `pm_options_version_t`.
+priv const VERSION_4_1: u8 = 4
+
+/// The options in the layout `pm_options_read` reads (`vendor/prism/options.c`).
+priv fn encode(options: ruby.syntax.ParseOptions) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_bytes(mut out, options.path)
+    out.push_u32_le(options.line.to_u32())
+    push_bytes(mut out, options.encoding)
+    out.push(match options.frozen_string_literal {
+        .None => 0,
+        .Some(true) => 1,
+        .Some(false) => 0xff,
+    })
+    out.push(options.command_line)
+    out.push(VERSION_4_1)
+    out.push(0) // encoding_locked
+    out.push(if options.main_script { 1 } else { 0 })
+    out.push(0) // partial_script
+    out.push(0) // freeze
+    out.push(0) // attach_comments
+    out.push_u32_le(options.scopes.len().to_u32())
+    for scope in options.scopes {
+        out.push_u32_le(scope.locals.len().to_u32())
+        out.push(scope.forwarding)
+        for local in scope.locals { push_bytes(mut out, local) }
+    }
+    out
+}
+
+priv fn push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}

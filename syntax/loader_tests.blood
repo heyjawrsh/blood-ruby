@@ -1,0 +1,103 @@
+namespace ruby.syntax
+
+/// `# note`, `puts(-18446744073709551617, 1.5, "\xff")`, `__END__` and `rest` on four lines, as
+/// CRuby 4.1.0's `Ruby::Prism.dump` serializes them.
+priv const SAMPLE: [u8; 135] = b"\x50\x52\x49\x53\x4d\x02\x03\x00\x00\x05\x55\x54\x46\x2d\x38\x02\x44\x5c\xd2\x1a\x3e\x4d\xa2\xbe\x05\x00\x07\x30\x38\x3d\x01\x00\x00\x06\x00\x00\x01\x30\x0d\x00\x00\x00\x7a\x00\x00\x00\x01\x00\x53\x02\x0c\x15\x0a\x01\x03\x01\x00\x01\x37\x03\x23\x03\x02\x00\x00\x00\x00\x00\x00\xf8\x3f\x8e\x04\x28\x06\x04\x01\x28\x01\x29\x04\x01\x2d\x01\x01\xff\x05\x05\x0c\x22\x00\x03\x00\x13\x01\x07\x28\x21\x00\x01\x01\x07\x04\x01\x0b\x01\x01\x2e\x01\x00\x8d\x06\x07\x28\x00\x01\x7a\x07\x07\x28\x00\x00\x82\x00\x00\x00\x04\x00\x00\x00\x70\x75\x74\x73\x00"
+priv const SAMPLE_SOURCE_LEN: u64 = 61
+
+priv fn load_error(move bytes: Vec<u8>) -> Option<LoadError> {
+    match try load(move bytes, SAMPLE_SOURCE_LEN) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "the header fields of a serialized parse" {
+    let parsed = load(SAMPLE.to_vec(), SAMPLE_SOURCE_LEN)?
+    assert parsed.encoding == "UTF-8"
+    assert parsed.checksum == 13736626742566739012
+    assert parsed.lines.count() == 5
+    assert parsed.lines.line(7) == 2 && parsed.lines.column(12) == 5
+    assert parsed.comments == [Comment { kind: .Inline, loc: Loc.new(0, 6) ?? parsed.tree.loc(parsed.root) }]
+    assert parsed.data_loc is .Some(data) && data.start() == 48 && data.end() == 61
+    assert parsed.errors.is_empty() && parsed.warnings.is_empty() && !parsed.continuable
+}
+
+test "a call with its arguments, down to every literal" {
+    let parsed = load(SAMPLE.to_vec(), SAMPLE_SOURCE_LEN)?
+    let tree = parsed.tree
+    let .ProgramNode(program) = tree.node(parsed.root) else { assert false; return }
+    let .StatementsNode(statements) = tree.node(program.statements) else { assert false; return }
+    assert program.locals.is_empty() && statements.body.len() == 1
+    let call_id = tree.nodes(statements.body)[0]
+    let .CallNode(call) = tree.node(call_id) else { assert false; return }
+    assert tree.constant(call.name) == b"puts"
+    assert call.receiver is .None && call.block is .None && call.equal_loc is .None
+    assert call.closing_loc is .Some(loc) && loc.start() == 46 && loc.length() == 1
+    assert tree.flags(call_id).has(NodeFlags.NEWLINE) && tree.flags(call_id).has(CallNodeFlags.IGNORE_VISIBILITY)
+    assert !tree.flags(call_id).has(CallNodeFlags.SAFE_NAVIGATION)
+    let .Some(arguments_id) = call.arguments else { assert false; return }
+    let .ArgumentsNode(arguments) = tree.node(arguments_id) else { assert false; return }
+    let ids = tree.nodes(arguments.arguments)
+    assert ids.len() == 3
+
+    let .IntegerNode(integer) = tree.node(ids[0]) else { assert false; return }
+    assert integer.value.is_negative() && tree.integer_words(integer.value) == [1, 0, 1]
+    assert tree.integer_i64(integer.value) is .None
+    let .FloatNode(float) = tree.node(ids[1]) else { assert false; return }
+    assert float.value == 1.5
+    let .StringNode(string) = tree.node(ids[2]) else { assert false; return }
+    assert tree.text(string.unescaped) == b"\xff"
+    assert tree.flags(ids[2]).has(StringFlags.FORCED_UTF8_ENCODING)
+}
+
+test "another format is refused by name" {
+    assert load_error([]) is .Some(.NotPrism)
+    assert load_error(b"RUBY!") is .Some(.NotPrism)
+    let bytes = SAMPLE.to_vec()
+    bytes[6] = 2
+    assert load_error(move bytes) is .Some(.WrongVersion)
+    bytes = SAMPLE.to_vec()
+    bytes[8] = 1
+    assert load_error(move bytes) is .Some(.NoLocations)
+}
+
+test "every truncation is an error" {
+    for len in 0..SAMPLE.len() { assert load_error(SAMPLE[0..len].to_vec()) is .Some(_) }
+    let longer = SAMPLE.to_vec()
+    longer.push(0)
+    assert load_error(move longer) is .Some(.Malformed(_))
+}
+
+test "a location past the end of the source is an error" {
+    assert (try load(SAMPLE.to_vec(), SAMPLE_SOURCE_LEN - 1)) is .Err(.Malformed(_))
+}
+
+/// Reads everything a tree hands out, so that a bad id or span would trap.
+priv fn read_all(parsed: ParseResult) -> u64 {
+    let tree = parsed.tree
+    let total: u64 = 0
+    let children: Vec<NodeId> = []
+    for i in 0..tree.len() {
+        if tree.id_at(i) is .Some(id) {
+            tree.push_children(id, mut children)
+            total += parsed.lines.line(tree.loc(id).end()).to_u64() & 1
+        }
+    }
+    for i in 0..tree.constant_count() {
+        if tree.constant_at(i) is .Some(id) { total += tree.constant(id).len() }
+    }
+    total + children.len()
+}
+
+test "every value of every byte gives a tree or an error" {
+    let trees: u64 = 0
+    for at in 0..SAMPLE.len() {
+        for value in 0u64..256 {
+            let bytes = SAMPLE.to_vec()
+            bytes[at] = value.to_u8()
+            if (try load(move bytes, SAMPLE_SOURCE_LEN)) is .Ok(parsed) {
+                trees += 1
+                assert read_all(parsed) > 0
+            }
+        }
+    }
+    assert trees >= SAMPLE.len()
+}
