@@ -51,8 +51,13 @@ pub struct Regex {
     priv other: Option<Program>
 }
 
-/// Compile a pattern written in `enc`.
-pub fn Regex.compile(source: [u8], options: Options, enc: Encoding) -> Regex fails { CompileError } {
+/// Compile a pattern whose bytes are in the encoding `written`.
+pub fn Regex.compile(source: [u8], options: Options, written: Encoding) -> Regex fails { CompileError } {
+    let enc: Encoding = written
+    if options.no_encoding && enc != .Binary {
+        if !std.bytes.is_ascii(source) { fail CompileError { why: .NonAsciiInNoEncoding, quoted: [] } }
+        enc = .Binary
+    }
     let esc: Escaped = unescape_pattern(source, enc, options.extended) catch { f => fail refuse(f, []) }
     let fixed: bool = options.fixed_encoding
     let to: Encoding = enc
@@ -126,54 +131,70 @@ pub fn Scratch.span(sc: Scratch, i: u64) -> Option<(u64, u64)> {
     .Some((sc.spans[k].to_u64(), sc.spans[k + 1].to_u64()))
 }
 
-/// Find the first match at or after byte `from`. `range` is `enc.code_range(text)`, which the
-/// caller keeps so that a scan reads the subject only once.
-pub fn Regex.search(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch) -> bool fails { MatchError } {
-    prepare(mut re, text, enc, range, mut sc)?
-    search_between(program_for(re, text, enc, range), text, from, text.len(), mut sc)?
+/// The one group a name means after a match: the last of its groups that took part, else the last
+/// of them all. This is what `MatchData#[]` reads.
+pub fn Regex.named_group(re: Regex, name: [u8], sc: Scratch) -> Option<u32> {
+    let .Some(numbers) = re.group_numbers(name) else { return .None }
+    let i: u64 = numbers.len()
+    while i > 0 {
+        i -= 1
+        if sc.span(numbers[i].to_u64()) is .Some(_) { return .Some(numbers[i]) }
+    }
+    if numbers.len() == 0 { .None } else { .Some(numbers[numbers.len() - 1]) }
+}
+
+/// Find the first match that starts at or after byte `from`, which is also where `\G` matches.
+/// `range` is `enc.code_range(text)`; the caller keeps it so that a scan reads the subject once.
+pub fn Regex.search(
+    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch,
+) -> bool fails { MatchError } {
+    let want: Encoding = prepare(mut re, text, enc, range)?
+    search_between(program_for(re, want), text, from, text.len(), mut sc)?
 }
 
 /// Match at byte `at` and nowhere else.
-pub fn Regex.match_at(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, at: u64, mut sc: Scratch) -> bool fails { MatchError } {
-    prepare(mut re, text, enc, range, mut sc)?
-    let p: view Program = program_for(re, text, enc, range)
+pub fn Regex.match_at(
+    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, at: u64, mut sc: Scratch,
+) -> bool fails { MatchError } {
+    let want: Encoding = prepare(mut re, text, enc, range)?
     if at > text.len() { return false }
+    let p: view Program = program_for(re, want)
     begin(p, text, mut sc)
     let s: i32 = at.to_i32()
     match_here(mut sc, p, text, s, head_before(p.enc, text, s, text.len().to_i32()), s)?
 }
 
 /// Find the last match that starts at or before byte `from`, as `String#rindex` does.
-pub fn Regex.search_back(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch) -> bool fails { MatchError } {
-    prepare(mut re, text, enc, range, mut sc)?
-    search_between(program_for(re, text, enc, range), text, from, 0, mut sc)?
+pub fn Regex.search_back(
+    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch,
+) -> bool fails { MatchError } {
+    let want: Encoding = prepare(mut re, text, enc, range)?
+    search_between(program_for(re, want), text, from, 0, mut sc)?
 }
 
 /// The encoding CRuby would match in.
 priv fn match_encoding(re: Regex, enc: Encoding, range: CodeRange) -> Encoding fails { MatchError } {
     if range == .Broken { fail .BrokenSubject }
     if re.encoding == enc || (range == .Ascii && re.encoding == .UsAscii) { return re.encoding }
-    if re.fixed {
-        if range != .Ascii { fail .IncompatibleEncoding }
-        return re.encoding
-    }
-    enc
+    if !re.fixed { return enc }
+    if range != .Ascii { fail .IncompatibleEncoding }
+    re.encoding
 }
 
-/// Check the subject and make sure there is a program for its encoding.
-priv fn prepare(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, mut sc: Scratch) fails { MatchError } {
+/// Check the subject and make sure there is a program for its encoding, which is the answer.
+priv fn prepare(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange) -> Encoding fails { MatchError } {
     if text.len() > MAX_SUBJECT { fail .SubjectTooLong }
     let want: Encoding = match_encoding(re, enc, range)?
-    if want == re.main.enc { return }
-    if re.other is .Some(p) { if p.enc == want { return } }
+    if want == re.main.enc { return want }
+    if re.other is .Some(p) { if p.enc == want { return want } }
     let esc: Escaped = unescape_pattern(re.source, want, re.options.extended) catch { f => fail .BadPattern(f.why) }
     let names: Vec<GroupName> = []
     re.other = .Some(build(esc.text, re.options, want, mut names) catch { f => fail .BadPattern(f.why) })
+    want
 }
 
 /// The program `prepare` settled on.
-priv fn program_for(re: Regex, text: [u8], enc: Encoding, range: CodeRange) -> view Program {
-    let want: Encoding = match_encoding(re, enc, range) catch { _ => re.main.enc }
+priv fn program_for(re: Regex, want: Encoding) -> view Program {
     if want != re.main.enc { if re.other is .Some(p) { return p } }
     re.main
 }

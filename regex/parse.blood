@@ -210,9 +210,14 @@ priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
         .Close => fail fault(.UnmatchedCloseParenthesis),
         .Repeat | .Interval => fail fault(.TargetOfRepeatOperatorNotSpecified),
         .RawByte => {
-            // The escape pass already turned bytes from 0x80 up into whole characters.
-            if enc is .Utf8 && tok.code >= 0x80 { fail fault(.InvalidCodePointValue) }
-            id = str_node(mut s.t, [tok.code.to_u8()], opt)?
+            let raw: Vec<u8> = [tok.code.to_u8()]
+            while precise_len(enc, raw, 0, raw.len()) < 0 {
+                tok = next_token(mut s)?
+                if tok.kind != .RawByte { fail fault(.TooShortMultiByteString) }
+                raw.push(tok.code.to_u8())
+            }
+            if enc is .Utf8 && precise_len(enc, raw, 0, raw.len()) == 0 { fail fault(.InvalidCodePointValue) }
+            id = str_node(mut s.t, raw, opt)?
         },
         .Linebreak => { id = linebreak(mut s.t, opt)? },
         .Grapheme => { id = grapheme(mut s.t, opt)? },

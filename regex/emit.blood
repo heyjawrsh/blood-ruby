@@ -372,7 +372,7 @@ priv fn gen(mut e: Emitter, id: u32) fails { Fault } {
             put(mut e, .Call(entry))?
         },
         .Repeat => gen_repeat(mut e, id, n)?,
-        .Enclose => gen_enclose(mut e, id, n)?,
+        .Enclose => gen_enclose(mut e, id, n),
         .Anchor => gen_anchor(mut e, n)?,
     }
 }
@@ -477,7 +477,7 @@ priv fn gen_repeat(mut e: Emitter, id: u32, q: Node) fails { Fault } {
     plan(mut e, [.Put(first), .Checked(id), .Put(next), .Here(end)])
 }
 
-priv fn gen_enclose(mut e: Emitter, id: u32, n: Node) fails { Fault } {
+priv fn gen_enclose(mut e: Emitter, id: u32, n: Node) {
     match n.enclose {
         .Option => e.jobs.push(.Gen(n.sub)),
         .Atomic => plan(mut e, [.Put(.PushStop), .Gen(n.sub), .Put(.PopStop)]),

@@ -134,8 +134,27 @@ priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
                 after_value(enc, mut lv, tok.code, if wide { .Code } else { .Byte }, icase)?
             },
             .RawByte => {
-                if enc is .Utf8 && tok.code >= 0x80 { fail fault(.InvalidCodePointValue) }
-                after_value(enc, mut lv, tok.code, .Byte, icase)?
+                let first: Tok = tok
+                let raw: Vec<u8> = [first.code.to_u8()]
+                let len: u64 = 1
+                if enc is .Utf8 {
+                    // Escapes in the same notation join into one character.
+                    let from: u64 = s.at
+                    while raw.len() < 4 && !fetched {
+                        tok = class_token(mut s)?
+                        if tok.kind == .RawByte && tok.base == first.base { raw.push(tok.code.to_u8()) } else { fetched = true }
+                    }
+                    let n: i32 = precise_len(enc, raw, 0, raw.len())
+                    if n < 0 { fail fault(.TooShortMultiByteString) }
+                    if n == 0 { fail fault(.InvalidCodePointValue) }
+                    len = n.to_u64()
+                    if raw.len() > len {
+                        s.at = from
+                        for _ in 1..len { let _ = class_token(mut s)? }
+                        fetched = false
+                    }
+                }
+                after_value(enc, mut lv, code_at(enc, raw, 0, len), if len == 1 { .Byte } else { .Code }, icase)?
             },
             .CodePoint => {
                 check_code(enc, tok.code)?

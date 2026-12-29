@@ -67,6 +67,7 @@ pub enum Refusal {
     InvalidUnicodeEscape
     NonAsciiInUtf8
     IncompatibleEncoding
+    NonAsciiInNoEncoding
 }
 
 /// A refusal on its way out of the compiler. `from..to` is the part of the escaped pattern that
@@ -144,6 +145,7 @@ pub fn Refusal.template(why: Refusal) -> str {
         .InvalidUnicodeEscape => "invalid Unicode escape",
         .NonAsciiInUtf8 => "non ASCII character in UTF-8 regexp",
         .IncompatibleEncoding => "incompatible character encoding",
+        .NonAsciiInNoEncoding => "/.../n has a non escaped non ASCII character in non ASCII-8BIT script",
     }
 }
 

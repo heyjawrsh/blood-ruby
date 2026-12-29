@@ -1,19 +1,25 @@
 /// Reads `PATTERN FLAGS SUBJECT` lines, strings in hex, and prints what matching gives: `E` for a
 /// refused pattern, `N`, `X` for an error while matching, `B` when the steps ran out, or `M` with
-/// the byte offsets of every group. With `--messages`, `E` is followed by the message in hex.
+/// the byte offsets of every group.
+///
+/// With `--messages`, `E` is followed by the message in hex. With `--modes`, lines go on with the
+/// two encodings (`u`, `a` or `b`), `s`, `m` or `r` for a search, a match in place or a search
+/// backwards, and a byte offset.
 namespace ruby.regex.probe
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1u64 << 32)?
     let text: [u8] = input.view_of()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let messages: bool = std.os.args().len() > 0
+    let args: Vec<str> = std.os.args()
+    let messages: bool = args.len() > 0 && args[0] == "--messages"
+    let modes: bool = args.len() > 0 && args[0] == "--modes"
     let sc: ruby.regex.Scratch = ruby.regex.Scratch.new()
     let at: u64 = 0
     while at < text.len() {
         let end: u64 = at
         while end < text.len() && text[end] != '\n' { end += 1 }
-        answer(text[at..end], messages, mut out, mut sc)
+        answer(text[at..end], messages, modes, mut out, mut sc)
         at = end + 1
         if out.len() > 1u64 << 16 {
             std.sys.Stdio.write_out(out)?
@@ -45,20 +51,38 @@ priv fn unhex(s: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn answer(line: [u8], messages: bool, mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
+priv fn encoding(line: [u8], w: (u64, u64)) -> ruby.regex.Encoding {
+    if w.0 == w.1 || line[w.0] == 'u' { .Utf8 } else if line[w.0] == 'a' { .UsAscii } else { .Binary }
+}
+
+priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
     let at: u64 = 0
     let p: (u64, u64) = word(line, mut at)
     let f: (u64, u64) = word(line, mut at)
     let s: (u64, u64) = word(line, mut at)
+    let from: ruby.regex.Encoding = .Utf8
+    let to: ruby.regex.Encoding = .Utf8
+    let mode: u8 = 's'
+    let place: u64 = 0
+    if modes {
+        from = encoding(line, word(line, mut at))
+        to = encoding(line, word(line, mut at))
+        let m: (u64, u64) = word(line, mut at)
+        if m.0 < m.1 { mode = line[m.0] }
+        let n: (u64, u64) = word(line, mut at)
+        for b in line[n.0..n.1] { if b >= '0' && b <= '9' { place = place.saturating_mul(10).saturating_add((b - '0').to_u64()) } }
+    }
     let options: ruby.regex.Options = ruby.regex.Options {}
     for b in line[f.0..f.1] {
         if b == 'i' { options.ignore_case = true }
         if b == 'm' { options.multiline = true }
         if b == 'x' { options.extended = true }
+        if b == 'f' { options.fixed_encoding = true }
+        if b == 'n' { options.no_encoding = true }
     }
     let pattern: Vec<u8> = unhex(line[p.0..p.1])
     let subject: Vec<u8> = unhex(line[s.0..s.1])
-    let re: ruby.regex.Regex = ruby.regex.Regex.compile(pattern, options, .Utf8) catch {
+    let re: ruby.regex.Regex = ruby.regex.Regex.compile(pattern, options, from) catch {
         e => {
             out.push_byte('E')
             if messages {
@@ -69,8 +93,14 @@ priv fn answer(line: [u8], messages: bool, mut out: std.bytes.Bytes, mut sc: rub
             return
         },
     }
-    let range: ruby.regex.CodeRange = ruby.regex.Encoding.code_range(.Utf8, subject)
-    let found: bool = re.search(subject, .Utf8, range, 0, mut sc) catch {
+    let range: ruby.regex.CodeRange = ruby.regex.Encoding.code_range(to, subject)
+    let found: bool = try {
+        match mode {
+            'm' => re.match_at(subject, to, range, place, mut sc)?,
+            'r' => re.search_back(subject, to, range, place, mut sc)?,
+            _ => re.search(subject, to, range, place, mut sc)?,
+        }
+    } catch {
         ruby.regex.MatchError.OutOfSteps => {
             out.push_str("B\n")
             return
