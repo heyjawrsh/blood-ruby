@@ -939,6 +939,8 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
         }
         if ok { continue }
         let f: Frame = pop_choice(mut sc)
+        sc.memo.fails += 1
+        if sc.memo.fails >= sc.memo.limit { grow_memo(mut sc.memo, p, t.len()) }
         if f.a < 0 {
             sc.steps = left
             return false
@@ -947,8 +949,6 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
         s = f.s
         sprev = f.sprev
         keep = f.keep
-        sc.memo.fails += 1
-        if sc.memo.fails >= sc.memo.limit { grow_memo(mut sc.memo, p, t.len()) }
         if sc.stack.len() > MAX_STACK { fail .OutOfSteps }
     }
     false
