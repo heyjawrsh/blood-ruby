@@ -1,4 +1,4 @@
 Workspace {
-    members: ["syntax", "vm", "prism", "cli"]
+    members: ["syntax", "vm", "prism", "cli", "num", "text", "text/probe"]
     toolchain: "0.0.26"
 }
