@@ -1,0 +1,407 @@
+/// Reads one operation per line and prints one result per line. The contract is in `reference.rb`.
+namespace ruby.text_probe
+
+/// What a Ruby program would see: the class name of the exception.
+priv enum Failure {
+    /// The line does not follow the contract.
+    Malformed
+    Raised { class: str, message: Vec<u8> }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    // Adds the operations and error messages the contract leaves out.
+    let extra = args.len() > 0 && args[0] == "--extra"
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Stdio.read_in(mut input)?
+        let at: u64 = 0
+        let pending: [u8] = input.view_of()
+        loop {
+            let end = pending.find_byte(at, pending.len(), '\n')
+            if end == pending.len() { break }
+            answer(pending[at..end], extra, mut output)
+            at = end + 1
+        }
+        if count == 0 {
+            if at < pending.len() { answer(pending[at..], extra, mut output) }
+            std.sys.Stdio.write_out(output)?
+            return
+        }
+        input.consume(at)
+        std.sys.Stdio.write_out(output)?
+        output.clear()
+    }
+}
+
+/// Appends the answer to one line.
+priv fn answer(line: [u8], extra: bool, mut output: std.bytes.Bytes) {
+    let start = output.len()
+    try {
+        run_line(line, extra, mut output)?
+    } catch {
+        ruby.num.RubyError { class, message } => {
+            output.truncate(start)
+            push_error(mut output, class.name(), message, extra)
+        },
+        Failure.Raised { class, message } => {
+            output.truncate(start)
+            push_error(mut output, class, message, extra)
+        },
+        Failure.Malformed => {
+            output.truncate(start)
+            output.push_byte('?')
+        },
+    }
+    output.push_byte('\n')
+}
+
+priv fn push_error(mut output: std.bytes.Bytes, class: str, message: [u8], extra: bool) {
+    output.push_str("E ")
+    output.push_str(class)
+    if extra {
+        output.push_byte(' ')
+        push_hex(mut output, message)
+    }
+}
+
+/// The space-separated fields of a line.
+priv struct Fields {
+    line: Vec<u8>
+    at: u64
+    done: bool
+}
+
+/// The next field as a range of the line.
+priv fn next_field(mut f: Fields) -> (u64, u64) fails { Failure } {
+    if f.done { fail .Malformed }
+    let start = f.at
+    let end = f.line.view_of().find_byte(start, f.line.len(), ' ')
+    f.done = end == f.line.len()
+    f.at = end + 1;
+    (start, end)
+}
+
+priv fn next_int(mut f: Fields) -> ruby.num.Int fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    parse_decimal(f.line[start..end])?
+}
+
+priv fn parse_decimal(text: [u8]) -> ruby.num.Int fails { Failure } {
+    let digits = if text.len() > 0 && text[0] == '-' { text[1..] } else { text }
+    if digits.len() == 0 { fail .Malformed }
+    for c in digits { if c < '0' || c > '9' { fail .Malformed } }
+    let source = std.bytes.to_str(text) catch { std.Malformed { .. } => fail Failure.Malformed }
+    ruby.num.Int.from_big(std.bigint.BigInt.parse_radix(source, 10) catch {
+        std.Malformed { .. } => fail Failure.Malformed,
+    })
+}
+
+priv fn hex_value(c: u8) -> u8 fails { Failure } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    fail .Malformed
+}
+
+priv fn next_bytes(mut f: Fields) -> Vec<u8> fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    parse_hex(f.line[start..end])?
+}
+
+priv fn parse_hex(text: [u8]) -> Vec<u8> fails { Failure } {
+    let out: Vec<u8> = []
+    if text.len() == 1 && text[0] == '-' { return out }
+    if text.len() == 0 || text.len() % 2 != 0 { fail .Malformed }
+    for i in 0..text.len() / 2 {
+        out.push((hex_value(text[i * 2])? << 4) | hex_value(text[i * 2 + 1])?)
+    }
+    out
+}
+
+priv fn next_float(mut f: Fields) -> f64 fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    parse_bits(f.line[start..end])?
+}
+
+priv fn parse_bits(text: [u8]) -> f64 fails { Failure } {
+    if text.len() != 16 { fail .Malformed }
+    let bits: u64 = 0
+    for c in text { bits = (bits << 4) | hex_value(c)?.to_u64() }
+    std.f64.from_bits(bits)
+}
+
+priv fn next_encoding(mut f: Fields) -> ruby.text.Encoding fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    let name = f.line[start..end]
+    if name.eq(b"utf8") { return .Utf8 }
+    if name.eq(b"ascii") { return .UsAscii }
+    if name.eq(b"binary") { return .Binary }
+    fail .Malformed
+}
+
+/// The next field as text; field names are ASCII.
+priv fn next_word(mut f: Fields) -> str fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    std.bytes.to_str(f.line[start..end]) catch { std.Malformed { .. } => fail Failure.Malformed }
+}
+
+priv fn finish(f: Fields) fails { Failure } { if !f.done { fail .Malformed } }
+
+priv fn push_hex(mut output: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len() == 0 { output.push_byte('-') }
+    for b in bytes { output.push_hex(b.to_u64(), 2, .Lower) }
+}
+
+priv fn push_int(mut output: std.bytes.Bytes, x: ruby.num.Int) {
+    match x {
+        .Small(n) => output.push_i64(n),
+        .Big(b) => output.push_str(b.to_str()),
+    }
+}
+
+priv fn push_float(mut output: std.bytes.Bytes, x: f64) { output.push_hex(x.to_bits(), 16, .Lower) }
+
+priv fn push_bool(mut output: std.bytes.Bytes, x: bool) { output.push_str(if x { "true" } else { "false" }) }
+
+priv fn push_order(mut output: std.bytes.Bytes, order: Option<Ordering>) {
+    output.push_str(match order {
+        .None => "nil",
+        .Some(.Less) => "-1",
+        .Some(.Equal) => "0",
+        .Some(.Greater) => "1",
+    })
+}
+
+priv fn push_num(mut output: std.bytes.Bytes, x: ruby.num.Num) {
+    match x {
+        .Int(n) => push_int(mut output, n),
+        .Float(n) => push_float(mut output, n),
+        .Rational { num, den } => {
+            let text: Vec<u8> = b"("
+            push_decimal(mut text, num)
+            text.push_byte('/')
+            push_decimal(mut text, den)
+            text.push_byte(')')
+            output.push_byte('R')
+            push_hex(mut output, text)
+        },
+        .Complex { re, im } => {
+            let text: Vec<u8> = b"("
+            ruby.text.push_float(mut text, re)
+            if (im.to_bits() >> 63) == 0 { text.push_byte('+') } else { text.push_byte('-') }
+            ruby.text.push_float(mut text, im.abs())
+            if im.is_nan() || im.is_infinite() { text.push_byte('*') }
+            text.push_str("i)")
+            output.push_byte('R')
+            push_hex(mut output, text)
+        },
+    }
+}
+
+priv fn push_decimal(mut text: Vec<u8>, x: ruby.num.Int) {
+    match x {
+        .Small(n) => text.push_i64(n),
+        .Big(b) => text.push_str(b.to_str()),
+    }
+}
+
+priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { Failure, ruby.num.RubyError } {
+    let owned: Vec<u8> = []
+    owned.push_bytes(line)
+    let f = Fields { line: owned, at: 0, done: false }
+    let op = next_word(mut f)?
+    match op {
+        "ftos" => {
+            let x = next_float(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.float_to_s(x))
+        },
+        "itos" => {
+            let x = next_int(mut f)?
+            let radix = next_int(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.int_to_s(x, radix.to_c_int()?)?)
+        },
+        "sinspect" => {
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.inspect(bytes, encoding))
+        },
+        "sdump" => {
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.dump(bytes, encoding))
+        },
+        "syminspect" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            ruby.text.check_symbol(bytes, .Utf8)?
+            push_hex(mut output, ruby.text.symbol_inspect(bytes, .Utf8))
+        },
+        "iop" => {
+            let name = next_word(mut f)?
+            let a = next_int(mut f)?
+            let b = next_int(mut f)?
+            finish(f)?
+            int_op(name, a, b, mut output)?
+        },
+        "iun" => {
+            let name = next_word(mut f)?
+            let a = next_int(mut f)?
+            finish(f)?
+            int_unary(name, a, mut output)?
+        },
+        "isqrt" => {
+            let a = next_int(mut f)?
+            finish(f)?
+            push_int(mut output, a.isqrt()?)
+        },
+        "iround" => {
+            let how = next_rounding(mut f, extra)?
+            let a = next_int(mut f)?
+            let digits = next_int(mut f)?
+            finish(f)?
+            push_int(mut output, a.round_to(digits.to_c_int()?, how)?)
+        },
+        "ipowmod" => {
+            let a = next_int(mut f)?
+            let b = next_int(mut f)?
+            let m = next_int(mut f)?
+            finish(f)?
+            push_int(mut output, a.pow_mod(b, m)?)
+        },
+        "icmpf" => {
+            let a = next_int(mut f)?
+            let x = next_float(mut f)?
+            finish(f)?
+            push_order(mut output, a.cmp_f(x))
+            output.push_byte(' ')
+            push_bool(mut output, a.eq_f(x))
+        },
+        "fun" => {
+            let name = next_word(mut f)?
+            let x = next_float(mut f)?
+            finish(f)?
+            if name == "to_i" {
+                push_int(mut output, ruby.num.float_to_int(x)?)
+            } else {
+                push_num(mut output, ruby.num.float_round_to(x, 0, rounding_named(name)?)?)
+            }
+        },
+        "fop" => {
+            let name = next_word(mut f)?
+            let x = next_float(mut f)?
+            let y = next_float(mut f)?
+            finish(f)?
+            match name {
+                "divmod" => {
+                    let (quotient, rest) = ruby.num.float_divmod(x, y)?
+                    push_int(mut output, quotient)
+                    output.push_byte(' ')
+                    push_float(mut output, rest)
+                },
+                "%" => push_float(mut output, ruby.num.float_mod(x, y)?),
+                "**" => push_num(mut output, ruby.num.float_pow(x, y)),
+                _ => fail .Malformed,
+            }
+        },
+        // Beyond the contract.
+        "fround" if extra => {
+            let how = next_rounding(mut f, extra)?
+            let x = next_float(mut f)?
+            let digits = next_int(mut f)?
+            finish(f)?
+            push_num(mut output, ruby.num.float_round_to(x, digits.to_c_int()?, how)?)
+        },
+        "digits" if extra => {
+            let a = next_int(mut f)?
+            let base = next_int(mut f)?
+            finish(f)?
+            let first = true
+            for digit in a.digits(base)? {
+                if !first { output.push_byte(' ') }
+                first = false
+                push_int(mut output, digit)
+            }
+        },
+        "fdivf" if extra => {
+            let a = next_int(mut f)?
+            let x = next_float(mut f)?
+            finish(f)?
+            push_float(mut output, a.fdiv_f(x))
+        },
+        "fdiv" if extra => {
+            let x = next_float(mut f)?
+            let y = next_float(mut f)?
+            finish(f)?
+            push_float(mut output, ruby.num.float_div(x, y))
+        },
+        _ => fail .Malformed,
+    }
+}
+
+priv fn rounding_named(name: str) -> ruby.num.Rounding fails { Failure } {
+    match name {
+        "round" => .Round(.Up),
+        "floor" => .Floor,
+        "ceil" => .Ceil,
+        "truncate" => .Truncate,
+        _ => fail .Malformed,
+    }
+}
+
+/// A rounding name; the extra operations add `round:even` and `round:down`.
+priv fn next_rounding(mut f: Fields, extra: bool) -> ruby.num.Rounding fails { Failure } {
+    let name = next_word(mut f)?
+    if extra && name == "round:even" { return .Round(.Even) }
+    if extra && name == "round:down" { return .Round(.Down) }
+    rounding_named(name)?
+}
+
+priv fn int_op(name: str, a: ruby.num.Int, b: ruby.num.Int, mut output: std.bytes.Bytes)
+    fails { Failure, ruby.num.RubyError }
+{
+    match name {
+        "+" => push_int(mut output, a.add(b)),
+        "-" => push_int(mut output, a.sub(b)),
+        "*" => push_int(mut output, a.mul(b)?),
+        "/" => push_int(mut output, a.div(b)?),
+        "%" => push_int(mut output, a.modulo(b)?),
+        "**" | "pow" => push_num(mut output, a.pow(b)?),
+        "&" => push_int(mut output, a.bit_and(b)),
+        "|" => push_int(mut output, a.bit_or(b)),
+        "^" => push_int(mut output, a.bit_xor(b)),
+        "<<" => push_int(mut output, a.shl(b)?),
+        ">>" => push_int(mut output, a.shr(b)?),
+        "<=>" => push_order(mut output, .Some(std.Ord.cmp(a, b))),
+        "==" => push_bool(mut output, a == b),
+        "divmod" => {
+            let (quotient, rest) = a.divmod(b)?
+            push_int(mut output, quotient)
+            output.push_byte(' ')
+            push_int(mut output, rest)
+        },
+        "fdiv" => push_float(mut output, a.fdiv(b)),
+        "gcd" => push_int(mut output, a.gcd(b)),
+        "lcm" => push_int(mut output, a.lcm(b)?),
+        "remainder" => push_int(mut output, a.remainder(b)?),
+        _ => fail .Malformed,
+    }
+}
+
+priv fn int_unary(name: str, a: ruby.num.Int, mut output: std.bytes.Bytes)
+    fails { Failure, ruby.num.RubyError }
+{
+    match name {
+        "-@" => push_int(mut output, a.neg()),
+        "~" => push_int(mut output, a.bit_not()),
+        "abs" => push_int(mut output, a.abs()),
+        "bit_length" => output.push_u64(a.bit_length()),
+        "bit_count" => output.push_u64(a.bit_count()?),
+        "to_f" => push_float(mut output, a.to_f()),
+        _ => fail .Malformed,
+    }
+}

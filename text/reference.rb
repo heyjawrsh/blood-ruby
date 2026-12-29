@@ -1,0 +1,184 @@
+# The reference side of the probe: the same contract as text/probe/main.blood, answered by CRuby 4.1.0.
+#
+#   ruby text/reference.rb < input > expected
+#   dist/text-probe        < input > actual
+#
+# One operation per line, fields separated by one space, one output line per input line.
+#   HEX   lowercase hex of raw bytes, `-` when empty
+#   BITS  the 16 hex digits of an IEEE-754 double, big-endian
+#   INT   a decimal integer of any size
+# Strings are UTF-8 unless an ENC field (utf8, ascii, binary) says otherwise. A raised exception
+# prints `E` and its class. A Rational or Complex prints `R` and the HEX of its inspect. An unknown
+# operation or a line that breaks the rules above prints `?`.
+#
+#   ftos BITS                x.to_s              itos INT RADIX        n.to_s(radix)
+#   sinspect ENC HEX         s.inspect           sdump ENC HEX         s.dump
+#   syminspect HEX           s.to_sym.inspect
+#   stoi HEX RADIX           s.to_i(radix)       stof HEX              s.to_f
+#   kint HEX                 Integer(s)          kintb HEX BASE        Integer(s, base)
+#   kfloat HEX               Float(s)
+#   iop NAME INT INT         a.public_send(name, b)
+#   iun NAME INT             a.public_send(name) isqrt INT             Integer.sqrt(a)
+#   iround NAME INT DIGITS   a.public_send(name, digits)
+#   ipowmod INT INT INT      a.pow(b, m)         icmpf INT BITS        a <=> f, a == f
+#   fun NAME BITS            f.public_send(name) fop NAME BITS BITS    f.public_send(name, g)
+#   fmt HEX ARG...           format(fmt, *args), ARG being i:INT, f:BITS, s:HEX or n
+#
+# With --extra, both sides also print the HEX of an exception's message and answer:
+#   fround NAME BITS DIGITS  f.public_send(name, digits)    digits INT BASE   a.digits(base)
+#   fdivf INT BITS           a.fdiv(f)                      fdiv BITS BITS    f / g
+#   shex HEX                 s.hex                          soct HEX          s.oct
+#   ilit HEX                 the literal evaluated          flit HEX          the literal evaluated
+#   fmth ENC HEX (HEX ARG)*  format(fmt, {name: arg, ...}) and the result's encoding
+#   fmta ENC HEX ARG...      format(fmt, *args) with s:, a: and b: strings (utf8, ascii, binary) and
+#                            r:INT/INT rationals, and the result's encoding
+# NAME may then be round:even or round:down.
+
+abort "reference.rb needs CRuby 4.1.0, this is #{RUBY_DESCRIPTION}" unless RUBY_ENGINE == "ruby" && RUBY_VERSION == "4.1.0"
+$VERBOSE = nil
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = nil
+
+class Malformed < StandardError; end
+
+EXTRA = ARGV.delete("--extra")
+ENCODINGS = { "utf8" => Encoding::UTF_8, "ascii" => Encoding::US_ASCII, "binary" => Encoding::BINARY }.freeze
+INT_OPS = %w[+ - * / % ** & | ^ << >> <=> == divmod fdiv gcd lcm remainder pow].freeze
+INT_UNARY = %w[-@ ~ abs bit_length bit_count to_f].freeze
+ROUNDINGS = %w[round floor ceil truncate].freeze
+
+def bytes(field, encoding = Encoding::UTF_8)
+  return "".dup.force_encoding(encoding) if field == "-"
+  raise Malformed unless field.match?(/\A(?:[0-9a-f]{2})+\z/)
+  [field].pack("H*").force_encoding(encoding)
+end
+
+def bits(field)
+  raise Malformed unless field.match?(/\A[0-9a-f]{16}\z/)
+  [field].pack("H*").unpack1("G")
+end
+
+def int(field)
+  raise Malformed unless field.match?(/\A-?[0-9]+\z/)
+  field.to_i
+end
+
+def name(field, allowed)
+  raise Malformed unless allowed.include?(field)
+  field
+end
+
+def encoding(field) = ENCODINGS.fetch(field) { raise Malformed }
+
+def hex(string) = string.empty? ? "-" : string.unpack1("H*")
+
+def show(value)
+  case value
+  when Integer then value.to_s
+  when Float then [value].pack("G").unpack1("H*")
+  when String then hex(value)
+  when true, false then value.to_s
+  when nil then "nil"
+  when Array then value.map { show(_1) }.join(" ")
+  else "R#{hex(value.inspect)}"
+  end
+end
+
+# A rounding name, its receiver and its digit count.
+def round_with(field, value, digits)
+  how, half = field.split(":", 2)
+  raise Malformed if half && !(EXTRA && how == "round" && %w[even down].include?(half))
+  name(how, ROUNDINGS)
+  half ? value.round(digits, half: half.to_sym) : value.public_send(how, digits)
+end
+
+def argument(field)
+  return nil if field == "n"
+  kind, text = field.split(":", 2)
+  raise Malformed unless text
+  case kind
+  when "i" then int(text)
+  when "f" then bits(text)
+  when "s" then bytes(text)
+  when "a" then EXTRA ? bytes(text, Encoding::US_ASCII) : raise(Malformed)
+  when "b" then EXTRA ? bytes(text, Encoding::BINARY) : raise(Malformed)
+  when "r"
+    raise Malformed unless EXTRA && text.count("/") == 1
+    Rational(*text.split("/", -1).map { int(_1) })
+  else raise Malformed
+  end
+end
+
+def arity(fields, count) = (raise Malformed unless fields.size == count)
+
+def evaluate(op, f)
+  case op
+  when "ftos" then arity(f, 1); bits(f[0]).to_s
+  when "itos" then arity(f, 2); int(f[0]).to_s(int(f[1]))
+  when "sinspect" then arity(f, 2); bytes(f[1], encoding(f[0])).inspect
+  when "sdump" then arity(f, 2); bytes(f[1], encoding(f[0])).dump
+  when "syminspect" then arity(f, 1); bytes(f[0]).to_sym.inspect
+  when "stoi" then arity(f, 2); bytes(f[0]).to_i(int(f[1]))
+  when "stof" then arity(f, 1); bytes(f[0]).to_f
+  when "kint" then arity(f, 1); Integer(bytes(f[0]))
+  when "kintb" then arity(f, 2); Integer(bytes(f[0]), int(f[1]))
+  when "kfloat" then arity(f, 1); Float(bytes(f[0]))
+  when "iop" then arity(f, 3); name(f[0], INT_OPS); int(f[1]).public_send(f[0], int(f[2]))
+  when "iun" then arity(f, 2); name(f[0], INT_UNARY); int(f[1]).public_send(f[0])
+  when "isqrt" then arity(f, 1); Integer.sqrt(int(f[0]))
+  when "iround" then arity(f, 3); round_with(f[0], int(f[1]), int(f[2]))
+  when "ipowmod" then arity(f, 3); int(f[0]).pow(int(f[1]), int(f[2]))
+  when "icmpf" then arity(f, 2); a, x = int(f[0]), bits(f[1]); [a <=> x, a == x]
+  when "fun" then arity(f, 2); name(f[0], ["to_i", *ROUNDINGS]); bits(f[1]).public_send(f[0])
+  when "fop" then arity(f, 3); name(f[0], %w[divmod % **]); bits(f[1]).public_send(f[0], bits(f[2]))
+  when "fmt"
+    raise Malformed if f.empty?
+    raise Malformed if f[1..].any? { |x| x.start_with?("a:", "b:", "r:") }
+    format(bytes(f[0]), *f[1..].map { argument(_1) })
+  else
+    EXTRA ? evaluate_extra(op, f) : raise(Malformed)
+  end
+end
+
+def evaluate_extra(op, f)
+  case op
+  when "fround" then arity(f, 3); round_with(f[0], bits(f[1]), int(f[2]))
+  when "digits" then arity(f, 2); int(f[0]).digits(int(f[1]))
+  when "fdivf" then arity(f, 2); int(f[0]).fdiv(bits(f[1]))
+  when "fdiv" then arity(f, 2); bits(f[0]) / bits(f[1])
+  when "shex" then arity(f, 1); bytes(f[0]).hex
+  when "soct" then arity(f, 1); bytes(f[0]).oct
+  when "ilit", "flit" then arity(f, 1); eval(bytes(f[0]))
+  when "fmth"
+    raise Malformed if f.size < 2 || f.size.odd?
+    hash = f[2..].each_slice(2).to_h { |k, v| [bytes(k).to_sym, argument(v)] }
+    result = format(bytes(f[1], encoding(f[0])), hash)
+    [result, result.encoding.name]
+  when "fmta"
+    raise Malformed if f.size < 2
+    result = format(bytes(f[1], encoding(f[0])), *f[2..].map { argument(_1) })
+    [result, result.encoding.name]
+  else raise Malformed
+  end
+end
+
+$stdin.binmode
+$stdout.binmode
+output = +""
+$stdin.each_line("\n", chomp: true) do |line|
+  op, *fields = line.split(" ", -1)
+  output << begin
+    show(evaluate(op, fields))
+  rescue Malformed
+    "?"
+  rescue SystemExit, Interrupt
+    raise
+  rescue Exception => e
+    EXTRA ? "E #{e.class} #{hex(e.message.b)}" : "E #{e.class}"
+  end << "\n"
+  if output.bytesize > 1 << 16
+    $stdout.write(output)
+    output.clear
+  end
+end
+$stdout.write(output)
