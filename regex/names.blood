@@ -1,0 +1,304 @@
+/// Passes that settle group numbers and calls: `disable_noname_group_capture` and the
+/// `subexp_*` checks of Onigmo's `regcomp.c`.
+namespace ruby.regex
+
+/// Add the ids of a chain's cells to `todo`, so that popping gives them first to last.
+priv fn push_cells(mut t: Tree, mut todo: Vec<u32>, head: u32) fails { Fault } {
+    let at: u64 = todo.len()
+    let c: u32 = head
+    while c != NIL {
+        todo.push(c)
+        c = node_at(t, c).next
+    }
+    spend(mut t, todo.len() - at)?
+    let i: u64 = at
+    let j: u64 = todo.len()
+    while i + 1 < j {
+        j -= 1
+        let x: u32 = todo[i]
+        todo[i] = todo[j]
+        todo[j] = x
+        i += 1
+    }
+}
+
+/// Every node, parents before children and left before right. Bodies of calls are not entered.
+priv fn node_order(mut t: Tree) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [t.root]
+    while todo.try_pop() is .Some(id) {
+        spend(mut t, 1)?
+        out.push(id)
+        let n: Node = node_at(t, id)
+        // Only cells have a `next`, and the rest of the chain comes after the item.
+        if n.next != NIL { todo.push(n.next) }
+        if n.sub != NIL && n.kind != .Call { todo.push(n.sub) }
+    }
+    out
+}
+
+/// With named groups in the pattern, plain groups do not capture. Drop them and renumber.
+priv fn drop_plain_groups(mut t: Tree) fails { Fault } {
+    let map: Vec<i32> = []
+    for _ in 0..t.mems.len() { map.push(0) }
+    let count: i32 = 0
+    // Each entry is a node whose `sub` is still to be visited; `NIL` stands for the root.
+    let todo: Vec<u32> = [NIL]
+    // Repetitions to look at again once their body is done, with the body they had.
+    let after: Vec<(u32, u32, u64)> = []
+    while true {
+        while after.len() > 0 {
+            let (q, old, depth): (u32, u32, u64) = after[after.len() - 1]
+            if todo.len() > depth { break }
+            after.truncate(after.len() - 1)
+            let body: u32 = node_at(t, q).sub
+            if body != old && kind_of(t, body) == .Repeat { reduce_nested(mut t, q, body) }
+        }
+        let .Some(slot) = todo.try_pop() else { break }
+        spend(mut t, 1)?
+        let id: u32 = if slot == NIL { t.root } else { node_at(t, slot).sub }
+        if id == NIL { continue }
+        let n: Node = node_at(t, id)
+        match n.kind {
+            .List | .Alt => push_cells(mut t, mut todo, id)?,
+            .Repeat => {
+                after.push((id, n.sub, todo.len()))
+                todo.push(id)
+            },
+            .Enclose => {
+                if n.enclose == .Memory && !has_state(n, ST_NAMED) && n.num != 0 {
+                    if slot == NIL { t.root = n.sub } else { t.nodes[slot.to_u64()].sub = n.sub }
+                    todo.push(slot)
+                    continue
+                }
+                if n.enclose == .Memory && n.num != 0 {
+                    count += 1
+                    map[n.num.to_u64()] = count
+                    t.nodes[id.to_u64()].num = count
+                }
+                todo.push(id)
+            },
+            .Anchor => todo.push(id),
+            _ => (),
+        }
+    }
+    renumber(mut t, map)?
+}
+
+priv fn renumber(mut t: Tree, map: Vec<i32>) fails { Fault } {
+    let order: Vec<u32> = node_order(mut t)?
+    for id in order {
+        let n: Node = node_at(t, id)
+        if n.kind == .Enclose && n.enclose == .Condition {
+            if n.num > t.num_mem { fail fault(.InvalidBackref) }
+            t.nodes[id.to_u64()].num = map[n.num.to_u64()]
+        }
+        if n.kind == .Bref {
+            if !has_state(n, ST_NAME_REF) { fail fault(.NumberedBackrefOrCallNotAllowed) }
+            let at: u64 = n.off.to_u64()
+            for i in at..at + n.len.to_u64() {
+                if t.refs[i] > t.num_mem { fail fault(.InvalidBackref) }
+                t.refs[i] = map[t.refs[i].to_u64()]
+            }
+        }
+    }
+    for i in 1..t.mems.len() {
+        if map[i] > 0 { t.mems[map[i].to_u64()] = t.mems[i] }
+    }
+    t.num_mem = t.num_named
+    t.mems.truncate(t.num_mem.to_u64() + 1)
+    for i in 0..t.names.len() {
+        for k in 0..t.names[i].nums.len() { t.names[i].nums[k] = map[t.names[i].nums[k].to_u64()] }
+    }
+}
+
+/// Where every group is named, a back reference by number is still refused.
+priv fn check_numbered_refs(mut t: Tree) fails { Fault } {
+    for id in node_order(mut t)? {
+        let n: Node = node_at(t, id)
+        if n.kind == .Bref && !has_state(n, ST_NAME_REF) { fail fault(.NumberedBackrefOrCallNotAllowed) }
+    }
+}
+
+/// Point each call at its group and find the recursive ones.
+priv fn link_calls(mut t: Tree, pat: [u8]) fails { Fault } {
+    let order: Vec<u32> = node_order(mut t)?
+    for id in order {
+        let n: Node = node_at(t, id)
+        if n.kind != .Call { continue }
+        let from: u64 = n.off.to_u64()
+        let to: u64 = from + n.len.to_u64()
+        let num: i32 = n.num
+        if num != 0 {
+            if t.num_named > 0 { fail fault(.NumberedBackrefOrCallNotAllowed) }
+            if num > t.num_mem { fail name_fault(.UndefinedGroupReference, from, to) }
+        } else if n.len > 0 {
+            let .Some(i) = find_name(t, pat[from..to]) else { fail name_fault(.UndefinedNameReference, from, to) }
+            if t.names[i].nums.len() > 1 { fail name_fault(.MultiplexDefinitionNameCall, from, to) }
+            num = t.names[i].nums[0]
+        }
+        let target: u32 = t.mems[num.to_u64()]
+        if target == NIL { fail name_fault(.UndefinedNameReference, from, to) }
+        add_state(mut t, target, ST_CALLED)
+        t.bt_start = t.bt_start | mem_bit(num)
+        t.nodes[id.to_u64()].num = num
+        t.nodes[id.to_u64()].sub = target
+    }
+    for id in order {
+        let n: Node = node_at(t, id)
+        if n.kind != .Enclose || !has_state(n, ST_CALLED) || has_state(n, ST_RECURSION) { continue }
+        add_state(mut t, id, ST_MARK1)
+        if reaches_mark(mut t, n.sub)? { add_state(mut t, id, ST_RECURSION) }
+        drop_state(mut t, id, ST_MARK1)
+    }
+    // A called group inside `{0}` has to be compiled even though the repetition never runs.
+    let called: Vec<bool> = []
+    for _ in 0..t.nodes.len() { called.push(false) }
+    let i: u64 = order.len()
+    while i > 0 {
+        i -= 1
+        let at: u64 = order[i].to_u64()
+        let n: Node = t.nodes[at]
+        let found: bool = n.kind != .Call && n.sub != NIL && called[n.sub.to_u64()]
+        if n.kind == .Repeat && n.upper == 0 && found { add_state(mut t, order[i], ST_REFERRED) }
+        if n.next != NIL && called[n.next.to_u64()] { found = true }
+        called[at] = found || (n.kind == .Enclose && has_state(n, ST_CALLED))
+    }
+    for id in order {
+        let n: Node = node_at(t, id)
+        if n.kind != .Enclose || !has_state(n, ST_RECURSION) { continue }
+        add_state(mut t, id, ST_MARK1)
+        if endless(mut t, n.sub)? { fail fault(.NeverEndingRecursion) }
+        drop_state(mut t, id, ST_MARK1)
+    }
+}
+
+@derive(Copy)
+priv struct Step {
+    pub id: u32
+    /// Rest of a chain.
+    pub next: u32 = 0xffff_ffff
+    pub acc: u32 = 0
+    pub head: bool = false
+}
+
+/// Whether `root` leads back to the group marked `ST_MARK1`, marking recursive calls on the way
+/// (Onigmo's `subexp_recursive_check`).
+priv fn reaches_mark(mut t: Tree, root: u32) -> bool fails { Fault } {
+    let stack: Vec<Step> = []
+    let at: u32 = root
+    while true {
+        spend(mut t, 1)?
+        let hit: bool = false
+        let n: Node = node_at(t, at)
+        match n.kind {
+            .List | .Alt | .Call => {
+                stack.push(Step { id: at, next: if n.kind == .Call { NIL } else { n.next } })
+                at = n.sub
+                continue
+            },
+            .Repeat => {
+                at = n.sub
+                continue
+            },
+            .Anchor => if n.sub != NIL {
+                at = n.sub
+                continue
+            },
+            .Enclose => if has_state(n, ST_MARK1) && !has_state(n, ST_MARK2) {
+                hit = true
+            } else if !has_state(n, ST_MARK2) {
+                add_state(mut t, at, ST_MARK2)
+                stack.push(Step { id: at })
+                at = n.sub
+                continue
+            },
+            _ => (),
+        }
+        while true {
+            let .Some(s) = stack.try_pop() else { return hit }
+            match kind_of(t, s.id) {
+                .Call => if hit { add_state(mut t, s.id, ST_RECURSION) },
+                .Enclose => drop_state(mut t, s.id, ST_MARK2),
+                _ => {
+                    let acc: u32 = s.acc | (if hit { 1 } else { 0 })
+                    if s.next != NIL {
+                        let c: Node = node_at(t, s.next)
+                        stack.push(Step { id: s.id, next: c.next, acc })
+                        at = c.sub
+                        break
+                    }
+                    hit = acc != 0
+                },
+            }
+        }
+    }
+    false
+}
+
+/// Whether the marked group calls itself without reading anything, or on every path (Onigmo's
+/// `subexp_inf_recursive_check`).
+priv fn endless(mut t: Tree, root: u32) -> bool fails { Fault } {
+    let stack: Vec<Step> = []
+    let at: u32 = root
+    // Whether nothing has been read yet.
+    let head: bool = true
+    while true {
+        spend(mut t, 1)?
+        let hit: bool = false
+        let n: Node = node_at(t, at)
+        match n.kind {
+            .List | .Alt => {
+                stack.push(Step { id: at, next: n.next, acc: if n.kind == .Alt { 1 } else { 0 }, head })
+                at = n.sub
+                continue
+            },
+            .Repeat => {
+                stack.push(Step { id: at })
+                at = n.sub
+                continue
+            },
+            .Call => {
+                at = n.sub
+                continue
+            },
+            .Anchor => if n.sub != NIL {
+                at = n.sub
+                continue
+            },
+            .Enclose => if has_state(n, ST_MARK2) {
+            } else if has_state(n, ST_MARK1) {
+                if head { return true }
+                hit = true
+            } else {
+                add_state(mut t, at, ST_MARK2)
+                stack.push(Step { id: at })
+                at = n.sub
+                continue
+            },
+            _ => (),
+        }
+        while true {
+            let .Some(s) = stack.try_pop() else { return hit }
+            let c: Node = node_at(t, s.id)
+            if c.kind == .Enclose {
+                drop_state(mut t, s.id, ST_MARK2)
+            } else if c.kind == .Repeat {
+                if c.lower == 0 { hit = false }
+            } else {
+                // `s.id` is the cell just finished.
+                let bit: u32 = if hit { 1 } else { 0 }
+                let acc: u32 = if c.kind == .Alt { s.acc & bit } else { s.acc | bit }
+                head = s.head
+                if c.kind == .List && head && match_len(mut t, c.sub, false)? != 0 { head = false }
+                if s.next != NIL {
+                    stack.push(Step { id: s.next, next: node_at(t, s.next).next, acc, head })
+                    at = node_at(t, s.next).sub
+                    break
+                }
+                hit = acc != 0
+            }
+        }
+    }
+    false
+}

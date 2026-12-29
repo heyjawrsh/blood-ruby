@@ -1,0 +1,46 @@
+/// The search loops around the matcher, after `onig_search` in Onigmo's `regexec.c`.
+namespace ruby.regex
+
+/// Size the group and loop tables and start the step count.
+priv fn begin(p: Program, text: [u8], mut sc: Scratch) {
+    sc.steps = sc.budget
+    let n: u64 = p.num_mem.to_u64() + 1
+    sc.start.truncate(0)
+    sc.end.truncate(0)
+    for _ in 0..n {
+        sc.start.push(-1)
+        sc.end.push(-1)
+    }
+    sc.loops.truncate(0)
+    for _ in p.ranges { sc.loops.push(0) }
+    reset_memo(mut sc.memo, text.len())
+}
+
+priv fn search_forward(p: Program, t: [u8], from: u64, mut sc: Scratch) -> bool fails { MatchError } {
+    if from > t.len() { return false }
+    begin(p, t, mut sc)
+    let end: i32 = t.len().to_i32()
+    let origin: i32 = from.to_i32()
+    let s: i32 = origin
+    let before: i32 = head_before(p.enc, t, s, end)
+    while true {
+        if match_here(mut sc, p, t, s, before, origin)? { return true }
+        if s >= end { return false }
+        before = s
+        s += char_len(p.enc, t, s.to_u64(), t.len()).to_i32()
+    }
+    false
+}
+
+priv fn search_backward(p: Program, t: [u8], from: u64, mut sc: Scratch) -> bool fails { MatchError } {
+    begin(p, t, mut sc)
+    let end: i32 = t.len().to_i32()
+    let origin: i32 = std.num.min(from, t.len()).to_i32()
+    let s: i32 = char_head(p.enc, t, 0, origin.to_u64(), t.len()).to_i32()
+    while s >= 0 {
+        let before: i32 = head_before(p.enc, t, s, end)
+        if match_here(mut sc, p, t, s, before, origin)? { return true }
+        s = before
+    }
+    false
+}

@@ -1,0 +1,590 @@
+/// The parser, after `parse_regexp` and what it calls in Onigmo's `regparse.c`. Open groups sit
+/// on a heap stack, so the depth limit is Ruby's and not the native stack's.
+namespace ruby.regex
+
+@derive(Copy, Eq)
+priv enum Owner {
+    Root
+    /// `(?:...)`, which leaves no node behind.
+    Group
+    /// A node that takes the body as its `sub`.
+    Wrap
+    /// `(?i)`, which takes everything up to the end of the group around it.
+    Rest
+}
+
+/// One open sub-expression.
+@derive(Copy)
+priv struct Level {
+    pub owner: Owner
+    pub node: u32
+    /// The options to go back to.
+    pub opt: u32
+    pub term: TokKind
+    pub alts: u32 = 0xffff_ffff
+    pub last_alt: u32 = 0xffff_ffff
+    pub list: u32 = 0xffff_ffff
+    pub last: u32 = 0xffff_ffff
+}
+
+/// Onigmo's `MAX_COMPILED_PROGRAM_SIZE`.
+priv const MAX_PROGRAM: u64 = 0x1fff_ffff
+priv const MAX_GROUPS: i32 = 32767
+
+/// Parse the whole pattern into `s.t.root`.
+priv fn parse_pattern(mut s: Scan) fails { Fault } {
+    let levels: Vec<Level> = []
+    let tok: Tok = next_token(mut s)?
+    push_level(mut s, mut levels, Level { owner: .Root, node: NIL, opt: s.opt, term: .Eot })?
+    while true {
+        let term: TokKind = levels[levels.len() - 1].term
+        let node: u32 = NIL
+        if tok.kind == term || tok.kind == .Alt || tok.kind == .Eot {
+            node = str_node(mut s.t, [], s.opt)?
+        } else if tok.kind == .Open {
+            let lv: Level = open_group(mut s, term)?
+            // Only after `(?i)` and `(?i:` does the next token see the new options.
+            tok = next_token(mut s)?
+            push_level(mut s, mut levels, lv)?
+            continue
+        } else {
+            node = parse_atom(mut s, mut tok)?
+            repeats(mut s, mut tok, mut node, false)?
+        }
+        while end_item(mut s, mut levels, mut tok, node)? is .Some(body) {
+            let .Some(lv) = levels.try_pop() else { fail fault(.InternalBug) }
+            s.depth -= 1
+            s.opt = lv.opt
+            if lv.owner == .Root {
+                s.t.root = body
+                if s.t.num_call > 0 {
+                    // `\g<0>` needs the whole pattern to be a group.
+                    s.t.root = enclose_node(mut s.t, .Memory, body, s.opt)?
+                    s.t.mems[0] = s.t.root
+                }
+                return
+            }
+            node = if lv.owner == .Group { body } else { lv.node }
+            if lv.owner != .Group { close_group(mut s.t, node, body)? }
+            if lv.owner == .Rest { continue }
+            tok = next_token(mut s)?
+            repeats(mut s, mut tok, mut node, lv.owner == .Group)?
+        }
+    }
+}
+
+priv fn push_level(mut s: Scan, mut levels: Vec<Level>, lv: Level) fails { Fault } {
+    s.depth += 1
+    if s.depth > MAX_DEPTH { fail fault(.ParseDepthLimitOver) }
+    levels.push(lv)
+}
+
+/// Put a finished item in its branch. `tok` is the token after it. Answers the body when that
+/// token closes the sub-expression.
+priv fn end_item(mut s: Scan, mut levels: Vec<Level>, mut tok: Tok, node: u32) -> Option<u32> fails { Fault } {
+    let at: u64 = levels.len() - 1
+    let lv: Level = levels[at]
+    let ends: bool = tok.kind == .Eot || tok.kind == lv.term || tok.kind == .Alt
+    let branch: u32 = node
+    if lv.list == NIL {
+        if !ends {
+            lv.list = cell(mut s.t, .List, node, NIL)?
+            lv.last = lv.list
+        }
+    } else {
+        let more: u32 = if kind_of(s.t, node) == .List { node } else { cell(mut s.t, .List, node, NIL)? }
+        s.t.nodes[lv.last.to_u64()].next = more
+        lv.last = more
+        while node_at(s.t, lv.last).next != NIL { lv.last = node_at(s.t, lv.last).next }
+        branch = lv.list
+    }
+    if !ends {
+        levels[at] = lv
+        return .None
+    }
+    lv.list = NIL
+    lv.last = NIL
+    if lv.alts != NIL || tok.kind == .Alt {
+        let c: u32 = cell(mut s.t, .Alt, branch, NIL)?
+        if lv.alts == NIL { lv.alts = c } else { s.t.nodes[lv.last_alt.to_u64()].next = c }
+        lv.last_alt = c
+        branch = lv.alts
+    }
+    if tok.kind == .Alt {
+        levels[at] = lv
+        tok = next_token(mut s)?
+        return .None
+    }
+    if tok.kind != lv.term { fail fault(.EndPatternWithUnmatchedParenthesis) }
+    .Some(branch)
+}
+
+/// Give a group's node its body.
+priv fn close_group(mut t: Tree, node: u32, body: u32) fails { Fault } {
+    let i: u64 = node.to_u64()
+    t.nodes[i].sub = body
+    let n: Node = t.nodes[i]
+    if n.kind != .Enclose { return }
+    if n.enclose == .Memory { t.mems[n.num.to_u64()] = node }
+    if n.enclose == .Condition && kind_of(t, body) != .Alt {
+        // `(?(1)yes)` is `(?(1)yes|)`.
+        let none: u32 = str_node(mut t, [], n.opt)?
+        t.nodes[i].sub = chain(mut t, .Alt, [body, none])?
+    }
+}
+
+/// Fold the repetition operators at `tok` into `node`, and leave `tok` on what follows them.
+priv fn repeats(mut s: Scan, mut tok: Tok, mut node: u32, group: bool) fails { Fault } {
+    let depth: u64 = s.depth
+    let target: u32 = node
+    // The list cell that holds the target, once a string was split for it.
+    let holder: u32 = NIL
+    while tok.kind == .Repeat || tok.kind == .Interval {
+        depth += 1
+        if depth > MAX_DEPTH { fail fault(.ParseDepthLimitOver) }
+        if tok.lower != 1 || tok.upper != 1 {
+            let q: u32 = repeat_node(mut s.t, target, tok.lower, tok.upper)?
+            s.t.nodes[q.to_u64()].greedy = tok.greedy
+            s.t.nodes[q.to_u64()].opt = s.opt
+            let split: bool = set_target(mut s.t, q, target, group)?
+            let made: u32 = if tok.possessive { enclose_node(mut s.t, .Atomic, q, s.opt)? } else { q }
+            if split {
+                let second: u32 = cell(mut s.t, .List, made, NIL)?
+                let list: u32 = cell(mut s.t, .List, target, second)?
+                if holder == NIL { node = list } else { s.t.nodes[holder.to_u64()].sub = list }
+                holder = second
+            } else if holder == NIL {
+                node = made
+            } else {
+                s.t.nodes[holder.to_u64()].sub = made
+            }
+            target = made
+        }
+        tok = next_token(mut s)?
+    }
+}
+
+/// Onigmo's `set_quantifier`. Answers true when only the last character of a string repeats, in
+/// which case `target` keeps the rest of the string.
+priv fn set_target(mut t: Tree, q: u32, target: u32, group: bool) -> bool fails { Fault } {
+    let n: Node = node_at(t, target)
+    let i: u64 = q.to_u64()
+    if n.kind == .Str && !group && n.len > 1 {
+        let from: u64 = n.off.to_u64()
+        let end: u64 = from + n.len.to_u64()
+        let .Some(cut) = prev_head(t.enc, t.pool, from, end, end) else { return false }
+        if cut > from {
+            t.nodes[i].sub = add_node(mut t, Node { off: cut.to_u32(), len: (end - cut).to_u32(), ..n })?
+            t.nodes[target.to_u64()].len = (cut - from).to_u32()
+            return true
+        }
+    }
+    if n.kind == .Repeat {
+        let inner: i32 = popular(n)
+        if inner >= 0 {
+            let me: Node = t.nodes[i]
+            if popular(me) >= 0 {
+                reduce_nested(mut t, q, target)
+            } else if (inner == 1 || inner == 2) && me.upper > 1 && me.greedy {
+                // `(?:a*){n,m}` is `(?:a*){n,n}`.
+                t.nodes[i].upper = if me.lower == 0 { 1 } else { me.lower }
+            }
+        }
+    }
+    false
+}
+
+/// Refuse code points no Unicode text can hold.
+priv fn check_code(enc: Encoding, v: u32) fails { Fault } {
+    if enc is .Utf8 && (v > 0x10_ffff || (v >= 0xd800 && v <= 0xdfff)) { fail fault(.InvalidCodePointValue) }
+}
+
+/// Everything but groups. Leaves `tok` on the token after the item.
+priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
+    let enc: Encoding = s.t.enc
+    let opt: u32 = s.opt
+    let id: u32 = NIL
+    match tok.kind {
+        .Str => return string_atom(mut s, mut tok, NIL)?,
+        .CodePoint => return string_atom(mut s, mut tok, NIL)?,
+        .Close => fail fault(.UnmatchedCloseParenthesis),
+        .Repeat | .Interval => fail fault(.TargetOfRepeatOperatorNotSpecified),
+        .RawByte => {
+            // The escape pass already turned bytes from 0x80 up into whole characters.
+            if enc is .Utf8 && tok.code >= 0x80 { fail fault(.InvalidCodePointValue) }
+            id = str_node(mut s.t, [tok.code.to_u8()], opt)?
+        },
+        .Linebreak => { id = linebreak(mut s.t, opt)? },
+        .Grapheme => { id = grapheme(mut s.t, opt)? },
+        .Keep => { id = anchor_node(mut s.t, AN_KEEP, opt)? },
+        .Anchor => {
+            id = anchor_node(mut s.t, tok.ctype, opt)?
+            s.t.nodes[id.to_u64()].ascii = tok.negate
+        },
+        .AnyChar => { id = add_node(mut s.t, Node { kind: .Any, opt })? },
+        .CharType => {
+            let ascii: bool = (opt & OPT_ASCII_RANGE) != 0
+            if tok.ctype == CT_WORD {
+                id = add_node(mut s.t, Node { kind: .Word, opt, flag: tok.negate, ascii })?
+            } else {
+                id = property_class(mut s.t, tok.ctype, tok.negate, ascii, opt)?
+                count_class(mut s, id)?
+            }
+        },
+        .Property => {
+            let ctype: u32 = scan_property(mut s)?
+            if (opt & OPT_ICASE) == 0 || ctype == CT_ASCII {
+                id = property_class(mut s.t, ctype, tok.negate, false, opt)?
+                count_class(mut s, id)?
+            } else {
+                let c: Class = new_class()
+                add_ctype(enc, mut c, ctype, false, false)?
+                c.negated = tok.negate
+                id = folded_class(mut s, move c, .None)?
+            }
+        },
+        .ClassOpen => {
+            let ClassPair { main, asc } = parse_class(mut s)?
+            if only_code(main) is .Some(code) {
+                let one: u32 = str_node(mut s.t, [], opt)?
+                str_push_code(mut s.t, one, code)?
+                return string_atom(mut s, mut tok, one)?
+            }
+            if (opt & OPT_ICASE) != 0 {
+                id = folded_class(mut s, move main, .Some(asc))?
+            } else {
+                id = class_node(mut s.t, move main, opt)?
+                count_class(mut s, id)?
+            }
+        },
+        .Backref => { id = backref_node(mut s.t, tok, opt)? },
+        .Call => { id = call_node(mut s, tok)? },
+        _ => fail fault(.InternalBug),
+    }
+    tok = next_token(mut s)?
+    id
+}
+
+/// Join the characters from `tok` on into one string, starting from `begun` if there is one.
+priv fn string_atom(mut s: Scan, mut tok: Tok, begun: u32) -> u32 fails { Fault } {
+    let id: u32 = begun
+    if begun == NIL { id = str_node(mut s.t, [], s.opt)? } else { tok = next_token(mut s)? }
+    while true {
+        if tok.kind == .Str {
+            str_push(mut s.t, id, s.pat.view_of()[tok.back..s.at])?
+        } else if tok.kind == .CodePoint {
+            check_code(s.t.enc, tok.code)?
+            str_push_code(mut s.t, id, tok.code)?
+        } else {
+            return id
+        }
+        tok = next_token(mut s)?
+    }
+    id
+}
+
+/// A class with one property in it. Patterns repeat these, so equal ones share their ranges.
+priv fn property_class(mut t: Tree, ctype: u32, negate: bool, ascii: bool, opt: u32) -> u32 fails { Fault } {
+    let key: u32 = (ctype << 2) | (if negate { 2 } else { 0 }) | (if ascii { 1 } else { 0 })
+    if t.shared.lookup(key) is .Some(at) { return add_node(mut t, Node { kind: .Class, opt, num: at.to_i32() })? }
+    let c: Class = new_class()
+    add_ctype(t.enc, mut c, ctype, false, ascii)?
+    c.negated = negate
+    t.shared.insert(key, t.classes.len().to_u32())
+    class_node(mut t, move c, opt)?
+}
+
+/// A class under `i`, with the characters that fold to several as alternatives.
+priv fn folded_class(mut s: Scan, move c: Class, asc: Option<view Class>) -> u32 fails { Fault } {
+    let main: Class = move c
+    let long: Vec<Vec<u8>> = fold_class(s.t.enc, mut main, asc)?
+    let id: u32 = class_node(mut s.t, move main, s.opt)?
+    count_class(mut s, id)?
+    if long.len() == 0 { return id }
+    let items: Vec<u32> = [id]
+    for text in long {
+        let one: u32 = str_node(mut s.t, text, s.opt)?
+        add_state(mut s.t, one, ST_FOLDED)
+        items.push(one)
+    }
+    chain(mut s.t, .Alt, items)?
+}
+
+/// Refuse a pattern whose classes alone would pass Onigmo's program size limit.
+priv fn count_class(mut s: Scan, id: u32) fails { Fault } {
+    let n: u64 = s.t.classes[node_at(s.t, id).num.to_u64()].pairs.len()
+    if n > 0 { s.class_bytes += 4 + n * 4 }
+    if s.class_bytes > MAX_PROGRAM { fail fault(.TooBigCompiledProgram) }
+}
+
+priv fn backref_node(mut t: Tree, tok: Tok, opt: u32) -> u32 fails { Fault } {
+    let state: u32 = 0
+    let off: u64 = t.refs.len()
+    if tok.name is .Some(i) {
+        state = state | ST_NAME_REF
+        for k in 0..t.names[i].nums.len() {
+            let v: i32 = t.names[i].nums[k]
+            t.refs.push(v)
+        }
+        if t.refs.len() > MAX_POOL { fail fault(.TooBigCompiledProgram) }
+    } else {
+        t.refs.push(tok.num)
+    }
+    if (opt & OPT_ICASE) != 0 && t.enc is .Utf8 { state = state | ST_FOLD_VARLEN }
+    if tok.level is .Some(_) { state = state | ST_LEVEL }
+    for k in off..t.refs.len() {
+        // A reference from inside its own group.
+        if t.refs[k] <= t.num_mem && t.mems[t.refs[k].to_u64()] == NIL { state = state | ST_RECURSION }
+    }
+    let n: u32 = (t.refs.len() - off).to_u32()
+    add_node(mut t, Node { kind: .Bref, state, opt, off: off.to_u32(), len: n, num: tok.level ?? 0 })?
+}
+
+priv fn call_node(mut s: Scan, tok: Tok) -> u32 fails { Fault } {
+    let n: i32 = tok.num
+    if n < 0 || tok.relative {
+        if n > MAX_GROUPS { fail fault(.InvalidBackref) }
+        n = absolute(s, if n > 0 { n - 1 } else { n })?
+    }
+    s.t.num_call += 1
+    add_node(mut s.t, Node {
+        kind: .Call, opt: s.opt, num: n, off: tok.from.to_u32(), len: (tok.to - tok.from).to_u32(),
+    })?
+}
+
+/// `\R` is `(?>\r\n|[\n-\r\u{85}\u{2028}\u{2029}])`.
+priv fn linebreak(mut t: Tree, opt: u32) -> u32 fails { Fault } {
+    let crlf: u32 = str_node(mut t, [13, 10], opt)?
+    add_state(mut t, crlf, ST_RAW)
+    let c: Class = new_class()
+    set_bits(mut c.bits, 0x0a, 0x0d)
+    if t.enc is .Utf8 {
+        add_pair(mut c.pairs, 0x85, 0x85)?
+        add_pair(mut c.pairs, 0x2028, 0x2029)?
+    }
+    let one: u32 = class_node(mut t, move c, opt)?
+    let alts: u32 = chain(mut t, .Alt, [crlf, one])?
+    enclose_node(mut t, .Atomic, alts, opt)?
+}
+
+/// A class for the property `name`, repeated `lower` to `upper` times unless that is once.
+priv fn named(mut t: Tree, name: str, lower: i32, upper: i32, opt: u32) -> u32 fails { Fault } {
+    let .Some(ctype) = property_ctype(.Utf8, std.bytes.of_str(name)) else { fail fault(.InvalidCharPropertyName) }
+    let id: u32 = property_class(mut t, ctype, false, false, opt)?
+    if lower == 1 && upper == 1 { return id }
+    repeat_node(mut t, id, lower, upper)?
+}
+
+priv fn add_named(mut c: Class, name: str, negate: bool) fails { Fault } {
+    let .Some(ctype) = property_ctype(.Utf8, std.bytes.of_str(name)) else { fail fault(.InvalidCharPropertyName) }
+    add_ctype(.Utf8, mut c, ctype, negate, false)?
+}
+
+/// `\X`, one extended grapheme cluster (Onigmo's `node_extended_grapheme_cluster`).
+priv fn grapheme(mut t: Tree, outer: u32) -> u32 fails { Fault } {
+    let unicode: bool = t.enc is .Utf8
+    let opt: u32 = if unicode { outer & ~OPT_ICASE } else { outer }
+    let alts: Vec<u32> = [str_node(mut t, [13, 10], opt)?]
+    add_state(mut t, alts[0], ST_RAW)
+    if unicode {
+        let control: Class = new_class()
+        add_named(mut control, "Grapheme_Cluster_Break=Control", false)?
+        set_bit(mut control.bits, 0x0a)
+        set_bit(mut control.bits, 0x0d)
+        alts.push(class_node(mut t, move control, opt)?)
+
+        let prepend: u32 = named(mut t, "Grapheme_Cluster_Break=Prepend", 0, INFINITE, opt)?
+        let core: u32 = grapheme_core(mut t, opt)?
+        let post: u32 = grapheme_post(mut t, opt)?
+        alts.push(chain(mut t, .List, [prepend, core, post])?)
+    }
+    let any_opt: u32 = outer | OPT_MULTILINE
+    let any: u32 = add_node(mut t, Node { kind: .Any, opt: any_opt })?
+    alts.push(enclose_node(mut t, .Option, any, any_opt)?)
+    let all: u32 = chain(mut t, .Alt, alts)?
+    let atomic: u32 = enclose_node(mut t, .Atomic, all, opt)?
+    if unicode { enclose_node(mut t, .Option, atomic, opt)? } else { atomic }
+}
+
+priv fn grapheme_core(mut t: Tree, opt: u32) -> u32 fails { Fault } {
+    // L* (V+ | LV V* | LVT) T*
+    let l: u32 = named(mut t, "Grapheme_Cluster_Break=L", 0, INFINITE, opt)?
+    let v: u32 = named(mut t, "Grapheme_Cluster_Break=V", 1, INFINITE, opt)?
+    let lv: u32 = named(mut t, "Grapheme_Cluster_Break=LV", 1, 1, opt)?
+    let lv_v: u32 = named(mut t, "Grapheme_Cluster_Break=V", 0, INFINITE, opt)?
+    let lv_list: u32 = chain(mut t, .List, [lv, lv_v])?
+    let lvt: u32 = named(mut t, "Grapheme_Cluster_Break=LVT", 1, 1, opt)?
+    let vowels: u32 = chain(mut t, .Alt, [v, lv_list, lvt])?
+    let tail: u32 = named(mut t, "Grapheme_Cluster_Break=T", 0, INFINITE, opt)?
+    let hangul: u32 = chain(mut t, .List, [l, vowels, tail])?
+    let ls: u32 = named(mut t, "Grapheme_Cluster_Break=L", 1, INFINITE, opt)?
+    let ts: u32 = named(mut t, "Grapheme_Cluster_Break=T", 1, INFINITE, opt)?
+    let flag: u32 = named(mut t, "Regional_Indicator", 2, 2, opt)?
+
+    let picto: u32 = named(mut t, "Extended_Pictographic", 1, 1, opt)?
+    let extend: u32 = named(mut t, "Grapheme_Cluster_Break=Extend", 0, INFINITE, opt)?
+    let joiner: u32 = str_node(mut t, [0xe2, 0x80, 0x8d], opt)?
+    add_state(mut t, joiner, ST_RAW)
+    let joined: u32 = named(mut t, "Extended_Pictographic", 1, 1, opt)?
+    let more: u32 = chain(mut t, .List, [extend, joiner, joined])?
+    let mores: u32 = repeat_node(mut t, more, 0, INFINITE)?
+    let emoji: u32 = chain(mut t, .List, [picto, mores])?
+
+    let linker: u32 = named(mut t, "InCB=Linker", 1, 1, opt)?
+    let conjunct: u32 = conjunct_tail(mut t, linker, opt)?
+
+    let other: Class = new_class()
+    add_named(mut other, "Grapheme_Cluster_Break=Control", true)?
+    clear_bit(mut other.bits, 0x0a)
+    clear_bit(mut other.bits, 0x0d)
+    let rest: u32 = class_node(mut t, move other, opt)?
+    chain(mut t, .Alt, [hangul, ls, ts, flag, emoji, conjunct, rest])?
+}
+
+priv fn grapheme_post(mut t: Tree, opt: u32) -> u32 fails { Fault } {
+    let linker: Class = new_class()
+    add_named(mut linker, "InCB=Linker", false)?
+    let extend: Class = new_class()
+    add_named(mut extend, "Grapheme_Cluster_Break=Extend", false)?
+    and_class(.Utf8, mut linker, extend)?
+    let first: u32 = class_node(mut t, move linker, opt)?
+    let conjunct: u32 = conjunct_tail(mut t, first, opt)?
+    add_named(mut extend, "Grapheme_Cluster_Break=SpacingMark", false)?
+    add_pair(mut extend.pairs, 0x200d, 0x200d)?
+    let marks: u32 = class_node(mut t, move extend, opt)?
+    let post: u32 = chain(mut t, .Alt, [conjunct, marks])?
+    repeat_node(mut t, post, 0, INFINITE)?
+}
+
+/// `first \p{InCB=Extend}* \p{InCB=Consonant}`
+priv fn conjunct_tail(mut t: Tree, first: u32, opt: u32) -> u32 fails { Fault } {
+    let extend: u32 = named(mut t, "InCB=Extend", 0, INFINITE, opt)?
+    let consonant: u32 = named(mut t, "InCB=Consonant", 1, 1, opt)?
+    chain(mut t, .List, [first, extend, consonant])?
+}
+
+/// Read what follows `(` (Onigmo's `parse_enclose`), set the options for the body, and answer
+/// the level to open for it.
+priv fn open_group(mut s: Scan, term: TokKind) -> Level fails { Fault } {
+    let opt: u32 = s.opt
+    if done(s) { fail fault(.EndPatternWithUnmatchedParenthesis) }
+    let node: u32 = NIL
+    if peek(s) != '?' {
+        node = memory_node(mut s, .None)?
+        return Level { owner: .Wrap, node, opt, term: .Close }
+    }
+    s.at += 1
+    if done(s) { fail fault(.EndPatternInGroup) }
+    let c: u32 = fetch(mut s)
+    match c {
+        ':' => return Level { owner: .Group, node, opt, term: .Close },
+        '=' => { node = anchor_node(mut s.t, AN_PREC_READ, opt)? },
+        '!' => { node = anchor_node(mut s.t, AN_PREC_READ_NOT, opt)? },
+        '>' => { node = enclose_node(mut s.t, .Atomic, NIL, opt)? },
+        '~' => { node = enclose_node(mut s.t, .Absent, NIL, opt)? },
+        '\'' => { node = memory_node(mut s, .Some(c))? },
+        '<' => {
+            if done(s) { fail fault(.EndPatternWithUnmatchedParenthesis) }
+            if peek(s) == '=' {
+                s.at += 1
+                node = anchor_node(mut s.t, AN_LOOK_BEHIND, opt)?
+            } else if peek(s) == '!' {
+                s.at += 1
+                node = anchor_node(mut s.t, AN_LOOK_BEHIND_NOT, opt)?
+            } else {
+                node = memory_node(mut s, .Some(c))?
+            }
+        },
+        '(' => { node = condition_node(mut s)? },
+        '-' | 'i' | 'm' | 'x' | 'a' | 'd' | 'u' => {
+            let rest: bool = false
+            let inner: u32 = group_options(mut s, c, mut rest)?
+            node = enclose_node(mut s.t, .Option, NIL, inner)?
+            s.opt = inner
+            return Level { owner: if rest { .Rest } else { .Wrap }, node, opt, term: if rest { term } else { .Close } }
+        },
+        _ => fail fault(.UndefinedGroupOption),
+    }
+    Level { owner: .Wrap, node, opt, term: .Close }
+}
+
+/// The letters of `(?imx-imx)` or `(?imx-imx:`. `rest` tells the first form.
+priv fn group_options(mut s: Scan, first: u32, mut rest: bool) -> u32 fails { Fault } {
+    let opt: u32 = s.opt
+    let c: u32 = first
+    let off: bool = false
+    while true {
+        let bit: u32 = match c {
+            ')' => {
+                rest = true
+                return opt
+            },
+            ':' => return opt,
+            '-' => {
+                off = true
+                0
+            },
+            'x' => OPT_EXTEND,
+            'i' => OPT_ICASE,
+            'm' => OPT_MULTILINE,
+            'a' | 'd' | 'u' => {
+                if off { fail fault(.UndefinedGroupOption) }
+                opt = opt & ~(OPT_ASCII_RANGE | OPT_POSIX_ALL | OPT_WORD_ALL)
+                if c == 'a' { OPT_ASCII_RANGE } else if c == 'd' { OPT_ASCII_RANGE | OPT_POSIX_ALL | OPT_WORD_ALL } else { 0 }
+            },
+            _ => fail fault(.UndefinedGroupOption),
+        }
+        opt = if off { opt & ~bit } else { opt | bit }
+        if done(s) { fail fault(.EndPatternInGroup) }
+        c = fetch(mut s)
+    }
+    opt
+}
+
+/// A capture group; `open` is the character before its name, if it has one.
+priv fn memory_node(mut s: Scan, open: Option<u32>) -> u32 fails { Fault } {
+    let from: u64 = 0
+    let to: u64 = 0
+    if open is .Some(c) { let _ = scan_name(mut s, c, mut from, mut to, false)? }
+    if s.t.num_mem >= MAX_GROUPS { fail fault(.TooManyCaptureGroups) }
+    s.t.num_mem += 1
+    let num: i32 = s.t.num_mem
+    s.t.mems.push(NIL)
+    let state: u32 = 0
+    if open is .Some(_) {
+        let text: [u8] = s.pat.view_of()[from..to]
+        if find_name(s.t, text) is .Some(i) {
+            s.t.names[i].nums.push(num)
+        } else {
+            s.t.name_at.insert(text.to_vec(), s.t.names.len())
+            s.t.names.push(Name { text: text.to_vec(), nums: [num] })
+        }
+        s.t.num_named += 1
+        state = ST_NAMED
+    }
+    add_node(mut s.t, Node { kind: .Enclose, enclose: .Memory, state, opt: s.opt, num })?
+}
+
+/// `(?(1)`, `(?(<name>)` or `(?('name')`, from past the second parenthesis.
+priv fn condition_node(mut s: Scan) -> u32 fails { Fault } {
+    if done(s) { fail fault(.UndefinedGroupOption) }
+    let c: u32 = peek(s)
+    let num: i32 = 0
+    let state: u32 = 0
+    if is_digit(c) {
+        let from: u64 = 0
+        let to: u64 = 0
+        num = scan_name(mut s, '(', mut from, mut to, true)?
+    } else if c == '<' || c == '\'' {
+        s.at += 1
+        let tok: Tok = Tok {}
+        backref_token(mut s, mut tok, c)?
+        if peek(s) != ')' { fail fault(.UndefinedGroupOption) }
+        s.at += 1
+        num = if tok.name is .Some(i) { s.t.names[i].nums[0] } else { tok.num }
+        state = ST_NAME_REF
+    } else {
+        fail fault(.InvalidConditionPattern)
+    }
+    add_node(mut s.t, Node { kind: .Enclose, enclose: .Condition, state, opt: s.opt, num })?
+}

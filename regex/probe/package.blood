@@ -1,0 +1,7 @@
+/// Line-oriented probe over `ruby.regex`, used by the CRuby comparison.
+Package {
+    name: "ruby.regex.probe"
+    entry: "ruby.regex.probe.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "ruby.regex", source: .Path { path: ".." }, caps: [] }]
+}

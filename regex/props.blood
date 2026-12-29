@@ -1,0 +1,303 @@
+/// Character properties and case folding over the generated tables in `ucd/`.
+namespace ruby.regex
+
+// CRuby's numbers for the standard properties; larger numbers come from `property_ctype`.
+priv const CT_ALPHA: u32 = 1
+priv const CT_BLANK: u32 = 2
+priv const CT_CNTRL: u32 = 3
+priv const CT_DIGIT: u32 = 4
+priv const CT_GRAPH: u32 = 5
+priv const CT_LOWER: u32 = 6
+priv const CT_PRINT: u32 = 7
+priv const CT_PUNCT: u32 = 8
+priv const CT_SPACE: u32 = 9
+priv const CT_UPPER: u32 = 10
+priv const CT_XDIGIT: u32 = 11
+priv const CT_WORD: u32 = 12
+priv const CT_ALNUM: u32 = 13
+priv const CT_ASCII: u32 = 14
+
+/// The pairs of one property inside `UCD_RANGES`: first pair and number of pairs.
+@derive(Copy)
+priv struct PairSpan {
+    pub at: u64
+    pub n: u64
+}
+
+priv fn ctype_pairs(ctype: u32) -> PairSpan {
+    let i: u64 = ctype.to_u64()
+    if i >= UCD_CTYPE_AT.len() { return PairSpan { at: 0, n: 0 } }
+    PairSpan { at: UCD_CTYPE_AT[i].to_u64(), n: UCD_CTYPE_LEN[i].to_u64() }
+}
+
+/// Whether `code` falls in one of the `n` sorted pairs of `pairs` that start at pair `at`.
+priv fn in_pairs(pairs: [u32], at: u64, n: u64, code: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        if code > pairs[(at + mid) * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo < n && code >= pairs[(at + lo) * 2]
+}
+
+/// Whether `code` has a property in `enc`. Outside UTF-8 only ASCII code points have any.
+priv fn code_is(enc: Encoding, code: u32, ctype: u32) -> bool {
+    if code < 0x80 && ctype <= CT_ASCII { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> ctype) & 1) != 0 }
+    if !(enc is .Utf8) { return false }
+    if code < 0x100 && ctype <= CT_ASCII { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> ctype) & 1) != 0 }
+    let s: PairSpan = ctype_pairs(ctype)
+    in_pairs(UCD_RANGES, s.at, s.n, code)
+}
+
+@inline
+priv fn is_word_code(enc: Encoding, code: u32) -> bool {
+    if code < 0x80 { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> CT_WORD) & 1) != 0 }
+    code_is(enc, code, CT_WORD)
+}
+
+/// Compare `UCD_NAMES[at..end]` with `name`, as an unsigned byte order.
+priv fn name_order(at: u64, end: u64, name: [u8]) -> Ordering {
+    let i: u64 = 0
+    while at + i < end && i < name.len() {
+        let a: u8 = UCD_NAMES.byte(at + i)
+        if a != name[i] { return if a < name[i] { .Less } else { .Greater } }
+        i += 1
+    }
+    (end - at).cmp(name.len())
+}
+
+/// The property that `\p{raw}` names, or `.None`. Case, spaces, `-` and `_` do not matter in
+/// UTF-8. The other encodings know only the POSIX names, and there only case is ignored.
+priv fn property_ctype(enc: Encoding, raw: [u8]) -> Option<u32> {
+    let name: Vec<u8> = []
+    for b in raw {
+        if enc is .Utf8 && (b == ' ' || b == '-' || b == '_') { continue }
+        if b >= 0x80 || name.len() > 64 { return .None }
+        name.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    if !(enc is .Utf8) { return posix_ctype(name) }
+    let lo: u64 = 0
+    let hi: u64 = UCD_NAME_CTYPE.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        match name_order(UCD_NAME_AT[mid].to_u64(), UCD_NAME_AT[mid + 1].to_u64(), name) {
+            .Equal => return .Some(UCD_NAME_CTYPE[mid]),
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+
+/// The property of a POSIX bracket name in lower case.
+priv fn posix_ctype(name: [u8]) -> Option<u32> {
+    let known: [(str, u32); 14] = [
+        ("alnum", CT_ALNUM), ("alpha", CT_ALPHA), ("blank", CT_BLANK), ("cntrl", CT_CNTRL),
+        ("digit", CT_DIGIT), ("graph", CT_GRAPH), ("lower", CT_LOWER), ("print", CT_PRINT),
+        ("punct", CT_PUNCT), ("space", CT_SPACE), ("upper", CT_UPPER), ("xdigit", CT_XDIGIT),
+        ("ascii", CT_ASCII), ("word", CT_WORD),
+    ]
+    for k in known {
+        if std.bytes.eq(k.0, name) { return .Some(k.1) }
+    }
+    .None
+}
+
+/// A short run of code points: what one character folds to. `n` is 0 when nothing folds.
+@derive(Copy)
+priv struct Fold {
+    pub n: u64
+    pub c: [u32; 3]
+}
+
+priv const NO_FOLD: Fold = Fold { n: 0, c: [0, 0, 0] }
+
+/// Full case folding of `code` (Unicode 18), without the Turkic mappings.
+priv fn fold_code(code: u32) -> Fold {
+    let lo: u64 = 0
+    let hi: u64 = UCD_FOLD_FROM.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        if UCD_FOLD_FROM[mid] < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= UCD_FOLD_FROM.len() || UCD_FOLD_FROM[lo] != code { return NO_FOLD }
+    let to: u32 = UCD_FOLD_TO[lo]
+    let n: u64 = (to >> 24).to_u64()
+    if n == 0 { return Fold { n: 1, c: [to, 0, 0] } }
+    let row: u64 = (to & 0xff_ffff).to_u64() * 3
+    Fold { n, c: [UCD_FOLD_MULTI[row], UCD_FOLD_MULTI[row + 1], UCD_FOLD_MULTI[row + 2]] }
+}
+
+/// The code points that fold to `code`, as a span of `UCD_UNFOLD1_TO`.
+priv fn unfold1(code: u32) -> PairSpan {
+    let lo: u64 = 0
+    let hi: u64 = UCD_UNFOLD1_SORTED.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        if UCD_UNFOLD1_FROM[UCD_UNFOLD1_SORTED[mid].to_u64()] < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= UCD_UNFOLD1_SORTED.len() { return PairSpan { at: 0, n: 0 } }
+    let row: u64 = UCD_UNFOLD1_SORTED[lo].to_u64()
+    if UCD_UNFOLD1_FROM[row] != code { return PairSpan { at: 0, n: 0 } }
+    let at: u64 = UCD_UNFOLD1_AT[row].to_u64()
+    PairSpan { at, n: UCD_UNFOLD1_AT[row + 1].to_u64() - at }
+}
+
+/// The code points that fold to the pair `a b`, as a span of `UCD_UNFOLD2_TO`.
+priv fn unfold2(a: u32, b: u32) -> PairSpan {
+    for i in 0..UCD_UNFOLD2_AT.len() - 1 {
+        if UCD_UNFOLD2_FROM[i * 2] == a && UCD_UNFOLD2_FROM[i * 2 + 1] == b {
+            let at: u64 = UCD_UNFOLD2_AT[i].to_u64()
+            return PairSpan { at, n: UCD_UNFOLD2_AT[i + 1].to_u64() - at }
+        }
+    }
+    PairSpan { at: 0, n: 0 }
+}
+
+/// The code points that fold to the triple `a b c`, as a span of `UCD_UNFOLD3_TO`.
+priv fn unfold3(a: u32, b: u32, c: u32) -> PairSpan {
+    for i in 0..UCD_UNFOLD3_AT.len() - 1 {
+        let k: u64 = i * 3
+        if UCD_UNFOLD3_FROM[k] == a && UCD_UNFOLD3_FROM[k + 1] == b && UCD_UNFOLD3_FROM[k + 2] == c {
+            let at: u64 = UCD_UNFOLD3_AT[i].to_u64()
+            return PairSpan { at, n: UCD_UNFOLD3_AT[i + 1].to_u64() - at }
+        }
+    }
+    PairSpan { at: 0, n: 0 }
+}
+
+/// The folded bytes of one character.
+@derive(Copy)
+priv struct FoldBytes {
+    pub n: u64
+    pub b: [u8; 12]
+    /// How many bytes of the text the character took.
+    pub took: u64
+}
+
+priv const NO_BYTES: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@inline
+priv fn lower_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Fold the character at `p` to bytes (Onigmo's `mbc_case_fold`).
+priv fn fold_at(enc: Encoding, t: [u8], p: u64, end: u64) -> FoldBytes {
+    let r: FoldBytes = FoldBytes { n: 1, b: NO_BYTES, took: 1 }
+    let b0: u8 = byte_at(t, p, end)
+    if b0 < 0x80 || !(enc is .Utf8) {
+        r.b[0] = lower_ascii(b0)
+        return r
+    }
+    r.took = char_len(enc, t, p, end)
+    let f: Fold = fold_code(code_at(enc, t, p, end))
+    if f.n == 0 {
+        r.n = r.took
+        for i in 0..r.took { r.b[i] = byte_at(t, p + i, end) }
+        return r
+    }
+    let at: u64 = 0
+    for i in 0..f.n { at = put_utf8(mut r.b, at, f.c[i]) }
+    r.n = at
+    r
+}
+
+/// Write `code` as UTF-8 into the 12-byte buffer, which holds any three folded code points.
+priv fn put_utf8(mut b: [u8; 12], at: u64, code: u32) -> u64 {
+    let n: u64 = code_len(.Utf8, code)
+    if n == 0 || at + n > 12 { return at }
+    if n == 1 {
+        b[at] = code.to_u8()
+        return at + 1
+    }
+    let lead: u32 = if n == 2 { 0xc0 } else if n == 3 { 0xe0 } else { 0xf0 }
+    let c: u32 = code
+    let k: u64 = n - 1
+    while k > 0 {
+        b[at + k] = (0x80u32 | (c & 0x3f)).to_u8()
+        c = c >> 6
+        k -= 1
+    }
+    b[at] = (lead | c).to_u8()
+    at + n
+}
+
+/// One way another spelling can match at a position under case folding: `took` bytes of the
+/// pattern string stand for the code points `c[..n]`.
+@derive(Copy)
+priv struct FoldItem {
+    pub took: u64
+    pub n: u64
+    pub c: [u32; 3]
+}
+
+/// Every other spelling of the characters at `p` (Onigmo's `get_case_fold_codes_by_str`).
+priv fn fold_items(enc: Encoding, t: [u8], p: u64, end: u64) -> Vec<FoldItem> {
+    let out: Vec<FoldItem> = []
+    if !(enc is .Utf8) {
+        let b: u8 = byte_at(t, p, end)
+        if b >= 'A' && b <= 'Z' { out.push(FoldItem { took: 1, n: 1, c: [(b + 32).to_u32(), 0, 0] }) }
+        if b >= 'a' && b <= 'z' { out.push(FoldItem { took: 1, n: 1, c: [(b - 32).to_u32(), 0, 0] }) }
+        return out
+    }
+    let code: u32 = code_at(enc, t, p, end)
+    let took: u64 = char_len(enc, t, p, end)
+    let multi: bool = true
+    let f: Fold = fold_code(code)
+    if f.n == 1 {
+        out.push(FoldItem { took, n: 1, c: [f.c[0], 0, 0] })
+        let u: PairSpan = unfold1(f.c[0])
+        for i in 0..u.n {
+            let c: u32 = UCD_UNFOLD1_TO[u.at + i]
+            if c != code { out.push(FoldItem { took, n: 1, c: [c, 0, 0] }) }
+        }
+        code = f.c[0]
+    } else if f.n > 1 {
+        // Every spelling of each folded code point, then the other characters with this fold.
+        let alts: Vec<Vec<u32>> = []
+        for k in 0..f.n {
+            let one: Vec<u32> = [f.c[k]]
+            let u: PairSpan = unfold1(f.c[k])
+            for i in 0..u.n { one.push(UCD_UNFOLD1_TO[u.at + i]) }
+            alts.push(move one)
+        }
+        for a in alts[0] {
+            for b in alts[1] {
+                if f.n == 2 {
+                    out.push(FoldItem { took, n: 2, c: [a, b, 0] })
+                } else {
+                    for c in alts[2] { out.push(FoldItem { took, n: 3, c: [a, b, c] }) }
+                }
+            }
+        }
+        let same: PairSpan = if f.n == 2 { unfold2(f.c[0], f.c[1]) } else { unfold3(f.c[0], f.c[1], f.c[2]) }
+        for i in 0..same.n {
+            let c: u32 = if f.n == 2 { UCD_UNFOLD2_TO[same.at + i] } else { UCD_UNFOLD3_TO[same.at + i] }
+            if c != code { out.push(FoldItem { took, n: 1, c: [c, 0, 0] }) }
+        }
+        multi = false
+    } else {
+        let u: PairSpan = unfold1(code)
+        for i in 0..u.n { out.push(FoldItem { took, n: 1, c: [UCD_UNFOLD1_TO[u.at + i], 0, 0] }) }
+    }
+    if !multi { return out }
+    // Two or three characters that some single character folds to, such as `ss`.
+    let q: u64 = p + took
+    if q >= end { return out }
+    let c1: u32 = fold_single(code_at(enc, t, q, end))
+    q += char_len(enc, t, q, end)
+    let two: PairSpan = unfold2(code, c1)
+    for i in 0..two.n { out.push(FoldItem { took: q - p, n: 1, c: [UCD_UNFOLD2_TO[two.at + i], 0, 0] }) }
+    if q >= end { return out }
+    let c2: u32 = fold_single(code_at(enc, t, q, end))
+    q += char_len(enc, t, q, end)
+    let three: PairSpan = unfold3(code, c1, c2)
+    for i in 0..three.n { out.push(FoldItem { took: q - p, n: 1, c: [UCD_UNFOLD3_TO[three.at + i], 0, 0] }) }
+    out
+}
+
+/// The single code point `code` folds to, or `code` itself.
+priv fn fold_single(code: u32) -> u32 {
+    let f: Fold = fold_code(code)
+    if f.n == 1 { f.c[0] } else { code }
+}

@@ -1,0 +1,333 @@
+/// The pattern tree. Nodes sit in one arena and point at each other by index, so a deep pattern
+/// costs heap and never native stack. Shapes and names follow Onigmo's `regparse.h`: a list or
+/// an alternation is a chain of cells whose `sub` is the item and whose `next` is the rest.
+namespace ruby.regex
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Str
+    Class
+    /// `\w` and `\W` only; the other shorthand classes become `Class`.
+    Word
+    Any
+    Bref
+    Repeat
+    Enclose
+    Anchor
+    List
+    Alt
+    Call
+}
+
+@derive(Copy, Eq)
+priv enum EncloseKind {
+    Memory
+    Option
+    Atomic
+    Condition
+    Absent
+}
+
+priv const NIL: u32 = 0xffff_ffff
+/// An open upper bound of a repetition.
+priv const INFINITE: i32 = -1
+priv const FAR: u64 = 0xffff_ffff_ffff_ffff
+
+// Anchor kinds. They are bits because look-behind checks and the optimizer test sets of them.
+priv const AN_BEGIN_BUF: u32 = 0x1
+priv const AN_BEGIN_LINE: u32 = 0x2
+priv const AN_BEGIN_POSITION: u32 = 0x4
+priv const AN_END_BUF: u32 = 0x8
+priv const AN_SEMI_END_BUF: u32 = 0x10
+priv const AN_END_LINE: u32 = 0x20
+priv const AN_WORD_BOUND: u32 = 0x40
+priv const AN_NOT_WORD_BOUND: u32 = 0x80
+priv const AN_PREC_READ: u32 = 0x400
+priv const AN_PREC_READ_NOT: u32 = 0x800
+priv const AN_LOOK_BEHIND: u32 = 0x1000
+priv const AN_LOOK_BEHIND_NOT: u32 = 0x2000
+priv const AN_ANYCHAR_STAR: u32 = 0x4000
+priv const AN_ANYCHAR_STAR_ML: u32 = 0x8000
+priv const AN_KEEP: u32 = 0x1_0000
+
+// Pattern options.
+priv const OPT_ICASE: u32 = 0x1
+priv const OPT_EXTEND: u32 = 0x2
+priv const OPT_MULTILINE: u32 = 0x4
+priv const OPT_ASCII_RANGE: u32 = 0x8
+priv const OPT_POSIX_ALL: u32 = 0x10
+priv const OPT_WORD_ALL: u32 = 0x20
+
+// Node state bits.
+priv const ST_RAW: u32 = 0x1
+/// A string already case folded; the matcher folds the text and compares.
+priv const ST_FOLDED: u32 = 0x2
+priv const ST_NO_OPT: u32 = 0x4
+priv const ST_MIN_FIXED: u32 = 0x8
+priv const ST_MAX_FIXED: u32 = 0x10
+priv const ST_LEN_FIXED: u32 = 0x20
+priv const ST_MARK1: u32 = 0x40
+priv const ST_MARK2: u32 = 0x80
+priv const ST_RECURSION: u32 = 0x100
+priv const ST_CALLED: u32 = 0x200
+priv const ST_NAMED: u32 = 0x400
+/// A back reference or condition written with a name.
+priv const ST_NAME_REF: u32 = 0x800
+priv const ST_IN_REPEAT: u32 = 0x1000
+priv const ST_LEVEL: u32 = 0x2000
+priv const ST_FOLD_VARLEN: u32 = 0x4000
+/// The repeated group is called from elsewhere, so `{0}` must still compile it.
+priv const ST_REFERRED: u32 = 0x8000
+
+/// What a repetition needs to stop an empty loop (Onigmo's `NQ_TARGET_*`).
+priv const EMPTY_NO: u8 = 0
+priv const EMPTY_YES: u8 = 1
+priv const EMPTY_MEM: u8 = 2
+priv const EMPTY_REC: u8 = 3
+
+@derive(Copy)
+priv struct Node {
+    pub kind: NodeKind
+    pub state: u32 = 0
+    /// The options in force where the node was written.
+    pub opt: u32 = 0
+    /// Item of a cell, or the body of a repetition, group, anchor or call.
+    pub sub: u32 = 0xffff_ffff
+    /// Rest of a chain.
+    pub next: u32 = 0xffff_ffff
+    /// `Str`: bytes in the pool. `Bref`: numbers in `refs`. `Call`: name in the pattern.
+    pub off: u32 = 0
+    pub len: u32 = 0
+    pub lower: i32 = 0
+    pub upper: i32 = 0
+    /// Group number, class index, anchor kind, back reference level.
+    pub num: i32 = 0
+    pub enclose: EncloseKind = .Memory
+    pub greedy: bool = true
+    /// `Word`: negated. `Call`: by number.
+    pub flag: bool = false
+    /// `Word`, `Anchor`: ASCII words only.
+    pub ascii: bool = false
+    pub empty: u8 = 0
+    /// First byte that must follow a greedy repetition, or 0.
+    pub peek: u8 = 0
+    pub char_len: i32 = -1
+    /// Shortest and longest match in bytes, once `ST_MIN_FIXED` and `ST_MAX_FIXED` say so.
+    pub min: u64 = 0
+    pub max: u64 = 0
+    /// Bytes Onigmo's compiler would emit; some of its choices depend on that.
+    pub size: u64 = 0
+}
+
+/// A named group and its numbers, in the order the pattern defines them.
+priv struct Name {
+    pub text: Vec<u8>
+    pub nums: Vec<i32>
+}
+
+/// Everything the parser builds and the later passes rewrite.
+priv struct Tree {
+    pub enc: Encoding
+    pub nodes: Vec<Node>
+    pub pool: Vec<u8>
+    pub classes: Vec<Class>
+    /// Classes made from one property alone, which patterns repeat a lot.
+    pub shared: Map<u32, u32>
+    pub refs: Vec<i32>
+    pub names: Vec<Name>
+    pub name_at: Map<Vec<u8>, u64>
+    /// Node of each group; 0 is the whole pattern when something calls it.
+    pub mems: Vec<u32>
+    pub num_mem: i32
+    pub num_named: i32
+    pub num_call: u32
+    pub root: u32
+    /// Groups whose start or end must be on the backtrack stack.
+    pub bt_start: u32
+    pub bt_end: u32
+    pub backrefed: u32
+    /// Steps the compiler may still take.
+    pub work: u64
+}
+
+/// Compile steps allowed for one pattern.
+priv const MAX_WORK: u64 = 60_000_000
+/// Nodes allowed for one pattern.
+priv const MAX_NODES: u64 = 8_000_000
+/// Pattern bytes accepted. Offsets are 32-bit throughout.
+priv const MAX_PATTERN: u64 = 0x1000_0000
+
+priv fn new_tree(enc: Encoding) -> Tree {
+    Tree {
+        enc, nodes: [], pool: [], classes: [], shared: Map.new(), refs: [], names: [], name_at: Map.new(), mems: [NIL],
+        num_mem: 0, num_named: 0, num_call: 0, root: NIL, bt_start: 0, bt_end: 0, backrefed: 0, work: MAX_WORK,
+    }
+}
+
+/// Group `n`'s bit in `bt_start` and its like. Groups from 32 up share bit 0, as in Onigmo.
+@inline
+priv fn mem_bit(n: i32) -> u32 { if n < 32 && n >= 0 { 1u32 << n.to_u32() } else { 1 } }
+
+@inline
+priv fn has_state(n: Node, bits: u32) -> bool { (n.state & bits) != 0 }
+
+priv fn spend(mut t: Tree, n: u64) fails { Fault } {
+    if t.work < n { fail fault(.TooMuchWork) }
+    t.work -= n
+}
+
+priv fn add_node(mut t: Tree, n: Node) -> u32 fails { Fault } {
+    if t.nodes.len() >= MAX_NODES { fail fault(.TooBigCompiledProgram) }
+    t.nodes.push(n)
+    (t.nodes.len() - 1).to_u32()
+}
+
+@inline
+priv fn node_at(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+@inline
+priv fn kind_of(t: Tree, id: u32) -> NodeKind { t.nodes[id.to_u64()].kind }
+
+priv fn add_state(mut t: Tree, id: u32, bits: u32) {
+    let i: u64 = id.to_u64()
+    t.nodes[i].state = t.nodes[i].state | bits
+}
+
+priv fn drop_state(mut t: Tree, id: u32, bits: u32) {
+    let i: u64 = id.to_u64()
+    t.nodes[i].state = t.nodes[i].state & ~bits
+}
+
+priv fn swap_nodes(mut t: Tree, a: u32, b: u32) {
+    let x: Node = node_at(t, a)
+    t.nodes[a.to_u64()] = node_at(t, b)
+    t.nodes[b.to_u64()] = x
+}
+
+priv fn cell(mut t: Tree, kind: NodeKind, sub: u32, next: u32) -> u32 fails { Fault } {
+    add_node(mut t, Node { kind, sub, next })?
+}
+
+/// Build a chain of `kind` over `items`.
+priv fn chain(mut t: Tree, kind: NodeKind, items: [u32]) -> u32 fails { Fault } {
+    let head: u32 = NIL
+    let i: u64 = items.len()
+    while i > 0 {
+        i -= 1
+        head = cell(mut t, kind, items[i], head)?
+    }
+    head
+}
+
+priv fn str_node(mut t: Tree, bytes: [u8], opt: u32) -> u32 fails { Fault } {
+    let off: u64 = t.pool.len()
+    if off + bytes.len() > MAX_POOL { fail fault(.TooBigCompiledProgram) }
+    t.pool.push_bytes(bytes)
+    add_node(mut t, Node { kind: .Str, opt, off: off.to_u32(), len: bytes.len().to_u32() })?
+}
+
+/// Literal bytes allowed for one pattern, copies made by the compiler included.
+priv const MAX_POOL: u64 = 0x2000_0000
+
+/// Append bytes to a string node.
+priv fn str_push(mut t: Tree, id: u32, bytes: [u8]) fails { Fault } {
+    if bytes.len() == 0 { return }
+    let i: u64 = id.to_u64()
+    let off: u64 = t.nodes[i].off.to_u64()
+    let len: u64 = t.nodes[i].len.to_u64()
+    if t.pool.len() + len + bytes.len() > MAX_POOL { fail fault(.TooBigCompiledProgram) }
+    if off + len != t.pool.len() {
+        // Something was added after this string: move it to the end of the pool.
+        let at: u64 = t.pool.len()
+        for k in 0..len {
+            let b: u8 = t.pool[off + k]
+            t.pool.push(b)
+        }
+        t.nodes[i].off = at.to_u32()
+    }
+    t.pool.push_bytes(bytes)
+    t.nodes[i].len = (len + bytes.len()).to_u32()
+}
+
+priv fn str_push_code(mut t: Tree, id: u32, code: u32) fails { Fault } {
+    if code_len(t.enc, code) == 0 { fail fault(bad_code(t.enc)) }
+    let b: Vec<u8> = []
+    push_code(t.enc, mut b, code)
+    str_push(mut t, id, b)?
+}
+
+/// The refusal for a code point the encoding cannot hold.
+priv fn bad_code(enc: Encoding) -> Refusal {
+    if enc is .Utf8 { .TooBigWideCharValue } else { .InvalidCodePointValue }
+}
+
+/// The bytes of a string node.
+@inline
+priv fn str_bytes(t: Tree, n: Node) -> [u8] {
+    t.pool.view_of()[n.off.to_u64()..n.off.to_u64() + n.len.to_u64()]
+}
+
+priv fn class_node(mut t: Tree, move c: Class, opt: u32) -> u32 fails { Fault } {
+    t.classes.push(move c)
+    add_node(mut t, Node { kind: .Class, opt, num: (t.classes.len() - 1).to_i32() })?
+}
+
+priv fn anchor_node(mut t: Tree, kind: u32, opt: u32) -> u32 fails { Fault } {
+    add_node(mut t, Node { kind: .Anchor, opt, num: kind.to_i32() })?
+}
+
+priv fn enclose_node(mut t: Tree, enclose: EncloseKind, sub: u32, opt: u32) -> u32 fails { Fault } {
+    add_node(mut t, Node { kind: .Enclose, enclose, sub, opt })?
+}
+
+priv fn repeat_node(mut t: Tree, sub: u32, lower: i32, upper: i32) -> u32 fails { Fault } {
+    add_node(mut t, Node { kind: .Repeat, sub, lower, upper })?
+}
+
+/// Index of a named group in `names`, or `.None`.
+priv fn find_name(t: Tree, name: [u8]) -> Option<u64> {
+    t.name_at.lookup(name.to_vec())
+}
+
+/// Which popular quantifier a repetition is: `?`, `*`, `+`, `??`, `*?`, `+?`, or -1.
+priv fn popular(n: Node) -> i32 {
+    let base: i32 = if n.greedy { 0 } else { 3 }
+    if n.lower == 0 && n.upper == 1 { return base }
+    if n.lower == 0 && n.upper == INFINITE { return base + 1 }
+    if n.lower == 1 && n.upper == INFINITE { return base + 2 }
+    -1
+}
+
+@derive(Copy, Eq)
+priv enum Reduce { AsIs, Del, Star, LazyStar, LazyMark, PlusLazyMark }
+
+/// Onigmo's `ReduceTypeTable`, by inner then outer quantifier.
+priv const REDUCE: [Reduce; 36] = [
+    .Del, .Star, .Star, .LazyMark, .LazyStar, .AsIs,
+    .Del, .Del, .Del, .PlusLazyMark, .PlusLazyMark, .Del,
+    .Star, .Star, .Del, .AsIs, .PlusLazyMark, .Del,
+    .Del, .LazyStar, .LazyStar, .Del, .LazyStar, .LazyStar,
+    .Del, .Del, .Del, .Del, .Del, .Del,
+    .AsIs, .AsIs, .AsIs, .LazyStar, .LazyStar, .Del,
+]
+
+/// Fold a repetition of a repetition into one where both are popular ones.
+priv fn reduce_nested(mut t: Tree, parent: u32, child: u32) {
+    let p: Node = node_at(t, parent)
+    let c: Node = node_at(t, child)
+    let pn: i32 = popular(p)
+    let cn: i32 = popular(c)
+    if pn < 0 || cn < 0 { return }
+    let i: u64 = parent.to_u64()
+    match REDUCE[(cn * 6 + pn).to_u64()] {
+        .Del => { t.nodes[i] = c },
+        .Star => { t.nodes[i] = Node { sub: c.sub, lower: 0, upper: INFINITE, greedy: true, ..p } },
+        .LazyStar => { t.nodes[i] = Node { sub: c.sub, lower: 0, upper: INFINITE, greedy: false, ..p } },
+        .LazyMark => { t.nodes[i] = Node { sub: c.sub, lower: 0, upper: 1, greedy: false, ..p } },
+        .PlusLazyMark => {
+            t.nodes[i] = Node { sub: child, lower: 0, upper: 1, greedy: false, ..p }
+            t.nodes[child.to_u64()] = Node { lower: 1, upper: INFINITE, greedy: true, ..c }
+        },
+        .AsIs => { t.nodes[i].sub = child },
+    }
+}

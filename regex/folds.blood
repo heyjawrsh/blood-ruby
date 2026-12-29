@@ -1,0 +1,139 @@
+/// Case folding of literal strings: `expand_case_fold_string` in Onigmo's `regcomp.c`.
+namespace ruby.regex
+
+/// Replace a string by its folded form, which the matcher compares with folded text.
+priv fn fold_string(mut t: Tree, id: u32) fails { Fault } {
+    let n: Node = node_at(t, id)
+    let from: Vec<u8> = str_bytes(t, n).to_vec()
+    spend(mut t, from.len())?
+    let to: Vec<u8> = []
+    let p: u64 = 0
+    while p < from.len() {
+        let f: FoldBytes = fold_at(t.enc, from, p, from.len())
+        for i in 0..f.n { to.push(f.b[i]) }
+        p += f.took
+    }
+    let made: Node = node_at(t, str_node(mut t, to, n.opt)?)
+    t.nodes[id.to_u64()] = Node { state: n.state | ST_FOLDED, ..made }
+}
+
+/// A folded string for everything from some point on, whose length says nothing about the text.
+priv fn fold_rest(mut t: Tree, bytes: [u8], opt: u32) -> u32 fails { Fault } {
+    let id: u32 = str_node(mut t, bytes, opt)?
+    fold_string(mut t, id)?
+    add_state(mut t, id, ST_NO_OPT)
+    id
+}
+
+/// The list being built for a string: its first and last cell, or a lone item.
+@derive(Copy)
+priv struct Joined {
+    /// The finished tree, once there is more than `lone`.
+    pub top: u32 = 0xffff_ffff
+    pub tail: u32 = 0xffff_ffff
+    pub lone: u32 = 0xffff_ffff
+}
+
+priv fn join(mut t: Tree, mut j: Joined, item: u32) fails { Fault } {
+    if j.tail == NIL {
+        if j.lone == NIL {
+            j.lone = item
+            return
+        }
+        j.tail = cell(mut t, .List, j.lone, NIL)?
+        j.top = j.tail
+    }
+    let c: u32 = cell(mut t, .List, item, NIL)?
+    t.nodes[j.tail.to_u64()].next = c
+    j.tail = c
+}
+
+/// Most alternatives a string may expand to; past that the rest is compared folded.
+priv const MAX_FOLD_ALTS: u64 = 8
+
+/// Turn a string under `i` into folded strings, with alternatives wherever a character and its
+/// other spellings differ in length.
+priv fn expand_folds(mut t: Tree, id: u32, state: u32) fails { Fault } {
+    let n: Node = node_at(t, id)
+    if has_state(n, ST_FOLDED) || n.len == 0 { return }
+    let enc: Encoding = t.enc
+    let text: Vec<u8> = str_bytes(t, n).to_vec()
+    let end: u64 = text.len()
+    let out: Joined = Joined {}
+    // The plain run being collected.
+    let run: Vec<u8> = []
+    let alts: u64 = 1
+    let p: u64 = 0
+    while p < end {
+        spend(mut t, 1)?
+        let items: Vec<FoldItem> = fold_items(enc, text, p, end)
+        let len: u64 = char_len(enc, text, p, end)
+        if (state & IN_LOOK_BEHIND) != 0 || !folds_vary(enc, items, len) {
+            run.push_bytes(text.view_of()[p..p + len])
+        } else {
+            alts = alts * (items.len() + 1)
+            if alts > MAX_FOLD_ALTS { break }
+            flush_run(mut t, mut out, mut run, n.opt)?
+            fold_choices(mut t, mut out, items, text, p, len, n.opt)?
+        }
+        p += len
+    }
+    flush_run(mut t, mut out, mut run, n.opt)?
+    if p < end {
+        let rest: u32 = fold_rest(mut t, text.view_of()[p..end], n.opt)?
+        join(mut t, mut out, rest)?
+    }
+    let top: u32 = if out.top != NIL { out.top } else { out.lone }
+    t.nodes[id.to_u64()] = node_at(t, top)
+}
+
+priv fn flush_run(mut t: Tree, mut out: Joined, mut run: Vec<u8>, opt: u32) fails { Fault } {
+    if run.len() == 0 { return }
+    let s: u32 = str_node(mut t, run, opt)?
+    fold_string(mut t, s)?
+    join(mut t, mut out, s)?
+    run.truncate(0)
+}
+
+priv fn folds_vary(enc: Encoding, items: [FoldItem], len: u64) -> bool {
+    for f in items {
+        if f.took != len || f.n != 1 || code_len(enc, f.c[0]) != len { return true }
+    }
+    false
+}
+
+/// Add the character at `p` as alternatives. A spelling that stands for more of the string than
+/// this one character takes the rest of the string into its own branch.
+priv fn fold_choices(
+    mut t: Tree, mut out: Joined, items: [FoldItem], text: [u8], p: u64, len: u64, opt: u32,
+) fails { Fault } {
+    let first: u32 = str_node(mut t, text[p..p + len], opt)?
+    let same: Vec<u32> = [first]
+    let longer: Vec<u32> = []
+    for f in items {
+        let bytes: Vec<u8> = []
+        for i in 0..f.n { push_code(t.enc, mut bytes, f.c[i]) }
+        let s: u32 = str_node(mut t, bytes, opt)?
+        if f.took == len {
+            same.push(s)
+            continue
+        }
+        let q: u64 = p + f.took
+        if q < text.len() {
+            let rest: u32 = fold_rest(mut t, text[q..], opt)?
+            s = chain(mut t, .List, [s, rest])?
+        }
+        longer.push(s)
+    }
+    let here: u32 = chain(mut t, .Alt, same)?
+    if longer.len() == 0 {
+        join(mut t, mut out, here)?
+        return
+    }
+    // What follows this character goes on inside the first branch.
+    let inside: u32 = cell(mut t, .List, here, NIL)?
+    let others: u32 = chain(mut t, .Alt, longer)?
+    let split: u32 = cell(mut t, .Alt, inside, others)?
+    if out.top == NIL && out.lone == NIL { out.top = split } else { join(mut t, mut out, split)? }
+    out.tail = inside
+}

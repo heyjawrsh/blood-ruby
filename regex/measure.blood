@@ -1,0 +1,253 @@
+/// Lengths of what a tree matches, after the `get_*_length` functions of Onigmo's `regcomp.c`.
+namespace ruby.regex
+
+priv fn far_add(a: u64, b: u64) -> u64 { if a > FAR - b { FAR } else { a + b } }
+
+/// `d` times `n`, with everything too large as `FAR` (Onigmo's `distance_multiply`).
+priv fn far_times(d: u64, n: i32) -> u64 {
+    if n <= 0 { return 0 }
+    let m: u64 = n.to_u64()
+    if d < FAR / m { d * m } else { FAR }
+}
+
+/// The longest character of an encoding.
+priv fn widest(enc: Encoding) -> u64 { if enc is .Utf8 { 4 } else { 1 } }
+
+@derive(Copy)
+priv struct Sum {
+    pub id: u32
+    /// Rest of a chain, or the next reference of a back reference.
+    pub next: u32 = 0xffff_ffff
+    pub acc: u64 = 0
+    pub first: bool = true
+}
+
+/// Shortest match of `root` in bytes, or the longest when `most` is set.
+priv fn match_len(mut t: Tree, root: u32, most: bool) -> u64 fails { Fault } {
+    let stack: Vec<Sum> = []
+    let at: u32 = root
+    let fixed: u32 = if most { ST_MAX_FIXED } else { ST_MIN_FIXED }
+    let wide: u64 = widest(t.enc)
+    while true {
+        spend(mut t, 1)?
+        let len: u64 = 0
+        let n: Node = node_at(t, at)
+        match n.kind {
+            .List | .Alt => {
+                stack.push(Sum { id: at, next: n.next })
+                at = n.sub
+                continue
+            },
+            .Str => {
+                len = n.len.to_u64()
+                if has_state(n, ST_NO_OPT) {
+                    // Folded text: one character of the subject can stand for up to three here,
+                    // and can be longer than what it folds to.
+                    let chars: u64 = char_count(t.enc, str_bytes(t, n), 0, len)
+                    len = if most { chars * wide } else { (chars + 2) / 3 }
+                }
+            },
+            .Word | .Class | .Any => { len = if most { wide } else { 1 } },
+            .Bref => {
+                if has_state(n, ST_RECURSION) {
+                    len = if most { FAR } else { 0 }
+                } else if n.len > 0 {
+                    stack.push(Sum { id: at, next: 1 })
+                    at = group_of_ref(t, n, 0)?
+                    continue
+                }
+            },
+            .Call => {
+                if !has_state(n, ST_RECURSION) {
+                    at = n.sub
+                    continue
+                }
+                let g: Node = node_at(t, n.sub)
+                len = if most { FAR } else if has_state(g, ST_MIN_FIXED) { g.min } else { 0 }
+            },
+            .Repeat => if (if most { n.upper != 0 } else { n.lower > 0 }) {
+                stack.push(Sum { id: at })
+                at = n.sub
+                continue
+            },
+            .Enclose => match n.enclose {
+                .Memory => {
+                    if has_state(n, fixed) {
+                        len = if most { n.max } else { n.min }
+                    } else if has_state(n, ST_MARK1) {
+                        len = if most { FAR } else { 0 }
+                    } else {
+                        add_state(mut t, at, ST_MARK1)
+                        stack.push(Sum { id: at })
+                        at = n.sub
+                        continue
+                    }
+                },
+                .Absent => (),
+                _ => {
+                    at = n.sub
+                    continue
+                },
+            },
+            .Anchor => (),
+        }
+        while true {
+            let .Some(s) = stack.try_pop() else { return len }
+            let up: Node = node_at(t, s.id)
+            let i: u64 = s.id.to_u64()
+            match up.kind {
+                .List | .Alt | .Bref => {
+                    let acc: u64 = if up.kind == .List {
+                        far_add(s.acc, len)
+                    } else if s.first || (len > s.acc) == most {
+                        len
+                    } else {
+                        s.acc
+                    }
+                    if up.kind == .Bref {
+                        if s.next < up.len {
+                            stack.push(Sum { id: s.id, next: s.next + 1, acc, first: false })
+                            at = group_of_ref(t, up, s.next)?
+                            break
+                        }
+                        if has_state(up, ST_FOLD_VARLEN) {
+                            acc = if most { far_times(acc, wide.to_i32()) } else if acc > 1 { 1 } else { acc }
+                        }
+                    } else if s.next != NIL {
+                        let c: Node = node_at(t, s.next)
+                        stack.push(Sum { id: s.id, next: c.next, acc, first: false })
+                        at = c.sub
+                        break
+                    }
+                    len = acc
+                },
+                .Repeat => {
+                    if !most {
+                        len = far_times(len, up.lower)
+                    } else if len != 0 {
+                        len = if up.upper == INFINITE { FAR } else { far_times(len, up.upper) }
+                    }
+                },
+                _ => {
+                    drop_state(mut t, s.id, ST_MARK1)
+                    add_state(mut t, s.id, fixed)
+                    if most { t.nodes[i].max = len } else { t.nodes[i].min = len }
+                },
+            }
+        }
+    }
+    0
+}
+
+/// The group node that reference `k` of a back reference names.
+priv fn group_of_ref(t: Tree, n: Node, k: u32) -> u32 fails { Fault } {
+    let num: i32 = t.refs[(n.off + k).to_u64()]
+    if num > t.num_mem || num < 0 { fail fault(.InvalidBackref) }
+    t.mems[num.to_u64()]
+}
+
+priv const VARIES: i32 = -1
+/// The top alternatives differ in length but each is fixed, which look-behind can split.
+priv const ALTS_VARY: i32 = -2
+
+/// Length of `root` in characters when it is fixed, else `VARIES` or `ALTS_VARY`.
+priv fn char_length(mut t: Tree, root: u32) -> i32 fails { Fault } {
+    let stack: Vec<Sum> = []
+    let at: u32 = root
+    let varies: bool = false
+    while true {
+        spend(mut t, 1)?
+        let len: u64 = 0
+        let n: Node = node_at(t, at)
+        match n.kind {
+            .List | .Alt => {
+                stack.push(Sum { id: at, next: n.next })
+                at = n.sub
+                continue
+            },
+            .Str => { len = char_count(t.enc, str_bytes(t, n), 0, n.len.to_u64()) },
+            .Word | .Class | .Any => { len = 1 },
+            .Bref => return VARIES,
+            .Call => {
+                if has_state(n, ST_RECURSION) { return VARIES }
+                at = n.sub
+                continue
+            },
+            .Repeat => {
+                if n.lower != n.upper { return VARIES }
+                stack.push(Sum { id: at })
+                at = n.sub
+                continue
+            },
+            .Enclose => match n.enclose {
+                .Memory => {
+                    if has_state(n, ST_LEN_FIXED) {
+                        len = n.char_len.to_u64()
+                    } else {
+                        stack.push(Sum { id: at })
+                        at = n.sub
+                        continue
+                    }
+                },
+                .Absent => (),
+                _ => {
+                    at = n.sub
+                    continue
+                },
+            },
+            .Anchor => (),
+        }
+        while true {
+            if len > INT_MAX.to_u64() { return VARIES }
+            let .Some(s) = stack.try_pop() else { return if varies { ALTS_VARY } else { len.to_i32() } }
+            let up: Node = node_at(t, s.id)
+            match up.kind {
+                .List | .Alt => {
+                    let acc: u64 = if up.kind == .List { s.acc + len } else { len }
+                    if up.kind == .Alt && !s.first && s.acc != len {
+                        if s.id != root { return VARIES }
+                        varies = true
+                    }
+                    if s.next != NIL {
+                        let c: Node = node_at(t, s.next)
+                        stack.push(Sum { id: s.id, next: c.next, acc, first: false })
+                        at = c.sub
+                        break
+                    }
+                    len = acc
+                },
+                .Repeat => { len = far_times(len, up.lower) },
+                _ => {
+                    t.nodes[s.id.to_u64()].char_len = len.to_i32()
+                    add_state(mut t, s.id, ST_LEN_FIXED)
+                },
+            }
+        }
+    }
+    VARIES
+}
+
+/// What an empty loop over `root` has to compare: positions only, or captures too.
+priv fn empty_kind(mut t: Tree, root: u32) -> u8 fails { Fault } {
+    let most: u8 = EMPTY_YES
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(id) {
+        spend(mut t, 1)?
+        let n: Node = node_at(t, id)
+        match n.kind {
+            .List | .Alt => push_items(mut t, mut todo, id)?,
+            .Call => if has_state(n, ST_RECURSION) { return EMPTY_REC } else { todo.push(n.sub) },
+            .Repeat => if n.upper != 0 { todo.push(n.sub) },
+            .Enclose => if n.enclose == .Memory { most = EMPTY_MEM } else { todo.push(n.sub) },
+            _ => (),
+        }
+    }
+    most
+}
+
+/// Add the items of a chain to `todo`, first on top.
+priv fn push_items(mut t: Tree, mut todo: Vec<u32>, head: u32) fails { Fault } {
+    let at: u64 = todo.len()
+    push_cells(mut t, mut todo, head)?
+    for i in at..todo.len() { todo[i] = node_at(t, todo[i]).sub }
+}
