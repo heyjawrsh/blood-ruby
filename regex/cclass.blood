@@ -41,10 +41,6 @@ priv fn set_bits(mut bits: [u64; 4], from: u32, to: u32) {
     }
 }
 
-priv fn flip_bits(bits: [u64; 4], flip: bool) -> [u64; 4] {
-    if flip { [~bits[0], ~bits[1], ~bits[2], ~bits[3]] } else { bits }
-}
-
 priv fn no_bits(bits: [u64; 4]) -> bool { (bits[0] | bits[1] | bits[2] | bits[3]) == 0 }
 
 /// Merge `from..=to` into sorted `pairs`, joining ranges it touches.
@@ -91,15 +87,17 @@ priv fn add_pair(mut pairs: Vec<u32>, a: u32, b: u32) fails { Fault } {
     pairs[low * 2 + 1] = new_to
 }
 
-/// Everything from 0x80 up that `pairs` leaves out.
+/// Everything from 0x80 up that `pairs` leaves out. Empty means no ranges at all, which is not
+/// what a class with only empty ranges would be: Onigmo then goes by the bits alone.
 priv fn not_pairs(pairs: Vec<u32>) -> Vec<u32> fails { Fault } {
     let out: Vec<u32> = []
     if pairs.len() == 0 { return [0x80, LAST_CODE] }
     let pre: u32 = 0x80
     let i: u64 = 0
     while i + 1 < pairs.len() {
-        let from: u32 = pairs[i]
-        if from > 0 && pre <= from - 1 { add_pair(mut out, pre, from - 1)? }
+        // `from` may be 0, and wraps as it does in C.
+        let before: u32 = pairs[i].wrapping_sub(1)
+        if pre <= before { add_pair(mut out, pre, before)? }
         if pairs[i + 1] == LAST_CODE { return out }
         pre = pairs[i + 1] + 1
         i += 2
@@ -108,106 +106,32 @@ priv fn not_pairs(pairs: Vec<u32>) -> Vec<u32> fails { Fault } {
     out
 }
 
-/// `a OR b`, where each side may be negated.
-priv fn or_pairs(a: Vec<u32>, not_a: bool, b: Vec<u32>, not_b: bool) -> Vec<u32> fails { Fault } {
-    if a.len() == 0 && b.len() == 0 { return if not_a || not_b { [0x80, LAST_CODE] } else { [] } }
-    if a.len() == 0 {
-        if not_a { return [0x80, LAST_CODE] }
-        return if not_b { not_pairs(b)? } else { b.clone() }
-    }
-    if b.len() == 0 {
-        if not_b { return [0x80, LAST_CODE] }
-        return if not_a { not_pairs(a)? } else { a.clone() }
-    }
-    // At most one side is negated here; the caller turns two negations into an AND.
-    if not_a { return or_plain(b, not_pairs(a)?)? }
-    or_plain(a, if not_b { not_pairs(b)? } else { b.clone() })?
-}
-
-priv fn or_plain(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> fails { Fault } {
-    let out: Vec<u32> = b.clone()
-    let i: u64 = 0
-    while i + 1 < a.len() {
-        add_pair(mut out, a[i], a[i + 1])?
-        i += 2
-    }
-    out
-}
-
-/// `a AND b`, where at most one side is negated.
-priv fn and_pairs(a: Vec<u32>, not_a: bool, b: Vec<u32>, not_b: bool) -> Vec<u32> fails { Fault } {
-    if a.len() == 0 { return if not_a { b.clone() } else { [] } }
-    if b.len() == 0 { return if not_b { a.clone() } else { [] } }
-    if not_a { return minus_pairs(b, a)? }
-    if not_b { return minus_pairs(a, b)? }
-    let out: Vec<u32> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i + 1 < a.len() && j + 1 < b.len() {
-        let from: u32 = std.num.max(a[i], b[j])
-        let to: u32 = std.num.min(a[i + 1], b[j + 1])
-        if from <= to { add_pair(mut out, from, to)? }
-        if a[i + 1] < b[j + 1] { i += 2 } else { j += 2 }
-    }
-    out
-}
-
-/// The ranges of `a` without those of `b`.
-priv fn minus_pairs(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> fails { Fault } {
-    let out: Vec<u32> = []
-    let j: u64 = 0
-    let i: u64 = 0
-    while i + 1 < a.len() {
-        let from: u32 = a[i]
-        let to: u32 = a[i + 1]
-        while j + 1 < b.len() && b[j + 1] < from { j += 2 }
-        let k: u64 = j
-        let open: bool = true
-        while k + 1 < b.len() && b[k] <= to {
-            if from < b[k] { add_pair(mut out, from, b[k] - 1)? }
-            if b[k + 1] >= to {
-                open = false
-                break
-            }
-            from = b[k + 1] + 1
-            k += 2
-        }
-        if open { add_pair(mut out, from, to)? }
-        i += 2
-    }
-    out
-}
-
-/// `dest = dest AND other` (Onigmo's `and_cclass`). `dest` keeps its `negated` flag.
+/// `dest = dest AND other` (Onigmo's `and_cclass`). Neither is negated while a class is parsed.
 priv fn and_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
-    let na: bool = dest.negated
-    let nb: bool = other.negated
-    let x: [u64; 4] = flip_bits(dest.bits, na)
-    let y: [u64; 4] = flip_bits(other.bits, nb)
-    dest.bits = flip_bits([x[0] & y[0], x[1] & y[1], x[2] & y[2], x[3] & y[3]], na)
+    for i in 0..4u64 { dest.bits[i] = dest.bits[i] & other.bits[i] }
     if !(enc is .Utf8) { return }
-    if na && nb {
-        dest.pairs = or_pairs(dest.pairs, false, other.pairs, false)?
-        return
+    let a: Vec<u32> = std.mem.take(mut dest.pairs)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < a.len() && j + 1 < other.pairs.len() {
+        let from: u32 = std.num.max(a[i], other.pairs[j])
+        let to: u32 = std.num.min(a[i + 1], other.pairs[j + 1])
+        if from <= to { add_pair(mut dest.pairs, from, to)? }
+        if a[i + 1] < other.pairs[j + 1] { i += 2 } else { j += 2 }
     }
-    let p: Vec<u32> = and_pairs(dest.pairs, na, other.pairs, nb)?
-    dest.pairs = if na { not_pairs(p)? } else { move p }
 }
 
-/// `dest = dest OR other` (Onigmo's `or_cclass`). `dest` keeps its `negated` flag.
+/// `dest = dest OR other` (Onigmo's `or_cclass`). Only `other` may be negated.
 priv fn or_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
-    let na: bool = dest.negated
-    let nb: bool = other.negated
-    let x: [u64; 4] = flip_bits(dest.bits, na)
-    let y: [u64; 4] = flip_bits(other.bits, nb)
-    dest.bits = flip_bits([x[0] | y[0], x[1] | y[1], x[2] | y[2], x[3] | y[3]], na)
+    for i in 0..4u64 { dest.bits[i] = dest.bits[i] | (if other.negated { ~other.bits[i] } else { other.bits[i] }) }
     if !(enc is .Utf8) { return }
-    if na && nb {
-        dest.pairs = and_pairs(dest.pairs, false, other.pairs, false)?
-        return
+    let a: Vec<u32> = std.mem.take(mut dest.pairs)
+    dest.pairs = if other.negated { not_pairs(other.pairs)? } else { other.pairs.clone() }
+    let i: u64 = 0
+    while i + 1 < a.len() {
+        add_pair(mut dest.pairs, a[i], a[i + 1])?
+        i += 2
     }
-    let p: Vec<u32> = or_pairs(dest.pairs, na, other.pairs, nb)?
-    dest.pairs = if na { not_pairs(p)? } else { move p }
 }
 
 /// Add a property to `c`, or its complement (Onigmo's `add_ctype_to_cc`).
@@ -249,15 +173,17 @@ priv fn add_ctype_pairs(mut c: Class, ctype: u32, negate: bool) fails { Fault } 
     let prev: u32 = 0
     for i in s.at..s.at + s.n {
         let from: u32 = UCD_RANGES[i * 2]
-        if prev < from {
-            if prev < 0x80 { set_bits(mut c.bits, prev, if from <= 0x80 { from - 1 } else { 0x7f }) }
-            if from > 0x80 { add_pair(mut c.pairs, if prev < 0x80 { 0x80 } else { prev }, from - 1)? }
-        }
+        if prev < 0x80 && prev < from { set_bits(mut c.bits, prev, if from <= 0x80 { from - 1 } else { 0x7f }) }
         prev = UCD_RANGES[i * 2 + 1] + 1
     }
-    if prev < 0x80 {
-        set_bits(mut c.bits, prev, 0x7f)
-        prev = 0x80
+    if prev < 0x80 { set_bits(mut c.bits, prev, 0x7f) }
+    // Onigmo starts over at 0x80 with all the ranges, so gaps between ASCII ranges end up here
+    // too. They decide whether a negated class has any range left.
+    prev = 0x80
+    for i in s.at..s.at + s.n {
+        let from: u32 = UCD_RANGES[i * 2]
+        if prev < from { add_pair(mut c.pairs, prev, from - 1)? }
+        prev = UCD_RANGES[i * 2 + 1] + 1
     }
     if prev < NEGATED_TOP { add_pair(mut c.pairs, prev, NEGATED_TOP)? }
 }
