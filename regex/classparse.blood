@@ -39,7 +39,7 @@ priv fn class_level(mut s: Scan, mut tok: Tok) -> ClassLevel fails { Fault } {
     }
     if tok.kind == .ClassClose {
         // `[]...]` is allowed when another `]` follows.
-        if !has_unescaped_close(s) { fail fault(.EmptyCharClass) }
+        if !closes_later(s) { fail fault(.EmptyCharClass) }
         tok.kind = .Char
     }
     ClassLevel {
@@ -47,9 +47,9 @@ priv fn class_level(mut s: Scan, mut tok: Tok) -> ClassLevel fails { Fault } {
     }
 }
 
-/// Whether a `]` comes later in the whole pattern (Onigmo's `code_exist_check`). A character
-/// after a backslash is not skipped but read again, which is what Onigmo's loop does.
-priv fn has_unescaped_close(s: Scan) -> bool {
+/// Whether a `]` comes later in the whole pattern, escaped or not, as in Onigmo's
+/// `code_exist_check`.
+priv fn closes_later(s: Scan) -> bool {
     for p in s.at..s.pat.len() {
         if s.pat[p] == ']' { return true }
     }

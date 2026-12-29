@@ -1,9 +1,25 @@
 # Writes random patterns and subjects as corpus lines, the same ones for the same seed.
-# Usage: ruby regex/tools/fuzz.rb SEED COUNT [plain|wide|case|calls|broken]
-seed, count, mode = ARGV
+# Usage: ruby regex/tools/fuzz.rb SEED COUNT [plain|wide|case|calls|broken|splice] [FILE...]
+# `splice` cuts patterns from the corpus files apart and joins the pieces.
+seed, count, mode, *files = ARGV
 mode ||= 'plain'
 R = Random.new(seed.to_i)
 def pick(*a) = a[R.rand(a.size)]
+
+if mode == 'splice'
+  pool = files.flat_map { |f| File.readlines(f, chomp: true) }.map(&:split)
+  bytes = ->(h) { h == '-' ? ''.b : [h].pack('H*') }
+  cut = ->(s) { a, b = [R.rand(s.size + 1), R.rand(s.size + 1)].minmax; s.byteslice(a...b) }
+  count.to_i.times do
+    pat = Array.new(R.rand(2..4)) { pt = bytes[pool[R.rand(pool.size)][0]]; R.rand(2) == 0 ? pt : cut[pt] }.join[0, 300]
+    pat = "(?:#{pat})#{pick('*', '+', '?', '{2}', '')}".b if R.rand(3) == 0
+    _, fl, sub = pool[R.rand(pool.size)]
+    sub = (bytes[sub] + bytes[pool[R.rand(pool.size)][2]])[0, 60]
+    fl = [fl, fl, 'i', 'x', 'm', 'imx'][R.rand(6)]
+    puts "#{pat.empty? ? '-' : pat.unpack1('H*')} #{fl} #{sub.empty? ? '-' : sub.unpack1('H*')}"
+  end
+  exit
+end
 
 LETTERS = {
   'plain' => %w[a b c A 0 1 _ - .], 'calls' => %w[a b c ( )], 'broken' => %w[a b],

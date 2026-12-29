@@ -109,8 +109,9 @@ priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes
             out.push_str("BUG\n")
             return
         },
-        _ => {
-            out.push_str("X\n")
+        // What Ruby raises on, whatever the reason.
+        e => {
+            out.push_str(if e is .SubjectTooLong { "BUG\n" } else { "X\n" })
             return
         },
     }

@@ -200,12 +200,6 @@ priv fn drop_state(mut t: Tree, id: u32, bits: u32) {
     t.nodes[i].state = t.nodes[i].state & ~bits
 }
 
-priv fn swap_nodes(mut t: Tree, a: u32, b: u32) {
-    let x: Node = node_at(t, a)
-    t.nodes[a.to_u64()] = node_at(t, b)
-    t.nodes[b.to_u64()] = x
-}
-
 priv fn cell(mut t: Tree, kind: NodeKind, sub: u32, next: u32) -> u32 fails { Fault } {
     add_node(mut t, Node { kind, sub, next })?
 }
