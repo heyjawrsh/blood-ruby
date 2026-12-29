@@ -1,0 +1,251 @@
+/// `String#to_f`, `Kernel#Float` and float literals.
+///
+/// `strtod` follows the scanner of `ruby_strtod` in CRuby's `missing/dtoa.c` (David M. Gay, Lucent
+/// Technologies; see NOTICE.md) and `read_float` follows `rb_cstr_to_dbl_raise` in `object.c`. Both
+/// drop digits past a limit, which shows in the last bit of long inputs, so the limits are kept.
+namespace ruby.text
+
+/// Fraction digits are ignored once this many significant digits were read.
+priv const MAX_DIGITS: u64 = 60
+
+/// `String#to_f`: reads as far as the text is a number, `0.0` when it is not one.
+pub fn string_to_f(bytes: [u8]) -> f64 {
+    let end = bytes.find_byte(0, bytes.len(), 0)
+    read_float(bytes[0..end], false) ?? 0.0
+}
+
+/// `Kernel#Float(string)`: the whole text must be a number, spaces around it aside.
+pub fn string_to_float(bytes: [u8], encoding: Encoding) -> f64 fails { ruby.num.RubyError } {
+    if bytes.find_byte(0, bytes.len(), 0) < bytes.len() {
+        fail ruby.num.RubyError.new(.Argument, "string for Float contains null byte")
+    }
+    let .Some(value) = read_float(bytes, true) else {
+        let message: Vec<u8> = std.bytes.of_str("invalid value for Float(): ")
+        push_inspect(mut message, bytes, encoding)
+        fail ruby.num.RubyError { class: .Argument, message }
+    }
+    value
+}
+
+/// The value of a float literal without a sign, such as `1_0.5e-3`, rounded to nearest. `.None` when
+/// the text is not a number. Unlike `Kernel#Float`, a literal uses all its digits.
+pub fn float_literal(bytes: [u8]) -> Option<f64> {
+    if bytes.len() == 0 || digit_of(bytes[0]) > 9 { return .None }
+    let digits: Vec<u8> = []
+    for b in bytes { if b != '_' { digits.push_byte(b) } }
+    let (_, end) = strtod(digits, 0)
+    if end != digits.len() || byte_or_nul(digits, 1) == 'x' || byte_or_nul(digits, 1) == 'X' { return .None }
+    .Some(std.num.parse_f64_bytes(digits) ?? 0.0)
+}
+
+/// Reads a number from text without NUL bytes. `.None` when `strict` and the text is not one.
+priv fn read_float(text: [u8], strict: bool) -> Option<f64> {
+    let at: u64 = 0
+    while is_space(byte_or_nul(text, at)) { at += 1 }
+    if !strict && starts_hex(text, at) { return .Some(0.0) }
+    let (value, end) = strtod(text, at)
+    if end == at { return if strict { .None } else { .Some(value) } }
+    if end >= text.len() { return .Some(value) }
+    // Copy the number without its underscores, then read it again.
+    let copy: Vec<u8> = []
+    let room: u64 = MAX_DIGITS
+    let previous: u8 = 0
+    let dot_seen = false
+    let radix: u8 = 10
+    let exponent_letter: u8 = 'e'
+    if text[at] == '+' || text[at] == '-' {
+        previous = text[at]
+        copy.push_byte(previous)
+        at += 1
+    }
+    if byte_or_nul(text, at) == '0' {
+        previous = '0'
+        copy.push_byte('0')
+        at += 1
+        let next = byte_or_nul(text, at)
+        let skip_zeros = next == '0'
+        if next == 'x' || next == 'X' {
+            previous = 'x'
+            copy.push_byte('x')
+            radix = 16
+            exponent_letter = 'p'
+            at += 1
+            skip_zeros = byte_or_nul(text, at) == '0'
+        }
+        if skip_zeros { while byte_or_nul(text, at) == '0' { at += 1 } }
+    }
+    while at < end && copy.len() < room {
+        previous = text[at]
+        copy.push_byte(previous)
+        at += 1
+    }
+    while at < text.len() {
+        if text[at] == '_' {
+            let between = copy.len() > 0 && digit_of(previous) < radix
+            if between { at += 1 }
+            if !between || digit_of(byte_or_nul(text, at)) >= radix {
+                if strict { return .None }
+                break
+            }
+        }
+        previous = text[at]
+        at += 1
+        if room == MAX_DIGITS && (previous | 32) == exponent_letter {
+            room = MAX_DIGITS + 9
+            copy.push_byte(previous)
+            let sign = byte_or_nul(text, at)
+            if sign == '+' || sign == '-' {
+                previous = sign
+                copy.push_byte(sign)
+                at += 1
+            }
+            if byte_or_nul(text, at) == '0' {
+                previous = '0'
+                copy.push_byte('0')
+                while byte_or_nul(text, at) == '0' { at += 1 }
+            }
+            radix = 10
+            continue
+        }
+        if is_space(previous) {
+            while is_space(byte_or_nul(text, at)) { at += 1 }
+            if at < text.len() {
+                if strict { return .None }
+                break
+            }
+        } else {
+            let wrong = if previous == '.' { dot_seen } else { digit_of(previous) >= radix }
+            if previous == '.' { dot_seen = true }
+            if wrong {
+                if strict { return .None }
+                break
+            }
+        }
+        if copy.len() < room { copy.push_byte(previous) }
+    }
+    if !strict && starts_hex(copy, 0) { return .Some(0.0) }
+    let (again, stop) = strtod(copy, 0)
+    if strict {
+        if stop == 0 { return .None }
+        while is_space(byte_or_nul(copy, stop)) { stop += 1 }
+        if stop < copy.len() { return .None }
+    }
+    .Some(again)
+}
+
+priv fn starts_hex(text: [u8], at: u64) -> bool {
+    byte_or_nul(text, at) == '0' && (byte_or_nul(text, at + 1) | 32) == 'x'
+}
+
+/// Reads a number at `start`: its value and where it ends, or `(0.0, start)` when there is none.
+priv fn strtod(text: [u8], start: u64) -> (f64, u64) {
+    let nothing: (f64, u64) = (0.0, start)
+    let at = start
+    while is_space(byte_or_nul(text, at)) { at += 1 }
+    let negative = false
+    let sign = byte_or_nul(text, at)
+    if sign == '+' || sign == '-' {
+        negative = sign == '-'
+        at += 1
+    }
+    if at >= text.len() { return nothing }
+    if starts_hex(text, at) {
+        let .Some((value, end)) = read_hex(text, at + 2) else { return nothing }
+        return (if negative { -value } else { value }, end)
+    }
+    let zero: f64 = if negative { -0.0 } else { 0.0 }
+    let leading_zero = text[at] == '0'
+    while byte_or_nul(text, at) == '0' { at += 1 }
+    if at >= text.len() { return (zero, at) }
+    let digits: Vec<u8> = []
+    while digit_of(byte_or_nul(text, at)) < 10 {
+        digits.push_byte(text[at])
+        at += 1
+    }
+    // How many digits of `digits` are behind the point, and the zeros read but not yet stored.
+    let scale: u64 = 0
+    let zeros: u64 = 0
+    if byte_or_nul(text, at) == '.' {
+        at += 1
+        while digit_of(byte_or_nul(text, at)) < 10 {
+            let digit = text[at]
+            at += 1
+            zeros += 1
+            if digits.len() > MAX_DIGITS || digit == '0' { continue }
+            scale += zeros
+            if digits.len() > 0 { push_fill(mut digits, '0', zeros.to_i64() - 1) }
+            digits.push_byte(digit)
+            zeros = 0
+        }
+    }
+    let empty = digits.len() == 0 && zeros == 0 && !leading_zero
+    let exponent: i64 = 0
+    if (byte_or_nul(text, at) | 32) == 'e' {
+        if empty { return nothing }
+        let after = at + 1
+        let exponent_sign = byte_or_nul(text, after)
+        if exponent_sign == '+' || exponent_sign == '-' { after += 1 }
+        if digit_of(byte_or_nul(text, after)) < 10 {
+            while digit_of(byte_or_nul(text, after)) < 10 {
+                if exponent < 19999 { exponent = exponent * 10 + (text[after] - '0').to_i64() }
+                after += 1
+            }
+            if exponent > 19999 { exponent = 19999 }
+            if exponent_sign == '-' { exponent = -exponent }
+            at = after
+        }
+    }
+    if empty { return nothing }
+    if digits.len() == 0 { return (zero, at) }
+    digits.push_byte('e')
+    digits.push_i64(exponent - scale.to_i64())
+    let value = std.num.parse_f64_bytes(digits) ?? 0.0;
+    (if negative { -value } else { value }, at)
+}
+
+/// The digits after `0x`. Each step rounds as CRuby's does.
+priv fn read_hex(text: [u8], start: u64) -> Option<(f64, u64)> {
+    let at = start
+    let sum: f64 = 0.0
+    let weight: f64 = 1.0
+    let exponent: i64 = -4
+    if digit_of(byte_or_nul(text, at)) >= 16 && byte_or_nul(text, at) != '.' { return .None }
+    if text[at] == '0' {
+        while byte_or_nul(text, at) == '0' { at += 1 }
+        if at >= text.len() { return .Some((0.0, at)) }
+    }
+    while digit_of(byte_or_nul(text, at)) < 16 {
+        sum += weight * digit_of(text[at]).to_f64()
+        exponent += 4
+        weight = weight / 16.0
+        at += 1
+    }
+    if byte_or_nul(text, at) == '.' {
+        at += 1
+        if exponent < 0 && digit_of(byte_or_nul(text, at)) < 16 {
+            while byte_or_nul(text, at) == '0' {
+                at += 1
+                exponent -= 4
+            }
+        }
+        while digit_of(byte_or_nul(text, at)) < 16 {
+            sum += weight * digit_of(text[at]).to_f64()
+            weight = weight / 16.0
+            at += 1
+        }
+    }
+    if (byte_or_nul(text, at) | 32) == 'p' {
+        at += 1
+        let sign = byte_or_nul(text, at)
+        if sign == '+' || sign == '-' { at += 1 }
+        if digit_of(byte_or_nul(text, at)) >= 10 { return .None }
+        let power: i64 = 0
+        while digit_of(byte_or_nul(text, at)) < 10 {
+            // Past this the result is infinite or zero whatever follows.
+            if power < 1_000_000_000 { power = power * 10 + (text[at] - '0').to_i64() }
+            at += 1
+        }
+        exponent += if sign == '-' { -power } else { power }
+    }
+    .Some((ruby.num.ldexp(sum, exponent), at))
+}

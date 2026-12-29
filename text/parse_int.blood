@@ -1,0 +1,155 @@
+/// `String#to_i`, `#hex`, `#oct`, `Kernel#Integer` and integer literals. The scanner follows
+/// `rb_int_parse_cstr` and `str2big_scan_digits` in CRuby's `bignum.c`.
+namespace ruby.text
+
+/// Whether C `isspace` accepts the byte.
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// The value of a digit in any radix up to 36, or 99.
+priv fn digit_of(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'z' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'Z' { return b - 'A' + 10 }
+    99
+}
+
+/// `String#to_i(radix)`: reads as far as the text is a number, `0` when it is not one. Radix `0`
+/// follows the prefix (`0x`, `0b`, `0o`, `0d`, `0`).
+pub fn string_to_i(bytes: [u8], radix: i32) -> ruby.num.Int fails { ruby.num.RubyError } {
+    if radix < 0 { fail invalid_radix(radix) }
+    scan_int(bytes, radix, false)? ?? ruby.num.Int.Small(0)
+}
+
+/// `String#hex`.
+pub fn string_hex(bytes: [u8]) -> ruby.num.Int {
+    (scan_int(bytes, 16, false) ?? .None) ?? ruby.num.Int.Small(0)
+}
+
+/// `String#oct`: octal unless a prefix says otherwise.
+pub fn string_oct(bytes: [u8]) -> ruby.num.Int {
+    (scan_int(bytes, -8, false) ?? .None) ?? ruby.num.Int.Small(0)
+}
+
+/// `Kernel#Integer(string, base)`: the whole text must be a number, spaces around it aside. Base `0`
+/// (the default in Ruby) follows the prefix; a negative base is the radix to use without one.
+pub fn string_to_integer(bytes: [u8], encoding: Encoding, base: i32) -> ruby.num.Int fails { ruby.num.RubyError } {
+    let .Some(value) = scan_int(bytes, base, true)? else {
+        let message: Vec<u8> = std.bytes.of_str("invalid value for Integer(): ")
+        push_inspect(mut message, bytes, encoding)
+        fail ruby.num.RubyError { class: .Argument, message }
+    }
+    value
+}
+
+/// The value of an integer literal without a sign, such as `1_000`, `0x1f` or `017`. `.None` when the
+/// text is not one.
+pub fn int_literal(bytes: [u8]) -> Option<ruby.num.Int> {
+    if bytes.len() == 0 || digit_of(bytes[0]) > 9 { return .None }
+    scan_int(bytes, 0, true) ?? .None
+}
+
+/// Reads an integer. `strict` asks for the whole text. `.None` means there is no number.
+priv fn scan_int(bytes: [u8], base: i32, strict: bool) -> Option<ruby.num.Int> fails { ruby.num.RubyError } {
+    let end = bytes.len()
+    let at: u64 = 0
+    let negative = false
+    while at < end && is_space(bytes[at]) { at += 1 }
+    if end > 0 && at == end { return .None }
+    let sign = byte_or_nul(bytes, at)
+    if sign == '+' || sign == '-' {
+        negative = sign == '-'
+        at += 1
+        if at == end { return .None }
+    }
+    let radix = base
+    let prefix_radix: i32 = if byte_or_nul(bytes, at) == '0' && at + 1 < end {
+        match bytes[at + 1] {
+            'x' | 'X' => 16,
+            'b' | 'B' => 2,
+            'o' | 'O' => 8,
+            'd' | 'D' => 10,
+            _ => 0,
+        }
+    } else {
+        -1
+    }
+    if base <= 0 {
+        radix = if prefix_radix > 0 {
+            prefix_radix
+        } else if prefix_radix == 0 {
+            8
+        } else if base < -1 {
+            0i32.wrapping_sub(base)
+        } else {
+            10
+        }
+    }
+    if prefix_radix > 0 && prefix_radix == radix {
+        at += 2
+        if at == end { return .None }
+    }
+    if radix < 2 || radix > 36 { fail invalid_radix(radix) }
+    if at == end { return .None }
+    let limit = radix.to_u8()
+    if bytes[at] == '0' && at + 1 < end {
+        // Zeros in front, with single underscores between them.
+        let underscores: u64 = 0
+        while at < end {
+            let next = byte_or_nul(bytes, at + 1)
+            let last = next == 0 || is_space(next)
+            if bytes[at] == '0' {
+                if last { break }
+                underscores = 0
+            } else if bytes[at] == '_' {
+                underscores += 1
+                if underscores >= 2 || last { break }
+            } else {
+                break
+            }
+            at += 1
+        }
+    }
+    if digit_of(byte_or_nul(bytes, at)) >= limit { return .None }
+    let start = at
+    let value: u64 = 0
+    let small = true
+    while at < end && digit_of(bytes[at]) < limit {
+        let digit = digit_of(bytes[at]).to_u64()
+        if small && value <= (std.u64.MAX - digit) / limit.to_u64() {
+            value = value * limit.to_u64() + digit
+        } else {
+            small = false
+        }
+        at += 1
+    }
+    if small && byte_or_nul(bytes, at) != '_' {
+        if strict { while at < end { if !is_space(bytes[at]) { return .None } else { at += 1 } } }
+        let magnitude = ruby.num.Int.from_u64(value)
+        return .Some(if negative { magnitude.neg() } else { magnitude })
+    }
+    let digits: str = if negative { "-" } else { "" }
+    at = start
+    // An underscore not yet followed by a digit.
+    let pending = false
+    while at < end {
+        let c = bytes[at]
+        if c == '_' {
+            if pending { if strict { return .None } else { break } }
+            pending = true
+        } else if digit_of(c) < limit {
+            pending = false
+            digits.push_byte(c & 127)
+        } else {
+            break
+        }
+        at += 1
+    }
+    if strict {
+        if pending { return .None }
+        while at < end && is_space(bytes[at]) { at += 1 }
+        // CRuby stops at a NUL here, so `Integer("1_0\0x")` is 10.
+        if at < end && bytes[at] != 0 { return .None }
+    }
+    let parsed = std.bigint.BigInt.parse_radix(digits, radix.to_u32()) catch { std.Malformed { .. } => return .None }
+    .Some(ruby.num.Int.from_big(parsed))
+}

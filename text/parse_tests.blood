@@ -1,0 +1,67 @@
+namespace ruby.text
+
+priv fn error_text(e: ruby.num.RubyError) -> str { "${e.class.name()}: ${shown(e.message)}" }
+
+/// `Integer(text, base)` in decimal, or its error.
+priv fn integer(text: [u8], base: i32) -> str {
+    match try string_to_integer(text, .Utf8, base) {
+        .Ok(x) => "$x",
+        .Err(e) => error_text(e),
+    }
+}
+
+/// `Float(text)`, or its error.
+priv fn float(text: [u8]) -> str {
+    match try string_to_float(text, .Utf8) {
+        .Ok(x) => float_text(x),
+        .Err(e) => error_text(e),
+    }
+}
+
+test "String#to_i reads a prefix" {
+    assert string_to_i("  -12_3abc", 10)? is .Small(-123)
+    assert string_to_i("0x1f", 16)? is .Small(31)
+    assert string_to_i("0x1f", 10)? is .Small(0)
+    assert string_to_i("017", 0)? is .Small(15)
+    assert string_to_i("12", 0)? is .Small(12)
+    assert string_to_i("1__2", 10)? is .Small(1)
+    assert string_to_i("", 10)? is .Small(0)
+    assert "${string_to_i("123456789012345678901234567890", 10)?}" == "123456789012345678901234567890"
+    assert (try string_to_i("1", 1)) is .Err(_)
+    assert string_hex("-0xff") is .Small(-255)
+    assert string_oct("0b101") is .Small(5)
+    assert string_oct("789") is .Small(7)
+}
+
+test "Kernel#Integer is strict" {
+    assert integer(" 0b1_01 ", 0) == "5"
+    assert integer("zz", 36) == "1295"
+    assert integer("z", -36) == "35"
+    assert integer("08", 0) == "ArgumentError: invalid value for Integer(): \"08\""
+    assert integer("1_", 0) == "ArgumentError: invalid value for Integer(): \"1_\""
+    assert integer("", 0) == "ArgumentError: invalid value for Integer(): \"\""
+    assert integer(b"1\x00", 0) == "ArgumentError: invalid value for Integer(): \"1\\u0000\""
+    assert integer("1", 37) == "ArgumentError: invalid radix 37"
+}
+
+test "String#to_f and Kernel#Float" {
+    assert string_to_f("1_0.5e1x") == 105.0
+    assert string_to_f("0x1p3") == 0.0
+    assert string_to_f(".5") == 0.5
+    assert string_to_f("abc") == 0.0
+    assert float("1.") == "1.0"
+    assert float(" 1e400 ") == "Infinity"
+    assert float("0x1.8p1") == "3.0"
+    assert float("-0x.8") == "-0.5"
+    assert float("1e") == "ArgumentError: invalid value for Float(): \"1e\""
+    assert float("1__0") == "ArgumentError: invalid value for Float(): \"1__0\""
+    assert float(b"1\x00") == "ArgumentError: string for Float contains null byte"
+}
+
+test "literals" {
+    assert int_literal("0b1_1") is .Some(.Small(3))
+    assert int_literal("-1") is .None
+    assert int_literal("09") is .None
+    assert float_literal("1_0.5e-1") is .Some(x) && x == 1.05
+    assert float_literal("1.5x") is .None
+}

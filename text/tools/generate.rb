@@ -189,6 +189,14 @@ def argument_for(format)
   end
 end
 
+# Prints a format case unless a width or precision would make gigabytes of output on both sides.
+def format_case(op, head, format, args)
+  huge = ->(n) { n.abs.between?(200_000, 2**31) }
+  return if format.scan(/\d+/n).any? { huge[_1.to_i] }
+  return if format.include?("*") && args.any? { |a| a.start_with?("i:") ? huge[a[2..].to_i] : a.start_with?("f:") && (x = [a[2..]].pack("H*").unpack1("G")).finite? && huge[x.to_i] }
+  puts [op, *head, hex(format), *args].join(" ")
+end
+
 # --- Operations ----------------------------------------------------------------------------------
 INT_OPS = %w[+ - * / % ** & | ^ << >> <=> == divmod fdiv gcd lcm remainder pow].freeze
 
@@ -326,12 +334,19 @@ op("fmt") do
   small = [0, 1, -1, 5, 7, 8, -8, 15, 16, -16, 255, -255, -256, 2**63, -2**63, 2**64, -2**64, 2**70, -2**70, -(2**64) - 1, -5 * 8**30]
   %w[d x X o b B].each { |c| FLAGS.product(["", "12", "90"], ["", ".0", ".1", ".5", ".30"], small) { |g, w, p, n| puts "fmt #{hex("%#{g}#{w}#{p}#{c}")} i:#{n}" if R.rand(3) == 0 } }
   %w[e f g a].each { |c| FLAGS.product(["", "12", "30"], ["", ".0", ".1", ".5", ".20"], [0.0, -0.0, 1.0, -1.5, 0.5, 2.5, 1e10, 1e-5, 1e100, 123456.0, 999999.5, Float::NAN, -Float::INFINITY, Float::MAX, 5e-324]) { |g, w, p, x| puts "fmt #{hex("%#{g}#{w}#{p}#{c}")} f:#{bits(x)}" if R.rand(3) == 0 } }
-  (BAD_FORMATS + H_STRINGS.select { _1.include?("%") }).each { |f| ["", " i:5", " i:5 i:6", " i:5 i:-6 i:7", " s:c3a9", " f:3ff8000000000000 i:3", " n"].each { |a| puts "fmt #{hex(f)}#{a}" } }
+  (BAD_FORMATS + H_STRINGS.select { _1.include?("%") }).each { |f| ["", "i:5", "i:5 i:6", "i:5 i:-6 i:7", "s:c3a9", "f:3ff8000000000000 i:3", "n"].each { |a| format_case("fmt", [], f, a.split) } }
   [0, 1, 5, 100, 400, 1026, 1027, 1100].each { |p| [0.1, 1e300, 5e-324, 123.456, Float::MAX].each { |x| %w[f e g a].each { |c| puts "fmt #{hex("%.#{p}#{c}")} f:#{bits(x)}", "fmt #{hex("%#.#{p}#{c}")} f:#{bits(x)}" } } }
+  40_000.times do # Values that read as halfway cases in decimal.
+    digits = R.rand(1..14)
+    x = "#{R.rand(10**(digits - 1)...10**digits)}5e#{e = R.rand(2) == 0 ? -R.rand(0..digits + 2) : R.rand(-320..290)}".to_f
+    x = [x, x.next_float, x.prev_float].sample(random: R) if R.rand(3) == 0
+    c = R.rand(2) == 0 && e.between?(-17, 0) ? "f" : "egEG"[R.rand(4)]
+    puts "fmt #{hex("%#{"#" if R.rand(6) == 0}.#{c == "f" ? [-e - 1, 0].max : c.downcase == "e" ? digits - 1 : digits}#{c}")} f:#{bits(x)}"
+  end
   60_000.times do
     f = rand_format
     count = R.rand(20) == 0 ? R.rand(0..3) : [f.count("%*"), 1].max
-    puts "fmt #{hex(f)}#{Array.new(count) { |i| " " + (i == 0 ? argument_for(f) : rand_argument) }.join}"
+    format_case("fmt", [], f, Array.new(count) { |i| i == 0 ? argument_for(f) : rand_argument })
   end
 end
 

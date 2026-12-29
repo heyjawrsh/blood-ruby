@@ -162,6 +162,12 @@ def evaluate_extra(op, f)
   end
 end
 
+# In pieces, because macOS refuses a write of 2 GiB or more.
+def flush(output)
+  0.step(output.bytesize - 1, 1 << 28) { |at| $stdout.write(output.byteslice(at, 1 << 28)) }
+  output.clear
+end
+
 $stdin.binmode
 $stdout.binmode
 output = +""
@@ -177,8 +183,7 @@ $stdin.each_line("\n", chomp: true) do |line|
     EXTRA ? "E #{e.class} #{hex(e.message.b)}" : "E #{e.class}"
   end << "\n"
   if output.bytesize > 1 << 16
-    $stdout.write(output)
-    output.clear
+    flush(output)
   end
 end
-$stdout.write(output)
+flush(output)
