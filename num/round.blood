@@ -1,0 +1,159 @@
+/// `round`, `floor`, `ceil` and `truncate` for Integer and Float, with digit counts.
+namespace ruby.num
+
+/// CRuby answers zero without computing when `10 ** -digits` is far above the value.
+priv fn rounds_to_zero(x: Int, digits: i32) -> bool {
+    let bytes: u64 = if x is .Big(b) { (b.bit_len() + 7) / 8 } else { 8 }
+    -0.415241 * digits.to_f64() - 0.125 > bytes.to_f64()
+}
+
+/// `Integer#round`, `#floor`, `#ceil` and `#truncate` with a digit count. A count of zero or more
+/// returns the value unchanged.
+pub fn Int.round_to(x: Int, digits: i32, how: Rounding) -> Int fails { RubyError } {
+    if digits >= 0 { return x.clone() }
+    let negative = x.is_negative()
+    // Floor of a negative value and ceil of a positive one never reach zero.
+    let away = match how {
+        .Floor => negative,
+        .Ceil => !negative && !x.is_zero(),
+        _ => false,
+    }
+    if !away && rounds_to_zero(x, digits) { return .Small(0) }
+    if digits == std.i32.MIN { fail RubyError.new(.Argument, "exponent is too large") }
+    let unit = pow10((-digits.to_i64()).to_u64())?
+    let (quotient, rest) = Int.divmod(x, unit)?
+    if rest.is_zero() {
+        // CRuby 4.1.0 moves a negative Bignum one unit up even when nothing is cut off:
+        // `(-5 * 10**18).truncate(-1)` is -4999999999999999990.
+        let both_fixnum = x is .Small(n) && is_fixnum(n) && unit is .Small(u) && is_fixnum(u)
+        return if how is .Truncate && negative && !both_fixnum { Int.add(x, unit) } else { x.clone() }
+    }
+    let up = match how {
+        .Floor => false,
+        .Ceil => true,
+        .Truncate => negative,
+        .Round(half) => match std.Ord.cmp(Int.add(rest, rest), unit) {
+            .Less => false,
+            .Greater => true,
+            .Equal => match half {
+                .Up => !negative,
+                .Down => negative,
+                .Even => quotient.is_odd(),
+            },
+        },
+    }
+    if up { Int.sub(Int.add(x, unit), rest) } else { Int.sub(x, rest) }
+}
+
+/// CRuby's `ACCURATE_POW10`: the digit counts it scales by in Float arithmetic.
+priv const POWERS: [f64; 15] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14
+]
+
+/// `Float#round`, `#floor`, `#ceil` and `#truncate` with a digit count: a Float when the count is
+/// positive, an Integer otherwise.
+pub fn float_round_to(x: f64, digits: i32, how: Rounding) -> Num fails { RubyError } {
+    let way: Rounding = if how is .Truncate {
+        if (x.to_bits() >> 63) != 0 { .Ceil } else { .Floor }
+    } else {
+        how
+    }
+    if x == 0.0 { return if digits > 0 { .Float(x) } else { .Int(.Small(0)) } }
+    if digits <= 0 {
+        if way is .Round(_) && digits < 0 { return .Int(float_to_int(x)?.round_to(digits, way)?) }
+        let whole = match way {
+            .Round(half) => round_scaled(x, 1.0, half),
+            .Ceil => x.ceil(),
+            _ => x.floor(),
+        }
+        return .Int(whole_to_int(whole)?.round_to(digits, way)?)
+    }
+    if way is .Round(_) && (x.is_nan() || x.is_infinite()) { return .Float(x) }
+    let exponent = frexp_exponent(x)
+    let count = digits.to_i64()
+    if count >= 17 - (if exponent > 0 { exponent / 4 } else { exponent / 3 - 1 }) { return .Float(x) }
+    let vanishes = count < -(if exponent > 0 { exponent / 3 + 1 } else { exponent / 4 })
+    let towards_zero = match way {
+        .Floor => x > 0.0,
+        .Ceil => x < 0.0,
+        _ => true,
+    }
+    if vanishes && towards_zero { return .Float(0.0) }
+    if count >= 15 { return .Float(round_exactly(x, count.to_u64(), way)?) }
+    let scale = POWERS[count.to_u64()]
+    .Float(match way {
+        .Round(half) => round_scaled(x, scale, half) / scale,
+        .Ceil => (x * scale).ceil() / scale,
+        _ => {
+            let whole = (x * scale).floor()
+            let next = (whole + 1.0) / scale
+            if next > x { whole / scale } else { next }
+        },
+    })
+}
+
+/// `x * scale` rounded to a whole number, then corrected as CRuby does for the error of the product.
+priv fn round_scaled(x: f64, scale: f64, half: RoundHalf) -> f64 {
+    let toward: f64 = if x > 0.0 { 1.0 } else { -1.0 }
+    match half {
+        .Up => {
+            let whole = (x * scale).round()
+            if scale == 1.0 { return whole }
+            let next = (whole + toward * 0.5) / scale
+            if (if x > 0.0 { next <= x } else { next >= x }) { whole + toward } else { whole }
+        },
+        .Down => {
+            let whole = (x * scale).round()
+            let previous = (whole - toward * 0.5) / scale
+            if (if x > 0.0 { previous >= x } else { previous <= x }) { whole - toward } else { whole }
+        },
+        .Even => {
+            let units = x.trunc()
+            let part = if x.is_infinite() { 0.0 } else { x - units }
+            let scaled_units = units * scale
+            let scaled = part * scale
+            let whole = scaled.trunc()
+            let sum = scaled_units + whole
+            let rest = (scaled - whole).abs()
+            let next = (sum + toward * 0.5) / scale
+            let step = if rest > 0.5 {
+                1.0
+            } else if rest == 0.5 || (if x > 0.0 { next <= x } else { next >= x }) {
+                sum.abs() % 2.0
+            } else {
+                0.0
+            }
+            scaled_units + (whole + toward * step)
+        },
+    }
+}
+
+/// Rounds the exact value of `x` at `digits` decimals, then converts back to a Float.
+priv fn round_exactly(x: f64, digits: u64, how: Rounding) -> f64 fails { RubyError } {
+    if x.is_nan() || x.is_infinite() { let _ = whole_to_int(x)? }
+    // |x| is `mantissa * 2**shift`.
+    let shift = frexp_exponent(x) - 53
+    let mantissa = whole_to_int(ldexp(x, -shift))?
+    let scale = pow10(digits)?
+    let top = Int.mul(mantissa, scale)?
+    let bottom: Int = .Small(1)
+    if shift > 0 { top = shift_left(top, shift.to_u64())? } else { bottom = shift_left(bottom, (-shift).to_u64())? }
+    let (quotient, rest) = Int.divmod(top, bottom)?
+    let up = match how {
+        .Ceil => !rest.is_zero(),
+        .Round(half) => match std.Ord.cmp(Int.add(rest, rest), bottom) {
+            .Less => false,
+            .Greater => true,
+            .Equal => match half {
+                .Up => x > 0.0,
+                .Down => x < 0.0,
+                .Even => quotient.is_odd(),
+            },
+        },
+        _ => false,
+    }
+    if up { quotient = Int.add(quotient, .Small(1)) }
+    // CRuby divides as a Rational in lowest terms.
+    let common = Int.gcd(quotient, scale)
+    Int.fdiv(Int.div(quotient, common)?, Int.div(scale, common)?)
+}

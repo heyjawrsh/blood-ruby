@@ -1,0 +1,132 @@
+/// `Integer#**`, `Integer#pow` with a modulus, and the numeric results they return.
+namespace ruby.num
+
+/// A numeric result whose Ruby class depends on the values.
+pub enum Num {
+    Int(Int)
+    Float(f64)
+    /// In lowest terms, with a positive denominator.
+    Rational { num: Int, den: Int }
+    Complex { re: f64, im: f64 }
+}
+
+/// CRuby refuses a power whose result would pass this many bits.
+priv const CRUBY_POWER_BITS: u64 = 17_179_869_184
+
+/// `x ** exponent`. A negative exponent gives a Rational.
+pub fn Int.pow(x: Int, exponent: Int) -> Num fails { RubyError } {
+    if x is .Small(n) && (n == 1 || n == -1) {
+        return .Int(.Small(if n == -1 && exponent.is_odd() { -1 } else { 1 }))
+    }
+    if !exponent.is_negative() { return .Int(pow_positive(x, exponent)?) }
+    if x.is_zero() { fail RubyError.zero_division() }
+    let power = pow_positive(x, exponent.neg())?
+    if power.is_negative() { .Rational { num: .Small(-1), den: power.neg() } } else { .Rational { num: .Small(1), den: power } }
+}
+
+/// `x ** exponent` for an exponent that is not negative.
+priv fn pow_positive(x: Int, exponent: Int) -> Int fails { RubyError } {
+    if exponent.is_zero() { return .Small(1) }
+    if x.is_zero() || exponent is .Small(1) { return x.clone() }
+    if x is .Small(n) && (n == 1 || n == -1) {
+        return .Small(if n == -1 && exponent.is_odd() { -1 } else { 1 })
+    }
+    let .Small(count) = exponent else { fail RubyError.new(.Argument, "exponent is too large") }
+    let bits = magnitude_bits(x)
+    let left = count.to_u64()
+    if left > CRUBY_POWER_BITS / bits { fail power_too_large(x, left) }
+    if left > MAX_BITS / bits { fail RubyError.no_memory() }
+    if x is .Small(n) && (try pow_small(n, left)).ok() is .Some(power) { return .Small(power) }
+    Int.from_big(x.to_big().pow(left.to_u32()))
+}
+
+/// CRuby squares a small base while the exponent is even before it applies its limit, so the bits
+/// it counts can differ from `bits * exponent` near the limit.
+priv fn power_too_large(x: Int, exponent: u64) -> RubyError {
+    let left = exponent
+    if x is .Small(n) {
+        let base = std.i64.unsigned_abs(n)
+        while (left & 1) == 0 && base < 3_037_000_500 {
+            base = base * base
+            left = left >> 1
+        }
+        let bits: u64 = 64 - base.leading_zeros()
+        if left <= CRUBY_POWER_BITS / bits { return RubyError.no_memory() }
+    }
+    RubyError.new(.Argument, "exponent is too large")
+}
+
+priv fn pow_small(x: i64, exponent: u64) -> i64 fails { std.Overflow } {
+    let result: i64 = 1
+    let base = x
+    let left = exponent
+    loop {
+        if (left & 1) != 0 { result = std.i64.checked_mul(result, base)? }
+        left = left >> 1
+        if left == 0 { break }
+        base = std.i64.checked_mul(base, base)?
+    }
+    result
+}
+
+/// `10 ** exponent`.
+priv fn pow10(exponent: u64) -> Int fails { RubyError } {
+    pow_positive(.Small(10), Int.from_u64(exponent))?
+}
+
+/// `Integer#pow(exponent, modulus)`: the result has the sign of `modulus`.
+pub fn Int.pow_mod(x: Int, exponent: Int, modulus: Int) -> Int fails { RubyError } {
+    if exponent.is_negative() {
+        fail RubyError.new(.Range, "Integer#pow() 1st argument cannot be negative when 2nd argument specified")
+    }
+    if modulus.is_zero() { fail RubyError.zero_division() }
+    let size = modulus.abs()
+    if size is .Small(1) { return .Small(0) }
+    let base = x.modulo(size)?
+    let result: Int = .Small(1)
+    if size is .Small(m) && base is .Small(b) {
+        result = .Small(pow_mod_u64(b.to_u64(), exponent, m.to_u64()).to_i64())
+    } else {
+        let text = exponent.to_big().to_str_radix(2)
+        let bits: [u8] = text
+        for c in bits {
+            result = Int.mul(result, result)?.modulo(size)?
+            if c == '1' { result = Int.mul(result, base)?.modulo(size)? }
+        }
+    }
+    if modulus.is_negative() && !result.is_zero() { Int.sub(result, size) } else { result }
+}
+
+priv fn pow_mod_u64(base: u64, exponent: Int, modulus: u64) -> u64 {
+    match exponent {
+        .Small(n) => {
+            let result: u64 = 1
+            let square = base
+            let left = n.to_u64()
+            while left != 0 {
+                if (left & 1) != 0 { result = mul_mod(result, square, modulus) }
+                square = mul_mod(square, square, modulus)
+                left = left >> 1
+            }
+            result
+        },
+        .Big(n) => {
+            let result: u64 = 1
+            let text = n.to_str_radix(2)
+            let bits: [u8] = text
+            for c in bits {
+                result = mul_mod(result, result, modulus)
+                if c == '1' { result = mul_mod(result, base, modulus) }
+            }
+            result
+        },
+    }
+}
+
+/// `a * b % m` for `a` and `b` below `m`.
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    let product = std.u64.mul_wide(a, b)
+    if product.hi == 0 { return product.lo % m }
+    let (_, rest) = std.u64.div_rem_wide(product, m) catch { std.DivByZero {} | std.Overflow {} => (0u64, 0u64) }
+    rest
+}
