@@ -1,0 +1,228 @@
+/// Tests of the engine through its public face. Expected values are CRuby 4.1.0's; the full
+/// comparison lives in `corpus/` and `tools/`.
+namespace ruby.regex
+
+priv struct Case {
+    pub pat: str
+    pub sub: str
+    /// Spans as the probe prints them, `N`, `E` or `X`.
+    pub want: str
+}
+
+/// Compile and search, and print the answer as the probe does.
+priv fn run_bytes(pat: [u8], options: Options, sub: [u8], budget: u64) -> str {
+    let re: Regex = Regex.compile(pat, options, .Utf8) catch { e => return if e.why == .InternalBug { "bug" } else { "E" } }
+    let sc: Scratch = Scratch.new()
+    sc.budget = budget
+    let hit: bool = re.search(sub, .Utf8, Encoding.code_range(.Utf8, sub), 0, mut sc) catch {
+        MatchError.OutOfSteps => return "B",
+        MatchError.Internal => return "bug",
+        MatchError.BrokenSubject | MatchError.IncompatibleEncoding | MatchError.SubjectTooLong => return "X",
+        MatchError.BadPattern(_) => return "X",
+    }
+    if !hit { return "N" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..re.group_count() + 1 {
+        if i > 0 { out.push_byte(' ') }
+        if sc.span(i) is .Some(s) {
+            out.push_u64(s.0)
+            out.push_byte(' ')
+            out.push_u64(s.1)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    out.to_str() catch { std.Malformed => "bad text" }
+}
+
+priv fn run(pat: str, sub: str) -> str {
+    run_bytes(std.bytes.of_str(pat), Options {}, std.bytes.of_str(sub), DEFAULT_BUDGET)
+}
+
+priv fn repeated(s: str, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_bytes(std.bytes.of_str(s)) }
+    out
+}
+
+priv fn check_all(cases: [Case]) -> str {
+    for c in cases {
+        let got: str = run(c.pat, c.sub)
+        if got != c.want { return "${c.pat} on ${c.sub}: got $got, want ${c.want}" }
+    }
+    "ok"
+}
+
+test "anchors and options" {
+    assert check_all([
+        Case { pat: r"^b$", sub: "a\nb\nc", want: "2 3" },
+        Case { pat: r"\Ab", sub: "a\nb", want: "N" },
+        Case { pat: r"a\Z", sub: "a\n", want: "0 1" },
+        Case { pat: r"a\z", sub: "a\n", want: "N" },
+        Case { pat: r"a.b", sub: "a\nb", want: "N" },
+        Case { pat: r"(?m:a.b)", sub: "a\nb", want: "0 3" },
+        Case { pat: r"a(?i)b|c", sub: "aC", want: "0 2" },
+        Case { pat: r"(?x) a b # c", sub: "ab", want: "0 2" },
+        Case { pat: r"^*a", sub: "ba", want: "1 2" },
+    ]) == "ok"
+}
+
+test "classes" {
+    assert check_all([
+        Case { pat: r"[a-z&&[^aeiou]]+", sub: "aebcd", want: "2 5" },
+        Case { pat: r"\w+", sub: "éa", want: "2 3" },
+        Case { pat: r"(?u)\w+", sub: "éa", want: "0 3" },
+        Case { pat: r"[[:alpha:]]+", sub: "1éa", want: "1 4" },
+        Case { pat: r"(?a)[[:alpha:]]+", sub: "1éa", want: "3 4" },
+        Case { pat: r"\p{Greek}+", sub: "aΣσ", want: "1 5" },
+        Case { pat: r"[[^\D]]", sub: "é", want: "0 2" },
+        Case { pat: r"[[^\W]]", sub: "é", want: "N" },
+        Case { pat: r"[z-a]", sub: "a", want: "E" },
+        Case { pat: r"[]", sub: "a", want: "E" },
+    ]) == "ok"
+}
+
+test "case folding" {
+    assert check_all([
+        Case { pat: "(?i)straße", sub: "xSTRASSE", want: "1 8" },
+        Case { pat: "(?i)ss", sub: "ß", want: "0 2" },
+        Case { pat: "(?i)[ß]", sub: "SS", want: "0 2" },
+        Case { pat: "(?i)k", sub: "\u{212a}", want: "0 3" },
+        Case { pat: "(?i)σ", sub: "ς", want: "0 2" },
+        Case { pat: "(?i)(ß)\\1", sub: "ßss", want: "N" },
+    ]) == "ok"
+}
+
+test "repetition" {
+    assert check_all([
+        Case { pat: r"a{2}+", sub: "aaaaa", want: "0 4" },
+        Case { pat: r"a{1,2}+a", sub: "aaa", want: "0 3" },
+        Case { pat: r"a?+a", sub: "a", want: "N" },
+        Case { pat: r"a{,2}", sub: "aaa", want: "0 2" },
+        Case { pat: r"a{,}", sub: "a{,}", want: "0 4" },
+        Case { pat: r"(a|b)*?c", sub: "abc", want: "0 3 1 2" },
+        Case { pat: r"(?:()|())*\2", sub: "a", want: "0 0 0 0 0 0" },
+        Case { pat: r"*a", sub: "a", want: "E" },
+    ]) == "ok"
+}
+
+test "groups, names and calls" {
+    assert check_all([
+        Case { pat: r"(?<x>a)(b)", sub: "ab", want: "0 2 0 1" },
+        Case { pat: r"(?<x>a)|(?<x>b)\k<x>", sub: "bb", want: "0 2 - 0 1" },
+        Case { pat: r"(a)(b)\k<-1>", sub: "abb", want: "0 3 0 1 1 2" },
+        Case { pat: r"(?<p>\((?:[^()]|\g<p>)*\))", sub: "x(a(b)c)", want: "1 8 1 8" },
+        Case { pat: r"\A(?<a>|.|(?:(?<b>.)\g<a>\k<b+0>))\z", sub: "racecar", want: "0 7 0 7 2 3" },
+        Case { pat: r"(a)?(?(1)b|c)", sub: "c", want: "0 1 -" },
+        Case { pat: r"(a\g<1>)", sub: "a", want: "E" },
+        Case { pat: r"(?<x>a)\1", sub: "a", want: "E" },
+    ]) == "ok"
+}
+
+test "look-around, absence and grapheme clusters" {
+    assert check_all([
+        Case { pat: r"(?<=a|bc)x", sub: "bcx", want: "2 3" },
+        Case { pat: r"(?<=a+)x", sub: "ax", want: "E" },
+        Case { pat: r"(?<!(a))x", sub: "x", want: "E" },
+        Case { pat: r"/\*(?~\*/)\*/", sub: "/* a */ b */", want: "0 7" },
+        Case { pat: r"(?>a*)a", sub: "aaa", want: "N" },
+        Case { pat: r"a\Kb", sub: "ab", want: "1 2" },
+        Case { pat: r"\R", sub: "a\r\nb", want: "1 3" },
+        Case { pat: r"\X", sub: "\u{1f468}\u{200d}\u{1f469}a", want: "0 11" },
+    ]) == "ok"
+}
+
+test "searches from an offset, in place and backwards" {
+    let re: Regex = Regex.compile(std.bytes.of_str(r"\Ga|b"), Options {}, .Utf8)?
+    let sc: Scratch = Scratch.new()
+    let t: Vec<u8> = std.bytes.of_str("aabab")
+    assert re.search(t, .Utf8, .Ascii, 1, mut sc)?
+    assert sc.span(0) == .Some((1, 2))
+    assert re.search(t, .Utf8, .Ascii, 2, mut sc)?
+    assert sc.span(0) == .Some((2, 3))
+    assert !re.match_at(t, .Utf8, .Ascii, 5, mut sc)?
+    assert re.match_at(t, .Utf8, .Ascii, 4, mut sc)?
+    assert re.search_back(t, .Utf8, .Ascii, 3, mut sc)?
+    assert sc.span(0) == .Some((3, 4))
+    assert !re.search(t, .Utf8, .Ascii, 99, mut sc)?
+}
+
+test "names after a match" {
+    let re: Regex = Regex.compile(std.bytes.of_str(r"(?<x>a)|(?<y>b)(?<x>c)?"), Options {}, .Utf8)?
+    let sc: Scratch = Scratch.new()
+    assert re.names.len() == 2
+    assert re.group_numbers(std.bytes.of_str("x")) == .Some([1, 3])
+    assert re.search(std.bytes.of_str("a"), .Utf8, .Ascii, 0, mut sc)?
+    assert re.named_group(std.bytes.of_str("x"), sc) == .Some(1)
+    assert re.search(std.bytes.of_str("b"), .Utf8, .Ascii, 0, mut sc)?
+    assert re.named_group(std.bytes.of_str("x"), sc) == .Some(3)
+    assert re.named_group(std.bytes.of_str("z"), sc) is .None
+}
+
+test "encodings" {
+    let sc: Scratch = Scratch.new()
+    let plain: Regex = Regex.compile(std.bytes.of_str("."), Options {}, .Utf8)?
+    assert plain.encoding == .UsAscii && !plain.fixed
+    let e: Vec<u8> = [0xc3, 0xa9]
+    assert plain.search(e, .Utf8, Encoding.code_range(.Utf8, e), 0, mut sc)?
+    assert sc.span(0) == .Some((0, 2))
+    assert plain.search(e, .Binary, Encoding.code_range(.Binary, e), 0, mut sc)?
+    assert sc.span(0) == .Some((0, 1))
+    let fixed: Regex = Regex.compile(e, Options {}, .Utf8)?
+    assert fixed.encoding == .Utf8 && fixed.fixed
+    let why: Option<MatchError> = try {
+        let _ = fixed.search(e, .Binary, .Valid, 0, mut sc)?
+        .None
+    } catch { w => .Some(w) }
+    assert why == .Some(.IncompatibleEncoding)
+}
+
+test "messages" {
+    let src: Vec<u8> = std.bytes.of_str(r"a/(?<x>)\k<y>")
+    let text: Vec<u8> = try {
+        let _ = Regex.compile(src, Options { ignore_case: true }, .Utf8)?
+        []
+    } catch { e => e.message(src, Options { ignore_case: true }, .Utf8) }
+    assert text == std.bytes.of_str(r"undefined name <y> reference: /a\/(?<x>)\k<y>/i")
+}
+
+test "running out of steps is not a mismatch" {
+    // The `b` at the end keeps the search from giving up at once.
+    let as_: Vec<u8> = repeated("a", 40)
+    as_.push_bytes(std.bytes.of_str("cb"))
+    let pat: Vec<u8> = std.bytes.of_str(r"(a|a)*\1b")
+    assert run_bytes(pat, Options {}, as_, 100_000) == "B"
+    // The match cache makes this one linear.
+    assert run_bytes(std.bytes.of_str(r"(a|a)*b"), Options {}, repeated("a", 5000), 1_000_000) == "N"
+}
+
+test "hostile patterns end in an answer" {
+    for open in ["(", "(?:", "(?=", "(?<=", "(?~", "(?>", "(?i:", "[", "[^", "(?<n>", "(?:a|"] {
+        let deep: Vec<u8> = repeated(open, 5000)
+        assert run_bytes(deep, Options {}, repeated("a", 3), DEFAULT_BUDGET) == "E"
+        let closed: Vec<u8> = repeated(open, 4000)
+        closed.push('a')
+        closed.push_bytes(repeated(if open == "[" || open == "[^" { "]" } else { ")" }, 4000))
+        // Any answer will do, running out of steps included; a trap would end the test.
+        assert run_bytes(closed, Options {}, repeated("a", 3), 1_000_000) != "X"
+    }
+    let twos: Vec<u8> = repeated("a", 1)
+    twos.push_bytes(repeated("{2}", 4000))
+    assert run_bytes(twos, Options {}, repeated("a", 50), 1_000_000) == "N"
+    assert run("a{100001}", "a") == "E"
+    assert run("(?:a{0,100000}){0,100000}b", "aaaa") == "N"
+}
+
+test "broken bytes" {
+    assert run_bytes([0xff], Options {}, [], DEFAULT_BUDGET) == "E"
+    assert run_bytes(['\\', 0xe3], Options {}, [], DEFAULT_BUDGET) == "E"
+    assert run_bytes(['.'], Options {}, [0xe3, 0x81], DEFAULT_BUDGET) == "X"
+    // Every one- and two-byte pattern, against a subject with a bit of everything.
+    let sub: Vec<u8> = std.bytes.of_str("a\n\u{e9}[({*\\1")
+    for a in 0..256u32 {
+        for b in 0..256u32 {
+            let got: str = run_bytes([a.to_u8(), b.to_u8()], Options { ignore_case: true }, sub, DEFAULT_BUDGET)
+            assert got != "B"
+        }
+    }
+}
