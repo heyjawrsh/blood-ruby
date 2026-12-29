@@ -1,0 +1,113 @@
+# Rungs mspec-easy and mspec-lang: spec/ruby/language under the unmodified mspec-run. BIN reports its own
+# results here, so each file also runs from a canary copy where a random one in seven `.should ==` is
+# flipped. An example counts only if BIN passes the real one and agrees with the reference on the flipped one.
+class MspecRung
+  # the files that need the fewest built-ins beyond mspec itself, measured by tracing 4.1.0
+  EASY = %w[and safe comment encoding not regexp/empty_checks regexp/subexpression_call retry unless order regexp/interpolation
+            range until heredoc regexp/anchors match private regexp/character_classes loop redo regexp/grouping regexp/repetition].freeze
+  LANG = "#{SRC}/spec/ruby/language"
+  Report = Struct.new(:examples, :details, :ran)
+
+  def initialize(gate) = @g = gate
+
+  def cases
+    files = @g.opt.rung == 'mspec-easy' ? EASY.map { "#{it}_spec.rb" } : Dir["#{LANG}/**/*_spec.rb"].map { it.delete_prefix("#{LANG}/") }.sort
+    # `--only "if_spec.rb: ..."` needs that one file only
+    files = files.select { |f| @g.opt.only.any? { it.start_with?("#{f}: ") } } unless @g.opt.only.empty? || @g.opt.filter
+    @roots = %i[real canary].to_h { [it, copy] }
+    flip(@roots[:canary])
+    @want = both(:ref, files)
+    @want.flat_map do |f, w|
+      w[:real].examples.select { |_, v| v == :pass }.map { |k, _| { id: "#{f}: #{k}", file: f, key: k, at: locate(f, k) } }
+    end
+  end
+
+  def run(cases)
+    got = both(:bin, cases.map { it[:file] }.uniq)
+    got.each { |f, g| g.each { |k, r| @g.crashed! if Runner.crash?(r.ran, @want[f][k].ran) } }
+    cases.map do |c|
+      w, g = @want[c[:file]], got[c[:file]]
+      real = g[:real].examples[c[:key]] == :pass
+      ok = real && g[:canary].examples[c[:key]] == w[:canary].examples[c[:key]]
+      k = real ? :canary : :real
+      Result.new(id: c[:id], at: c[:at], ok:, run: k == :canary ? 'variant' : nil, program: source(c[:at], k),
+                 want_out: "example result: #{w[k].examples[c[:key]] || 'none'}", want_status: w[k].ran.status,
+                 got_out: "example result: #{g[k].examples[c[:key]] || 'none, the example never reported'}\n#{g[k].details[c[:key]]}",
+                 got_status: g[k].ran.status, got_err: g[k].ran.err)
+    end
+  end
+
+  private
+
+  def copy
+    dir = "#{@g.root}/in/#{SecureRandom.uuid}"
+    system('/bin/cp', '-cR', "#{SRC}/spec/ruby", dir, exception: true)
+    dir
+  end
+
+  def flip(root)
+    Dir["#{root}/language/**/*_spec.rb"].each do |f|
+      rng = Variant.rng(@g.opt.seed, f.delete_prefix(root))
+      File.binwrite(f, File.binread(f).gsub(/\.should ==/n) { rng.rand(7).zero? ? '.should_not ==' : it })
+    end
+  end
+
+  def both(who, files)
+    jobs = files.product(%i[real canary])
+    reports = Runner.parallel(jobs, @g.opt.jobs) { |f, k| one(who, @roots[k], f) }
+    jobs.zip(reports).each_with_object({}) { |((f, k), r), h| (h[f] ||= {})[k] = r }
+  end
+
+  def one(who, root, file)
+    exe = who == :bin ? @g.opt.bin : REF_RUBY
+    ran = @g.side(who, ["#{SRC}/spec/mspec/bin/mspec-run", '-B', "#{root}/default.mspec", '-f', 's', "#{root}/language/#{file}"], timeout: 120.0) do |dir|
+      { 'RUBY_EXE' => exe, 'SPEC_TEMP_DIR' => "#{dir}/t" }
+    end
+    examples, names = parse(ran.out)
+    Report.new(examples, details(ran.out, names), ran)
+  end
+
+  # => { "context | example #n" => :pass or :fail }, { failure number => that key }
+  def parse(out)
+    found, names, seen, ctx = {}, {}, Hash.new(0), nil
+    out.dup.force_encoding('UTF-8').scrub.each_line(chomp: true) do |l|
+      break if l.match?(/\A\d+\)\z|\AFinished in /)
+      if l.start_with?('- ')
+        name = l[2..].sub(/ \((?:FAILED|ERROR) - (\d+)\)\z/, '')
+        number = $~ && $~[1]
+        key, last = "#{ctx} | #{name}", found.keys.last
+        # one example can report several failures, each on its own line
+        if number && last && found[last] == :fail && last.start_with?("#{key} #") then names[number] = last
+        else
+          id = "#{key} ##{seen[key] += 1}"
+          found[id] = number ? :fail : :pass
+          names[number] = id if number
+        end
+      elsif !l.empty? then ctx = l
+      end
+    end
+    [found, names]
+  end
+
+  def details(out, names)
+    out.dup.force_encoding('UTF-8').scrub.split(/^(\d+)\)$\n/).drop(1).each_slice(2).to_h do |n, body|
+      [names[n], body.to_s.split(/^\s*$/).first.to_s.lines.first(12).join]
+    end
+  end
+
+  # mspec's output has no line numbers, so find the `it "name"` text in the file or in the shared files
+  def locate(file, key)
+    name = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
+    @index ||= Hash.new { |h, f| h[f] = File.binread(f).force_encoding('UTF-8').scrub.lines }
+    [file, *(@shared ||= Dir["#{LANG}/{shared,*/shared}/**/*.rb"].map { it.delete_prefix("#{LANG}/") })].each do |f|
+      i = @index["#{LANG}/#{f}"].index { |l| l.match?(/^\s*it\b/) && l.include?(name) }
+      return "spec/ruby/language/#{f}:#{i + 1}" if i
+    end
+    "spec/ruby/language/#{file}:1"
+  end
+
+  def source(at, kind)
+    path, line = at.split(':')
+    File.binread("#{@roots[kind]}/#{path.delete_prefix('spec/ruby/')}").force_encoding('UTF-8').scrub.lines[line.to_i - 1, 14].join
+  end
+end
