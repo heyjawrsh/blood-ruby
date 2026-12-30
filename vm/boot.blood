@@ -1,0 +1,142 @@
+/// Makes the core classes and loads the prelude.
+namespace ruby.vm
+
+pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
+    // Class objects first, so that their numbers are those of `Cls`. They need each other: the
+    // links come after.
+    for k in KNOWN_CLASSES {
+        let kind: ClassKind = if k.module { .Module } else { .Class }
+        let _ = vm.heap.new_class_slot(if k.module { Cls.MODULE } else { Cls.CLASS }, ClassData { kind, name: std.bytes.of_str(k.name) })
+    }
+    for i in 0..KNOWN_CLASSES.len() {
+        let id = i.to_u32()
+        let at = vm.class_at(id)
+        let above = KNOWN_CLASSES[i].superclass
+        vm.heap.classes[at].id = id
+        vm.heap.classes[at].chain = [id]
+        vm.heap.classes[at].superclass = above
+        vm.heap.classes[at].alloc = if KNOWN_CLASSES[i].module { .None } else { known_alloc(id, vm.heap.classes, above) }
+        if above != NONE { vm.heap.classes[vm.class_at(above)].subclasses.push(id) }
+        vm.refresh_mro(id)
+    }
+    for i in 0..KNOWN_CLASSES.len() {
+        if !KNOWN_CLASSES[i].module { let _ = vm.singleton_class(.Obj(i.to_u32())) }
+        let name = vm.symbols.intern(KNOWN_CLASSES[i].name)
+        // `Primitive` is for the prelude only, and the compiler finds it without a constant.
+        if i.to_u32() != Cls.PRIMITIVE && i.to_u32() != Cls.ERRNO { vm.set_const(Cls.OBJECT, name, .Obj(i.to_u32())) }
+    }
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("Errno"), .Obj(Cls.ERRNO))
+    let _ = vm.include_module(Cls.OBJECT, Cls.KERNEL)
+    for class in [Cls.STRING, Cls.NUMERIC] { let _ = vm.include_module(class, Cls.COMPARABLE) }
+    for class in [Cls.ARRAY, Cls.HASH, Cls.RANGE, Cls.STRUCT, Cls.ENUMERATOR] { let _ = vm.include_module(class, Cls.ENUMERABLE) }
+
+    vm.main = vm.heap.new_object(Cls.OBJECT)
+    vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: .Public, module_function: false })
+    define_natives(mut vm)
+    vm.set_constants()
+    vm.set_globals(options)
+    for part in PRELUDE { vm.load_prelude(part.0, part.1) }
+    vm.booted = true
+    vm.basics_changed = false
+}
+
+priv fn known_alloc(id: u32, classes: [ClassData], above: u32) -> Alloc {
+    match id {
+        Cls.STRING => .String,
+        Cls.ARRAY => .Array,
+        Cls.HASH => .Hash,
+        Cls.EXCEPTION => .Exception,
+        Cls.CLASS => .Class,
+        Cls.MODULE => .Module,
+        Cls.INTEGER | Cls.FLOAT | Cls.RATIONAL | Cls.COMPLEX | Cls.SYMBOL | Cls.NIL_CLASS | Cls.TRUE_CLASS | Cls.FALSE_CLASS | Cls.PROC
+            | Cls.METHOD | Cls.UNBOUND_METHOD | Cls.BINDING | Cls.RANGE => .None,
+        _ => if above == NONE { .Object } else { classes[above].alloc },
+    }
+}
+
+/// Runs a part of the core library that is written in Ruby. `vm/core` has it. A mistake there shows
+/// up in the first test, so it only prints.
+priv fn Vm.load_prelude(mut vm: Vm, name: str, code: str) needs { Host } {
+    let options = ruby.syntax.ParseOptions { path: std.bytes.of_str(name) }
+    let parsed = try Host.parse(code, options)
+    let source = match move parsed {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    for e in source.errors {
+        let message = std.text.from_utf8_lossy(e.message)
+        vm.write_err("blood-ruby: $name:${source.lines.line(e.loc.start())}: $message\n")
+    }
+    if !source.errors.is_empty() { return }
+    vm.files.push(std.bytes.of_str(name))
+    let file = vm.files.len().to_u32() - 1
+    let result: Result<(), Unwind> = try {
+        let unit = vm.compile(source, file, true) catch { TooDeep { .. } => NONE }
+        if unit != NONE { let _ = vm.run_top(unit)? }
+    }
+    if result is .Err(.Raise(e)) {
+        let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => [] }
+        vm.write_err(text)
+    }
+}
+
+priv fn Vm.set_text_const(mut vm: Vm, name: str, text: str) {
+    let v = vm.new_str(text)
+    vm.heap.freeze(v)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern(name), v)
+}
+
+priv fn Vm.set_constants(mut vm: Vm) {
+    vm.set_text_const("RUBY_VERSION", "4.1.0")
+    vm.set_text_const("RUBY_RELEASE_DATE", "2026-12-28")
+    vm.set_text_const("RUBY_PLATFORM", "arm64-darwin25")
+    vm.set_text_const("RUBY_ENGINE", "blood-ruby")
+    vm.set_text_const("RUBY_ENGINE_VERSION", "4.1.0")
+    vm.set_text_const("RUBY_COPYRIGHT", "ruby - Copyright (C) 1993-2026 Yukihiro Matsumoto")
+    vm.set_text_const("RUBY_DESCRIPTION", "blood-ruby 4.1.0 (2026-12-28) [arm64-darwin25]")
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("RUBY_PATCHLEVEL"), .Int(0))
+}
+
+priv fn Vm.set_globals(mut vm: Vm, options: Options) {
+    let stdout = vm.heap.new_object(Cls.IO)
+    let stderr = vm.heap.new_object(Cls.IO)
+    let stdin = vm.heap.new_object(Cls.IO)
+    let fileno = vm.symbols.intern("@fileno")
+    vm.ivar_set(stdin, fileno, .Int(0))
+    vm.ivar_set(stdout, fileno, .Int(1))
+    vm.ivar_set(stderr, fileno, .Int(2))
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("STDIN"), stdin)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("STDOUT"), stdout)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("STDERR"), stderr)
+    vm.globals.insert(vm.symbols.intern("$$stdin"), stdin)
+    vm.globals.insert(Id.STDOUT, stdout)
+    vm.globals.insert(Id.STDERR, stderr)
+    vm.globals.insert(vm.symbols.intern("$$VERBOSE"), vm.verbose)
+    vm.globals.insert(vm.symbols.intern("$$DEBUG"), .False)
+    vm.globals.insert(vm.symbols.intern("$$,"), .Nil)
+    let newline = vm.new_str("\n")
+    vm.heap.freeze(newline)
+    vm.globals.insert(vm.symbols.intern("$$/"), newline)
+    let name = vm.new_bytes(options.program_name.clone())
+    vm.globals.insert(Id.PROGRAM_NAME, name)
+    vm.global_aliases.insert(vm.symbols.intern("$$PROGRAM_NAME"), Id.PROGRAM_NAME)
+    let args: Vec<Val> = []
+    for a in options.args { args.push(vm.new_bytes(a.clone())) }
+    let argv = vm.new_array(args)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("ARGV"), argv)
+    vm.globals.insert(vm.symbols.intern("$$*"), argv)
+    // The prelude gives this object its methods.
+    let env = vm.heap.new_object(Cls.OBJECT)
+    let pairs: Vec<Val> = []
+    for entry in options.environment {
+        let at = find_bytes(entry, b"=", 0) ?? entry.len()
+        let name = vm.new_bytes(entry.view_of()[0..at].to_vec())
+        let value = vm.new_bytes(entry.view_of()[std.num.min(at + 1, entry.len())..].to_vec())
+        vm.heap.freeze(name)
+        vm.heap.freeze(value)
+        pairs.push(vm.new_array([name, value]))
+    }
+    let list = vm.new_array(pairs)
+    vm.ivar_set(env, vm.symbols.intern("@pairs"), list)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("ENV"), env)
+}

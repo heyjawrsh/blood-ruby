@@ -1,0 +1,90 @@
+/// Ruby values as the interpreter passes them around, and the symbol table.
+namespace ruby.vm
+
+/// A Ruby value. Copy and 16 bytes, so values are passed and stored by value. `Obj` is a slot
+/// number in `Heap`: it stays the same for the object's whole life, and equal numbers are the same
+/// object.
+///
+/// Integers that fit `Int` are always `Int`; `Vm.big` keeps that rule. `Undef` is not a Ruby
+/// value: it marks an unset variable or a missing argument and must never reach a program.
+@derive(Copy)
+pub enum Val {
+    Undef
+    Nil
+    False
+    True
+    Int(i64)
+    Flo(f64)
+    /// A number in `Vm.symbols`.
+    Sym(u32)
+    Obj(u32)
+}
+
+/// "No such thing" for fields that hold an object, method, code or symbol number.
+pub const NONE: u32 = 0xffff_ffff
+
+/// Everything except `nil` and `false` counts as true.
+@inline
+pub fn Val.truthy(v: Val) -> bool { !(v is .Nil | .False) }
+
+@inline
+pub fn Val.is_nil(v: Val) -> bool { v is .Nil }
+
+@inline
+pub fn Val.is_undef(v: Val) -> bool { v is .Undef }
+
+/// `true` or `false`.
+@inline
+pub fn Val.bool(b: bool) -> Val { if b { .True } else { .False } }
+
+/// `v`, or `nil` where `v` is unset.
+@inline
+pub fn Val.or_nil(v: Val) -> Val { if v is .Undef { .Nil } else { v } }
+
+/// The same object, as `equal?` sees it.
+pub fn Val.same(a: Val, b: Val) -> bool {
+    match a {
+        .Undef => b is .Undef,
+        .Nil => b is .Nil,
+        .False => b is .False,
+        .True => b is .True,
+        .Int(x) => b is .Int(y) && x == y,
+        .Flo(x) => b is .Flo(y) && x.to_bits() == y.to_bits(),
+        .Sym(x) => b is .Sym(y) && x == y,
+        .Obj(x) => b is .Obj(y) && x == y,
+    }
+}
+
+/// Every symbol of the program. A symbol lives until the program ends.
+pub struct Symbols {
+    priv names: Vec<Vec<u8>>
+    priv numbers: Map<Vec<u8>, u32>
+}
+
+pub fn Symbols.new() -> Symbols {
+    let table = Symbols { names: [], numbers: Map.new() }
+    for name in KNOWN_NAMES { let _ = table.intern(name) }
+    table
+}
+
+/// The number of the symbol with this name.
+pub fn Symbols.intern(mut s: Symbols, name: [u8]) -> u32 {
+    if s.numbers.index_of_slice_opt(name) is .Some(at) { return s.numbers.values_view()[at] }
+    let id = s.names.len().to_u32()
+    s.names.push(name.to_vec())
+    s.numbers.insert(name.to_vec(), id)
+    id
+}
+
+/// The number of the symbol with this name, if the program has made it.
+pub fn Symbols.find(s: Symbols, name: [u8]) -> Option<u32> {
+    if s.numbers.index_of_slice_opt(name) is .Some(at) { .Some(s.numbers.values_view()[at]) } else { .None }
+}
+
+/// The symbol's name, without the colon.
+pub fn Symbols.name(s: Symbols, id: u32) -> [u8] { s.names[id] }
+
+/// The symbol's name for messages. Bytes that are not UTF-8 come out as replacement characters.
+pub fn Symbols.text(s: Symbols, id: u32) -> str { std.text.from_utf8_lossy(s.names[id]) }
+
+pub fn Symbols.len(s: Symbols) -> u64 { s.names.len() }

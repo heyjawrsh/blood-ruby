@@ -29,12 +29,41 @@ test "--ast-stats counts nodes in byte order of their types" {
     }
 }
 
-test "running is not implemented, but its syntax errors are reported" {
+test "a program runs, and its syntax errors are reported" {
     provide { ruby.prism.Native, ruby.prism.Live } {
-        assert outcome(["t.rb", "-c"], "a")? == (1, "", "blood-ruby: evaluation is not implemented yet\n")
-        assert outcome(["-e", "a", "-w", "-e", "b"], "")? == (1, "", "blood-ruby: evaluation is not implemented yet\n")
+        assert outcome(["t.rb", "-c"], "print ARGV, $$0")? == (0, "[\"-c\"]t.rb", "")
+        assert outcome(["-e", "a = 1", "-w", "-e", "print a"], "")? == (0, "1", "")
         let (status, _, err) = outcome(["-e", "a", "-e", ")"], "")?
         assert status == 1 && err.starts_with("-e:2: ")
+    }
+}
+
+test "an uncaught exception is printed and gives status 1" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let code = "def f = 1 / 0\nputs 1\n[1].each { f }"
+        let trace = "t.rb:1:in 'Integer#/': divided by 0 (ZeroDivisionError)\n\tfrom t.rb:1:in 'Object#f'\n\tfrom t.rb:3:in 'block in <main>'\n\tfrom t.rb:3:in 'Array#each'\n\tfrom t.rb:3:in '<main>'\n"
+        assert outcome(["t.rb"], code)? == (1, "1\n", trace)
+    }
+}
+
+test "exit, abort and at_exit" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        assert outcome(["t.rb"], "at_exit { print 2 }; print 1; exit 3; print 4")? == (3, "12", "")
+        assert outcome(["t.rb"], "at_exit { print 2 }; exit!(4)")? == (4, "", "")
+        assert outcome(["t.rb"], "abort 'no'")? == (1, "", "no\n")
+        assert outcome(["t.rb"], "begin; exit; ensure; print 1; end")? == (0, "1", "")
+        assert outcome(["t.rb"], "raise SystemExit.new(7)")? == (7, "", "")
+        assert outcome(["t.rb"], "at_exit { exit 5 }; raise 'x'")?.0 == 5
+    }
+}
+
+test "frozen string literals follow the options and the magic comment" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let code = "print 'a'.frozen?"
+        assert outcome(["t.rb"], code)?.1 == "false"
+        assert outcome(["--enable-frozen-string-literal", "t.rb"], code)?.1 == "true"
+        assert outcome(["t.rb"], "# frozen_string_literal: true\n$code")?.1 == "true"
+        assert outcome(["--enable-frozen-string-literal", "t.rb"], "# frozen_string_literal: false\n$code")?.1 == "false"
     }
 }
 
@@ -47,7 +76,7 @@ test "a missing file is a load error" {
 
 test "-v names the program and the Ruby version" {
     provide { ruby.prism.Native, ruby.prism.Live } {
-        let line = "blood-ruby 0.0.1 (ruby 4.1.0)\n"
+        let line = "blood-ruby 0.0.2 (ruby 4.1.0)\n"
         assert outcome(["-v"], "")? == (0, line.clone(), "")
         assert outcome(["-v", "-c", "t.rb"], "1")? == (0, "${line}Syntax OK\n", "")
     }

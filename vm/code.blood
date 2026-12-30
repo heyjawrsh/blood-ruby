@@ -1,0 +1,343 @@
+/// Compiled code. All instructions of the program are in one list, `Vm.ops`, and a `Code` is a run
+/// of them: a method, block, class body or program. Jump targets are positions in that list.
+///
+/// A frame's part of the value stack is `self`, then its local variables, then temporaries. An
+/// instruction takes its operands from the top and leaves its result there. `depth` operands count
+/// from the first local variable.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum Op {
+    Nil
+    True
+    False
+    /// A value the program cannot see, for a slot that something later fills.
+    Undef
+    SelfVal
+    Int(i32)
+    /// A frozen literal in `Vm.literals`.
+    Literal(u32)
+    Sym(u32)
+    /// A new copy of the string in `Vm.literals`.
+    Str(u32)
+    Pop
+    Dup
+    /// Copies the top `n` values.
+    DupN(u32)
+    Swap
+    /// A copy of the value at `depth`.
+    At(u32)
+    /// Stores the top value `n` places below it, and leaves it.
+    Poke(u32)
+    /// Puts a copy of the top value below the top `n` values.
+    Tuck(u32)
+    /// The same with the last element of the array on top, for `a[*list] = value`.
+    TuckLast(u32)
+    /// Drops everything from `depth` up.
+    Cut(u32)
+    /// Moves the top value to `depth` and drops everything above.
+    Trim(u32)
+
+    Get(u32)
+    Set(u32)
+    GetUp { up: u32, slot: u32 }
+    SetUp { up: u32, slot: u32 }
+    /// Goes to `to` when local variable `slot` was given as an argument. Otherwise makes it `nil`.
+    Given { slot: u32, to: u32 }
+    GetIvar(u32)
+    SetIvar(u32)
+    GetGlobal(u32)
+    SetGlobal(u32)
+    GetCvar(u32)
+    SetCvar(u32)
+    /// Constant by its site in `Vm.const_sites`.
+    GetConst(u32)
+    /// `Module::Name`, with the module on the stack.
+    ConstIn(u32)
+    /// Stack: value, module.
+    SetConst(u32)
+    /// The module that a bare `Name = 1`, `class Name` or `module Name` belongs to.
+    ConstBase
+
+    Jump(u32)
+    JumpIf(u32)
+    JumpUnless(u32)
+    /// `||`: when true, leaves the value and jumps. Otherwise drops it.
+    JumpIfKeep(u32)
+    /// `&&`: when false, leaves the value and jumps. Otherwise drops it.
+    JumpUnlessKeep(u32)
+    /// `&.`: when `nil`, leaves it and jumps. Otherwise leaves it and goes on.
+    JumpIfNil(u32)
+    /// `Undef` on top: drops it and jumps.
+    JumpIfUndef(u32)
+    /// At the start of every loop body: a point where the collector may run.
+    Safepoint
+
+    /// A method call by its site in `Vm.sites`.
+    Send(u32)
+    /// `super`. Implicit arguments are pushed by the compiler.
+    Super(u32)
+    /// `yield`. The value below the arguments is a place for the block's `self`.
+    Yield(u32)
+    // Operators that skip the method call for built-in operands. Each has the site to fall back on.
+    Add(u32)
+    Sub(u32)
+    Mul(u32)
+    Div(u32)
+    Mod(u32)
+    Lt(u32)
+    Le(u32)
+    Gt(u32)
+    Ge(u32)
+    Eq(u32)
+    Neq(u32)
+    Not(u32)
+    Shl(u32)
+    BitAnd(u32)
+    Aref(u32)
+    Aset(u32)
+    Succ(u32)
+    /// `Primitive.name(...)` in the prelude: runs a native with the first argument as receiver.
+    Primitive { native: Native, argc: u8 }
+
+    NewArray(u32)
+    /// Appends the top value to the array below it.
+    ArrayPush
+    /// Appends the elements of `*value` to the array below it.
+    ArraySplat
+    /// The value of `*value` alone: always a new array.
+    Splat
+    /// From this many keys and values.
+    NewHash(u32)
+    /// Stack: hash, key, value. Leaves the hash.
+    HashSet
+    /// `**value`: stack hash, value. Leaves the hash.
+    HashSplat
+    NewRange(bool)
+    /// Replaces the top value by its string for interpolation.
+    ToS(u32)
+    /// Joins this many strings.
+    Concat(u32)
+    /// Makes the string on top a symbol.
+    Intern
+    /// `-> { }`
+    Lambda(u32)
+    /// Takes the array on top (or what `to_ary` makes of it) apart, so that its first `before`
+    /// elements, then the rest as an array if `splat`, then the last `after` come off in order.
+    Expand { before: u32, after: u32, splat: bool }
+
+    Def { name: u32, code: u32 }
+    /// Stack: the object.
+    DefSingleton { name: u32, code: u32 }
+    /// Stack: module, superclass or `Undef`.
+    ClassBody { name: u32, code: u32 }
+    /// Stack: module.
+    ModuleBody { name: u32, code: u32 }
+    /// Stack: the object.
+    SingletonBody(u32)
+    /// Stack: new name, old name.
+    Alias
+    AliasGlobal { new_name: u32, old_name: u32 }
+    /// Stack: the name.
+    UndefMethod
+
+    /// The normal end of a method or block. A `next`, and a `return` directly in a method, too.
+    Ret
+    /// `return` in a block.
+    ReturnOuter
+    /// `break` in a block.
+    BreakOuter
+    /// `break`, `next` or `redo` in a class body, for a loop or block outside it: goes on at a place
+    /// in `Vm.pads`, in the frame around the class body.
+    LeaveBody(u32)
+    /// Stack: the exception, a class. Leaves the exception and whether it matches.
+    RescueMatch(u32)
+    /// The same with a list of classes.
+    RescueMatchAny(u32)
+    /// The end of a `rescue` body whose region starts at `depth`: takes its value there and brings
+    /// back the earlier `$!`.
+    RescueEnd(u32)
+    /// Brings back the earlier `$!` before a jump out of the `rescue` body at `depth`.
+    RestoreError(u32)
+    /// No `rescue` clause matched.
+    Reraise(u32)
+    /// The end of an `ensure` body: goes on with what brought control there.
+    EnsureEnd
+
+    /// `defined?` of something that needs a look at the program's state. Leaves true or false.
+    Defined { what: DefinedKind, name: u32 }
+    /// `defined?(receiver.name)`, with the receiver on the stack.
+    DefinedCall { name: u32, own: bool }
+    DefinedConstIn(u32)
+    /// `case` without `===` calls for a `when *list`: stack subject or `Undef`, list. Leaves both
+    /// subject and result.
+    WhenSplat(u32)
+    /// `END { }`: runs block `code` at exit, once.
+    AtExit(u32)
+    /// `BEGIN`, `/re/` and the like: raises `NotImplementedError` with this message.
+    Unsupported(u32)
+}
+
+@derive(Copy)
+pub enum DefinedKind { Method, Ivar, Global, Cvar, Const, Yield, Super }
+
+/// A method call in the code, with what the last call there found.
+@derive(Copy)
+pub struct Site {
+    pub name: u32
+    /// Values on the stack after the receiver, without the block argument. A splat counts as one.
+    pub argc: u32
+    /// Bits of `Call`.
+    pub flags: u32
+    /// The code of a literal block, or `NONE`.
+    pub block: u32 = NONE
+    /// `depth` where the call's result goes. A `break` in the block cuts the stack to it.
+    pub depth: u32 = 0
+    /// How many blocks are between the code and its method, for `yield` and `super`.
+    pub up: u32 = 0
+    pub class: u32 = NONE
+    pub epoch: u32 = 0
+    pub entry: Entry = Entry.MISSING
+    /// Set when `entry` is a Ruby method with only required parameters and `argc` is right:
+    /// its first instruction and number of variables.
+    pub start: u32 = NONE
+    pub extra: u32 = 0
+    pub code: u32 = 0
+    pub scope: u32 = 0
+}
+
+/// Bits of `Site.flags`.
+@derive(Copy)
+pub struct Call {}
+/// The receiver is `self` or left out, so private methods are fine.
+pub const Call.OWN: u32 = 0x1
+/// Just a name: a missing method is reported as an undefined variable or method.
+pub const Call.VARIABLE: u32 = 0x2
+/// The last argument (after a splat, the value after it) is a hash of keywords.
+pub const Call.KEYWORDS: u32 = 0x4
+/// The first argument is an array of the positional arguments.
+pub const Call.SPLAT: u32 = 0x8
+/// The top value is the block argument.
+pub const Call.BLOCK_ARG: u32 = 0x10
+/// `super` without an argument list.
+pub const Call.IMPLICIT: u32 = 0x20
+
+/// A place in the code and the stack depth there.
+@derive(Copy)
+pub struct Pad { pub pc: u32, pub depth: u32 }
+
+/// The instance variable `name`, with where the last object there had it.
+@derive(Copy)
+pub struct IvarSite {
+    pub name: u32
+    pub shape: u32 = NONE
+    pub at: u32 = 0
+    /// For a write that adds the variable: the shape afterwards.
+    pub next: u32 = NONE
+}
+
+@derive(Copy)
+pub struct ConstSite { pub name: u32, pub scope: u32 = NONE, pub epoch: u32 = 0, pub val: Val = .Undef, pub top: bool = false }
+
+@derive(Copy, Eq)
+pub enum CodeKind { Method, Block, Class, Program, Eval }
+
+pub struct Code {
+    pub name: u32
+    pub kind: CodeKind
+    /// First instruction, and the one after the last.
+    pub start: u32 = 0
+    pub end: u32 = 0
+    /// Names of the local variables, parameters first. A slot without a name has `NONE`.
+    pub locals: Vec<u32> = []
+    pub params: Params
+    /// Only required parameters, so arguments are ready where they lie.
+    pub simple: bool = false
+    pub catches: Vec<Catch> = []
+    pub parent: u32 = NONE
+    /// Index in `Vm.files`.
+    pub file: u32
+    pub line: u32
+    /// Part of the prelude: left out of backtraces.
+    pub internal: bool = false
+    /// For a block: where its call goes on after a `break`, and the stack depth there.
+    pub break_pc: u32 = NONE
+    pub break_depth: u32 = 0
+}
+
+/// Parameters, in the order of their slots: required, optional, rest, post, keywords, keyword rest,
+/// block.
+pub struct Params {
+    pub required: u32 = 0
+    pub optional: u32 = 0
+    pub rest: Rest = .None
+    pub post: u32 = 0
+    pub keywords: Vec<KeywordParam> = []
+    pub keyword_rest: Rest = .None
+    /// `&block`, `...` or `&nil`.
+    pub block: Rest = .None
+}
+
+@derive(Copy, Eq)
+pub enum Rest {
+    None
+    /// Has a slot.
+    Slot
+    /// `|a, |`: takes no more, but makes the block take an array apart. For keywords and blocks,
+    /// `**nil` and `&nil`: takes none.
+    Refused
+}
+
+@derive(Copy)
+pub struct KeywordParam { pub name: u32, pub required: bool }
+
+/// Number of slots the parameters take.
+pub fn Params.slots(p: Params) -> u32 {
+    let n = p.required + p.optional + p.post + p.keywords.len().to_u32()
+    if p.rest is .Slot { n += 1 }
+    if p.keyword_rest is .Slot { n += 1 }
+    if p.block is .Slot { n += 1 }
+    n
+}
+
+pub fn Params.takes_keywords(p: Params) -> bool { !p.keywords.is_empty() || p.keyword_rest is .Slot }
+
+/// Fewest and most arguments, counting keywords as one more argument, a mandatory one if any
+/// keyword is. The most is `NONE` when there is a rest parameter.
+pub fn Params.bounds(p: Params) -> (u32, u32) {
+    let min = p.required + p.post
+    let max = if p.rest is .Slot { NONE } else { min + p.optional + (if p.takes_keywords() { 1u32 } else { 0 }) }
+    for k in p.keywords { if k.required { return (min + 1, max) } }
+    (min, max)
+}
+
+/// The number `arity` gives.
+pub fn Params.arity(p: Params, strict: bool) -> i64 {
+    let (min, max) = p.bounds()
+    let fixed = if strict { min == max } else { max != NONE }
+    if fixed { min.to_i64() } else { -min.to_i64() - 1 }
+}
+
+/// A stretch of code with a handler. Inner ones come before the ones around them.
+@derive(Copy)
+pub struct Catch {
+    pub start: u32
+    pub end: u32
+    pub handler: u32
+    /// The stack is cut to this before the handler runs.
+    pub depth: u32
+    pub kind: CatchKind
+    /// `depth` of the `rescue` or `ensure` body around this code, whose exception is `$!` again
+    /// after this one is dealt with. `NONE` when there is none.
+    pub outer: u32
+}
+
+@derive(Copy, Eq)
+pub enum CatchKind {
+    /// For exceptions. The handler finds the earlier `$!` and the exception on the stack.
+    Rescue
+    /// For every unwind. The handler finds the earlier `$!` and a `Pending` object.
+    Ensure
+    /// `defined?`: any `StandardError` counts as "no". The handler finds nothing.
+    Quiet
+}

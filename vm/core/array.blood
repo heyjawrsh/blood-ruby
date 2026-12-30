@@ -1,0 +1,864 @@
+/// `Array`: the exemplar class file. `docs/builtins.md` walks through it.
+///
+/// Methods that run a block, or call a method on every element, are in `ARRAY_RUBY`. The natives
+/// here never call back while they hold on to elements, except through `vm.call` and its kin, and
+/// then they read the array again afterwards.
+namespace ruby.vm
+
+/// Every native of the file. The names say what it does, `define` gives the Ruby names.
+@derive(Copy)
+pub enum ArrayFn {
+    Initialize, Create, Aref, Aset, At, Length, IsEmpty, Push, Append, Pop, Shift, Unshift, Insert, Concat, Plus, Minus, Repeat, And, Or
+    First, Last, Reverse, ReverseSelf, Rotate, Compact, Flatten, Include, Index, Equal, Eql, Hash, Join, Inspect, ToA, Clear, Replace, Delete
+    DeleteAt, Slice, Values, Fill, Transpose, Uniq, SortPlain, Swap, Truncate, Dig, Compare, Sum
+}
+
+pub fn ArrayFn.define(mut vm: Vm) {
+    let c = Cls.ARRAY
+    vm.def_single(c, "[]", .Array(.Create), 0, NONE)
+    vm.def(c, "[]", .Array(.Aref), 1, 2)
+    vm.def(c, "slice", .Array(.Aref), 1, 2)
+    vm.def(c, "[]=", .Array(.Aset), 2, 3)
+    vm.def(c, "at", .Array(.At), 1, 1)
+    vm.def(c, "length", .Array(.Length), 0, 0)
+    vm.def(c, "size", .Array(.Length), 0, 0)
+    vm.def(c, "empty?", .Array(.IsEmpty), 0, 0)
+    vm.def(c, "push", .Array(.Push), 0, NONE)
+    vm.def(c, "append", .Array(.Push), 0, NONE)
+    vm.def(c, "<<", .Array(.Append), 1, 1)
+    vm.def(c, "pop", .Array(.Pop), 0, 1)
+    vm.def(c, "shift", .Array(.Shift), 0, 1)
+    vm.def(c, "unshift", .Array(.Unshift), 0, NONE)
+    vm.def(c, "prepend", .Array(.Unshift), 0, NONE)
+    vm.def(c, "insert", .Array(.Insert), 1, NONE)
+    vm.def(c, "concat", .Array(.Concat), 0, NONE)
+    vm.def(c, "+", .Array(.Plus), 1, 1)
+    vm.def(c, "-", .Array(.Minus), 1, 1)
+    vm.def(c, "*", .Array(.Repeat), 1, 1)
+    vm.def(c, "&", .Array(.And), 1, 1)
+    vm.def(c, "|", .Array(.Or), 1, 1)
+    vm.def(c, "first", .Array(.First), 0, 1)
+    vm.def(c, "last", .Array(.Last), 0, 1)
+    vm.def(c, "reverse", .Array(.Reverse), 0, 0)
+    vm.def(c, "reverse!", .Array(.ReverseSelf), 0, 0)
+    vm.def(c, "rotate", .Array(.Rotate), 0, 1)
+    vm.def(c, "compact", .Array(.Compact), 0, 0)
+    vm.def(c, "flatten", .Array(.Flatten), 0, 1)
+    vm.def(c, "include?", .Array(.Include), 1, 1)
+    vm.def(c, "==", .Array(.Equal), 1, 1)
+    vm.def(c, "eql?", .Array(.Eql), 1, 1)
+    vm.def(c, "<=>", .Array(.Compare), 1, 1)
+    vm.def(c, "hash", .Array(.Hash), 0, 0)
+    vm.def(c, "join", .Array(.Join), 0, 1)
+    vm.def(c, "inspect", .Array(.Inspect), 0, 0)
+    vm.def(c, "to_s", .Array(.Inspect), 0, 0)
+    vm.def(c, "to_a", .Array(.ToA), 0, 0)
+    vm.def(c, "entries", .Array(.ToA), 0, 0)
+    vm.def(c, "to_ary", .Array(.ToA), 0, 0)
+    vm.def(c, "clear", .Array(.Clear), 0, 0)
+    vm.def(c, "replace", .Array(.Replace), 1, 1)
+    vm.def_private(c, "initialize_copy", .Array(.Replace), 1, 1)
+    vm.def(c, "delete_at", .Array(.DeleteAt), 1, 1)
+    vm.def(c, "slice!", .Array(.Slice), 1, 2)
+    vm.def(c, "values_at", .Array(.Values), 0, NONE)
+    vm.def(c, "transpose", .Array(.Transpose), 0, 0)
+    vm.def(c, "dig", .Array(.Dig), 1, NONE)
+    // For the Ruby part below.
+    vm.def_primitive("array_length", .Array(.Length))
+    vm.def_primitive("array_at", .Array(.At))
+    vm.def_primitive("array_init", .Array(.Initialize))
+    vm.def_primitive("array_delete", .Array(.Delete))
+    vm.def_primitive("array_index", .Array(.Index))
+    vm.def_primitive("array_uniq", .Array(.Uniq))
+    vm.def_primitive("array_sort", .Array(.SortPlain))
+    vm.def_primitive("array_swap", .Array(.Swap))
+    vm.def_primitive("array_truncate", .Array(.Truncate))
+    vm.def_primitive("array_sum", .Array(.Sum))
+}
+
+/// The part of `Array` that runs blocks. Elements are read one at a time by position, so that a
+/// block can change the array while it runs.
+pub const ARRAY_RUBY: str = r##"
+class Array
+  def self.try_convert(value)
+    return value if Array === value
+    value.respond_to?(:to_ary) ? value.to_ary : nil
+  end
+
+  def initialize(size = nil, value = nil)
+    if size && block_given?
+      Primitive.array_init(self, size, nil)
+      Primitive.array_truncate(self, 0)
+      i = 0
+      while i < size
+        self << yield(i)
+        i += 1
+      end
+    else
+      Primitive.array_init(self, size, value)
+    end
+  end
+
+  def each
+    return to_enum(:each) { size } unless block_given?
+    i = 0
+    while i < Primitive.array_length(self)
+      yield Primitive.array_at(self, i)
+      i += 1
+    end
+    self
+  end
+
+  def each_index
+    return to_enum(:each_index) { size } unless block_given?
+    i = 0
+    while i < Primitive.array_length(self)
+      yield i
+      i += 1
+    end
+    self
+  end
+
+  def reverse_each
+    return to_enum(:reverse_each) { size } unless block_given?
+    i = Primitive.array_length(self) - 1
+    while i >= 0
+      yield Primitive.array_at(self, i)
+      i -= 1
+      i = Primitive.array_length(self) - 1 if i >= Primitive.array_length(self)
+    end
+    self
+  end
+
+  def map
+    return to_enum(:map) { size } unless block_given?
+    out = []
+    i = 0
+    while i < Primitive.array_length(self)
+      out << yield(Primitive.array_at(self, i))
+      i += 1
+    end
+    out
+  end
+
+  def map!
+    return to_enum(:map!) { size } unless block_given?
+    i = 0
+    while i < Primitive.array_length(self)
+      self[i] = yield(Primitive.array_at(self, i))
+      i += 1
+    end
+    self
+  end
+
+  def select
+    return to_enum(:select) { size } unless block_given?
+    out = []
+    i = 0
+    while i < Primitive.array_length(self)
+      item = Primitive.array_at(self, i)
+      out << item if yield(item)
+      i += 1
+    end
+    out
+  end
+
+  def reject
+    return to_enum(:reject) { size } unless block_given?
+    out = []
+    i = 0
+    while i < Primitive.array_length(self)
+      item = Primitive.array_at(self, i)
+      out << item unless yield(item)
+      i += 1
+    end
+    out
+  end
+
+  def select!(&block)
+    return to_enum(:select!) { size } unless block
+    before = size
+    replace(select(&block))
+    before == size ? nil : self
+  end
+
+  def reject!(&block)
+    return to_enum(:reject!) { size } unless block
+    before = size
+    replace(reject(&block))
+    before == size ? nil : self
+  end
+
+  def keep_if(&block)
+    return to_enum(:keep_if) { size } unless block
+    select!(&block)
+    self
+  end
+
+  def delete_if(&block)
+    return to_enum(:delete_if) { size } unless block
+    reject!(&block)
+    self
+  end
+
+  def delete(value)
+    found = Primitive.array_delete(self, value)
+    return yield(value) if found.nil? && block_given? && !include?(value)
+    found
+  end
+
+  def index(value = (missing = true; nil))
+    return Primitive.array_index(self, value) unless missing
+    return to_enum(:index) unless block_given?
+    i = 0
+    while i < Primitive.array_length(self)
+      return i if yield(Primitive.array_at(self, i))
+      i += 1
+    end
+    nil
+  end
+
+  def fetch(index, default = (missing = true; nil))
+    at = index < 0 ? index + size : index
+    return Primitive.array_at(self, at) if at >= 0 && at < size
+    return yield(index) if block_given?
+    raise IndexError, "index #{index} outside of array bounds: #{-size}...#{size}" if missing
+    default
+  end
+
+  def fill(*args)
+    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+    value = args.shift unless block_given?
+    start, count = args
+    if Range === start
+      count = start.end.nil? ? size : start.end
+      count += size if count < 0
+      count += 1 unless start.exclude_end? && !start.end.nil?
+      start = start.begin || 0
+      start += size if start < 0
+      count -= start
+    else
+      start ||= 0
+      start += size if start < 0
+      count ||= size - start
+    end
+    i = start
+    while i < start + count
+      self[i] = block_given? ? yield(i) : value
+      i += 1
+    end
+    self
+  end
+
+  def uniq(&block)
+    return Primitive.array_uniq(self) unless block
+    seen = {}
+    out = []
+    each do |item|
+      key = yield(item)
+      next if seen.key?(key)
+      seen[key] = true
+      out << item
+    end
+    out
+  end
+
+  def uniq!(&block)
+    before = size
+    replace(uniq(&block))
+    before == size ? nil : self
+  end
+
+  def compact!
+    before = size
+    replace(compact)
+    before == size ? nil : self
+  end
+
+  def flatten!(depth = -1)
+    before = size
+    replace(flatten(depth))
+    before == size ? nil : self
+  end
+
+  # A merge sort, so that comparisons run as ordinary calls. Arrays of plain numbers or strings
+  # are sorted at once.
+  def sort(&block)
+    unless block
+      sorted = Primitive.array_sort(self)
+      return sorted if sorted
+    end
+    from = to_a.dup
+    into = Array.new(from.size)
+    width = 1
+    while width < from.size
+      low = 0
+      while low < from.size
+        middle = low + width
+        middle = from.size if middle > from.size
+        high = low + width * 2
+        high = from.size if high > from.size
+        left = low
+        right = middle
+        at = low
+        while at < high
+          if left < middle && (right >= high || Primitive.order(block ? yield(from[left], from[right]) : from[left] <=> from[right], from[left], from[right]) <= 0)
+            into[at] = from[left]
+            left += 1
+          else
+            into[at] = from[right]
+            right += 1
+          end
+          at += 1
+        end
+        low = high
+      end
+      from, into = into, from
+      width *= 2
+    end
+    from
+  end
+
+  def sort!(&block)
+    replace(sort(&block))
+  end
+
+  def sort_by!(&block)
+    return to_enum(:sort_by!) { size } unless block
+    replace(sort_by(&block))
+  end
+
+  def sum(init = 0)
+    unless block_given?
+      total = Primitive.array_sum(self, init)
+      return total if total
+    end
+    each { |item| init += block_given? ? yield(item) : item }
+    init
+  end
+
+  def product(*lists)
+    out = map { |item| [item] }
+    lists.each do |list|
+      out = out.flat_map { |start| list.map { |item| start + [item] } }
+    end
+    out
+  end
+
+  def combination(count)
+    return to_enum(:combination, count) unless block_given?
+    items = dup
+    if count == 0
+      yield []
+    elsif count > 0 && count <= items.size
+      picks = Array.new(count) { |i| i }
+      while true
+        yield picks.map { |i| items[i] }
+        at = count - 1
+        at -= 1 while at >= 0 && picks[at] == items.size - count + at
+        break if at < 0
+        picks[at] += 1
+        at += 1
+        while at < count
+          picks[at] = picks[at - 1] + 1
+          at += 1
+        end
+      end
+    end
+    self
+  end
+
+  alias collect map
+  alias collect! map!
+  alias filter select
+  alias filter! select!
+  alias find_index index
+end
+"##
+
+pub fn ArrayFn.run(f: ArrayFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    if f is .Create { return vm.heap.new_array(if me is .Obj(id) { id } else { Cls.ARRAY }, RArray.from_vec(vm.args_from(args, 0))) }
+    // The array's place in the pool stays the same while it lives, and the receiver does.
+    let a = match vm.heap.body(me) { .Array(a) => a, _ => fail vm.raise(Cls.TYPE_ERROR, "not an array") }
+    let first = vm.arg(args, 0)
+    match f {
+        .Create => .Nil,
+        .Initialize => {
+            vm.check_frozen(me)?
+            if first is .Nil {
+                vm.heap.arrays[a].clear()
+                return me
+            }
+            let list = vm.array_or_undef(first)?
+            if vm.heap.body(list) is .Array(from) {
+                vm.heap.arrays[a] = RArray.from_vec(vm.heap.arrays[from].view().to_vec())
+                return me
+            }
+            let size = vm.to_i64(first)?
+            if size < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative array size") }
+            if size.to_u64() > RArray.MAX_LEN { fail vm.raise(Cls.ARGUMENT_ERROR, "array size too big") }
+            vm.heap.arrays[a] = RArray.from_vec(Vec.filled(size.to_u64(), vm.arg(args, 1)))
+            me
+        },
+        .Aref => array_slice(mut vm, a, args)?,
+        .Aset => array_store(mut vm, me, a, args)?,
+        .At => {
+            let i = if first is .Int(i) { i } else { vm.to_i64(first)? }
+            if i < 0 { i += vm.heap.arrays[a].len().to_i64() }
+            if i < 0 { .Nil } else { vm.heap.arrays[a].get(i.to_u64()) }
+        },
+        .Length => .Int(vm.heap.arrays[a].len().to_i64()),
+        .IsEmpty => Val.bool(vm.heap.arrays[a].is_empty()),
+        .Push => {
+            vm.check_frozen(me)?
+            vm.heap.arrays[a].push_all(vm.args_from(args, 0))
+            me
+        },
+        .Append => {
+            vm.check_frozen(me)?
+            vm.heap.arrays[a].push(first)
+            me
+        },
+        .Pop | .Shift => {
+            vm.check_frozen(me)?
+            if args.count == 0 { return if f is .Pop { vm.heap.arrays[a].pop() } else { vm.heap.arrays[a].shift() } }
+            let n = vm.count_argument(first)?
+            let len = vm.heap.arrays[a].len()
+            let taken = std.num.min(n, len)
+            let from = if f is .Pop { len - taken } else { 0 }
+            let out = vm.heap.arrays[a].view()[from..from + taken].to_vec()
+            vm.heap.arrays[a].splice(from, taken, [])
+            vm.new_array(out)
+        },
+        .Unshift => {
+            vm.check_frozen(me)?
+            vm.heap.arrays[a].splice(0, 0, vm.args_from(args, 0))
+            me
+        },
+        .Insert => {
+            vm.check_frozen(me)?
+            let at = vm.to_i64(first)?
+            let len = vm.heap.arrays[a].len().to_i64()
+            if at < 0 { at += len + 1 }
+            if at < 0 { fail vm.raise(Cls.INDEX_ERROR, "index ${at - len - 1} too small for array; minimum: -${len + 1}") }
+            if args.count > 1 {
+                check_index(mut vm, at)?
+                vm.heap.arrays[a].splice(at.to_u64(), 0, vm.args_from(args, 1))
+            }
+            me
+        },
+        .Concat => {
+            vm.check_frozen(me)?
+            let added: Vec<Val> = []
+            for v in vm.args_from(args, 0) {
+                let list = vm.to_ary(v)?
+                if vm.heap.body(list) is .Array(from) { for item in vm.heap.arrays[from].view() { added.push(item) } }
+            }
+            vm.heap.arrays[a].push_all(added)
+            me
+        },
+        .Plus => {
+            let list = vm.to_ary(first)?
+            let out = vm.heap.arrays[a].view().to_vec()
+            if vm.heap.body(list) is .Array(b) { for v in vm.heap.arrays[b].view() { out.push(v) } }
+            vm.new_array(out)
+        },
+        .Minus | .And | .Or => array_set_operation(mut vm, f, me, vm.to_ary(first)?)?,
+        .Uniq => array_set_operation(mut vm, .Or, me, .Nil)?,
+        .Repeat => {
+            if vm.heap.body(first) is .String(_) { return vm.new_bytes(array_join(mut vm, me, first)?) }
+            let n = vm.to_i64(first)?
+            if n < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative argument") }
+            let len = vm.heap.arrays[a].len()
+            if len > 0 && n.to_u64() > RArray.MAX_LEN / len { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
+            let out: Vec<Val> = []
+            for _ in 0..n { for v in vm.heap.arrays[a].view() { out.push(v) } }
+            vm.new_array(out)
+        },
+        .First | .Last => {
+            let len = vm.heap.arrays[a].len()
+            if args.count == 0 { return if f is .First || len == 0 { vm.heap.arrays[a].get(0) } else { vm.heap.arrays[a].get(len - 1) } }
+            let n = std.num.min(vm.count_argument(first)?, len)
+            let from = if f is .First { 0 } else { len - n }
+            vm.new_array(vm.heap.arrays[a].view()[from..from + n].to_vec())
+        },
+        .Reverse | .ReverseSelf => {
+            let out = vm.heap.arrays[a].view().to_vec()
+            out.reverse()
+            if f is .Reverse { return vm.new_array(out) }
+            vm.check_frozen(me)?
+            vm.heap.arrays[a] = RArray.from_vec(out)
+            me
+        },
+        .Rotate => {
+            let by = if args.count > 0 { vm.to_i64(first)? } else { 1 }
+            let len = vm.heap.arrays[a].len()
+            if len == 0 { return vm.new_array([]) }
+            let from = by.rem_floor(len.to_i64()).to_u64()
+            let out = vm.heap.arrays[a].view()[from..].to_vec()
+            for v in vm.heap.arrays[a].view()[0..from] { out.push(v) }
+            vm.new_array(out)
+        },
+        .Compact => {
+            let out: Vec<Val> = []
+            for v in vm.heap.arrays[a].view() { if !(v is .Nil) { out.push(v) } }
+            vm.new_array(out)
+        },
+        .Flatten => {
+            let depth = if first is .Nil { -1 } else { vm.to_i64(first)? }
+            let out = vm.new_array([])
+            vm.root(out)
+            flatten_into(mut vm, me, out, depth)?
+            out
+        },
+        .Include => Val.bool(array_find(mut vm, a, first)? is .Some(_)),
+        .Index => if array_find(mut vm, a, first)? is .Some(i) { .Int(i.to_i64()) } else { .Nil },
+        .Equal => array_equal(mut vm, me, first)?,
+        .Eql => Val.bool(vm.builtin_eql(me, first)?),
+        .Compare => {
+            let list = vm.array_or_undef(first)?
+            let .Array(b) = vm.heap.body(list) else { return .Nil }
+            let i: u64 = 0
+            while i < vm.heap.arrays[a].len() && i < vm.heap.arrays[b].len() {
+                let r = vm.call(vm.heap.arrays[a].get(i), Id.CMP, [vm.heap.arrays[b].get(i)])?
+                if !(r is .Int(0)) { return r }
+                i += 1
+            }
+            order_value(.Some(vm.heap.arrays[a].len().cmp(vm.heap.arrays[b].len())))
+        },
+        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
+        .Join => vm.new_bytes(array_join(mut vm, me, first)?),
+        .Inspect => array_inspect(mut vm, me, a)?,
+        .ToA => if vm.class_of(me) == Cls.ARRAY { me } else { vm.copy_array(me) },
+        .Clear => {
+            vm.check_frozen(me)?
+            vm.heap.arrays[a].clear()
+            me
+        },
+        .Replace => {
+            vm.check_frozen(me)?
+            let from = vm.to_ary(first)?
+            if vm.heap.body(from) is .Array(b) { vm.heap.arrays[a] = RArray.from_vec(vm.heap.arrays[b].view().to_vec()) }
+            me
+        },
+        .Delete => {
+            let found: Val = .Nil
+            let kept: Vec<Val> = []
+            let i: u64 = 0
+            while i < vm.heap.arrays[a].len() {
+                let item = vm.heap.arrays[a].get(i)
+                if vm.equal(item, first)? { found = item } else { kept.push(item) }
+                i += 1
+            }
+            if kept.len() < vm.heap.arrays[a].len() {
+                vm.check_frozen(me)?
+                vm.heap.arrays[a] = RArray.from_vec(kept)
+            }
+            found
+        },
+        .DeleteAt => {
+            vm.check_frozen(me)?
+            let i = vm.to_i64(first)?
+            let len = vm.heap.arrays[a].len().to_i64()
+            if i < 0 { i += len }
+            if i < 0 || i >= len { return .Nil }
+            let old = vm.heap.arrays[a].get(i.to_u64())
+            vm.heap.arrays[a].splice(i.to_u64(), 1, [])
+            old
+        },
+        .Slice => {
+            vm.check_frozen(me)?
+            let out = array_slice(mut vm, a, args)?
+            if args.count == 1 && !(vm.heap.body(first) is .Range(_)) {
+                let i = vm.to_i64(first)?
+                let len = vm.heap.arrays[a].len().to_i64()
+                if i < 0 { i += len }
+                if i >= 0 && i < len { vm.heap.arrays[a].splice(i.to_u64(), 1, []) }
+            } else if vm.span(args, vm.heap.arrays[a].len())? is .Some((start, count)) {
+                vm.heap.arrays[a].splice(start, count, [])
+            }
+            out
+        },
+        .Values => {
+            let out: Vec<Val> = []
+            for v in vm.args_from(args, 0) {
+                let i = vm.to_i64(v)?
+                if i < 0 { i += vm.heap.arrays[a].len().to_i64() }
+                out.push(if i < 0 { .Nil } else { vm.heap.arrays[a].get(i.to_u64()) })
+            }
+            vm.new_array(out)
+        },
+        .Transpose => {
+            let rows = vm.heap.arrays[a].view().to_vec()
+            let width: u64 = 0
+            let out: Vec<Vec<Val>> = []
+            for n in 0..rows.len() {
+                let row = vm.to_ary(rows[n])?
+                let .Array(r) = vm.heap.body(row) else { continue }
+                let len = vm.heap.arrays[r].len()
+                if n == 0 {
+                    width = len
+                    for _ in 0..width { out.push([]) }
+                }
+                if len != width { fail vm.raise(Cls.INDEX_ERROR, "element size differs ($len should be $width)") }
+                for i in 0..width { out[i].push(vm.heap.arrays[r].get(i)) }
+            }
+            let columns: Vec<Val> = []
+            for c in out { columns.push(vm.new_array(c.clone())) }
+            vm.new_array(columns)
+        },
+        .Dig => {
+            let i = vm.to_i64(first)?
+            if i < 0 { i += vm.heap.arrays[a].len().to_i64() }
+            let v: Val = if i < 0 { .Nil } else { vm.heap.arrays[a].get(i.to_u64()) }
+            if args.count == 1 || v is .Nil { return v }
+            vm.then_call(args, v, vm.symbols.intern("dig"), vm.args_from(args, 1), 0, .None)?
+        },
+        .SortPlain => array_sort(mut vm, a),
+        .Sum => {
+            // Integers only: anything else adds up in Ruby.
+            let total = first
+            for v in vm.heap.arrays[a].view().to_vec() {
+                if !vm.is_integer(v) || !vm.is_integer(total) || vm.basics_changed { return .Nil }
+                total = vm.int_arith(.Add, total, v)?
+            }
+            total
+        },
+        .Swap | .Fill => me,
+        .Truncate => {
+            if first is .Int(n) && n >= 0 && n.to_u64() <= vm.heap.arrays[a].len() { vm.heap.arrays[a].truncate(n.to_u64()) }
+            me
+        },
+    }
+}
+
+/// An argument that says how many elements.
+pub fn Vm.count_argument(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
+    let n = vm.to_i64(v)?
+    if n < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative array size") }
+    n.to_u64()
+}
+
+priv fn check_index(mut vm: Vm, i: i64) fails { Unwind } {
+    if i.to_u64() >= RArray.MAX_LEN { fail vm.raise(Cls.INDEX_ERROR, "index $i too big") }
+}
+
+/// `list[i]`, `list[from, count]` and `list[range]`.
+priv fn array_slice(mut vm: Vm, a: u32, args: Args) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    if args.count == 1 && !(vm.heap.body(first) is .Range(_)) {
+        let i = vm.to_i64(first)?
+        if i < 0 { i += vm.heap.arrays[a].len().to_i64() }
+        return if i < 0 { .Nil } else { vm.heap.arrays[a].get(i.to_u64()) }
+    }
+    let .Some((start, count)) = vm.span(args, vm.heap.arrays[a].len())? else { return .Nil }
+    vm.new_array(vm.heap.arrays[a].view()[start..start + count].to_vec())
+}
+
+priv fn array_store(mut vm: Vm, me: Val, a: u32, args: Args) -> Val needs { Host } fails { Unwind } {
+    vm.check_frozen(me)?
+    let first = vm.arg(args, 0)
+    let len = vm.heap.arrays[a].len().to_i64()
+    if args.count == 2 && !(vm.heap.body(first) is .Range(_)) {
+        let given = vm.to_i64(first)?
+        let i = if given < 0 { given + len } else { given }
+        if i < 0 { 
+            let least = if len == 0 { "0" } else { "-$len" }
+            fail vm.raise(Cls.INDEX_ERROR, "index $given too small for array; minimum: $least")
+        }
+        check_index(mut vm, i)?
+        vm.heap.arrays[a].set(i.to_u64(), vm.arg(args, 1))
+        return vm.arg(args, 1)
+    }
+    // Unlike when reading, the start can be past the end.
+    let start: i64 = 0
+    let count: i64 = 0
+    if vm.heap.body(first) is .Range(r) {
+        let range = vm.heap.ranges[r]
+        start = if range.first is .Nil { 0 } else { vm.to_i64(range.first)? }
+        let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
+        if start < 0 { start += len }
+        if start < 0 {
+            let text = std.text.from_utf8_lossy(vm.inspect(first)?)
+            fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
+        }
+        if end < 0 { end += len }
+        if !range.exclusive || range.last is .Nil { end += 1 }
+        count = std.num.max(end - start, 0)
+    } else {
+        start = vm.to_i64(first)?
+        count = vm.to_i64(vm.arg(args, 1))?
+        if count < 0 { fail vm.raise(Cls.INDEX_ERROR, "negative length ($count)") }
+        if start < 0 {
+            start += len
+            if start < 0 { fail vm.raise(Cls.INDEX_ERROR, "index ${start - len} too small for array; minimum: -$len") }
+        }
+    }
+    check_index(mut vm, start)?
+    let v = vm.arg(args, args.count - 1)
+    let list = vm.array_or_undef(v)?
+    let with: Vec<Val> = if vm.heap.body(list) is .Array(b) { vm.heap.arrays[b].view().to_vec() } else { [v] }
+    vm.heap.arrays[a].splice(start.to_u64(), count.to_u64(), with)
+    v
+}
+
+/// The position of the first element that is `==` to `v`.
+priv fn array_find(mut vm: Vm, a: u32, v: Val) -> Option<u64> needs { Host } fails { Unwind } {
+    let i: u64 = 0
+    // `==` can change the array, so look at its length every time.
+    while i < vm.heap.arrays[a].len() {
+        if vm.equal(vm.heap.arrays[a].get(i), v)? { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn array_equal(mut vm: Vm, me: Val, other: Val) -> Val needs { Host } fails { Unwind } {
+    if me.same(other) { return .True }
+    let .Array(a) = vm.heap.body(me) else { return .False }
+    let .Array(b) = vm.heap.body(other) else {
+        if !(other is .Obj(_)) || !vm.responds(other, Id.TO_ARY)? { return .False }
+        return Val.bool(vm.call(other, Id.EQ, [me])?.truthy())
+    }
+    if vm.heap.arrays[a].len() != vm.heap.arrays[b].len() { return .False }
+    // An array can contain itself. Then the two are equal if nothing else says no.
+    if !vm.start_visit(me, other) { return .True }
+    let same = true
+    let i: u64 = 0
+    let result: Result<(), Unwind> = try {
+        while same && i < vm.heap.arrays[a].len() && i < vm.heap.arrays[b].len() {
+            same = vm.equal(vm.heap.arrays[a].get(i), vm.heap.arrays[b].get(i))?
+            i += 1
+        }
+    }
+    vm.end_visit()
+    result?
+    Val.bool(same)
+}
+
+/// `-`, `&`, `|` and `uniq`, with a hash of the elements.
+priv fn array_set_operation(mut vm: Vm, f: ArrayFn, me: Val, other: Val) -> Val needs { Host } fails { Unwind } {
+    let table = vm.new_hash()
+    vm.root(table)
+    let out = vm.new_array([])
+    vm.root(out)
+    let .Array(result) = vm.heap.body(out) else { return .Nil }
+    // `-` leaves out what is in the other one, `&` keeps only that. Each result comes once, except
+    // for `-`.
+    if !(f is .Or) { for v in vm.list_items(other) { vm.hash_set(table, v, .True)? } }
+    let items = vm.list_items(me)
+    if f is .Or { for v in vm.list_items(other) { items.push(v) } }
+    for v in items {
+        let there = !(vm.hash_get(table, v)? is .Undef)
+        match f {
+            .Minus => { if !there { vm.heap.arrays[result].push(v) } },
+            .And => { if there {
+                let _ = vm.hash_delete(table, v)?
+                vm.heap.arrays[result].push(v)
+            } },
+            _ => { if !there {
+                vm.hash_set(table, v, .True)?
+                vm.heap.arrays[result].push(v)
+            } },
+        }
+    }
+    out
+}
+
+/// The elements of an array, copied. Empty for anything else.
+pub fn Vm.list_items(vm: Vm, v: Val) -> Vec<Val> { if vm.heap.body(v) is .Array(a) { vm.heap.arrays[a].view().to_vec() } else { [] } }
+
+priv fn flatten_into(mut vm: Vm, list: Val, out: Val, depth: i64) needs { Host } fails { Unwind } {
+    if !vm.start_visit(list, list) { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to flatten recursive array") }
+    let result: Result<(), Unwind> = try {
+        for v in vm.list_items(list) {
+            let inner = if depth == 0 { Val.Undef } else { vm.array_or_undef(v)? }
+            if inner is .Undef {
+                if vm.heap.body(out) is .Array(o) { vm.heap.arrays[o].push(v) }
+            } else {
+                if vm.visiting.len() > 10_000 { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+                flatten_into(mut vm, inner, out, depth - 1)?
+            }
+        }
+    }
+    vm.end_visit()
+    result?
+}
+
+priv fn array_join(mut vm: Vm, list: Val, separator: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    let by: Vec<u8> = if separator is .Nil { [] } else { vm.bytes_of(vm.to_str(separator)?) }
+    let out: Vec<u8> = []
+    if !vm.start_visit(list, list) { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array join") }
+    let result: Result<(), Unwind> = try {
+        let i: u64 = 0
+        while vm.heap.body(list) is .Array(a) && i < vm.heap.arrays[a].len() {
+            if i > 0 { out.push_bytes(by) }
+            let v = vm.heap.arrays[a].get(i)
+            i += 1
+            if vm.heap.body(v) is .String(s) {
+                out.push_bytes(vm.heap.strings[s].bytes)
+                continue
+            }
+            let inner = vm.array_or_undef(v)?
+            if inner is .Undef {
+                let s = vm.to_s(v)?
+                out.push_bytes(vm.bytes_of(s))
+            } else {
+                out.push_bytes(array_join(mut vm, inner, separator)?)
+            }
+        }
+    }
+    vm.end_visit()
+    result?
+    out
+}
+
+priv fn array_inspect(mut vm: Vm, me: Val, a: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.arrays[a].is_empty() { return vm.new_str("[]") }
+    if !vm.start_visit(me, me) { return vm.new_str("[...]") }
+    let out: Vec<u8> = b"["
+    let i: u64 = 0
+    let result: Result<(), Unwind> = try {
+        while i < vm.heap.arrays[a].len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_bytes(vm.inspect(vm.heap.arrays[a].get(i))?)
+            i += 1
+        }
+    }
+    vm.end_visit()
+    result?
+    out.push(']')
+    vm.new_bytes(out)
+}
+
+/// A sorted copy, if the elements are all integers, all floats or all strings, or `nil`.
+priv fn array_sort(mut vm: Vm, a: u32) -> Val {
+    if vm.basics_changed { return .Nil }
+    let ints = true
+    let floats = true
+    let strings = true
+    for v in vm.heap.arrays[a].view() {
+        if !(v is .Int(_)) { ints = false }
+        if !(v is .Flo(f) && !f.is_nan()) { floats = false }
+        if !(vm.heap.body(v) is .String(_)) { strings = false }
+    }
+    let items = vm.heap.arrays[a].view().to_vec()
+    if ints {
+        items.sort_by { x, y => (if x is .Int(i) { i } else { 0 }).cmp(if y is .Int(j) { j } else { 0 }) }
+    } else if floats {
+        items.sort_by { x, y => {
+            let i = if x is .Flo(i) { i } else { 0.0 }
+            let j = if y is .Flo(j) { j } else { 0.0 }
+            if i < j { Ordering.Less } else if i > j { Ordering.Greater } else { Ordering.Equal }
+        } }
+    } else if strings {
+        items.sort_by { x, y => match (vm.heap.body(x), vm.heap.body(y)) {
+            (.String(s), .String(t)) => std.bytes.cmp(vm.heap.strings[s].bytes, vm.heap.strings[t].bytes),
+            _ => Ordering.Equal,
+        } }
+    } else {
+        return .Nil
+    }
+    vm.new_array(items)
+}

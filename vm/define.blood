@@ -1,0 +1,368 @@
+/// What `def`, `class`, `module`, `alias` and constant, global and class variable accesses do.
+namespace ruby.vm
+
+/// Instructions that define something and have nothing to run afterwards in this frame.
+pub fn Vm.definition(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
+    let top = vm.ex.frames.len() - 1
+    let scope = vm.ex.frames[top].scope
+    match op {
+        .Def { name, code } => {
+            let class = vm.default_definee(scope)
+            let here = vm.scopes[scope]
+            let in_method = vm.in_method()
+            let visibility: Visibility = if in_method { .Public } else { here.visibility }
+            if name == Id.INITIALIZE || name == Id.INITIALIZE_COPY || name == Id.RESPOND_TO_MISSING_P { visibility = .Private }
+            vm.check_frozen(.Obj(class))?
+            let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body: .Code { code, scope } })
+            if here.module_function && !in_method {
+                let single = vm.singleton_class(.Obj(class))
+                let _ = vm.add_method(single, name, Method { name, owner: single, visibility: .Public, body: .Code { code, scope } })
+            }
+            vm.method_added(class, name)?
+        },
+        .DefSingleton { name, code } => {
+            let v = vm.top()
+            if vm.can_have_singleton(v) {
+                if v is .Obj(_) { vm.check_frozen(v)? }
+                let class = vm.singleton_class(v)
+                let _ = vm.add_method(class, name, Method { name, owner: class, visibility: .Public, body: .Code { code, scope } })
+                vm.method_added(class, name)?
+            } else {
+                fail vm.raise(Cls.TYPE_ERROR, "can't define singleton")
+            }
+            let _ = vm.pop()
+        },
+        .Alias => {
+            let n = vm.ex.stack.len()
+            if vm.ex.stack[n - 2] is .Sym(new_name) && vm.ex.stack[n - 1] is .Sym(old_name) {
+                vm.alias_method(vm.default_definee(scope), new_name, old_name)?
+            }
+            vm.ex.stack.truncate(n - 2)
+        },
+        .AliasGlobal { new_name, old_name } => vm.global_aliases.insert(new_name, vm.global_aliases.get_cloned(old_name) ?? old_name),
+        .UndefMethod => {
+            if vm.top() is .Sym(name) { vm.undef_method(vm.default_definee(scope), name)? }
+            let _ = vm.pop()
+        },
+        .AtExit(code) => {
+            let p = vm.block_val(.Lit { code, frame: top.to_u32() })
+            vm.at_exit.push(p)
+        },
+        .Unsupported(message) => {
+            let text = vm.symbols.text(message)
+            fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, text)
+        },
+        _ => {},
+    }
+}
+
+/// Whether the running code is in a method, perhaps inside blocks.
+pub fn Vm.in_method(vm: Vm) -> bool {
+    let scope: Outer = .Frame(vm.ex.frames.len() - 1)
+    while vm.around(scope) is .Some(next) { scope = next }
+    let (_, flags) = vm.scope_mark(scope)
+    flags & (FrameFlag.CLASS | FrameFlag.TOP) == 0
+}
+
+/// The class that `def` adds methods to.
+pub fn Vm.default_definee(vm: Vm, scope: u32) -> u32 { vm.scopes[scope].module }
+
+/// The module that a constant assignment in `scope` goes to.
+pub fn Vm.scope_module(vm: Vm, scope: u32) -> u32 {
+    let s = scope
+    while s != NONE {
+        if !vm.scopes[s].eval { return vm.scopes[s].module }
+        s = vm.scopes[s].parent
+    }
+    Cls.OBJECT
+}
+
+pub fn Vm.can_have_singleton(vm: Vm, v: Val) -> bool {
+    match vm.heap.body(v) {
+        .Free => v is .Nil | .True | .False,
+        .Big(_) | .Rational(_) | .Complex(_) => false,
+        _ => true,
+    }
+}
+
+/// Calls the `method_added` or `singleton_method_added` hook if the program has one.
+pub fn Vm.method_added(mut vm: Vm, class: u32, name: u32) needs { Host } fails { Unwind } {
+    if !vm.booted { return }
+    let at = vm.class_at(class)
+    if vm.heap.classes[at].kind is .Singleton {
+        vm.hook(vm.heap.classes[at].attached, Id.SINGLETON_METHOD_ADDED, .Sym(name))?
+    } else {
+        vm.hook(.Obj(class), Id.METHOD_ADDED, .Sym(name))?
+    }
+}
+
+/// Calls a hook method, unless it is the empty one that every object has.
+pub fn Vm.hook(mut vm: Vm, on: Val, name: u32, arg: Val) needs { Host } fails { Unwind } {
+    let entry = vm.find_method(vm.dispatch_class(on), name)
+    if !entry.found() || vm.methods[entry.method].body is .Native(_) { return }
+    let _ = vm.call(on, name, [arg])?
+}
+
+pub fn Vm.alias_method(mut vm: Vm, class: u32, new_name: u32, old_name: u32) needs { Host } fails { Unwind } {
+    vm.check_frozen(.Obj(class))?
+    let entry = vm.method_for_definition(class, old_name)
+    if !entry.found() { fail vm.undefined_method(class, old_name) }
+    let m = vm.methods[entry.method]
+    let _ = vm.add_method(class, new_name, Method { visibility: entry.visibility, ..m })
+    vm.method_added(class, new_name)?
+}
+
+/// Finds a method for `alias`, `undef` and the like. A module sees those of `Object` too.
+pub fn Vm.method_for_definition(mut vm: Vm, class: u32, name: u32) -> Entry {
+    let entry = vm.find_method(class, name)
+    if entry.found() || !(vm.heap.classes[vm.class_at(class)].kind is .Module) { return entry }
+    vm.find_method(Cls.OBJECT, name)
+}
+
+pub fn Vm.undefined_method(mut vm: Vm, class: u32, name: u32) -> Unwind {
+    let method = vm.symbols.text(name)
+    let kind = if vm.heap.classes[vm.class_at(class)].kind is .Module { "module" } else { "class" }
+    let owner = vm.class_text(class)
+    vm.name_error(Cls.NAME_ERROR, "undefined method '$method' for $kind '$owner'", name, .Obj(class))
+}
+
+pub fn Vm.undef_method(mut vm: Vm, class: u32, name: u32) needs { Host } fails { Unwind } {
+    vm.check_frozen(.Obj(class))?
+    if !vm.method_for_definition(class, name).found() { fail vm.undefined_method(class, name) }
+    let _ = vm.add_method(class, name, Method { name, owner: class, visibility: .Public, body: .Undefined })
+    let at = vm.class_at(class)
+    if vm.heap.classes[at].kind is .Singleton { vm.hook(vm.heap.classes[at].attached, Id.SINGLETON_METHOD_UNDEFINED, .Sym(name))? } else {
+        vm.hook(.Obj(class), Id.METHOD_UNDEFINED, .Sym(name))?
+    }
+}
+
+// Class bodies.
+
+/// `class`, `module` and `class <<`: finds or makes the class, and starts its body.
+pub fn Vm.open_class(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
+    let top = vm.ex.frames.len() - 1
+    vm.ex.frames[top].pc = vm.pc
+    let n = vm.ex.stack.len()
+    let class = NONE
+    let code = NONE
+    let at = n - 1
+    match op {
+        .ClassBody { name, code: c } => {
+            code = c
+            at = n - 2
+            class = vm.class_for(vm.ex.stack[n - 2], name, vm.ex.stack[n - 1])?
+        },
+        .ModuleBody { name, code: c } => {
+            code = c
+            class = vm.module_for(vm.ex.stack[n - 1], name)?
+        },
+        .SingletonBody(c) => {
+            code = c
+            let v = vm.top()
+            if !vm.can_have_singleton(v) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
+            class = vm.singleton_class(v)
+        },
+        _ => return,
+    }
+    vm.ex.stack.truncate(at)
+    vm.push(.Obj(class))
+    vm.scopes.push(Scope { module: class, parent: vm.ex.frames[top].scope, eval: false, visibility: .Public, module_function: false })
+    vm.enter_body(code, at, vm.scopes.len().to_u32() - 1, FrameFlag.CLASS)?
+}
+
+priv fn Vm.base_module(mut vm: Vm, base: Val) -> u32 fails { Unwind } {
+    if vm.heap.body(base) is .Class(_) && base is .Obj(id) { return id }
+    let text = std.text.from_utf8_lossy(vm.quick_inspect(base))
+    fail vm.raise(Cls.TYPE_ERROR, "$text is not a class/module")
+}
+
+priv fn Vm.class_for(mut vm: Vm, base: Val, name: u32, superclass: Val) -> u32 needs { Host } fails { Unwind } {
+    let within = vm.base_module(base)?
+    if !(superclass is .Undef) && !vm.is_class(superclass) { fail vm.raise(Cls.TYPE_ERROR, "superclass must be an instance of Class (given an instance of ${vm.class_text(vm.class_of(superclass))})") }
+    let existing: Option<Const> = if within == Cls.OBJECT { vm.find_const(within, name, true) } else { vm.own_const(within, name) }
+    if existing is .Some(c) {
+        let path = std.text.from_utf8_lossy(vm.const_path(within, name))
+        if !vm.is_class(c.val) { fail vm.raise(Cls.TYPE_ERROR, "$path is not a class") }
+        let .Obj(id) = c.val else { return Cls.OBJECT }
+        if superclass is .Obj(wanted) {
+            let above = vm.heap.classes[vm.class_at(id)].superclass
+            if above != wanted { fail vm.raise(Cls.TYPE_ERROR, "superclass mismatch for class $path") }
+        }
+        return id
+    }
+    let above = if superclass is .Obj(id) { id } else { Cls.OBJECT }
+    if above == Cls.CLASS { fail vm.raise(Cls.TYPE_ERROR, "can't make subclass of Class") }
+    if vm.heap.classes[vm.class_at(above)].kind is .Singleton { fail vm.raise(Cls.TYPE_ERROR, "can't make subclass of singleton class") }
+    let class = vm.new_class(above)
+    vm.set_const(within, name, .Obj(class))
+    vm.hook(.Obj(above), Id.INHERITED, .Obj(class))?
+    vm.hook(.Obj(within), Id.CONST_ADDED, .Sym(name))?
+    class
+}
+
+priv fn Vm.module_for(mut vm: Vm, base: Val, name: u32) -> u32 needs { Host } fails { Unwind } {
+    let within = vm.base_module(base)?
+    let existing: Option<Const> = if within == Cls.OBJECT { vm.find_const(within, name, true) } else { vm.own_const(within, name) }
+    if existing is .Some(c) {
+        if vm.is_module(c.val) && c.val is .Obj(id) { return id }
+        let path = std.text.from_utf8_lossy(vm.const_path(within, name))
+        fail vm.raise(Cls.TYPE_ERROR, "$path is not a module")
+    }
+    let module = vm.new_module()
+    vm.set_const(within, name, .Obj(module))
+    vm.hook(.Obj(within), Id.CONST_ADDED, .Sym(name))?
+    module
+}
+
+// Constants.
+
+/// The value of the constant at a site, remembered for the next time.
+pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fails { Unwind } {
+    let name = vm.const_sites[site].name
+    if vm.find_scoped_const(scope, name) is .Some(c) {
+        vm.const_sites[site] = ConstSite { name, scope, epoch: vm.const_epoch, val: c.val }
+        return c.val
+    }
+    vm.const_missing(vm.scope_module(scope), name)?
+}
+
+/// `module::Name`
+pub fn Vm.const_in(mut vm: Vm, base: Val, name: u32) -> Val needs { Host } fails { Unwind } {
+    let module = vm.base_module(base)?
+    let found: Option<Const> = .None
+    // `Object`'s own constants are not reached through another class, only through `Object`.
+    for owner in vm.heap.classes[vm.class_at(module)].mro {
+        if owner == Cls.OBJECT && module != Cls.OBJECT { break }
+        if vm.own_const(owner, name) is .Some(c) {
+            found = .Some(c)
+            break
+        }
+    }
+    if found is .Some(c) {
+        if c.private {
+            if !vm.is_native(vm.dispatch_class(base), Id.CONST_MISSING) { return vm.call(base, Id.CONST_MISSING, [.Sym(name)])? }
+            let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+            fail vm.name_error(Cls.NAME_ERROR, "private constant $path referenced", name, base)
+        }
+        return c.val
+    }
+    vm.const_missing(module, name)?
+}
+
+pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host } fails { Unwind } {
+    if !vm.is_native(vm.dispatch_class(.Obj(module)), Id.CONST_MISSING) { return vm.call(.Obj(module), Id.CONST_MISSING, [.Sym(name)])? }
+    let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+    fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, .Obj(module))
+}
+
+pub fn Vm.define_const(mut vm: Vm, base: Val, name: u32, val: Val) needs { Host } fails { Unwind } {
+    let module = vm.base_module(base)?
+    vm.check_frozen(base)?
+    if vm.own_const(module, name) is .Some(_) && !(vm.verbose is .Nil) {
+        let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+        vm.warn("already initialized constant $path")
+    }
+    vm.set_const(module, name, val)
+    vm.hook(base, Id.CONST_ADDED, .Sym(name))?
+}
+
+// Class variables.
+
+pub fn Vm.get_cvar(mut vm: Vm, scope: u32, name: u32) -> Val fails { Unwind } {
+    let base = vm.cvar_base(scope)
+    if base == Cls.OBJECT { fail vm.raise(Cls.RUNTIME_ERROR, "class variable access from toplevel") }
+    if vm.cvar_owner(base, name) is .Some(owner) { return vm.heap.classes[vm.class_at(owner)].cvars.get_cloned(name) ?? .Nil }
+    let variable = vm.symbols.text(name)
+    let class = vm.class_text(base)
+    fail vm.name_error(Cls.NAME_ERROR, "uninitialized class variable $variable in $class", name, .Obj(base))
+}
+
+pub fn Vm.set_cvar(mut vm: Vm, scope: u32, name: u32, val: Val) fails { Unwind } {
+    let base = vm.cvar_base(scope)
+    if base == Cls.OBJECT { fail vm.raise(Cls.RUNTIME_ERROR, "class variable access from toplevel") }
+    let owner = vm.cvar_owner(base, name) ?? base
+    vm.check_frozen(.Obj(owner))?
+    let at = vm.class_at(owner)
+    vm.heap.classes[at].cvars.insert(name, val)
+}
+
+// Global variables.
+
+pub fn Vm.get_global(mut vm: Vm, name: u32) -> Val {
+    let id = vm.global_aliases.get_cloned(name) ?? name
+    match id {
+        Id.ERRINFO => vm.current_error(),
+        Id.ERRAT => {
+            let e = vm.current_error()
+            if e is .Nil { .Nil } else { vm.backtrace_of(e) }
+        },
+        _ => vm.globals.get_cloned(id) ?? .Nil,
+    }
+}
+
+pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unwind } {
+    let id = vm.global_aliases.get_cloned(name) ?? name
+    match id {
+        Id.ERRINFO => {
+            if !(val is .Nil) && !(vm.heap.body(val) is .Exception(_)) { fail vm.raise(Cls.TYPE_ERROR, "assigning non-exception to $$!") }
+            let top = vm.ex.frames.len() - 1
+            vm.ex.frames[top].err = val
+        },
+        Id.STDOUT | Id.STDERR => {
+            if !vm.responds(val, Id.WRITE)? {
+                let variable = vm.symbols.text(id)
+                let class = vm.class_text(vm.class_of(val))
+                fail vm.raise(Cls.TYPE_ERROR, "$variable must have write method, $class given")
+            }
+            vm.globals.insert(id, val)
+        },
+        _ => {
+            if vm.symbols.name(id).eq(b"$VERBOSE") { vm.verbose = if val is .Nil { .Nil } else { Val.bool(val.truthy()) } }
+            vm.globals.insert(id, val)
+        },
+    }
+}
+
+// Instance variables, when the site's memory does not help.
+
+pub fn Vm.ivar_get_slow(mut vm: Vm, site: u32, me: Val) -> Val {
+    let name = vm.ivar_sites[site].name
+    if vm.heap.body(me) is .Object(o) {
+        let shape = vm.heap.objects[o].shape
+        let at = vm.shapes.find(shape, name)
+        if at == NONE { return .Undef }
+        vm.ivar_sites[site] = IvarSite { name, shape, at }
+        return vm.heap.objects[o].vals[at]
+    }
+    vm.ivar_get(me, name)
+}
+
+pub fn Vm.ivar_set_slow(mut vm: Vm, site: u32, me: Val, v: Val) fails { Unwind } {
+    vm.check_frozen(me)?
+    let name = vm.ivar_sites[site].name
+    if vm.heap.body(me) is .Object(o) {
+        let shape = vm.heap.objects[o].shape
+        let at = vm.shapes.find(shape, name)
+        let next = if at == NONE { vm.shapes.with(shape, name) } else { NONE }
+        vm.ivar_sites[site] = IvarSite { name, shape, at, next }
+    }
+    vm.ivar_set(me, name, v)
+}
+
+/// `defined?` for things that are looked up by name.
+pub fn Vm.defined(mut vm: Vm, what: DefinedKind, name: u32) -> bool {
+    let top = vm.ex.frames.len() - 1
+    let scope = vm.ex.frames[top].scope
+    match what {
+        .Ivar => !(vm.ivar_get(vm.frame_self(), name) is .Undef),
+        .Global => vm.global_aliases.contains(name) || vm.globals.contains(name) || name == Id.ERRINFO || name == Id.ERRAT,
+        .Cvar => vm.cvar_owner(vm.cvar_base(scope), name) is .Some(_),
+        .Const => vm.find_scoped_const(scope, name) is .Some(_),
+        .Yield => !(vm.method_block() is .None),
+        .Super => {
+            let f = vm.ex.frames[top]
+            f.method != NONE && vm.super_entry(vm.frame_self(), f.method, f.pos).found()
+        },
+        .Method => false,
+    }
+}

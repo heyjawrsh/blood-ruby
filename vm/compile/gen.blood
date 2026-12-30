@@ -1,0 +1,324 @@
+/// The compiler's working state: one `Unit` for each method, block or body being compiled, and the
+/// small operations everything else is written with.
+namespace ruby.vm
+
+/// The syntax tree nests deeper than the compiler follows. The program gets a `SystemStackError`.
+@derive(Copy, Show)
+pub struct TooDeep { pub line: u32 }
+
+/// Nested nodes the compiler follows. Each level takes a few Blood calls. Chains of calls such as
+/// `a.b.c` do not count, they are walked in a loop.
+priv const MAX_NESTING: u32 = 10_000
+
+pub struct Gen {
+    /// The unit being compiled, and those around it, outermost first.
+    unit: Unit
+    outer: Vec<Unit> = []
+    /// Symbol number of each name in the tree.
+    names: Vec<u32>
+    file: u32
+    /// Prelude code: may use `Primitive`, and stays out of backtraces.
+    internal: bool
+    line: u32 = 1
+    nesting: u32 = 0
+    /// The `exits` of the class body just compiled.
+    exits: Vec<Exit> = []
+}
+
+pub struct Unit {
+    kind: CodeKind = .Program
+    code: u32 = NONE
+    /// The body of a `for`: a block without variables of its own.
+    transparent: bool = false
+    locals: Vec<u32> = []
+    params: Params = Params {}
+    /// Jump targets in here are labels until `finish`.
+    ops: Vec<Op> = []
+    lines: Vec<u32> = []
+    /// Position of each label, `NONE` until it is bound.
+    labels: Vec<u32> = []
+    catches: Vec<Catch> = []
+    controls: Vec<Control> = []
+    /// Label of the start of a block's body, for `redo`.
+    again: u32 = NONE
+    /// Stretches where an `ensure` region does not count, because its body has just run.
+    holes: Vec<Hole> = []
+    /// Instructions that push a position in the code, for `EnsureEnd` to go on at.
+    pcs: Vec<u32> = []
+    /// `break`, `next` and `redo` in a class body that belong to a loop or block outside it.
+    exits: Vec<Exit> = []
+    /// Where such jumps out of the class bodies in this unit arrive.
+    pads: Vec<LandingPad> = []
+    /// Number of values above the local variables.
+    depth: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ExitKind { Break, Next, Redo }
+
+@derive(Copy)
+pub struct Exit { kind: ExitKind, pad: u32 }
+
+@derive(Copy)
+pub struct LandingPad { pad: u32, label: u32, depth: u32 }
+
+@derive(Copy)
+pub struct Hole { control: u32, start: u32, end: u32 }
+
+/// What a jump out of the current place has to deal with, innermost last.
+@derive(Copy)
+pub enum Control {
+    Loop { depth: u32, next: u32, stop: u32, again: u32, want: bool }
+    /// The part protected by an `ensure`, whose body is at label `body`.
+    Ensure { depth: u32, body: u32 }
+    EnsureBody { depth: u32 }
+    /// The body of a `rescue` clause. `retry` goes to label `start`.
+    Rescue { depth: u32, start: u32 }
+}
+
+pub fn Gen.emit(mut g: Gen, op: Op) {
+    g.unit.ops.push(op)
+    g.unit.lines.push(g.line)
+}
+
+/// Emits `op`, which adds one value.
+pub fn Gen.push(mut g: Gen, op: Op) {
+    g.emit(op)
+    g.unit.depth += 1
+}
+
+/// Emits `op`, which takes `n` values and leaves none.
+pub fn Gen.take(mut g: Gen, op: Op, n: u32) {
+    g.emit(op)
+    g.unit.depth -= n
+}
+
+pub fn Gen.label(mut g: Gen) -> u32 {
+    g.unit.labels.push(NONE)
+    g.unit.labels.len().to_u32() - 1
+}
+
+/// Puts `label` here.
+pub fn Gen.bind(mut g: Gen, label: u32) { g.unit.labels[label] = g.unit.ops.len().to_u32() }
+
+pub fn Gen.here(g: Gen) -> u32 { g.unit.ops.len().to_u32() }
+
+/// A nameless local variable. Returns its slot.
+pub fn Unit.hidden_local(mut u: Unit) -> u32 {
+    u.locals.push(NONE)
+    u.locals.len().to_u32() - 1
+}
+
+/// `depth` as instructions count it, from the first local variable. The number of locals can still
+/// grow, so this is only final in `finish`, which adds it.
+pub fn Gen.open(mut g: Gen, move unit: Unit) { g.outer.push(std.mem.replace(mut g.unit, unit)) }
+
+/// The unit `up` levels out. 0 is the current one.
+pub fn Gen.unit_at(g: Gen, up: u32) -> view Unit {
+    if up == 0 { g.unit } else { g.outer[g.outer.len() - up.to_u64()] }
+}
+
+/// Finds a variable by name in the scope `depth` levels out, as the parser counts scopes.
+pub fn Gen.find_local(g: Gen, name: u32, depth: u32) -> Option<(u32, u32)> {
+    let left = depth
+    for i in 0..g.outer.len() + 1 {
+        let up = i.to_u32()
+        let unit = g.unit_at(up)
+        if unit.transparent { continue }
+        if left > 0 {
+            left -= 1
+            continue
+        }
+        return if position(unit.locals, name) is .Some(slot) { .Some((up, slot.to_u32())) } else { .None }
+    }
+    .None
+}
+
+/// Finds a nameless parameter (`*`, `**`, `&`) of the nearest scope that has it.
+pub fn Gen.find_anonymous(g: Gen, name: u32) -> Option<(u32, u32)> {
+    for i in 0..g.outer.len() + 1 {
+        if position(g.unit_at(i.to_u32()).locals, name) is .Some(slot) { return .Some((i.to_u32(), slot.to_u32())) }
+    }
+    .None
+}
+
+/// How many levels out the method (or program or class body) around this code is.
+pub fn Gen.method_level(g: Gen) -> u32 {
+    let up: u32 = 0
+    while g.unit_at(up).kind is .Block && up.to_u64() < g.outer.len() { up += 1 }
+    up
+}
+
+pub fn position(xs: [u32], x: u32) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+pub fn Gen.load(mut g: Gen, up: u32, slot: u32) { g.push(if up == 0 { .Get(slot) } else { .GetUp { up, slot } }) }
+
+pub fn Gen.store(mut g: Gen, up: u32, slot: u32) { g.take(if up == 0 { .Set(slot) } else { .SetUp { up, slot } }, 1) }
+
+/// `depth` of the `rescue` or `ensure` body around this place.
+priv fn Gen.outer_error(g: Gen) -> u32 {
+    let i = g.unit.controls.len()
+    while i > 0 {
+        i -= 1
+        match g.unit.controls[i] {
+            .Rescue { depth, .. } | .EnsureBody { depth } => return depth,
+            .Loop { .. } | .Ensure { .. } => {},
+        }
+    }
+    NONE
+}
+
+/// Adds a handler at label `handler` for the code from `start` to `end`, except in the holes of the
+/// control numbered `control`.
+pub fn Gen.catch_range(mut g: Gen, start: u32, end: u32, handler: u32, depth: u32, kind: CatchKind, control: u32) {
+    let outer = g.outer_error()
+    let from = start
+    for i in 0..g.unit.holes.len() {
+        let hole = g.unit.holes[i]
+        if hole.control != control || hole.start < start || hole.start >= end { continue }
+        if hole.start > from { g.unit.catches.push(Catch { start: from, end: hole.start, handler, depth, kind, outer }) }
+        from = hole.end
+    }
+    if end > from { g.unit.catches.push(Catch { start: from, end, handler, depth, kind, outer }) }
+    g.unit.holes.retain { h => h.control != control }
+}
+
+/// Runs what lies between here and control number `to`: `ensure` bodies, and putting `$!` back. The
+/// top value comes along.
+pub fn Gen.leave(mut g: Gen, to: u64) {
+    let i = g.unit.controls.len()
+    let crossed: Vec<Hole> = []
+    while i > to {
+        i -= 1
+        match g.unit.controls[i] {
+            .Loop { .. } => {},
+            .Rescue { depth, .. } | .EnsureBody { depth } => g.emit(.RestoreError(depth)),
+            .Ensure { depth, body } => {
+                g.trim(depth)
+                let back = g.label()
+                g.push(.Int(back.to_i32()))
+                g.unit.pcs.push(g.here() - 1)
+                g.take(.Jump(body), 1)
+                g.bind(back)
+                crossed.push(Hole { control: i.to_u32(), start: g.here(), end: 0 })
+            },
+        }
+    }
+    for hole in crossed { g.unit.holes.push(hole) }
+}
+
+/// Ends the holes that `leave` opened, once the jump itself is written.
+pub fn Gen.left(mut g: Gen) {
+    let end = g.here()
+    for i in 0..g.unit.holes.len() { if g.unit.holes[i].end == 0 { g.unit.holes[i].end = end } }
+}
+
+/// Moves the top value down to `depth`, dropping what is between.
+pub fn Gen.trim(mut g: Gen, depth: u32) {
+    if g.unit.depth != depth + 1 { g.emit(.Trim(depth)) }
+    g.unit.depth = depth + 1
+}
+
+pub fn Gen.cut(mut g: Gen, depth: u32) {
+    if g.unit.depth != depth { g.emit(.Cut(depth)) }
+    g.unit.depth = depth
+}
+
+pub fn Gen.site(mut g: Gen, mut vm: Vm, site: Site) -> u32 {
+    vm.sites.push(site)
+    vm.sites.len().to_u32() - 1
+}
+
+/// A call with nothing special: `argc` arguments, the receiver below them.
+pub fn Gen.send(mut g: Gen, mut vm: Vm, name: u32, argc: u32) {
+    let depth = g.unit.depth - argc - 1
+    let site = g.site(mut vm, Site { name, argc, flags: 0, depth })
+    g.emit(operator(name, argc, site))
+    g.unit.depth = depth + 1
+}
+
+/// The instruction for a call that could be a built-in operator.
+priv fn operator(name: u32, argc: u32, site: u32) -> Op {
+    match (argc, name) {
+        (1, Id.ADD) => .Add(site),
+        (1, Id.SUB) => .Sub(site),
+        (1, Id.MUL) => .Mul(site),
+        (1, Id.DIV) => .Div(site),
+        (1, Id.MOD) => .Mod(site),
+        (1, Id.LT) => .Lt(site),
+        (1, Id.LE) => .Le(site),
+        (1, Id.GT) => .Gt(site),
+        (1, Id.GE) => .Ge(site),
+        (1, Id.EQ) => .Eq(site),
+        (1, Id.NEQ) => .Neq(site),
+        (1, Id.SHL) => .Shl(site),
+        (1, Id.AND) => .BitAnd(site),
+        (1, Id.AREF) => .Aref(site),
+        (2, Id.ASET) => .Aset(site),
+        (0, Id.NOT) => .Not(site),
+        (0, Id.SUCC) => .Succ(site),
+        _ => .Send(site),
+    }
+}
+
+/// Closes the current unit: turns labels into positions, appends the code to the program and goes
+/// back to the unit around it. Returns the code's number.
+pub fn Gen.finish(mut g: Gen, mut vm: Vm) -> u32 {
+    let around = if g.outer.is_empty() { Unit {} } else { g.outer.pop() ?? Unit {} }
+    let unit = std.mem.replace(mut g.unit, around)
+    let start = vm.ops.len().to_u32()
+    let locals = unit.locals.len().to_u32()
+    for pc in unit.pcs {
+        if unit.ops[pc] is .Int(label) { unit.ops[pc] = .Int((unit.labels[label.to_u64()] + start).to_i32()) }
+    }
+    for i in 0..unit.ops.len() {
+        let op = unit.ops[i]
+        let fixed: Op = match op {
+            .Jump(l) => .Jump(target(unit.labels, start, l)),
+            .JumpIf(l) => .JumpIf(target(unit.labels, start, l)),
+            .JumpUnless(l) => .JumpUnless(target(unit.labels, start, l)),
+            .JumpIfKeep(l) => .JumpIfKeep(target(unit.labels, start, l)),
+            .JumpUnlessKeep(l) => .JumpUnlessKeep(target(unit.labels, start, l)),
+            .JumpIfNil(l) => .JumpIfNil(target(unit.labels, start, l)),
+            .JumpIfUndef(l) => .JumpIfUndef(target(unit.labels, start, l)),
+            .Given { slot, to } => .Given { slot, to: target(unit.labels, start, to) },
+            .At(d) => .At(d + locals),
+            .Cut(d) => .Cut(d + locals),
+            .Trim(d) => .Trim(d + locals),
+            .RescueEnd(d) => .RescueEnd(d + locals),
+            .RestoreError(d) => .RestoreError(d + locals),
+            .Reraise(d) => .Reraise(d + locals),
+            _ => op,
+        }
+        if op is .Send(s) | .Super(s) {
+            let block = vm.sites[s].block
+            if block != NONE {
+                vm.codes[block].break_pc = start + i.to_u32() + 1
+                vm.codes[block].break_depth = vm.sites[s].depth + locals
+            }
+        }
+        vm.ops.push(fixed)
+        vm.lines.push(unit.lines[i])
+    }
+    for p in unit.pads { vm.pads[p.pad] = Pad { pc: unit.labels[p.label] + start, depth: p.depth + locals } }
+    let code = unit.code
+    for c in unit.catches {
+        vm.codes[code].catches.push(Catch {
+            start: c.start + start, end: c.end + start, handler: unit.labels[c.handler] + start, depth: c.depth + locals, kind: c.kind,
+            outer: if c.outer == NONE { NONE } else { c.outer + locals },
+        })
+    }
+    vm.codes[code].start = start
+    vm.codes[code].end = vm.ops.len().to_u32()
+    vm.codes[code].locals = std.mem.take(mut unit.locals)
+    let simple = unit.params.required == unit.params.slots() && unit.params.rest is .None
+        && unit.params.keyword_rest is .None && unit.params.block is .None
+    vm.codes[code].simple = simple
+    vm.codes[code].params = std.mem.replace(mut unit.params, Params {})
+    code
+}
+
+priv fn target(labels: [u32], start: u32, label: u32) -> u32 { labels[label] + start }

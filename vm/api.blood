@@ -1,0 +1,418 @@
+/// What natives are written with: reading arguments, making values, calling Ruby code, converting,
+/// raising. `docs/builtins.md` explains how to use it.
+///
+/// **Rooting.** The collector only runs inside the interpreter loop. So a native that never calls
+/// back into Ruby can keep values in Blood variables freely. Functions here that can call back say
+/// so with `needs { Host }`: after one of those, a value is only alive if it is an argument, is
+/// reachable from one, or was passed to `vm.root` before.
+namespace ruby.vm
+
+// Arguments.
+
+/// The receiver, `self` in the native.
+@inline
+pub fn Vm.recv(vm: Vm, args: Args) -> Val { vm.ex.stack[args.at] }
+
+/// The `i`th argument, from 0, or `nil` when it was not given.
+@inline
+pub fn Vm.arg(vm: Vm, args: Args, i: u32) -> Val {
+    let count = args.count + (if args.keywords { 1u32 } else { 0 })
+    if i < count { vm.ex.stack[args.at + 1 + i.to_u64()] } else { .Nil }
+}
+
+/// The arguments from the `from`th on, copied.
+pub fn Vm.args_from(vm: Vm, args: Args, from: u32) -> Vec<Val> {
+    let start = args.at + 1 + std.num.min(from, args.count).to_u64()
+    vm.ex.stack.view_of()[start..args.at + 1 + args.count.to_u64()].to_vec()
+}
+
+/// The hash of keywords, or `nil`. Only for methods defined with `keywords`.
+pub fn Vm.keywords(vm: Vm, args: Args) -> Val { if args.keywords { vm.ex.stack[args.at + 1 + args.count.to_u64()] } else { .Nil } }
+
+/// Keeps `v` alive until the native returns.
+pub fn Vm.root(mut vm: Vm, v: Val) { vm.ex.stack.push(v) }
+
+// Making values.
+
+/// A new string.
+pub fn Vm.new_str(mut vm: Vm, text: str) -> Val { vm.heap.new_string(Cls.STRING, RString.new(std.bytes.of_str(text))) }
+
+/// A new string of these bytes, in UTF-8.
+pub fn Vm.new_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString.new(bytes)) }
+
+pub fn Vm.new_array(mut vm: Vm, move items: Vec<Val>) -> Val { vm.heap.new_array(Cls.ARRAY, RArray.from_vec(items)) }
+
+pub fn Vm.new_hash(mut vm: Vm) -> Val { vm.heap.new_hash(Cls.HASH, RHash.new()) }
+
+/// The symbol with this name.
+pub fn Vm.sym(mut vm: Vm, name: str) -> Val { .Sym(vm.symbols.intern(name)) }
+
+// Calling Ruby code. These run an interpreter loop inside the native, so they use native stack and a
+// `Fiber.yield` cannot cross them. Use them for conversions and comparisons. A method that runs a
+// block belongs in the prelude.
+
+/// Calls a method and waits for its value. Private methods are fine.
+pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(on)
+    for a in args { vm.ex.stack.push(a) }
+    let frames = vm.ex.frames.len()
+    let native = vm.native
+    vm.dispatch(name, at, args.len().to_u32(), Call.OWN, .None)?
+    vm.await(frames, native)?
+}
+
+/// Calls a block and waits for its value.
+pub fn Vm.call_block(mut vm: Vm, block: Blk, args: [Val]) -> Val needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(.Nil)
+    for a in args { vm.ex.stack.push(a) }
+    let frames = vm.ex.frames.len()
+    let native = vm.native
+    vm.enter_block(block, at, at, args.len().to_u32(), false, .None, BlockCall {})?
+    vm.await(frames, native)?
+}
+
+/// Runs the frame that a call has just pushed, if it has, and takes the result off the stack.
+priv fn Vm.await(mut vm: Vm, frames: u64, native: u32) -> Val needs { Host } fails { Unwind } {
+    let v = if vm.ex.frames.len() > frames { vm.run()? } else { vm.pop() }
+    vm.native = native
+    v
+}
+
+/// Ends a native with a method call: `return vm.then_call(args, on, name, ...)`. The call's value
+/// becomes the native's. Nothing nests, so this is the way to pass control on.
+pub fn Vm.then_call(mut vm: Vm, args: Args, on: Val, name: u32, with: [Val], flags: u32, block: Blk) -> Val needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(on)
+    for a in with { vm.ex.stack.push(a) }
+    vm.dispatch(name, at, with.len().to_u32(), flags, block)?
+    vm.move_result(at, args.at)
+    vm.passed_on(args)
+}
+
+/// Ends a native by running a block, like `then_call`. `self_val` replaces `self` unless `Undef`,
+/// and `scope` says where `def` goes unless it is `NONE`.
+pub fn Vm.then_block(
+    mut vm: Vm, args: Args, block: Blk, with: [Val], keywords: bool, block_arg: Blk, self_val: Val, scope: u32,
+) -> Val needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(.Nil)
+    for a in with { vm.ex.stack.push(a) }
+    vm.enter_block(block, at, args.at, with.len().to_u32(), keywords, block_arg, BlockCall { self_val, scope, ..BlockCall {} })?
+    vm.passed_on(args)
+}
+
+/// `Undef` when a frame was pushed to give the result. A native that finished at once has left it
+/// on the stack: takes it.
+pub fn Vm.passed_on(mut vm: Vm, args: Args) -> Val {
+    let n = vm.ex.frames.len()
+    if n > 0 && vm.ex.frames[n - 1].ret.to_u64() == args.at && vm.ex.frames[n - 1].base.to_u64() > args.at { return .Undef }
+    vm.pop()
+}
+
+// Asking.
+
+/// `respond_to?(name)`, private methods included.
+pub fn Vm.responds(mut vm: Vm, v: Val, name: u32) -> bool needs { Host } fails { Unwind } {
+    let class = vm.dispatch_class(v)
+    if !vm.is_native(class, Id.RESPOND_TO_P) { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+    if vm.find_method(class, name).found() { return true }
+    vm.responds_to_missing(v, name, true)?
+}
+
+pub fn Vm.responds_to_missing(mut vm: Vm, v: Val, name: u32, private: bool) -> bool needs { Host } fails { Unwind } {
+    if vm.is_native(vm.dispatch_class(v), Id.RESPOND_TO_MISSING_P) { return false }
+    vm.call(v, Id.RESPOND_TO_MISSING_P, [.Sym(name), Val.bool(private)])?.truthy()
+}
+
+/// Raises `FrozenError` when `v` cannot change. Call it before changing any object.
+pub fn Vm.check_frozen(mut vm: Vm, v: Val) fails { Unwind } {
+    if v is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
+    let class = vm.class_text(vm.class_of(v))
+    let text = std.text.from_utf8_lossy(vm.quick_inspect(v))
+    let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = v }
+    fail u
+}
+
+// Conversions. Each gives `v` itself when it is of the right kind already.
+
+/// How messages name the type of `v`: `nil`, `true`, `false` or the class.
+pub fn Vm.type_text(mut vm: Vm, v: Val) -> str {
+    match v {
+        .Nil | .Undef => "nil",
+        .True => "true",
+        .False => "false",
+        _ => vm.class_text(vm.class_of(v)),
+    }
+}
+
+/// Converts with an implicit conversion method such as `to_str`. `.None` when `v` has none.
+priv fn Vm.convert(mut vm: Vm, v: Val, name: u32, kind: str) -> Option<Val> needs { Host } fails { Unwind } {
+    if !(v is .Obj(_)) || !vm.responds(v, name)? { return .None }
+    vm.root(v)
+    let r = vm.call(v, name, [])?
+    let _ = vm.pop()
+    let right = match vm.heap.body(r) {
+        .String(_) => name == Id.TO_STR || name == Id.TO_S,
+        .Array(_) => name == Id.TO_ARY || name == Id.TO_A,
+        .Hash(_) => name == Id.TO_HASH,
+        .Big(_) => name == Id.TO_INT || name == Id.TO_I,
+        _ => r is .Int(_) && (name == Id.TO_INT || name == Id.TO_I),
+    }
+    if right { return .Some(r) }
+    if r is .Nil && (name == Id.TO_ARY || name == Id.TO_A) { return .None }
+    let class = vm.class_text(vm.class_of(v))
+    let method = vm.symbols.text(name)
+    let got = vm.class_text(vm.class_of(r))
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class to $kind ($class#$method gives $got)")
+}
+
+/// An integer argument: takes floats and anything with `to_int`. Gives an integer that can be big.
+pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    match v {
+        .Int(_) => return v,
+        .Flo(f) => {
+            if f.is_nan() || f.is_infinite() {
+                let text = float_text(f)
+                fail vm.raise(Cls.FLOAT_DOMAIN_ERROR, text)
+            }
+            return vm.int_from_float(f)
+        },
+        .Nil | .True | .False => {
+            let kind = vm.type_text(v)
+            fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion from $kind to integer")
+        },
+        _ => {},
+    }
+    if vm.heap.body(v) is .Big(_) { return v }
+    if vm.convert(v, Id.TO_INT, "Integer")? is .Some(r) { return r }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Integer")
+}
+
+/// The same, raising `RangeError` when it does not fit 64 bits.
+pub fn Vm.to_i64(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
+    if vm.to_integer(v)? is .Int(i) { return i }
+    fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'")
+}
+
+/// A string argument: takes strings and anything with `to_str`.
+pub fn Vm.to_str(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .String(_) { return v }
+    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) { return r }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into String")
+}
+
+/// An array argument: takes arrays and anything with `to_ary`.
+pub fn Vm.to_ary(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    let list = vm.array_or_undef(v)?
+    if !(list is .Undef) { return list }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Array")
+}
+
+/// `v` as an array if it is one or has `to_ary`, otherwise `Undef`.
+pub fn Vm.array_or_undef(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .Array(_) { return v }
+    if vm.convert(v, Id.TO_ARY, "Array")? is .Some(r) { r } else { .Undef }
+}
+
+/// The array for `*v`: with `to_a`, or else with `v` alone. Can be `v` itself.
+pub fn Vm.to_a_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .Array(_) { return v }
+    if v is .Nil { return vm.new_array([]) }
+    if vm.convert(v, Id.TO_A, "Array")? is .Some(r) { return r }
+    vm.new_array([v])
+}
+
+/// The hash for `**v`.
+pub fn Vm.to_hash_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .Hash(_) { return v }
+    if v is .Nil { return vm.new_hash() }
+    if vm.convert(v, Id.TO_HASH, "Hash")? is .Some(r) { return r }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Hash")
+}
+
+/// A method, variable or constant name: a symbol or a string.
+pub fn Vm.to_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+    if v is .Sym(name) { return name }
+    if vm.heap.body(v) is .String(s) { return vm.symbols.intern(vm.heap.strings[s].bytes) }
+    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) && vm.heap.body(r) is .String(s) { return vm.symbols.intern(vm.heap.strings[s].bytes) }
+    let text = std.text.from_utf8_lossy(vm.inspect(v)?)
+    fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
+}
+
+/// A string's bytes, copied. Empty for anything else.
+pub fn Vm.bytes_of(vm: Vm, v: Val) -> Vec<u8> { if vm.heap.body(v) is .String(s) { vm.heap.strings[s].bytes.clone() } else { [] } }
+
+/// The object `to_s` gives, always a string. A value whose `to_s` gives something else comes out as
+/// `#<Class>`.
+pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .String(_) { return v }
+    if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_bytes(text) }
+    vm.root(v)
+    let s = vm.call(v, Id.TO_S, [])?
+    let _ = vm.pop()
+    if vm.heap.body(s) is .String(_) { return s }
+    vm.new_bytes(vm.any_to_s(v))
+}
+
+/// The bytes that `inspect` gives.
+pub fn Vm.inspect(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    if vm.is_native(vm.dispatch_class(v), Id.INSPECT) && vm.simple_inspect(v) is .Some(text) { return text }
+    vm.root(v)
+    let s = vm.call(v, Id.INSPECT, [])?
+    let _ = vm.pop()
+    vm.bytes_of(vm.to_s(s)?)
+}
+
+/// `#<Class:0x...>`, or `#<Class ...>` for a class of its own. What `to_s` gives unless redefined.
+pub fn Vm.any_to_s(mut vm: Vm, v: Val) -> Vec<u8> {
+    let out: Vec<u8> = b"#<"
+    out.push_bytes(vm.class_name(vm.class_of(v)))
+    out.push(':')
+    if v is .Obj(id) { vm.push_address(mut out, id) }
+    out.push('>')
+    out
+}
+
+/// A made-up address that is the same every time for one object.
+pub fn Vm.push_address(vm: Vm, mut out: Vec<u8>, id: u32) {
+    out.push_str("0x")
+    out.push_hex(0x1_0000_0000 + id.to_u64() * 40, 16, .Lower)
+    let _ = vm.booted
+}
+
+/// The text of values whose `to_s` needs no Ruby code. `.None` for the others.
+pub fn Vm.quick_to_s(mut vm: Vm, v: Val) -> Option<Vec<u8>> {
+    match v {
+        .Nil | .Undef => return .Some([]),
+        .True => return .Some(b"true"),
+        .False => return .Some(b"false"),
+        .Int(i) => {
+            let out: Vec<u8> = []
+            out.push_i64(i)
+            return .Some(out)
+        },
+        .Flo(f) => return .Some(std.bytes.of_str(float_text(f))),
+        .Sym(s) => return .Some(vm.symbols.name(s).to_vec()),
+        .Obj(id) => match vm.heap.slots[id].body {
+            .Big(_) => return .Some(std.bytes.of_str(vm.int_text(v, 10))),
+            .String(s) => return .Some(vm.heap.strings[s].bytes.clone()),
+            .Class(_) => return .Some(vm.class_name(id)),
+            _ => {},
+        },
+    }
+    .None
+}
+
+/// The same for `inspect`.
+pub fn Vm.simple_inspect(mut vm: Vm, v: Val) -> Option<Vec<u8>> {
+    if v is .Nil | .Undef { return .Some(b"nil") }
+    if v is .Sym(s) { return .Some(inspect_symbol(vm.symbols.name(s))) }
+    if vm.heap.body(v) is .String(s) { return .Some(inspect_string(vm.heap.strings[s])) }
+    vm.quick_to_s(v)
+}
+
+/// A look at any value without running Ruby code, for error messages.
+pub fn Vm.quick_inspect(mut vm: Vm, v: Val) -> Vec<u8> {
+    if vm.simple_inspect(v) is .Some(text) { return text }
+    let out: Vec<u8> = []
+    let items: Vec<Val> = []
+    match vm.heap.body(v) {
+        .Array(a) => items = vm.heap.arrays[a].view().to_vec(),
+        .Hash(h) => {
+            out.push('{')
+            let i: u64 = 0
+            let first = true
+            while i < vm.heap.hashes[h].keys.len() {
+                let key = vm.heap.hashes[h].keys[i]
+                let val = vm.heap.hashes[h].vals[i]
+                i += 1
+                if key is .Undef { continue }
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_bytes(vm.simple_inspect(key) ?? vm.any_to_s(key))
+                out.push_str(" => ")
+                out.push_bytes(vm.simple_inspect(val) ?? vm.any_to_s(val))
+            }
+            out.push('}')
+            return out
+        },
+        .Object(_) => {
+            // `main`
+            if v.same(vm.main) { return b"main" }
+            return vm.any_to_s(v)
+        },
+        _ => return vm.any_to_s(v),
+    }
+    out.push('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_bytes(vm.simple_inspect(items[i]) ?? vm.any_to_s(items[i]))
+    }
+    out.push(']')
+    out
+}
+
+// Errors.
+
+/// A `NameError` or `NoMethodError` about `name`.
+pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
+    let u = vm.raise(class, message)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
+        vm.heap.exceptions[x].detail = .Sym(name)
+        vm.heap.exceptions[x].receiver = receiver
+    }
+    u
+}
+
+/// The error for calling a method that is not there or may not be called.
+pub fn Vm.no_method(mut vm: Vm, name: u32, me: Val, flags: u32, problem: Problem) -> Unwind {
+    let method = vm.symbols.text(name)
+    let on = vm.receiver_text(me)
+    match problem {
+        .Missing => {
+            if flags & Call.VARIABLE != 0 {
+                return vm.name_error(Cls.NAME_ERROR, "undefined local variable or method '$method' for $on", name, me)
+            }
+            vm.name_error(Cls.NO_METHOD_ERROR, "undefined method '$method' for $on", name, me)
+        },
+        .Private => vm.name_error(Cls.NO_METHOD_ERROR, "private method '$method' called for $on", name, me),
+        .Protected => vm.name_error(Cls.NO_METHOD_ERROR, "protected method '$method' called for $on", name, me),
+        .NoSuper => vm.name_error(Cls.NO_METHOD_ERROR, "super: no superclass method '$method' for $on", name, me),
+    }
+}
+
+/// `an instance of Foo`, `class Foo`, `nil`: how messages about missing methods name the receiver.
+pub fn Vm.receiver_text(mut vm: Vm, me: Val) -> str {
+    match me {
+        .Nil | .Undef => return "nil",
+        .True => return "true",
+        .False => return "false",
+        _ => {},
+    }
+    if me.same(vm.main) { return "main:Object" }
+    if vm.heap.body(me) is .Class(at) && me is .Obj(id) {
+        let name = vm.class_text(id)
+        return if vm.heap.classes[at].kind is .Module { "module $name" } else { "class $name" }
+    }
+    let name = vm.class_text(vm.class_of(me))
+    "an instance of $name"
+}
+
+/// Prints a warning, unless warnings are off.
+pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } {
+    if vm.verbose is .Nil { return }
+    let where = ""
+    for t in vm.trace_lines() {
+        let file = std.text.from_utf8_lossy(vm.files[vm.codes[t.code].file])
+        where = "$file:${vm.line_at(t.pc)}: "
+        break
+    }
+    vm.write_err("${where}warning: $message\n")
+}

@@ -1,0 +1,234 @@
+/// `Range`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum RangeFn { New, First, Last, IsExclusive, Cover, Equal, Eql, Hash, ToS, Inspect, Order }
+
+pub fn RangeFn.define(mut vm: Vm) {
+    let c = Cls.RANGE
+    vm.def_single(c, "new", .Range(.New), 2, 3)
+    vm.def(c, "begin", .Range(.First), 0, 0)
+    vm.def(c, "end", .Range(.Last), 0, 0)
+    vm.def(c, "exclude_end?", .Range(.IsExclusive), 0, 0)
+    vm.def(c, "cover?", .Range(.Cover), 1, 1)
+    vm.def(c, "===", .Range(.Cover), 1, 1)
+    vm.def(c, "==", .Range(.Equal), 1, 1)
+    vm.def(c, "eql?", .Range(.Eql), 1, 1)
+    vm.def(c, "hash", .Range(.Hash), 0, 0)
+    vm.def(c, "to_s", .Range(.ToS), 0, 0)
+    vm.def(c, "inspect", .Range(.Inspect), 0, 0)
+    vm.def_primitive("order", .Range(.Order))
+}
+
+pub const RANGE_RUBY: str = r##"
+class Range
+  def each
+    return to_enum(:each) { size } unless block_given?
+    first = self.begin
+    last = self.end
+    if Integer === first && (last.nil? || Integer === last)
+      last -= 1 if last && exclude_end?
+      i = first
+      while last.nil? || i <= last
+        yield i
+        i += 1
+      end
+    elsif String === first && String === last
+      first.upto(last, exclude_end?) { |item| yield item }
+    else
+      raise TypeError, "can't iterate from #{first.class}" unless first.respond_to?(:succ)
+      i = first
+      if last.nil?
+        while true
+          yield i
+          i = i.succ
+        end
+      end
+      while (order = i <=> last) && (order < 0 || (order == 0 && !exclude_end?))
+        yield i
+        break if order == 0
+        i = i.succ
+      end
+    end
+    self
+  end
+
+  def reverse_each(&block)
+    return to_enum(:reverse_each) unless block
+    raise TypeError, "can't iterate from #{self.end.class}" if self.end.nil?
+    return super unless Integer === self.end && (self.begin.nil? || Integer === self.begin)
+    i = self.end
+    i -= 1 if exclude_end?
+    while self.begin.nil? || i >= self.begin
+      yield i
+      i -= 1
+    end
+    self
+  end
+
+  def size
+    raise TypeError, "can't iterate from #{self.begin.class}" unless Integer === self.begin
+    return Float::INFINITY if self.end.nil?
+    return nil unless Numeric === self.end
+    count = self.end.floor - self.begin + 1
+    count -= 1 if exclude_end? && self.end == self.end.floor
+    count < 0 ? 0 : count
+  end
+
+  def count(*args, &block)
+    return super if !args.empty? || block
+    return Float::INFINITY if self.begin.nil? || self.end.nil?
+    return size if Integer === self.begin && Integer === self.end
+    super
+  end
+
+  def to_a
+    raise RangeError, "cannot convert endless range to an array" if self.end.nil?
+    super
+  end
+
+  def first(*args)
+    raise RangeError, "cannot get the first element of beginless range" if self.begin.nil?
+    return self.begin if args.empty?
+    super
+  end
+
+  def last(*args)
+    raise RangeError, "cannot get the last element of endless range" if self.end.nil?
+    return self.end if args.empty?
+    to_a.last(*args)
+  end
+
+  def min(*args, &block)
+    raise RangeError, "cannot get the minimum of beginless range" if self.begin.nil?
+    return super if block || !args.empty?
+    raise RangeError, "cannot get the minimum of endless range with custom comparison method" if self.end.nil? && block
+    return self.begin if self.end.nil?
+    order = self.begin <=> self.end
+    order > 0 || (order == 0 && exclude_end?) ? nil : self.begin
+  end
+
+  def max(*args, &block)
+    raise RangeError, "cannot get the maximum of endless range" if self.end.nil?
+    return super if block || !args.empty? || (exclude_end? && !(Integer === self.end))
+    raise TypeError, "cannot exclude non Integer end value" if exclude_end? && !(Integer === self.end)
+    order = self.begin.nil? ? -1 : self.begin <=> self.end
+    return nil if order > 0 || (order == 0 && exclude_end?)
+    exclude_end? ? self.end - 1 : self.end
+  end
+
+  def minmax(&block)
+    block ? super : [min, max]
+  end
+
+  def sum(init = 0, &block)
+    return super if block || !(Integer === self.begin && Integer === self.end)
+    last = exclude_end? ? self.end - 1 : self.end
+    last < self.begin ? init : init + (last - self.begin + 1) * (self.begin + last) / 2
+  end
+
+  def step(by = 1)
+    return to_enum(:step, by) unless block_given?
+    raise ArgumentError, "step can't be 0" if by == 0
+    i = self.begin
+    n = 0
+    while self.end.nil? || (by < 0 ? i >= self.end : i <= self.end)
+      break if exclude_end? && i == self.end
+      yield i
+      n += 1
+      i = Float === by || Float === self.begin ? self.begin + n * by : i + by
+    end
+    self
+  end
+
+  def include?(value)
+    cover?(value)
+  end
+
+  alias member? include?
+  alias entries to_a
+  alias % step
+end
+
+class String
+  def upto(last, exclusive = false)
+    return to_enum(:upto, last, exclusive) unless block_given?
+    return self if size > last.size
+    i = self
+    while true
+      break if exclusive && i == last
+      yield i
+      break if i == last || i.size > last.size
+      i = i.succ
+      break if i.size > last.size
+    end
+    self
+  end
+
+  def each_char(&block)
+    return to_enum(:each_char) { size } unless block
+    chars.each(&block)
+    self
+  end
+
+  def each_line(*args, &block)
+    return to_enum(:each_line, *args) unless block
+    lines(*args).each(&block)
+    self
+  end
+
+  def each_byte(&block)
+    return to_enum(:each_byte) { bytesize } unless block
+    bytes.each(&block)
+    self
+  end
+end
+"##
+
+pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .Order { return .Int(match vm.order_of(me, first, vm.arg(args, 1))? { .Less => -1, .Equal => 0, .Greater => 1 }) }
+    if f is .New {
+        let made = vm.new_range(first, vm.arg(args, 1), vm.arg(args, 2).truthy())?
+        if made is .Obj(id) && me is .Obj(class) { vm.heap.slots[id].class = class }
+        return made
+    }
+    let r = match vm.heap.body(me) { .Range(r) => vm.heap.ranges[r], _ => fail vm.raise(Cls.TYPE_ERROR, "not a range") }
+    match f {
+        .New | .Order => .Nil,
+        .First => r.first,
+        .Last => r.last,
+        .IsExclusive => Val.bool(r.exclusive),
+        .Cover => {
+            if !(r.first is .Nil) {
+                let below = vm.call(r.first, Id.CMP, [first])?
+                if below is .Nil || vm.order_of(below, r.first, first)? is .Greater { return .False }
+            }
+            if !(r.last is .Nil) {
+                let above = vm.call(first, Id.CMP, [r.last])?
+                if above is .Nil { return .False }
+                let order = vm.order_of(above, first, r.last)?
+                if order is .Greater || (order is .Equal && r.exclusive) { return .False }
+            }
+            .True
+        },
+        .Equal => {
+            let .Range(o) = vm.heap.body(first) else { return .False }
+            let other = vm.heap.ranges[o]
+            Val.bool(r.exclusive == other.exclusive && vm.equal(r.first, other.first)? && vm.equal(r.last, other.last)?)
+        },
+        .Eql => Val.bool(vm.builtin_eql(me, first)?),
+        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
+        .ToS | .Inspect => {
+            let out: Vec<u8> = []
+            let inspect = f is .Inspect
+            if !(inspect && r.first is .Nil) { out.push_bytes(if inspect { vm.inspect(r.first)? } else { vm.bytes_of(vm.to_s(r.first)?) }) }
+            out.push_str(if r.exclusive { "..." } else { ".." })
+            if !(inspect && r.last is .Nil) || (r.first is .Nil && r.last is .Nil && inspect) {
+                out.push_bytes(if inspect { vm.inspect(r.last)? } else { vm.bytes_of(vm.to_s(r.last)?) })
+            }
+            vm.new_bytes(out)
+        },
+    }
+}

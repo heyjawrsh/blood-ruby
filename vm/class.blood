@@ -1,0 +1,504 @@
+/// Classes and modules: method tables, ancestry, constants, singleton classes, method lookup.
+namespace ruby.vm
+
+/// A class or module. `Body.Class(c)` means `heap.classes[c]`; a class is otherwise named by its
+/// object id, the `u32` in `Val.Obj`.
+pub struct ClassData {
+    /// The object id.
+    pub id: u32 = NONE
+    pub kind: ClassKind = .Class
+    /// Full name such as `A::B`. Empty when anonymous.
+    pub name: Vec<u8> = []
+    /// `NONE` for `BasicObject` and for modules.
+    pub superclass: u32 = NONE
+    /// What a singleton class belongs to.
+    pub attached: Val = .Undef
+    /// Name to number in `Vm.methods`, in order of definition.
+    pub methods: Map<u32, u32> = Map.new()
+    pub consts: Map<u32, Const> = Map.new()
+    pub cvars: Map<u32, Val> = Map.new()
+    /// This class's own part of its ancestry: prepended modules, itself, included modules.
+    pub chain: Vec<u32> = []
+    /// All ancestors: `chain`, then the superclass's `mro`.
+    pub mro: Vec<u32> = []
+    /// Classes, singleton classes too, whose superclass this is.
+    pub subclasses: Vec<u32> = []
+    /// Classes and modules with this module in their `chain`.
+    pub includers: Vec<u32> = []
+    /// What `new` allocates.
+    pub alloc: Alloc = .Object
+}
+
+@derive(Copy, Eq)
+pub enum ClassKind { Class, Module, Singleton }
+
+@derive(Copy, Eq)
+pub enum Alloc { Object, String, Array, Hash, Exception, Class, Module, None }
+
+@derive(Copy)
+pub struct Const { pub val: Val, pub private: bool = false, pub deprecated: bool = false }
+
+@derive(Copy, Eq)
+pub enum Visibility { Public, Private, Protected }
+
+/// A method as defined. Lives in `Vm.methods`; class tables and call sites hold its number.
+@derive(Copy)
+pub struct Method {
+    /// The name it was defined under. An alias keeps it, because `super` goes on from there.
+    pub name: u32
+    /// The class or module it was defined in.
+    pub owner: u32
+    pub visibility: Visibility
+    pub body: MethodBody
+    /// Fewest positional arguments a native takes.
+    pub min: u32 = 0
+    /// Most positional arguments a native takes, `NONE` for no limit.
+    pub max: u32 = 0
+    /// The native reads keywords itself. Otherwise they arrive as a hash, the last argument.
+    pub keywords: bool = false
+}
+
+@derive(Copy)
+pub enum MethodBody {
+    /// `undef`: the search stops here and finds nothing.
+    Undefined
+    /// Only changes the visibility of the next method of the name up the ancestry.
+    Inherited
+    Code { code: u32, scope: u32 }
+    Native(Native)
+    /// `attr_reader`, with the instance variable's name
+    Reader(u32)
+    /// `attr_writer`, with the instance variable's name
+    Writer(u32)
+    /// `define_method`, with the `Proc`
+    Proc(u32)
+}
+
+/// What a method lookup found. `method` is `NONE` when there is no such method.
+@derive(Copy)
+pub struct Entry {
+    pub method: u32
+    /// Where in the receiver's `mro` it is. `super` goes on after it.
+    pub pos: u32
+    pub visibility: Visibility
+}
+
+pub const Entry.MISSING: Entry = Entry { method: NONE, pos: 0, visibility: .Public }
+
+@inline
+pub fn Entry.found(e: Entry) -> bool { e.method != NONE }
+
+@derive(Copy)
+pub struct CacheLine { class: u32, name: u32, epoch: u32, entry: Entry }
+
+priv const CACHE_LINES: u64 = 2048
+
+/// Lexical nesting of `class` and `module` bodies: where constants are looked up and `def` defines.
+@derive(Copy)
+pub struct Scope {
+    pub module: u32
+    /// The scope around it, or `NONE` at the top.
+    pub parent: u32
+    /// Made by `instance_eval` and the like: `def` uses it, constant lookup passes over it.
+    pub eval: bool
+    /// What `private` and the like without arguments have set for the `def`s that follow.
+    pub visibility: Visibility
+    pub module_function: bool
+}
+
+/// The index in `heap.classes` of a class by object id.
+@inline
+pub fn Vm.class_at(vm: Vm, id: u32) -> u32 {
+    match vm.heap.slots[id].body { .Class(at) => at, _ => 0 }
+}
+
+pub fn Vm.is_class(vm: Vm, v: Val) -> bool {
+    if vm.heap.body(v) is .Class(at) { !(vm.heap.classes[at].kind is .Module) } else { false }
+}
+
+pub fn Vm.is_module(vm: Vm, v: Val) -> bool {
+    if vm.heap.body(v) is .Class(at) { vm.heap.classes[at].kind is .Module } else { false }
+}
+
+/// The class that methods of `v` are looked up in: its singleton class if it has one.
+@inline
+pub fn Vm.dispatch_class(vm: Vm, v: Val) -> u32 {
+    match v {
+        .Obj(id) => vm.heap.slots[id].class,
+        .Int(_) => Cls.INTEGER,
+        .Sym(_) => Cls.SYMBOL,
+        .Nil | .Undef => Cls.NIL_CLASS,
+        .True => Cls.TRUE_CLASS,
+        .False => Cls.FALSE_CLASS,
+        .Flo(_) => Cls.FLOAT,
+    }
+}
+
+/// What `v.class` gives.
+pub fn Vm.class_of(vm: Vm, v: Val) -> u32 { vm.real_class(vm.dispatch_class(v)) }
+
+/// `class`, or the nearest ancestor that is not a singleton class.
+pub fn Vm.real_class(vm: Vm, class: u32) -> u32 {
+    let c = class
+    while vm.heap.classes[vm.class_at(c)].kind is .Singleton { c = vm.heap.classes[vm.class_at(c)].superclass }
+    c
+}
+
+/// `v.kind_of?(class)`
+pub fn Vm.is_a(vm: Vm, v: Val, class: u32) -> bool { vm.inherits(vm.dispatch_class(v), class) }
+
+/// Whether `class` is `ancestor` or has it among its ancestors.
+pub fn Vm.inherits(vm: Vm, class: u32, ancestor: u32) -> bool {
+    class == ancestor || vm.heap.classes[vm.class_at(class)].mro.contains(ancestor)
+}
+
+/// The full name, or `#<Class:0x...>` for an anonymous one.
+pub fn Vm.class_name(mut vm: Vm, class: u32) -> Vec<u8> {
+    let at = vm.class_at(class)
+    if vm.heap.classes[at].kind is .Singleton {
+        let out: Vec<u8> = b"#<Class:"
+        let of = vm.heap.classes[at].attached
+        if vm.heap.body(of) is .Class(_) {
+            let id = match of { .Obj(id) => id, _ => 0 }
+            out.push_bytes(vm.class_name(id))
+        } else {
+            out.push_bytes(vm.any_to_s(of))
+        }
+        out.push('>')
+        return out
+    }
+    if !vm.heap.classes[at].name.is_empty() { return vm.heap.classes[at].name.clone() }
+    let out: Vec<u8> = if vm.heap.classes[at].kind is .Module { b"#<Module:" } else { b"#<Class:" }
+    vm.push_address(mut out, class)
+    out.push('>')
+    out
+}
+
+pub fn Vm.class_text(mut vm: Vm, class: u32) -> str { std.text.from_utf8_lossy(vm.class_name(class)) }
+
+// Making classes.
+
+/// A new class or module without a name. A class also gets its metaclass.
+pub fn Vm.new_class(mut vm: Vm, superclass: u32) -> u32 {
+    let parent = vm.class_at(superclass)
+    let alloc = vm.heap.classes[parent].alloc
+    let id = vm.class_slot(Cls.CLASS, ClassData { superclass, alloc })
+    let meta = vm.singleton_class(.Obj(superclass))
+    vm.attach_singleton(id, meta)
+    id
+}
+
+pub fn Vm.new_module(mut vm: Vm) -> u32 { vm.class_slot(Cls.MODULE, ClassData { kind: .Module, alloc: .None }) }
+
+priv fn Vm.class_slot(mut vm: Vm, class: u32, move data: ClassData) -> u32 {
+    let superclass = data.superclass
+    let id = match vm.heap.new_class_slot(class, data) { .Obj(id) => id, _ => 0 }
+    let at = vm.class_at(id)
+    vm.heap.classes[at].id = id
+    vm.heap.classes[at].chain = [id]
+    if superclass != NONE { vm.heap.classes[vm.class_at(superclass)].subclasses.push(id) }
+    vm.refresh_mro(id)
+    id
+}
+
+/// Gives `id` a singleton class below `superclass`.
+priv fn Vm.attach_singleton(mut vm: Vm, id: u32, superclass: u32) -> u32 {
+    let singleton = vm.class_slot(Cls.CLASS, ClassData { kind: .Singleton, superclass, attached: .Obj(id), alloc: .None })
+    vm.heap.slots[id].class = singleton
+    vm.heap.slots[id].flags |= Flag.SINGLETON
+    if vm.heap.slots[id].flags & Flag.FROZEN != 0 { vm.heap.freeze(.Obj(singleton)) }
+    singleton
+}
+
+/// The singleton class of an object, made when it is first asked for. The caller rules out values
+/// that cannot have one.
+pub fn Vm.singleton_class(mut vm: Vm, v: Val) -> u32 {
+    let .Obj(id) = v else { return vm.dispatch_class(v) }
+    if vm.heap.slots[id].flags & Flag.SINGLETON != 0 { return vm.heap.slots[id].class }
+    if vm.heap.slots[id].body is .Class(at) {
+        // The metaclass of a class is below the metaclass of its superclass. Go up to one that
+        // exists, then make the missing ones on the way down.
+        let missing: Vec<u32> = []
+        let c = id
+        let above: u32 = Cls.CLASS
+        while true {
+            if c == NONE { break }
+            if vm.heap.slots[c].flags & Flag.SINGLETON != 0 {
+                above = vm.heap.slots[c].class
+                break
+            }
+            missing.push(c)
+            c = vm.heap.classes[vm.class_at(c)].superclass
+        }
+        if !(vm.heap.classes[at].kind is .Module) {
+            while missing.len() > 0 {
+                let next = missing[missing.len() - 1]
+                missing.truncate(missing.len() - 1)
+                above = vm.attach_singleton(next, above)
+            }
+            return above
+        }
+    }
+    vm.attach_singleton(id, vm.heap.slots[id].class)
+}
+
+/// Works out `mro` again for `class` and everything below it.
+pub fn Vm.refresh_mro(mut vm: Vm, class: u32) {
+    vm.epoch += 1
+    vm.const_epoch += 1
+    let work: Vec<u32> = [class]
+    while work.len() > 0 {
+        let c = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let at = vm.class_at(c)
+        let mro = vm.heap.classes[at].chain.clone()
+        let above = vm.heap.classes[at].superclass
+        if above != NONE { mro.append_copy(vm.heap.classes[vm.class_at(above)].mro) }
+        vm.heap.classes[at].mro = mro
+        for below in vm.heap.classes[at].subclasses { work.push(below) }
+    }
+}
+
+/// Changes the superclass of a class that has no instances yet.
+pub fn Vm.set_superclass(mut vm: Vm, class: u32, superclass: u32) {
+    let at = vm.class_at(class)
+    let old = vm.heap.classes[at].superclass
+    if old != NONE {
+        let above = vm.class_at(old)
+        vm.heap.classes[above].subclasses.retain { c => c != class }
+    }
+    vm.heap.classes[at].superclass = superclass
+    vm.heap.classes[at].alloc = vm.heap.classes[vm.class_at(superclass)].alloc
+    vm.heap.classes[vm.class_at(superclass)].subclasses.push(class)
+    vm.refresh_mro(class)
+}
+
+/// `include` without the hooks. False when that would make a circle.
+pub fn Vm.include_module(mut vm: Vm, into: u32, module: u32) -> bool {
+    if vm.heap.classes[vm.class_at(module)].chain.contains(into) { return false }
+    let at = vm.class_at(into)
+    vm.insert_modules(into, vm.heap.classes[at].chain.index_of(into) ?? 0, module)
+    // Classes that had `into` before get the new modules too.
+    let includers = vm.heap.classes[at].includers.clone()
+    for user in includers {
+        vm.insert_modules(user, vm.heap.classes[vm.class_at(user)].chain.index_of(into) ?? 0, module)
+    }
+    true
+}
+
+/// Puts the modules of `module`'s chain into `into`'s chain after `after`, except those it has.
+priv fn Vm.insert_modules(mut vm: Vm, into: u32, after: u64, module: u32) {
+    let at = vm.class_at(into)
+    let above = vm.heap.classes[at].superclass
+    let place = after
+    let adding = vm.heap.classes[vm.class_at(module)].chain.clone()
+    for m in adding {
+        if position(vm.heap.classes[at].chain, m) is .Some(have) {
+            place = std.num.max(place, have)
+            continue
+        }
+        if above != NONE && vm.heap.classes[vm.class_at(above)].mro.contains(m) { continue }
+        place += 1
+        vm.heap.classes[at].chain.insert(place, m) ?? ()
+        vm.heap.classes[vm.class_at(m)].includers.push(into)
+    }
+    vm.refresh_mro(into)
+}
+
+/// `prepend` without the hooks. False when that would make a circle.
+pub fn Vm.prepend_module(mut vm: Vm, into: u32, module: u32) -> bool {
+    if vm.heap.classes[vm.class_at(module)].chain.contains(into) { return false }
+    let users = vm.heap.classes[vm.class_at(into)].includers.clone()
+    users.push(into)
+    let adding = vm.heap.classes[vm.class_at(module)].chain.clone()
+    for user in users {
+        let at = vm.class_at(user)
+        let place = vm.heap.classes[at].chain.index_of(into) ?? 0
+        // In the class itself, new modules go before the ones prepended earlier.
+        if user == into { place = 0 }
+        for m in adding {
+            if vm.heap.classes[at].chain.contains(m) { continue }
+            vm.heap.classes[at].chain.insert(place, m) ?? ()
+            vm.heap.classes[vm.class_at(m)].includers.push(user)
+            place += 1
+        }
+        vm.refresh_mro(user)
+    }
+    true
+}
+
+/// Drops links to classes that the current collection has not reached. Runs between `trace` and
+/// `sweep`. A freed class's number can come back, so remembered lookups go too.
+pub fn Vm.forget_dead_classes(mut vm: Vm) {
+    let dead = false
+    for at in 0..vm.heap.classes.len() {
+        let id = vm.heap.classes[at].id
+        if id == NONE { continue }
+        if vm.heap.slots[id].flags & Flag.MARKED == 0 {
+            dead = true
+            continue
+        }
+        let below = std.mem.take(mut vm.heap.classes[at].subclasses)
+        below.retain { c => vm.heap.slots[c].flags & Flag.MARKED != 0 }
+        vm.heap.classes[at].subclasses = below
+        let users = std.mem.take(mut vm.heap.classes[at].includers)
+        users.retain { c => vm.heap.slots[c].flags & Flag.MARKED != 0 }
+        vm.heap.classes[at].includers = users
+    }
+    if dead { vm.epoch += 1 }
+}
+
+// Methods.
+
+/// Adds a method to `class`, replacing one of the same name.
+pub fn Vm.add_method(mut vm: Vm, class: u32, name: u32, method: Method) -> u32 {
+    let number = vm.methods.len().to_u32()
+    vm.methods.push(method)
+    vm.epoch += 1
+    let at = vm.class_at(class)
+    vm.heap.classes[at].methods.insert(name, number)
+    if vm.booted && position(BASIC_OWNERS, class) is .Some(_) && position(BASIC_NAMES, name) is .Some(_) { vm.basics_changed = true }
+    number
+}
+
+/// Classes whose operators the interpreter runs without a method call, as long as nobody has
+/// changed them.
+priv const BASIC_OWNERS: [u32; 11] = [
+    Cls.INTEGER, Cls.FLOAT, Cls.STRING, Cls.ARRAY, Cls.HASH, Cls.SYMBOL, Cls.NIL_CLASS, Cls.TRUE_CLASS, Cls.FALSE_CLASS,
+    Cls.COMPARABLE, Cls.KERNEL,
+]
+
+priv const BASIC_NAMES: [u32; 28] = [
+    Id.ADD, Id.SUB, Id.MUL, Id.DIV, Id.MOD, Id.EQ, Id.NEQ, Id.LT, Id.LE, Id.GT, Id.GE, Id.AREF, Id.ASET, Id.SHL, Id.NOT, Id.AND,
+    Id.OR, Id.CASE_EQ, Id.SUCC, Id.TO_S, Id.INSPECT, Id.HASH, Id.EQL_P, Id.SIZE, Id.LENGTH, Id.NIL_P, Id.EMPTY_P, Id.CMP,
+]
+
+/// Finds the method that calling `name` on an instance of `class` runs.
+pub fn Vm.find_method(mut vm: Vm, class: u32, name: u32) -> Entry {
+    let line = (class.to_u64() * 31 ^ name.to_u64()) % CACHE_LINES
+    let known = vm.cache[line]
+    if known.class == class && known.name == name && known.epoch == vm.epoch { return known.entry }
+    let entry = vm.search_method(class, name, 0)
+    vm.cache[line] = CacheLine { class, name, epoch: vm.epoch, entry }
+    entry
+}
+
+/// Finds a method of `class` among its ancestors from position `from` on.
+pub fn Vm.search_method(vm: Vm, class: u32, name: u32, from: u32) -> Entry {
+    let at = vm.class_at(class)
+    let visibility: Option<Visibility> = .None
+    let pos = from.to_u64()
+    let count = vm.heap.classes[at].mro.len()
+    while pos < count {
+        let owner = vm.heap.classes[at].mro[pos]
+        if vm.heap.classes[vm.class_at(owner)].methods.get_cloned(name) is .Some(number) {
+            let method = vm.methods[number]
+            match method.body {
+                .Undefined => return Entry.MISSING,
+                .Inherited => visibility = .Some(visibility ?? method.visibility),
+                _ => {
+                    let found = pos
+                    // An alias goes on from where the original was defined.
+                    while found < count && vm.heap.classes[at].mro[found] != method.owner { found += 1 }
+                    if found == count { found = pos }
+                    return Entry { method: number, pos: found.to_u32(), visibility: visibility ?? method.visibility }
+                },
+            }
+        }
+        pos += 1
+    }
+    Entry.MISSING
+}
+
+/// Whether `name` on instances of `class` is still the native method it was at the start.
+pub fn Vm.is_native(mut vm: Vm, class: u32, name: u32) -> bool {
+    let entry = vm.find_method(class, name)
+    entry.found() && vm.methods[entry.method].body is .Native(_)
+}
+
+// Constants.
+
+/// The constant `name` of `class` itself, not of its ancestors.
+pub fn Vm.own_const(vm: Vm, class: u32, name: u32) -> Option<Const> {
+    vm.heap.classes[vm.class_at(class)].consts.get_cloned(name)
+}
+
+/// Looks `name` up in `class` and its ancestors, and for a module in `Object` too.
+pub fn Vm.find_const(vm: Vm, class: u32, name: u32, inherit: bool) -> Option<Const> {
+    let at = vm.class_at(class)
+    if !inherit { return vm.heap.classes[at].consts.get_cloned(name) }
+    for owner in vm.heap.classes[at].mro {
+        if vm.heap.classes[vm.class_at(owner)].consts.get_cloned(name) is .Some(c) { return .Some(c) }
+    }
+    if vm.heap.classes[at].kind is .Module { return vm.own_const(Cls.OBJECT, name) }
+    .None
+}
+
+/// Looks `name` up as code in `scope` sees it.
+pub fn Vm.find_scoped_const(vm: Vm, scope: u32, name: u32) -> Option<Const> {
+    let s = scope
+    let innermost = NONE
+    while s != NONE {
+        let here = vm.scopes[s]
+        if !here.eval {
+            if innermost == NONE { innermost = here.module }
+            // The top level comes last, as an ancestor.
+            if here.parent != NONE && vm.own_const(here.module, name) is .Some(c) { return .Some(c) }
+        }
+        s = here.parent
+    }
+    if innermost == NONE { innermost = Cls.OBJECT }
+    if vm.find_const(innermost, name, true) is .Some(c) { return .Some(c) }
+    vm.own_const(Cls.OBJECT, name)
+}
+
+/// Sets a constant. A class or module without a name takes the constant's.
+pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
+    vm.const_epoch += 1
+    let at = vm.class_at(class)
+    let private = if vm.heap.classes[at].consts.get_cloned(name) is .Some(old) { old.private } else { false }
+    vm.heap.classes[at].consts.insert(name, Const { val, private })
+    if vm.heap.body(val) is .Class(named) {
+        if vm.heap.classes[named].name.is_empty() && !(vm.heap.classes[named].kind is .Singleton) {
+            vm.heap.classes[named].name = vm.const_path(class, name)
+        }
+    }
+}
+
+/// `A::B`, or just `B` in `Object`.
+pub fn Vm.const_path(mut vm: Vm, class: u32, name: u32) -> Vec<u8> {
+    let path: Vec<u8> = []
+    if class != Cls.OBJECT {
+        path = vm.class_name(class)
+        path.push_str("::")
+    }
+    path.push_bytes(vm.symbols.name(name))
+    path
+}
+
+// Class variables.
+
+/// The class whose table has class variable `name`, seen from `class`.
+pub fn Vm.cvar_owner(vm: Vm, class: u32, name: u32) -> Option<u32> {
+    // The last one up the ancestry: a variable set in a superclass later takes over.
+    let found: Option<u32> = .None
+    for owner in vm.heap.classes[vm.class_at(class)].mro {
+        if vm.heap.classes[vm.class_at(owner)].cvars.contains(name) { found = .Some(owner) }
+    }
+    found
+}
+
+/// The class that `@@x` in `scope` belongs to.
+pub fn Vm.cvar_base(vm: Vm, scope: u32) -> u32 {
+    let s = scope
+    while s != NONE {
+        let here = vm.scopes[s]
+        if !here.eval && here.parent != NONE {
+            let at = vm.class_at(here.module)
+            if !(vm.heap.classes[at].kind is .Singleton) { return here.module }
+            if vm.heap.classes[at].attached is .Obj(id) && vm.heap.slots[id].body is .Class(_) { return id }
+        }
+        s = here.parent
+    }
+    Cls.OBJECT
+}

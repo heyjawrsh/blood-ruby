@@ -1,0 +1,373 @@
+/// Compiles assignments of every kind.
+namespace ruby.vm
+
+/// A variable that can be read and written without evaluating anything first.
+@derive(Copy)
+pub enum Place {
+    Local { up: u32, slot: u32 }
+    /// By its site in `Vm.ivar_sites`.
+    Ivar(u32)
+    Global(u32)
+    Cvar(u32)
+    /// By its site in `Vm.const_sites`.
+    Const { site: u32, name: u32 }
+    /// A variable no scope has. Reads as `nil`.
+    Nowhere
+}
+
+/// What `x op= y` does.
+@derive(Copy)
+pub enum Assigning { Plain, Or, And, Operator(u32) }
+
+pub fn Gen.local(g: Gen, name: u32, depth: u32) -> Place {
+    if g.find_local(name, depth) is .Some((up, slot)) { .Local { up, slot } } else { .Nowhere }
+}
+
+/// How many levels out the block with the `it` parameter is.
+pub fn Gen.it_level(g: Gen) -> u32 {
+    let up: u32 = 0
+    while g.unit_at(up).transparent && up.to_u64() < g.outer.len() { up += 1 }
+    up
+}
+
+priv fn ivar_place(mut vm: Vm, name: u32) -> Place {
+    vm.ivar_sites.push(IvarSite { name })
+    .Ivar(vm.ivar_sites.len().to_u32() - 1)
+}
+
+priv fn const_place(mut vm: Vm, name: u32) -> Place {
+    vm.const_sites.push(ConstSite { name })
+    .Const { site: vm.const_sites.len().to_u32() - 1, name }
+}
+
+pub fn Gen.load_place(mut g: Gen, p: Place) {
+    match p {
+        .Local { up, slot } => g.load(up, slot),
+        .Ivar(site) => g.push(.GetIvar(site)),
+        .Global(name) => g.push(.GetGlobal(name)),
+        .Cvar(name) => g.push(.GetCvar(name)),
+        .Const { site, .. } => g.push(.GetConst(site)),
+        .Nowhere => g.push(.Nil),
+    }
+}
+
+/// Takes the top value and stores it.
+priv fn Gen.store_place(mut g: Gen, p: Place) {
+    match p {
+        .Local { up, slot } => g.store(up, slot),
+        .Ivar(site) => g.take(.SetIvar(site), 1),
+        .Global(name) => g.take(.SetGlobal(name), 1),
+        .Cvar(name) => g.take(.SetCvar(name), 1),
+        .Const { name, .. } => {
+            g.push(.ConstBase)
+            g.take(.SetConst(name), 2)
+        },
+        .Nowhere => g.take(.Pop, 1),
+    }
+}
+
+/// Stores the top value, and leaves it when it is wanted.
+priv fn Gen.store_keep(mut g: Gen, p: Place, want: bool) {
+    if want { g.push(.Dup) }
+    g.store_place(p)
+}
+
+pub fn Gen.write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Place, value: ruby.syntax.NodeId, want: bool) fails { TooDeep } {
+    // `a = b = c = 1` nests: walk down through the variables that take the same value.
+    let line = g.line
+    g.expr(mut vm, t, value, true)?
+    g.line = line
+    g.store_keep(p, want)
+}
+
+/// `p ||= value` when `on`, `p &&= value` otherwise.
+pub fn Gen.logic_write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Place, value: ruby.syntax.NodeId, on: bool, want: bool) fails { TooDeep } {
+    let done = g.label()
+    let set = g.label()
+    // Reading one of these raises or warns when it is not set, so ask first.
+    let check: Option<(DefinedKind, u32)> = match p {
+        .Global(name) => .Some((.Global, name)),
+        .Cvar(name) => .Some((.Cvar, name)),
+        .Const { name, .. } => .Some((.Const, name)),
+        .Local { .. } | .Ivar(_) | .Nowhere => .None,
+    }
+    if on && check is .Some((what, name)) { g.defined_name(what, name, set) }
+    g.load_place(p)
+    if want { g.take(if on { .JumpIfKeep(done) } else { .JumpUnlessKeep(done) }, 1) } else {
+        g.take(if on { .JumpIf(done) } else { .JumpUnless(done) }, 1)
+    }
+    g.bind(set)
+    g.expr(mut vm, t, value, true)?
+    g.store_keep(p, want)
+    g.bind(done)
+}
+
+pub fn Gen.operator_write(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, p: Place, operator: ruby.syntax.ConstantId,
+    value: ruby.syntax.NodeId, want: bool,
+) fails { TooDeep } {
+    g.at_node(t, id)
+    let line = g.line
+    g.load_place(p)
+    g.expr(mut vm, t, value, true)?
+    g.line = line
+    g.send(mut vm, g.name(operator), 1)
+    g.store_keep(p, want)
+}
+
+/// The module in front of `::Name`: `Object` when there is none.
+pub fn Gen.const_parent(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parent: Option<ruby.syntax.NodeId>) fails { TooDeep } {
+    if parent is .Some(p) { g.expr(mut vm, t, p, true)? } else { g.literal(mut vm, .Obj(Cls.OBJECT)) }
+}
+
+pub fn Gen.const_path_write(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, target: ruby.syntax.NodeId, value: ruby.syntax.NodeId, how: Assigning, want: bool,
+) fails { TooDeep } {
+    let .ConstantPathNode(n) = t.tree.node(target) else { return }
+    let .Some(name_id) = n.name else { return }
+    let name = g.name(name_id)
+    let depth = g.unit.depth
+    let done = g.label()
+    g.const_parent(mut vm, t, n.parent)?
+    match how {
+        .Plain => {},
+        .Or => {
+            let set = g.label()
+            g.push(.Dup)
+            g.emit(.DefinedConstIn(name))
+            g.take(.JumpUnless(set), 1)
+            g.push(.Dup)
+            g.emit(.ConstIn(name))
+            g.emit(.JumpIfKeep(done))
+            g.unit.depth -= 1
+            g.bind(set)
+        },
+        .And => {
+            g.push(.Dup)
+            g.emit(.ConstIn(name))
+            g.emit(.JumpUnlessKeep(done))
+            g.unit.depth -= 1
+        },
+        .Operator(_) => {
+            g.push(.Dup)
+            g.emit(.ConstIn(name))
+        },
+    }
+    g.expr(mut vm, t, value, true)?
+    if how is .Operator(op) { g.send(mut vm, op, 1) }
+    // Stack: module, value. Leave a copy of the value as the result.
+    g.push(.Dup)
+    g.push(.At(depth))
+    g.take(.SetConst(name), 2)
+    g.bind(done)
+    g.trim(depth)
+    g.drop_unless(want)
+}
+
+// Attributes and elements.
+
+/// `receiver.name op= value`. Works on `[result, receiver]`, so the result needs no second look.
+pub fn Gen.attribute_write(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, receiver: Option<ruby.syntax.NodeId>,
+    read: ruby.syntax.ConstantId, write: ruby.syntax.ConstantId, how: Assigning, value: ruby.syntax.NodeId, want: bool,
+) fails { TooDeep } {
+    let depth = g.unit.depth
+    let done = g.label()
+    g.push(.Nil)
+    let own = receiver is .None || (receiver is .Some(r) && t.tree.node(r) is .SelfNode)
+    if receiver is .Some(r) { g.expr(mut vm, t, r, true)? } else { g.push(.SelfVal) }
+    g.at_node(t, id)
+    if t.tree.flags(id).has(ruby.syntax.CallNodeFlags.SAFE_NAVIGATION) { g.emit(.JumpIfNil(done)) }
+    g.push(.Dup)
+    g.call_plain(mut vm, g.name(read), 0, own)
+    g.combine(mut vm, t, how, value, done)?
+    g.emit(.Poke(2))
+    g.call_plain(mut vm, g.name(write), 1, own)
+    g.take(.Pop, 1)
+    let end = g.label()
+    g.emit(.Jump(end))
+    g.bind(done)
+    // Stack: result, receiver, perhaps the value that was good enough. The top one is the answer.
+    g.emit(.Trim(depth))
+    g.bind(end)
+    g.unit.depth = depth + 1
+    g.drop_unless(want)
+}
+
+/// The current value is on top: works out the new one, or goes to `done` with the current one.
+priv fn Gen.combine(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, how: Assigning, value: ruby.syntax.NodeId, done: u32) fails { TooDeep } {
+    match how {
+        .Or => g.take(.JumpIfKeep(done), 1),
+        .And => g.take(.JumpUnlessKeep(done), 1),
+        .Plain | .Operator(_) => {},
+    }
+    let line = g.line
+    g.expr(mut vm, t, value, true)?
+    g.line = line
+    if how is .Operator(op) { g.send(mut vm, op, 1) }
+}
+
+pub fn Gen.call_plain(mut g: Gen, mut vm: Vm, name: u32, argc: u32, own: bool) {
+    let depth = g.unit.depth - argc - 1
+    let site = g.site(mut vm, Site { name, argc, flags: if own { Call.OWN } else { 0 }, depth })
+    g.emit(.Send(site))
+    g.unit.depth = depth + 1
+}
+
+/// `receiver[arguments] op= value`
+pub fn Gen.index_write(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, receiver: Option<ruby.syntax.NodeId>,
+    arguments: Option<ruby.syntax.NodeId>, how: Assigning, value: ruby.syntax.NodeId, want: bool,
+) fails { TooDeep } {
+    let depth = g.unit.depth
+    let done = g.label()
+    g.push(.Nil)
+    if receiver is .Some(r) { g.expr(mut vm, t, r, true)? } else { g.push(.SelfVal) }
+    let (argc, flags) = g.arguments(mut vm, t, arguments)?
+    g.at_node(t, id)
+    g.emit(.DupN(argc + 1))
+    g.unit.depth += argc + 1
+    g.call_site(mut vm, Id.AREF, argc, flags | Call.OWN, NONE)
+    g.combine(mut vm, t, how, value, done)?
+    g.emit(.Poke(argc + 2))
+    if flags & Call.SPLAT != 0 {
+        g.take(.ArrayPush, 1)
+        g.call_site(mut vm, Id.ASET, argc, flags | Call.OWN, NONE)
+    } else {
+        g.call_site(mut vm, Id.ASET, argc + 1, flags | Call.OWN, NONE)
+    }
+    g.take(.Pop, 1)
+    let end = g.label()
+    g.emit(.Jump(end))
+    g.bind(done)
+    g.emit(.Trim(depth))
+    g.bind(end)
+    g.unit.depth = depth + 1
+    g.drop_unless(want)
+}
+
+// Multiple assignment.
+
+/// `a, b.c, *d = value`. Receivers and arguments on the left are evaluated first, from left to
+/// right, then the value, then everything is assigned from left to right.
+pub fn Gen.multi_write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.MultiWriteNode, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    let prepared: Vec<u32> = []
+    g.prepare_all(mut vm, t, n.lefts, n.rest, n.rights, mut prepared)?
+    g.expr(mut vm, t, n.value, true)?
+    if want { g.push(.Dup) }
+    let used: u64 = 0
+    g.assign_all(mut vm, t, n.lefts, n.rest, n.rights, prepared, mut used)?
+    if want { g.trim(depth) } else { g.cut(depth) }
+}
+
+priv fn Gen.prepare_all(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, lefts: ruby.syntax.NodeList, rest: Option<ruby.syntax.NodeId>,
+    rights: ruby.syntax.NodeList, mut prepared: Vec<u32>,
+) fails { TooDeep } {
+    for target in t.tree.nodes(lefts) { g.prepare(mut vm, t, target, mut prepared)? }
+    if rest is .Some(r) && t.tree.node(r) is .SplatNode(s) && s.expression is .Some(e) { g.prepare(mut vm, t, e, mut prepared)? }
+    for target in t.tree.nodes(rights) { g.prepare(mut vm, t, target, mut prepared)? }
+}
+
+/// Evaluates what a target needs, and notes at what depth it is.
+priv fn Gen.prepare(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, target: ruby.syntax.NodeId, mut prepared: Vec<u32>) fails { TooDeep } {
+    match t.tree.node(target) {
+        .CallTargetNode(n) => {
+            prepared.push(g.unit.depth)
+            g.expr(mut vm, t, n.receiver, true)?
+        },
+        .IndexTargetNode(n) => {
+            prepared.push(g.unit.depth)
+            g.expr(mut vm, t, n.receiver, true)?
+            let _ = g.arguments(mut vm, t, n.arguments)?
+        },
+        .ConstantPathTargetNode(n) => {
+            prepared.push(g.unit.depth)
+            g.const_parent(mut vm, t, n.parent)?
+        },
+        .MultiTargetNode(n) => g.prepare_all(mut vm, t, n.lefts, n.rest, n.rights, mut prepared)?,
+        _ => {},
+    }
+}
+
+/// Takes the array on top apart and assigns its parts.
+priv fn Gen.assign_all(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, lefts: ruby.syntax.NodeList, rest: Option<ruby.syntax.NodeId>,
+    rights: ruby.syntax.NodeList, prepared: [u32], mut used: u64,
+) fails { TooDeep } {
+    let target: Option<ruby.syntax.NodeId> = if rest is .Some(r) && t.tree.node(r) is .SplatNode(s) { s.expression } else { .None }
+    let splat = target is .Some(_) || (rest is .Some(_) && !rights.is_empty())
+    let count = lefts.len() + rights.len() + (if splat { 1u64 } else { 0 })
+    g.emit(.Expand { before: lefts.len().to_u32(), after: rights.len().to_u32(), splat })
+    g.unit.depth = g.unit.depth - 1 + count.to_u32()
+    for id in t.tree.nodes(lefts) { g.assign_prepared(mut vm, t, id, prepared, mut used)? }
+    if target is .Some(id) { g.assign_prepared(mut vm, t, id, prepared, mut used)? } else if splat { g.take(.Pop, 1) }
+    for id in t.tree.nodes(rights) { g.assign_prepared(mut vm, t, id, prepared, mut used)? }
+}
+
+priv fn Gen.assign_prepared(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, target: ruby.syntax.NodeId, prepared: [u32], mut used: u64,
+) fails { TooDeep } {
+    match t.tree.node(target) {
+        .CallTargetNode(n) => {
+            let at = prepared[used]
+            used += 1
+            g.push(.At(at))
+            g.emit(.Swap)
+            let own = t.tree.node(n.receiver) is .SelfNode
+            g.at_node(t, target)
+            g.call_plain(mut vm, g.name(n.name), 1, own)
+            g.take(.Pop, 1)
+        },
+        .IndexTargetNode(n) => {
+            let at = prepared[used]
+            used += 1
+            // Copy receiver and arguments up, then the value on top of them.
+            let value_at = g.unit.depth - 1
+            let (argc, flags) = g.argument_shape(t, n.arguments)
+            for i in 0..argc + 1 { g.push(.At(at + i)) }
+            g.push(.At(value_at))
+            g.at_node(t, target)
+            if flags & Call.SPLAT != 0 {
+                g.take(.ArrayPush, 1)
+                g.call_site(mut vm, Id.ASET, argc, flags | Call.OWN, NONE)
+            } else {
+                g.call_site(mut vm, Id.ASET, argc + 1, flags | Call.OWN, NONE)
+            }
+            g.cut(value_at)
+        },
+        .ConstantPathTargetNode(n) => {
+            let at = prepared[used]
+            used += 1
+            g.push(.At(at))
+            if n.name is .Some(name) { g.take(.SetConst(g.name(name)), 2) }
+        },
+        .MultiTargetNode(n) => g.assign_all(mut vm, t, n.lefts, n.rest, n.rights, prepared, mut used)?,
+        _ => g.assign(mut vm, t, target)?,
+    }
+}
+
+/// Assigns the top value to a target on its own, as in `rescue => x`, `for x in` and `|(a, b)|`.
+pub fn Gen.assign(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, target: ruby.syntax.NodeId) fails { TooDeep } {
+    match t.tree.node(target) {
+        .LocalVariableTargetNode(n) => g.store_place(g.local(g.name(n.name), n.depth)),
+        .RequiredParameterNode(n) => g.store_place(g.local(g.name(n.name), 0)),
+        .InstanceVariableTargetNode(n) => g.store_place(ivar_place(mut vm, g.name(n.name))),
+        .GlobalVariableTargetNode(n) => g.store_place(.Global(g.name(n.name))),
+        .ClassVariableTargetNode(n) => g.store_place(.Cvar(g.name(n.name))),
+        .ConstantTargetNode(n) => g.store_place(const_place(mut vm, g.name(n.name))),
+        .SplatNode(n) => { if n.expression is .Some(e) { g.assign(mut vm, t, e)? } else { g.take(.Pop, 1) } },
+        .CallTargetNode(_) | .IndexTargetNode(_) | .ConstantPathTargetNode(_) | .MultiTargetNode(_) => {
+            // Evaluate the parts on top of the value, copy the value up, and assign that.
+            let value_at = g.unit.depth - 1
+            let prepared: Vec<u32> = []
+            g.prepare(mut vm, t, target, mut prepared)?
+            g.push(.At(value_at))
+            let used: u64 = 0
+            g.assign_prepared(mut vm, t, target, prepared, mut used)?
+            g.cut(value_at)
+        },
+        _ => g.take(.Pop, 1),
+    }
+}

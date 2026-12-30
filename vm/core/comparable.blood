@@ -1,0 +1,83 @@
+/// `Comparable`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ComparableFn { Lt, Le, Gt, Ge, Equal }
+
+pub fn ComparableFn.define(mut vm: Vm) {
+    let c = Cls.COMPARABLE
+    vm.def(c, "<", .Comparable(.Lt), 1, 1)
+    vm.def(c, "<=", .Comparable(.Le), 1, 1)
+    vm.def(c, ">", .Comparable(.Gt), 1, 1)
+    vm.def(c, ">=", .Comparable(.Ge), 1, 1)
+    vm.def(c, "==", .Comparable(.Equal), 1, 1)
+}
+
+pub const COMPARABLE_RUBY: str = r##"
+module Comparable
+  def between?(min, max)
+    self >= min && self <= max
+  end
+
+  def clamp(min, max = (range = min; nil))
+    if range
+      raise TypeError, "wrong argument type #{range.class} (expected Range)" unless Range === range
+      raise ArgumentError, "cannot clamp with an exclusive range" if range.exclude_end? && !range.end.nil?
+      min, max = range.begin, range.end
+    end
+    raise ArgumentError, "min argument must be less than or equal to max argument" if min && max && min > max
+    return min if min && (self <=> min) < 0
+    return max if max && (self <=> max) > 0
+    self
+  end
+end
+"##
+
+pub fn ComparableFn.run(f: ComparableFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let other = vm.arg(args, 0)
+    if f is .Equal {
+        if me.same(other) { return .True }
+        let r = vm.call(me, Id.CMP, [other])?
+        return Val.bool(!(r is .Nil) && vm.order_of(r, me, other)? is .Equal)
+    }
+    let order = vm.compare(me, other)?
+    Val.bool(match f {
+        .Lt => order is .Less,
+        .Le => !(order is .Greater),
+        .Gt => order is .Greater,
+        .Ge => !(order is .Less),
+        .Equal => order is .Equal,
+    })
+}
+
+/// `a <=> b`, raising `ArgumentError` when they do not compare.
+pub fn Vm.compare(mut vm: Vm, a: Val, b: Val) -> Ordering needs { Host } fails { Unwind } {
+    if !vm.basics_changed {
+        if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
+        if a is .Flo(x) && b is .Flo(y) && !x.is_nan() && !y.is_nan() { return if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        if vm.heap.body(a) is .String(x) && vm.heap.body(b) is .String(y) { return std.bytes.cmp(vm.heap.strings[x].bytes, vm.heap.strings[y].bytes) }
+    }
+    let r = vm.call(a, Id.CMP, [b])?
+    vm.order_of(r, a, b)?
+}
+
+/// The order that a `<=>` result stands for.
+pub fn Vm.order_of(mut vm: Vm, r: Val, a: Val, b: Val) -> Ordering needs { Host } fails { Unwind } {
+    if r is .Int(i) { return i.cmp(0) }
+    if r is .Nil { fail vm.not_comparable(a, b) }
+    if vm.is_integer(r) { return vm.int_compare(r, .Int(0)) }
+    if vm.call(r, Id.GT, [.Int(0)])?.truthy() { return .Greater }
+    if vm.call(r, Id.LT, [.Int(0)])?.truthy() { return .Less }
+    .Equal
+}
+
+pub fn Vm.not_comparable(mut vm: Vm, a: Val, b: Val) -> Unwind {
+    let class = vm.class_text(vm.class_of(a))
+    // Values with a short text are shown themselves.
+    let other = match b {
+        .Nil | .True | .False | .Int(_) | .Flo(_) => std.text.from_utf8_lossy(vm.quick_inspect(b)),
+        _ => vm.class_text(vm.class_of(b)),
+    }
+    vm.raise(Cls.ARGUMENT_ERROR, "comparison of $class with $other failed")
+}

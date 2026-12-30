@@ -1,0 +1,661 @@
+/// `Module` and `Class`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ModuleFn {
+    Name, ToS, CaseEqual, Equal, Below, BelowOrSame, Above, AboveOrSame, Compare, Ancestors, Include, Prepend, AppendFeatures
+    PrependFeatures, ExtendObject, Hook, IncludedModules, IsIncluded, AttrReader, AttrWriter, AttrAccessor, DefineMethod, AliasMethod
+    RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, InstanceMethod, IsDefined, IsPublic
+    IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
+    Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
+    ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants
+}
+
+pub fn ModuleFn.define(mut vm: Vm) {
+    let m = Cls.MODULE
+    vm.def(m, "name", .Module(.Name), 0, 0)
+    vm.def(m, "to_s", .Module(.ToS), 0, 0)
+    vm.def(m, "inspect", .Module(.ToS), 0, 0)
+    vm.def(m, "===", .Module(.CaseEqual), 1, 1)
+    vm.def(m, "==", .Module(.Equal), 1, 1)
+    vm.def(m, "<", .Module(.Below), 1, 1)
+    vm.def(m, "<=", .Module(.BelowOrSame), 1, 1)
+    vm.def(m, ">", .Module(.Above), 1, 1)
+    vm.def(m, ">=", .Module(.AboveOrSame), 1, 1)
+    vm.def(m, "<=>", .Module(.Compare), 1, 1)
+    vm.def(m, "ancestors", .Module(.Ancestors), 0, 0)
+    vm.def(m, "include", .Module(.Include), 1, NONE)
+    vm.def(m, "prepend", .Module(.Prepend), 1, NONE)
+    vm.def_private(m, "append_features", .Module(.AppendFeatures), 1, 1)
+    vm.def_private(m, "prepend_features", .Module(.PrependFeatures), 1, 1)
+    vm.def_private(m, "extend_object", .Module(.ExtendObject), 1, 1)
+    for hook in ["included", "extended", "prepended", "method_added", "method_removed", "method_undefined", "const_added"] {
+        vm.def_private(m, hook, .Module(.Hook), 1, 1)
+    }
+    vm.def(m, "included_modules", .Module(.IncludedModules), 0, 0)
+    vm.def(m, "include?", .Module(.IsIncluded), 1, 1)
+    vm.def(m, "attr_reader", .Module(.AttrReader), 0, NONE)
+    vm.def(m, "attr", .Module(.AttrReader), 0, NONE)
+    vm.def(m, "attr_writer", .Module(.AttrWriter), 0, NONE)
+    vm.def(m, "attr_accessor", .Module(.AttrAccessor), 0, NONE)
+    vm.def(m, "define_method", .Module(.DefineMethod), 1, 2)
+    vm.def(m, "alias_method", .Module(.AliasMethod), 2, 2)
+    vm.def(m, "remove_method", .Module(.RemoveMethod), 0, NONE)
+    vm.def(m, "undef_method", .Module(.UndefMethod), 0, NONE)
+    vm.def(m, "instance_methods", .Module(.InstanceMethods), 0, 1)
+    vm.def(m, "public_instance_methods", .Module(.PublicInstanceMethods), 0, 1)
+    vm.def(m, "private_instance_methods", .Module(.PrivateInstanceMethods), 0, 1)
+    vm.def(m, "instance_method", .Module(.InstanceMethod), 1, 1)
+    vm.def(m, "public_instance_method", .Module(.InstanceMethod), 1, 1)
+    vm.def(m, "method_defined?", .Module(.IsDefined), 1, 2)
+    vm.def(m, "public_method_defined?", .Module(.IsPublic), 1, 2)
+    vm.def(m, "private_method_defined?", .Module(.IsPrivate), 1, 2)
+    vm.def(m, "protected_method_defined?", .Module(.IsProtected), 1, 2)
+    vm.def_private(m, "public", .Module(.Public), 0, NONE)
+    vm.def_private(m, "private", .Module(.Private), 0, NONE)
+    vm.def_private(m, "protected", .Module(.Protected), 0, NONE)
+    vm.def_private(m, "module_function", .Module(.ModuleFunction), 0, NONE)
+    vm.def(m, "private_class_method", .Module(.PrivateClass), 0, NONE)
+    vm.def(m, "public_class_method", .Module(.PublicClass), 0, NONE)
+    vm.def(m, "const_get", .Module(.ConstGet), 1, 2)
+    vm.def(m, "const_set", .Module(.ConstSet), 2, 2)
+    vm.def(m, "const_defined?", .Module(.IsConstDefined), 1, 2)
+    vm.def(m, "constants", .Module(.Constants), 0, 1)
+    vm.def_private(m, "remove_const", .Module(.RemoveConst), 1, 1)
+    vm.def(m, "const_missing", .Module(.ConstMissing), 1, 1)
+    vm.def(m, "private_constant", .Module(.PrivateConstant), 0, NONE)
+    vm.def(m, "public_constant", .Module(.PublicConstant), 0, NONE)
+    vm.def(m, "class_variable_get", .Module(.CvarGet), 1, 1)
+    vm.def(m, "class_variable_set", .Module(.CvarSet), 2, 2)
+    vm.def(m, "class_variable_defined?", .Module(.IsCvarDefined), 1, 1)
+    vm.def(m, "class_variables", .Module(.CvarNames), 0, 1)
+    vm.def(m, "class_exec", .Module(.ClassExec), 0, NONE)
+    vm.def(m, "module_exec", .Module(.ClassExec), 0, NONE)
+    vm.def(m, "class_eval", .Module(.ClassEval), 0, 3)
+    vm.def(m, "module_eval", .Module(.ClassEval), 0, 3)
+    vm.def(m, "freeze", .Module(.Freeze), 0, 0)
+    vm.def(m, "hash", .Module(.Hash), 0, 0)
+    vm.def(m, "descendants", .Module(.Descendants), 0, 0)
+    vm.def_single(m, "new", .Module(.New), 0, 0)
+    vm.def_single(m, "nesting", .Module(.Nesting), 0, 0)
+    let main = vm.singleton_class(vm.main)
+    vm.def_private(main, "include", .Module(.MainInclude), 1, NONE)
+    vm.def_private(main, "public", .Module(.MainPublic), 0, NONE)
+    vm.def_private(main, "private", .Module(.MainPrivate), 0, NONE)
+}
+
+pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let class = match me { .Obj(id) => id, _ => Cls.OBJECT }
+    let at = vm.class_at(class)
+    let first = vm.arg(args, 0)
+    match f {
+        .Name => {
+            if vm.heap.classes[at].name.is_empty() { return .Nil }
+            let s = vm.new_bytes(vm.heap.classes[at].name.clone())
+            vm.heap.freeze(s)
+            s
+        },
+        .ToS => vm.new_bytes(vm.class_name(class)),
+        .CaseEqual => Val.bool(vm.is_a(first, class)),
+        .Equal => Val.bool(me.same(first)),
+        .Below | .BelowOrSame | .Above | .AboveOrSame => {
+            let .Class(_) = vm.heap.body(first) else { fail vm.raise(Cls.TYPE_ERROR, "compared with non class/module") }
+            let other = if first is .Obj(id) { id } else { NONE }
+            if class == other { return Val.bool(f is .BelowOrSame | .AboveOrSame) }
+            let below = vm.inherits(class, other)
+            let above = vm.inherits(other, class)
+            if !below && !above { return .Nil }
+            Val.bool(if f is .Below | .BelowOrSame { below } else { above })
+        },
+        .Compare => {
+            if me.same(first) { return .Int(0) }
+            let .Class(_) = vm.heap.body(first) else { return .Nil }
+            let other = if first is .Obj(id) { id } else { NONE }
+            if vm.inherits(class, other) { .Int(-1) } else if vm.inherits(other, class) { .Int(1) } else { .Nil }
+        },
+        .Ancestors => {
+            let list: Vec<Val> = []
+            for c in vm.heap.classes[at].mro { list.push(.Obj(c)) }
+            vm.new_array(list)
+        },
+        .IncludedModules => {
+            let list: Vec<Val> = []
+            for c in vm.heap.classes[at].mro { if c != class && vm.is_module(.Obj(c)) { list.push(.Obj(c)) } }
+            vm.new_array(list)
+        },
+        .IsIncluded => {
+            let module = module_argument(mut vm, first)?
+            Val.bool(module != class && vm.inherits(class, module))
+        },
+        .Include | .Prepend | .MainInclude => {
+            let into: Val = if f is .MainInclude { .Obj(Cls.OBJECT) } else { me }
+            let i = args.count
+            for n in 0..args.count { let _ = module_argument(mut vm, vm.arg(args, n))? }
+            while i > 0 {
+                i -= 1
+                let module = vm.arg(args, i)
+                let _ = vm.call(module, if f is .Prepend { Id.PREPEND_FEATURES } else { Id.APPEND_FEATURES }, [into])?
+                let _ = vm.call(module, if f is .Prepend { Id.PREPENDED } else { Id.INCLUDED }, [into])?
+            }
+            into
+        },
+        .AppendFeatures | .PrependFeatures => {
+            vm.check_frozen(first)?
+            let into = if first is .Obj(id) { id } else { NONE }
+            let fine = if f is .AppendFeatures { vm.include_module(into, class) } else { vm.prepend_module(into, class) }
+            if !fine { fail vm.raise(Cls.ARGUMENT_ERROR, if f is .AppendFeatures { "cyclic include detected" } else { "cyclic prepend detected" }) }
+            me
+        },
+        .ExtendObject => {
+            vm.check_frozen(first)?
+            if !vm.can_have_singleton(first) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
+            let single = vm.singleton_class(first)
+            if !vm.include_module(single, class) { fail vm.raise(Cls.ARGUMENT_ERROR, "cyclic include detected") }
+            first
+        },
+        .Hook => .Nil,
+        .AttrReader | .AttrWriter | .AttrAccessor => {
+            let made: Vec<Val> = []
+            for v in vm.args_from(args, 0) {
+                let name = vm.to_name(v)?
+                let text = vm.symbols.text(name)
+                if !is_attribute_name(text) { fail vm.name_error(Cls.NAME_ERROR, "invalid attribute name '$text'", name, me) }
+                let ivar = vm.symbols.intern("@$text")
+                if f is .AttrReader | .AttrAccessor { made.push(attribute(mut vm, class, name, .Reader(ivar))?) }
+                if f is .AttrWriter | .AttrAccessor { made.push(attribute(mut vm, class, vm.symbols.intern("$text="), .Writer(ivar))?) }
+            }
+            vm.new_array(made)
+        },
+        .DefineMethod => {
+            // Straight in the class body, the visibility set there counts.
+            let scope = vm.scopes[vm.ex.frames[vm.ex.frames.len() - 1].scope]
+            define_method(mut vm, class, args, if scope.module == class && !vm.in_method() { scope.visibility } else { .Public })?
+        },
+        .AliasMethod => {
+            let new_name = vm.to_name(first)?
+            vm.alias_method(class, new_name, vm.to_name(vm.arg(args, 1))?)?
+            .Sym(new_name)
+        },
+        .RemoveMethod => {
+            for v in vm.args_from(args, 0) {
+                let name = vm.to_name(v)?
+                vm.check_frozen(me)?
+                if !vm.heap.classes[at].methods.contains(name) {
+                    let method = vm.symbols.text(name)
+                    let owner = vm.class_text(class)
+                    fail vm.name_error(Cls.NAME_ERROR, "method '$method' not defined in $owner", name, me)
+                }
+                let _ = vm.heap.classes[at].methods.shift_remove(name)
+                vm.epoch += 1
+                vm.hook(me, Id.METHOD_REMOVED, .Sym(name))?
+            }
+            me
+        },
+        .UndefMethod => {
+            for v in vm.args_from(args, 0) { vm.undef_method(class, vm.to_name(v)?)? }
+            me
+        },
+        .InstanceMethods | .PublicInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), false),
+        .PrivateInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), true),
+        .InstanceMethod => {
+            let name = vm.to_name(first)?
+            let entry = vm.find_method(class, name)
+            if !entry.found() { fail vm.undefined_method(class, name) }
+            vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, class, name, entry })
+        },
+        .IsDefined | .IsPublic | .IsPrivate | .IsProtected => {
+            let entry = vm.find_method(class, vm.to_name(first)?)
+            if !entry.found() { return .False }
+            Val.bool(match f {
+                .IsPublic => entry.visibility is .Public,
+                .IsPrivate => entry.visibility is .Private,
+                .IsProtected => entry.visibility is .Protected,
+                _ => !(entry.visibility is .Private),
+            })
+        },
+        .Public => set_visibility(mut vm, class, args, .Public)?,
+        .Private => set_visibility(mut vm, class, args, .Private)?,
+        .Protected => set_visibility(mut vm, class, args, .Protected)?,
+        .MainPublic => set_visibility(mut vm, Cls.OBJECT, args, .Public)?,
+        .MainPrivate => set_visibility(mut vm, Cls.OBJECT, args, .Private)?,
+        .ModuleFunction => {
+            if !(vm.heap.classes[at].kind is .Module) {
+                fail vm.raise(Cls.TYPE_ERROR, "module_function must be called for modules")
+            }
+            if args.count == 0 {
+                let scope = vm.ex.frames[vm.ex.frames.len() - 1].scope
+                vm.scopes[scope].module_function = true
+                vm.scopes[scope].visibility = .Private
+                return .Nil
+            }
+            let single = vm.singleton_class(me)
+            for name in names_in(mut vm, args)? {
+                let entry = vm.method_for_definition(class, name)
+                if !entry.found() { fail vm.undefined_method(class, name) }
+                change_visibility(mut vm, class, name, .Private)?
+                let _ = vm.add_method(single, name, Method { visibility: .Public, owner: single, ..vm.methods[entry.method] })
+            }
+            args_back(mut vm, args)
+        },
+        .PrivateClass | .PublicClass => {
+            let single = vm.singleton_class(me)
+            for name in names_in(mut vm, args)? { change_visibility(mut vm, single, name, if f is .PrivateClass { .Private } else { .Public })? }
+            .Nil
+        },
+        .ConstGet => const_get(mut vm, class, first, args.count < 2 || vm.arg(args, 1).truthy())?,
+        .ConstSet => {
+            let name = const_name(mut vm, first)?
+            vm.define_const(me, name, vm.arg(args, 1))?
+            vm.arg(args, 1)
+        },
+        .IsConstDefined => {
+            let inherit = args.count < 2 || vm.arg(args, 1).truthy()
+            let text = vm.symbols.text(vm.to_name(first)?)
+            let c = class
+            for part in text.split("::") {
+                if part.is_empty() { continue }
+                let found = vm.find_const(c, vm.symbols.intern(part), inherit)
+                let .Some(k) = found else { return .False }
+                if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
+            }
+            .True
+        },
+        .Constants => {
+            let names: Vec<Val> = []
+            let seen: Set<u32> = Set.new()
+            for owner in vm.heap.classes[at].mro {
+                if owner == Cls.OBJECT && class != Cls.OBJECT { break }
+                let o = vm.class_at(owner)
+                for i in 0..vm.heap.classes[o].consts.len() {
+                    let name = vm.heap.classes[o].consts.keys_view()[i]
+                    if !vm.heap.classes[o].consts.values_view()[i].private && seen.insert(name) { names.push(.Sym(name)) }
+                }
+                if args.count > 0 && !first.truthy() { break }
+            }
+            vm.new_array(names)
+        },
+        .RemoveConst => {
+            let name = const_name(mut vm, first)?
+            let .Some(old) = vm.heap.classes[at].consts.shift_remove(name) else {
+                let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+                fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
+            }
+            vm.const_epoch += 1
+            old.val
+        },
+        .ConstMissing => {
+            let name = vm.to_name(first)?
+            let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+            fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, me)
+        },
+        .PrivateConstant | .PublicConstant => {
+            for v in vm.args_from(args, 0) {
+                let name = vm.to_name(v)?
+                let .Some(c) = vm.own_const(class, name) else {
+                    let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+                    fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
+                }
+                vm.heap.classes[at].consts.insert(name, Const { private: f is .PrivateConstant, ..c })
+                vm.const_epoch += 1
+            }
+            .Nil
+        },
+        .CvarGet => {
+            let name = cvar_name(mut vm, first)?
+            let .Some(owner) = vm.cvar_owner(class, name) else {
+                let variable = vm.symbols.text(name)
+                let on = vm.class_text(class)
+                fail vm.name_error(Cls.NAME_ERROR, "uninitialized class variable $variable in $on", name, me)
+            }
+            vm.heap.classes[vm.class_at(owner)].cvars.get_cloned(name) ?? .Nil
+        },
+        .CvarSet => {
+            let name = cvar_name(mut vm, first)?
+            let owner = vm.cvar_owner(class, name) ?? class
+            vm.check_frozen(.Obj(owner))?
+            let o = vm.class_at(owner)
+            vm.heap.classes[o].cvars.insert(name, vm.arg(args, 1))
+            vm.arg(args, 1)
+        },
+        .IsCvarDefined => Val.bool(vm.cvar_owner(class, cvar_name(mut vm, first)?) is .Some(_)),
+        .CvarNames => {
+            let names: Vec<Val> = []
+            for owner in vm.heap.classes[at].mro {
+                for name in vm.heap.classes[vm.class_at(owner)].cvars.keys_view() { names.push(.Sym(name)) }
+                if args.count > 0 && !first.truthy() { break }
+            }
+            vm.new_array(names)
+        },
+        .ClassExec | .ClassEval => {
+            if args.block is .None {
+                if f is .ClassExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
+                fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "class_eval of a string is not supported yet")
+            }
+            let scope = vm.eval_scope(args.block, class)
+            let with: Vec<Val> = if f is .ClassExec { vm.args_from(args, 0) } else { [me] }
+            vm.then_block(args, args.block, with, false, .None, me, scope)?
+        },
+        .Freeze => {
+            vm.heap.freeze(me)
+            me
+        },
+        .Hash => .Int((mix_code(4, class.to_u64()) >> 2).to_i64()),
+        .New => {
+            let module: Val = .Obj(vm.new_module())
+            if !(class == Cls.MODULE) && module is .Obj(id) { vm.heap.slots[id].class = class }
+            vm.root(module)
+            // A subclass of `Module` can have an `initialize`.
+            if !vm.is_native(vm.dispatch_class(module), Id.INITIALIZE) { let _ = vm.call(module, Id.INITIALIZE, vm.args_from(args, 0))? }
+            run_body(mut vm, args, module)?
+        },
+        .Nesting => {
+            let list: Vec<Val> = []
+            let s = vm.ex.frames[vm.ex.frames.len() - 1].scope
+            while s != NONE && vm.scopes[s].parent != NONE {
+                if !vm.scopes[s].eval { list.push(.Obj(vm.scopes[s].module)) }
+                s = vm.scopes[s].parent
+            }
+            vm.new_array(list)
+        },
+        .Descendants => {
+            let list: Vec<Val> = []
+            for i in 0..vm.heap.classes.len() {
+                let c = vm.heap.classes[i].id
+                if c != NONE && c != class && !(vm.heap.classes[i].kind is .Singleton) && vm.inherits(c, class) { list.push(.Obj(c)) }
+            }
+            vm.new_array(list)
+        },
+    }
+}
+
+priv fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
+    if vm.is_module(v) && v is .Obj(id) { return id }
+    let class = vm.class_text(vm.class_of(v))
+    fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
+}
+
+priv fn is_attribute_name(name: str) -> bool {
+    if name.is_empty() || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false }
+    }
+    true
+}
+
+priv fn attribute(mut vm: Vm, class: u32, name: u32, body: MethodBody) -> Val needs { Host } fails { Unwind } {
+    vm.check_frozen(.Obj(class))?
+    let scope = vm.scopes[vm.ex.frames[vm.ex.frames.len() - 1].scope]
+    let visibility: Visibility = if scope.module == class && !vm.in_method() { scope.visibility } else { .Public }
+    let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body })
+    vm.method_added(class, name)?
+    .Sym(name)
+}
+
+/// `define_method` with a block, a `Proc` or a method object.
+pub fn define_method(mut vm: Vm, class: u32, args: Args, visibility: Visibility) -> Val needs { Host } fails { Unwind } {
+    let name = vm.to_name(vm.arg(args, 0))?
+    vm.check_frozen(.Obj(class))?
+    let given = if args.count > 1 { vm.arg(args, 1) } else { vm.block_val(args.block) }
+    if given is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+    let body: MethodBody = match vm.heap.body(given) {
+        .Proc(p) => if vm.heap.procs[p].kind is .Block { .. } {
+            // The method has its own `Proc`, a lambda. The one that was passed stays as it is.
+            let own = vm.heap.new_proc(Cls.PROC, RProc { lambda: true, ..vm.heap.procs[p] })
+            .Proc(if own is .Obj(id) { id } else { NONE })
+        } else {
+            .Proc(if given is .Obj(id) { id } else { NONE })
+        },
+        .Method(m) => vm.methods[vm.heap.methods[m].entry.method].body,
+        _ => {
+            let type_name = vm.type_text(given)
+            fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $type_name (expected Proc/Method/UnboundMethod)")
+        },
+    }
+    let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body })
+    vm.method_added(class, name)?
+    .Sym(name)
+}
+
+/// The names given to `private` and the like, one by one or in an array.
+priv fn names_in(mut vm: Vm, args: Args) -> Vec<u32> needs { Host } fails { Unwind } {
+    let names: Vec<u32> = []
+    let list = vm.args_from(args, 0)
+    if list.len() == 1 && vm.heap.body(list[0]) is .Array(a) { list = vm.heap.arrays[a].view().to_vec() }
+    for v in list { names.push(vm.to_name(v)?) }
+    names
+}
+
+priv fn args_back(mut vm: Vm, args: Args) -> Val {
+    match args.count { 0 => .Nil, 1 => vm.arg(args, 0), _ => vm.new_array(vm.args_from(args, 0)) }
+}
+
+priv fn set_visibility(mut vm: Vm, class: u32, args: Args, visibility: Visibility) -> Val needs { Host } fails { Unwind } {
+    if args.count == 0 {
+        let scope = vm.ex.frames[vm.ex.frames.len() - 1].scope
+        vm.scopes[scope].visibility = visibility
+        vm.scopes[scope].module_function = false
+        return .Nil
+    }
+    for name in names_in(mut vm, args)? { change_visibility(mut vm, class, name, visibility)? }
+    args_back(mut vm, args)
+}
+
+priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibility) fails { Unwind } {
+    vm.check_frozen(.Obj(class))?
+    let entry = vm.method_for_definition(class, name)
+    if !entry.found() { fail vm.undefined_method(class, name) }
+    if entry.visibility == visibility { return }
+    let at = vm.class_at(class)
+    if vm.heap.classes[at].methods.get_cloned(name) is .Some(own) && !(vm.methods[own].body is .Undefined) {
+        let _ = vm.add_method(class, name, Method { visibility, ..vm.methods[own] })
+    } else {
+        let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body: .Inherited })
+    }
+}
+
+priv fn const_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+    let name = vm.to_name(v)?
+    let text = vm.symbols.text(name)
+    if !is_attribute_name(text) || (text.byte(0) >= 'a' && text.byte(0) <= 'z') || text.byte(0) == '_' {
+        fail vm.name_error(Cls.NAME_ERROR, "wrong constant name $text", name, v)
+    }
+    name
+}
+
+priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+    let name = vm.to_name(v)?
+    let text = vm.symbols.text(name)
+    if text.len() < 3 || !text.starts_with("@@") { fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as a class variable name", name, v) }
+    name
+}
+
+priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { Host } fails { Unwind } {
+    let text = vm.symbols.text(vm.to_name(v)?)
+    let on = class
+    let result: Val = .Obj(class)
+    for part in text.split("::") {
+        if part.is_empty() { continue }
+        let name = const_name(mut vm, vm.sym(part))?
+        if !(vm.heap.body(result) is .Class(_)) {
+            let shown = std.text.from_utf8_lossy(vm.quick_inspect(result))
+            fail vm.raise(Cls.TYPE_ERROR, "$shown does not refer to class/module")
+        }
+        on = if result is .Obj(id) { id } else { on }
+        result = if vm.find_const(on, name, inherit) is .Some(c) { c.val } else { vm.const_missing(on, name)? }
+    }
+    result
+}
+
+/// Runs the block of `Class.new` or `Module.new` as the body of what was made, and gives that.
+priv fn run_body(mut vm: Vm, args: Args, made: Val) -> Val needs { Host } fails { Unwind } {
+    if args.block is .None { return made }
+    let class = if made is .Obj(id) { id } else { NONE }
+    let scope = vm.eval_scope(args.block, class)
+    let result = vm.then_block(args, args.block, [made], false, .None, made, scope)?
+    if result is .Undef {
+        // The frame gives the class, not the block's value.
+        let top = vm.ex.frames.len() - 1
+        vm.ex.frames[top].flags |= FrameFlag.NEW
+    }
+    result
+}
+
+/// A scope for a block that runs with `class` as the place for `def`.
+pub fn Vm.eval_scope(mut vm: Vm, block: Blk, class: u32) -> u32 {
+    let parent = match block {
+        .Lit { frame, .. } => vm.ex.frames[frame].scope,
+        .Obj(id) => if vm.heap.slots[id].body is .Proc(p) { vm.heap.procs[p].scope } else { NONE },
+        .None => NONE,
+    }
+    vm.scopes.push(Scope { module: class, parent, eval: true, visibility: .Public, module_function: false })
+    vm.scopes.len().to_u32() - 1
+}
+
+/// The names of the methods of `class`, as symbols: private ones, or all others.
+pub fn Vm.method_names(mut vm: Vm, class: u32, inherit: bool, private: bool) -> Val {
+    let names: Vec<Val> = []
+    let seen: Set<u32> = Set.new()
+    for owner in vm.heap.classes[vm.class_at(class)].mro.clone() {
+        if !inherit && owner != class { break }
+        let at = vm.class_at(owner)
+        for i in 0..vm.heap.classes[at].methods.len() {
+            let name = vm.heap.classes[at].methods.keys_view()[i]
+            if !seen.insert(name) { continue }
+            let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
+            if !(m.body is .Undefined) && (m.visibility is .Private) == private { names.push(.Sym(name)) }
+        }
+    }
+    vm.new_array(names)
+}
+
+/// A copy of a class or module, for `dup`.
+pub fn Vm.copy_class(mut vm: Vm, class: u32) -> Val {
+    let at = vm.class_at(class)
+    let is_module = vm.heap.classes[at].kind is .Module
+    let copy = if is_module { vm.new_module() } else { vm.new_class(vm.heap.classes[at].superclass) }
+    vm.copy_class_tables(class, copy)
+    let to = vm.class_at(copy)
+    vm.heap.classes[to].consts = vm.heap.classes[at].consts.clone()
+    vm.heap.classes[to].cvars = vm.heap.classes[at].cvars.clone()
+    if vm.heap.slots[class].flags & Flag.SINGLETON != 0 {
+        let single = vm.singleton_class(.Obj(copy))
+        vm.copy_class_tables(vm.heap.slots[class].class, single)
+    }
+    .Obj(copy)
+}
+
+/// Copies methods and included modules from one class to another.
+pub fn Vm.copy_class_tables(mut vm: Vm, from: u32, to: u32) {
+    let source = vm.class_at(from)
+    let methods = vm.heap.classes[source].methods.clone()
+    for i in 0..methods.len() {
+        let m = vm.methods[methods.values_view()[i]]
+        let owner = if m.owner == from { to } else { m.owner }
+        let _ = vm.add_method(to, methods.keys_view()[i], Method { owner, ..m })
+    }
+    let modules = vm.heap.classes[source].chain.clone()
+    let i = modules.len()
+    let own = position(modules, from) ?? 0
+    while i > 0 {
+        i -= 1
+        if i > own { let _ = vm.include_module(to, modules[i]) }
+        if i < own { let _ = vm.prepend_module(to, modules[i]) }
+    }
+}
+
+// Class.
+
+@derive(Copy)
+pub enum ClassFn { New, Allocate, Superclass, Subclasses, NewClass, Inherited, AttachedObject }
+
+pub fn ClassFn.define(mut vm: Vm) {
+    let c = Cls.CLASS
+    vm.def_keywords(c, "new", .Class(.New), 0, NONE)
+    vm.def(c, "allocate", .Class(.Allocate), 0, 0)
+    vm.def(c, "superclass", .Class(.Superclass), 0, 0)
+    vm.def(c, "subclasses", .Class(.Subclasses), 0, 0)
+    vm.def(c, "attached_object", .Class(.AttachedObject), 0, 0)
+    vm.def_private(c, "inherited", .Class(.Inherited), 1, 1)
+    vm.def_single(c, "new", .Class(.NewClass), 0, 1)
+}
+
+pub fn ClassFn.run(f: ClassFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let class = match me { .Obj(id) => id, _ => Cls.OBJECT }
+    let at = vm.class_at(class)
+    match f {
+        .New => {
+            let made = vm.allocate(class)?
+            let entry = vm.find_method(class, Id.INITIALIZE)
+            // The new object takes the class's place below the arguments.
+            vm.ex.stack[args.at] = made
+            if !entry.found() { return made }
+            let argc = args.count + (if args.keywords { 1u32 } else { 0 })
+            if vm.methods[entry.method].body is .Native(native) {
+                let m = vm.methods[entry.method]
+                if args.count < m.min || args.count > m.max { fail vm.wrong_arguments(args.count, m.min, m.max) }
+                let _ = native.run(mut vm, args)?
+                return vm.ex.stack[args.at]
+            }
+            vm.invoke(entry, args.at, argc, args.keywords, args.block)?
+            let r = vm.passed_on(args)
+            if r is .Undef {
+                let top = vm.ex.frames.len() - 1
+                vm.ex.frames[top].flags |= FrameFlag.NEW
+                return .Undef
+            }
+            made
+        },
+        .Allocate => vm.allocate(class)?,
+        .Superclass => {
+            let above = vm.heap.classes[at].superclass
+            if above == NONE { .Nil } else { .Obj(above) }
+        },
+        .Subclasses => {
+            let list: Vec<Val> = []
+            for c in vm.heap.classes[at].subclasses { if !(vm.heap.classes[vm.class_at(c)].kind is .Singleton) { list.push(.Obj(c)) } }
+            list.reverse()
+            vm.new_array(list)
+        },
+        .AttachedObject => {
+            if !(vm.heap.classes[at].kind is .Singleton) {
+                let name = vm.class_text(class)
+                fail vm.raise(Cls.TYPE_ERROR, "'$name' is not a singleton class")
+            }
+            vm.heap.classes[at].attached
+        },
+        .Inherited => .Nil,
+        .NewClass => {
+            let above = if args.count > 0 { vm.arg(args, 0) } else { Val.Obj(Cls.OBJECT) }
+            if !vm.is_class(above) {
+                let type_name = vm.class_text(vm.class_of(above))
+                fail vm.raise(Cls.TYPE_ERROR, "superclass must be an instance of Class (given an instance of $type_name)")
+            }
+            let superclass = if above is .Obj(id) { id } else { Cls.OBJECT }
+            if superclass == Cls.CLASS { fail vm.raise(Cls.TYPE_ERROR, "can't make subclass of Class") }
+            if vm.heap.classes[vm.class_at(superclass)].kind is .Singleton { fail vm.raise(Cls.TYPE_ERROR, "can't make subclass of singleton class") }
+            let made: Val = .Obj(vm.new_class(superclass))
+            vm.root(made)
+            vm.hook(above, Id.INHERITED, made)?
+            run_body(mut vm, args, made)?
+        },
+    }
+}
+
+/// An object of `class` before `initialize`.
+pub fn Vm.allocate(mut vm: Vm, class: u32) -> Val fails { Unwind } {
+    let at = vm.class_at(class)
+    if vm.heap.classes[at].kind is .Singleton { fail vm.raise(Cls.TYPE_ERROR, "can't create instance of singleton class") }
+    match vm.heap.classes[at].alloc {
+        .Object => vm.heap.new_object(class),
+        .String => vm.heap.new_string(class, RString.new([])),
+        .Array => vm.heap.new_array(class, RArray.new()),
+        .Hash => vm.heap.new_hash(class, RHash.new()),
+        .Exception => vm.heap.new_exception(class, RException.new(.Undef)),
+        .Class | .Module | .None => {
+            let name = vm.class_text(class)
+            fail vm.raise(Cls.TYPE_ERROR, "allocator undefined for $name")
+        },
+    }
+}

@@ -1,0 +1,368 @@
+/// Methods that every object has: `BasicObject`, the public part of `Kernel`, and `nil`, `true` and
+/// `false`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ObjectFn {
+    Initialize, Hook, Same, NotEqual, Not, Send, PublicSend, InstanceEval, InstanceExec, MethodMissing, Id
+    Class, SingletonClass, Freeze, IsFrozen, IsNil, CaseEqual, Compare, NoMatch, Hash, Inspect, ToS, IsA, InstanceOf, RespondTo
+    RespondToMissing, Dup, Clone, InitializeCopy, InitializeDup, Extend, Method, Methods, SingletonMethods, IvarGet, IvarSet, IvarDefined
+    IvarNames, IvarRemove, DefineSingleton, Itself, DefaultInspect
+    NilInspect, NilToA, NilToH, ToI, ToF, And, Or, Xor
+}
+
+pub fn ObjectFn.define(mut vm: Vm) {
+    let b = Cls.BASIC_OBJECT
+    vm.def_private(b, "initialize", .Object(.Initialize), 0, NONE)
+    vm.def_private(b, "singleton_method_added", .Object(.Hook), 1, 1)
+    vm.def_private(b, "singleton_method_removed", .Object(.Hook), 1, 1)
+    vm.def_private(b, "singleton_method_undefined", .Object(.Hook), 1, 1)
+    vm.def_private(b, "method_missing", .Object(.MethodMissing), 0, NONE)
+    vm.def(b, "==", .Object(.Same), 1, 1)
+    vm.def(b, "equal?", .Object(.Same), 1, 1)
+    vm.def(b, "!=", .Object(.NotEqual), 1, 1)
+    vm.def(b, "!", .Object(.Not), 0, 0)
+    vm.def_keywords(b, "__send__", .Object(.Send), 0, NONE)
+    vm.def(b, "__id__", .Object(.Id), 0, 0)
+    vm.def(b, "instance_eval", .Object(.InstanceEval), 0, 3)
+    vm.def(b, "instance_exec", .Object(.InstanceExec), 0, NONE)
+
+    let k = Cls.KERNEL
+    vm.def_keywords(k, "send", .Object(.Send), 0, NONE)
+    vm.def_keywords(k, "public_send", .Object(.PublicSend), 0, NONE)
+    vm.def(k, "object_id", .Object(.Id), 0, 0)
+    vm.def(k, "class", .Object(.Class), 0, 0)
+    vm.def(k, "singleton_class", .Object(.SingletonClass), 0, 0)
+    vm.def(k, "freeze", .Object(.Freeze), 0, 0)
+    vm.def(k, "frozen?", .Object(.IsFrozen), 0, 0)
+    vm.def(k, "nil?", .Object(.IsNil), 0, 0)
+    vm.def(k, "===", .Object(.CaseEqual), 1, 1)
+    vm.def(k, "<=>", .Object(.Compare), 1, 1)
+    vm.def(k, "!~", .Object(.NoMatch), 1, 1)
+    vm.def(k, "eql?", .Object(.Same), 1, 1)
+    vm.def(k, "hash", .Object(.Hash), 0, 0)
+    vm.def(k, "inspect", .Object(.Inspect), 0, 0)
+    vm.def(k, "to_s", .Object(.ToS), 0, 0)
+    vm.def(k, "is_a?", .Object(.IsA), 1, 1)
+    vm.def(k, "kind_of?", .Object(.IsA), 1, 1)
+    vm.def(k, "instance_of?", .Object(.InstanceOf), 1, 1)
+    vm.def(k, "respond_to?", .Object(.RespondTo), 1, 2)
+    vm.def_private(k, "respond_to_missing?", .Object(.RespondToMissing), 2, 2)
+    vm.def(k, "dup", .Object(.Dup), 0, 0)
+    vm.def_keywords(k, "clone", .Object(.Clone), 0, 0)
+    vm.def_private(k, "initialize_copy", .Object(.InitializeCopy), 1, 1)
+    vm.def_private(k, "initialize_dup", .Object(.InitializeDup), 1, 1)
+    vm.def_private(k, "initialize_clone", .Object(.InitializeDup), 1, 2)
+    vm.def(k, "extend", .Object(.Extend), 1, NONE)
+    vm.def(k, "method", .Object(.Method), 1, 1)
+    vm.def(k, "public_method", .Object(.Method), 1, 1)
+    vm.def(k, "methods", .Object(.Methods), 0, 1)
+    vm.def(k, "public_methods", .Object(.Methods), 0, 1)
+    vm.def(k, "singleton_methods", .Object(.SingletonMethods), 0, 1)
+    vm.def(k, "instance_variable_get", .Object(.IvarGet), 1, 1)
+    vm.def(k, "instance_variable_set", .Object(.IvarSet), 2, 2)
+    vm.def(k, "instance_variable_defined?", .Object(.IvarDefined), 1, 1)
+    vm.def(k, "instance_variables", .Object(.IvarNames), 0, 0)
+    vm.def(k, "remove_instance_variable", .Object(.IvarRemove), 1, 1)
+    vm.def(k, "define_singleton_method", .Object(.DefineSingleton), 1, 2)
+    vm.def(k, "itself", .Object(.Itself), 0, 0)
+    vm.def_primitive("default_inspect", .Object(.DefaultInspect))
+
+    vm.def(Cls.NIL_CLASS, "inspect", .Object(.NilInspect), 0, 0)
+    vm.def(Cls.NIL_CLASS, "to_a", .Object(.NilToA), 0, 0)
+    vm.def(Cls.NIL_CLASS, "to_h", .Object(.NilToH), 0, 0)
+    vm.def(Cls.NIL_CLASS, "to_i", .Object(.ToI), 0, 0)
+    vm.def(Cls.NIL_CLASS, "to_f", .Object(.ToF), 0, 0)
+    for class in [Cls.NIL_CLASS, Cls.TRUE_CLASS, Cls.FALSE_CLASS] {
+        vm.def(class, "to_s", .Object(.ToS), 0, 0)
+        vm.def(class, "&", .Object(.And), 1, 1)
+        vm.def(class, "|", .Object(.Or), 1, 1)
+        vm.def(class, "^", .Object(.Xor), 1, 1)
+        vm.def(class, "===", .Object(.Same), 1, 1)
+        vm.def(class, "==", .Object(.Same), 1, 1)
+    }
+    vm.def_alias(Cls.TRUE_CLASS, "inspect", "to_s")
+    vm.def_alias(Cls.FALSE_CLASS, "inspect", "to_s")
+}
+
+pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Initialize => {
+            // `Object.new(1)`: only a class that has its own `new` or `initialize` takes arguments.
+            if args.count > 0 && vm.is_native(vm.dispatch_class(me), Id.INITIALIZE) { fail vm.wrong_arguments(args.count, 0, 0) }
+            .Nil
+        },
+        .Hook | .InitializeCopy => if f is .InitializeCopy { copy_checked(mut vm, me, first)? } else { .Nil },
+        .Same => Val.bool(me.same(first)),
+        .NotEqual => Val.bool(!vm.equal(me, first)?),
+        .Not => Val.bool(!me.truthy()),
+        .Send | .PublicSend => {
+            if args.count == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no method name given") }
+            let name = vm.to_name(first)?
+            let own = if f is .Send { Call.OWN } else { 0 }
+            // Drop the name, so that the rest is laid out as a call.
+            let _ = vm.ex.stack.remove_copy(args.at + 1) ?? Val.Nil
+            let argc = args.count - 1 + (if args.keywords { 1u32 } else { 0 })
+            vm.dispatch(name, args.at, argc, own | (if args.keywords { Call.KEYWORDS } else { 0 }), args.block)?
+            vm.passed_on(args)
+        },
+        .InstanceEval | .InstanceExec => {
+            if args.block is .None {
+                if f is .InstanceExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
+                fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "instance_eval of a string is not supported yet")
+            }
+            let with: Vec<Val> = if f is .InstanceExec { vm.args_from(args, 0) } else { [me] }
+            let class = if vm.can_have_singleton(me) { vm.singleton_class(me) } else { vm.class_of(me) }
+            let scope = vm.eval_scope(args.block, class)
+            vm.then_block(args, args.block, with, false, .None, me, scope)?
+        },
+        .MethodMissing => {
+            if first is .Sym(name) { fail vm.no_method(name, me, 0, .Missing) }
+            fail vm.raise(Cls.ARGUMENT_ERROR, "no method name given")
+        },
+        .Id => .Int(match me {
+            .Nil | .Undef => 8,
+            .True => 20,
+            .False => 0,
+            .Int(i) => i.wrapping_mul(2).wrapping_add(1),
+            .Flo(x) => (x.to_bits() >> 2).to_i64() * 4 + 2,
+            .Sym(s) => s.to_i64() * 256 + 12,
+            .Obj(id) => vm.heap.object_id(id),
+        }),
+        .Class => .Obj(vm.class_of(me)),
+        .SingletonClass => {
+            if !vm.can_have_singleton(me) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
+            .Obj(vm.singleton_class(me))
+        },
+        .Freeze => {
+            vm.heap.freeze(me)
+            me
+        },
+        .IsFrozen => Val.bool(vm.heap.is_frozen(me)),
+        .IsNil => Val.bool(me is .Nil),
+        .CaseEqual => Val.bool(me.same(first) || vm.equal(me, first)?),
+        .Compare => if me.same(first) || vm.equal(me, first)? { .Int(0) } else { .Nil },
+        .NoMatch => Val.bool(!vm.call(me, Id.MATCH, [first])?.truthy()),
+        .Hash => {
+            // `Int` of the full 64 bits would need big numbers now and then, so drop some.
+            .Int((vm.default_hash(me)? >> 2).to_i64())
+        },
+        .Inspect => object_inspect(mut vm, me)?,
+        .DefaultInspect => vm.new_bytes(vm.any_to_s(me)),
+        .ToS => {
+            if me.same(vm.main) { return vm.new_str("main") }
+            if me is .Nil | .True | .False {
+                let s = vm.new_bytes(vm.quick_to_s(me) ?? [])
+                vm.heap.freeze(s)
+                return s
+            }
+            vm.new_bytes(vm.any_to_s(me))
+        },
+        .IsA | .InstanceOf => {
+            let .Class(_) = vm.heap.body(first) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required") }
+            let class = if first is .Obj(id) { id } else { NONE }
+            Val.bool(if f is .IsA { vm.is_a(me, class) } else { vm.class_of(me) == class })
+        },
+        .RespondTo => {
+            let name = vm.to_name(first)?
+            let entry = vm.find_method(vm.dispatch_class(me), name)
+            let private = vm.arg(args, 1).truthy()
+            if entry.found() && (entry.visibility is .Public || private) { return .True }
+            Val.bool(vm.responds_to_missing(me, name, private)?)
+        },
+        .RespondToMissing => .False,
+        .Dup => object_copy(mut vm, me, false)?,
+        .Clone => {
+            let freeze = vm.symbol_key(vm.keywords(args), vm.symbols.intern("freeze"))
+            let copy = object_copy(mut vm, me, true)?
+            if freeze is .True || (!(freeze is .False) && vm.heap.is_frozen(me)) { vm.heap.freeze(copy) }
+            copy
+        },
+        .InitializeDup => vm.call(me, Id.INITIALIZE_COPY, [first])?,
+        .Extend => {
+            let i = args.count
+            while i > 0 {
+                i -= 1
+                let m = vm.arg(args, i)
+                if !vm.is_module(m) {
+                    let class = vm.type_text(m)
+                    fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
+                }
+                let _ = vm.call(m, Id.EXTEND_OBJECT, [me])?
+                let _ = vm.call(m, Id.EXTENDED, [me])?
+            }
+            me
+        },
+        .Method => {
+            let name = vm.to_name(first)?
+            let class = vm.dispatch_class(me)
+            let entry = vm.find_method(class, name)
+            if !entry.found() {
+                if vm.responds_to_missing(me, name, true)? {
+                    return vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry: Entry.MISSING })
+                }
+                let method = vm.symbols.text(name)
+                let on = vm.receiver_text(me)
+                fail vm.name_error(Cls.NAME_ERROR, "undefined method '$method' for $on", name, me)
+            }
+            vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry })
+        },
+        .Methods => {
+            if args.count > 0 && !first.truthy() { return singleton_methods(mut vm, me) }
+            vm.method_names(vm.dispatch_class(me), true, false)
+        },
+        .SingletonMethods => singleton_methods(mut vm, me),
+        .IvarGet => vm.ivar_get(me, ivar_name(mut vm, first)?).or_nil(),
+        .IvarSet => {
+            let name = ivar_name(mut vm, first)?
+            vm.check_frozen(me)?
+            vm.ivar_set(me, name, vm.arg(args, 1))
+            vm.arg(args, 1)
+        },
+        .IvarDefined => Val.bool(!(vm.ivar_get(me, ivar_name(mut vm, first)?) is .Undef)),
+        .IvarNames => {
+            let names: Vec<Val> = []
+            for n in vm.ivar_names(me) { names.push(.Sym(n)) }
+            vm.new_array(names)
+        },
+        .IvarRemove => {
+            let name = ivar_name(mut vm, first)?
+            vm.check_frozen(me)?
+            let old = vm.ivar_get(me, name)
+            if old is .Undef {
+                let variable = vm.symbols.text(name)
+                let text = std.text.from_utf8_lossy(vm.quick_inspect(me))
+                fail vm.name_error(Cls.NAME_ERROR, "instance variable $variable not defined for $text", name, me)
+            }
+            vm.ivar_set(me, name, .Undef)
+            old
+        },
+        .DefineSingleton => {
+            if !vm.can_have_singleton(me) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
+            let class = vm.singleton_class(me)
+            define_method(mut vm, class, args, .Public)?
+        },
+        .Itself => me,
+        .NilInspect => vm.new_str("nil"),
+        .NilToA => vm.new_array([]),
+        .NilToH => vm.new_hash(),
+        .ToI => .Int(0),
+        .ToF => .Flo(0.0),
+        .And => Val.bool(me.truthy() && first.truthy()),
+        .Or => Val.bool(me.truthy() || first.truthy()),
+        .Xor => Val.bool(me.truthy() != first.truthy()),
+    }
+}
+
+/// `hash` as `Kernel` defines it, and as the core classes do for theirs.
+pub fn Vm.default_hash(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
+    if v is .Obj(id) { vm.builtin_hash(v, id)? } else { vm.hash_code(v)? }
+}
+
+priv fn ivar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+    let name = vm.to_name(v)?
+    let text = vm.symbols.text(name)
+    if text.len() < 2 || !text.starts_with("@") || text.starts_with("@@") || (text.byte(1) >= '0' && text.byte(1) <= '9') {
+        fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as an instance variable name", name, v)
+    }
+    name
+}
+
+/// `Kernel#inspect`: the instance variables, when there are any.
+priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind } {
+    if me.same(vm.main) { return vm.new_str("main") }
+    let names = vm.ivar_names(me)
+    let out = vm.any_to_s(me)
+    if names.is_empty() { return vm.new_bytes(out) }
+    out.truncate(out.len() - 1)
+    if !vm.start_visit(me, me) {
+        out.push_str(" ...>")
+        return vm.new_bytes(out)
+    }
+    let result: Result<(), Unwind> = try {
+        for i in 0..names.len() {
+            out.push_str(if i == 0 { " " } else { ", " })
+            out.push_bytes(vm.symbols.name(names[i]))
+            out.push('=')
+            out.push_bytes(vm.inspect(vm.ivar_get(me, names[i]).or_nil())?)
+        }
+    }
+    vm.end_visit()
+    result?
+    out.push('>')
+    vm.new_bytes(out)
+}
+
+/// `dup` and `clone`: a new object with the same contents, then `initialize_copy`.
+priv fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails { Unwind } {
+    let .Obj(id) = me else { return me }
+    let class = vm.class_of(me)
+    let copy: Val = match vm.heap.slots[id].body {
+        .Object(o) => {
+            let made = vm.heap.new_object(class)
+            if vm.heap.body(made) is .Object(n) {
+                vm.heap.objects[n].shape = vm.heap.objects[o].shape
+                vm.heap.objects[n].vals = vm.heap.objects[o].vals.clone()
+            }
+            made
+        },
+        .String(s) => vm.heap.new_string(class, RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }),
+        .Array(a) => vm.heap.new_array(class, RArray.from_vec(vm.heap.arrays[a].view().to_vec())),
+        .Hash(h) => {
+            let table = vm.heap.hashes[h].clone()
+            table.walkers = 0
+            vm.heap.new_hash(class, table)
+        },
+        .Range(r) => vm.heap.new_range(class, vm.heap.ranges[r]),
+        .Proc(p) => vm.heap.new_proc(class, vm.heap.procs[p]),
+        .Exception(x) => {
+            let e = RException {
+                message: vm.heap.exceptions[x].message, trace: vm.heap.exceptions[x].trace.clone(), backtrace: vm.heap.exceptions[x].backtrace,
+                cause: vm.heap.exceptions[x].cause, detail: vm.heap.exceptions[x].detail, receiver: vm.heap.exceptions[x].receiver,
+            }
+            vm.heap.new_exception(class, e)
+        },
+        .Class(_) => vm.copy_class(id),
+        .Method(m) => vm.heap.new_method(class, vm.heap.methods[m]),
+        .Free | .Env(_) | .Big(_) | .Rational(_) | .Complex(_) | .Pending(_) => return me,
+    }
+    if !(vm.heap.slots[id].body is .Object(_)) { for n in vm.ivar_names(me) { vm.ivar_set(copy, n, vm.ivar_get(me, n)) } }
+    vm.root(copy)
+    if clone && vm.heap.slots[id].flags & Flag.SINGLETON != 0 && !(vm.heap.slots[id].body is .Class(_)) {
+        let single = vm.singleton_class(copy)
+        vm.copy_class_tables(vm.heap.slots[id].class, single)
+    }
+    let _ = vm.call(copy, if clone { Id.INITIALIZE_CLONE } else { Id.INITIALIZE_DUP }, [me])?
+    copy
+}
+
+/// `initialize_copy`: the contents are copied before, so there is only the check left.
+priv fn copy_checked(mut vm: Vm, me: Val, from: Val) -> Val fails { Unwind } {
+    if me.same(from) { return me }
+    vm.check_frozen(me)?
+    if vm.class_of(me) != vm.class_of(from) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+    me
+}
+
+priv fn singleton_methods(mut vm: Vm, me: Val) -> Val {
+    let names: Vec<Val> = []
+    if me is .Obj(id) && vm.heap.slots[id].flags & Flag.SINGLETON != 0 {
+        // Those of the superclasses' metaclasses count too.
+        let class = vm.heap.slots[id].class
+        for owner in vm.heap.classes[vm.class_at(class)].mro.clone() {
+            let at = vm.class_at(owner)
+            if vm.heap.classes[at].kind is .Class { break }
+            for i in 0..vm.heap.classes[at].methods.len() {
+                let name = vm.heap.classes[at].methods.keys_view()[i]
+                let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
+                if m.body is .Undefined || m.body is .Native(_) || m.visibility is .Private { continue }
+                let known = false
+                for n in names { if n.same(.Sym(name)) { known = true } }
+                if !known { names.push(.Sym(name)) }
+            }
+        }
+    }
+    vm.new_array(names)
+}

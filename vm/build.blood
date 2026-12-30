@@ -1,0 +1,190 @@
+/// Instructions that build values: arrays, hashes, ranges, strings, and taking arrays apart.
+namespace ruby.vm
+
+pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
+    match op {
+        .NewArray(count) => {
+            let from = vm.ex.stack.len() - count.to_u64()
+            let items = vm.ex.stack.view_of()[from..].to_vec()
+            vm.ex.stack.truncate(from)
+            let v = vm.heap.new_array(Cls.ARRAY, RArray.from_vec(items))
+            vm.push(v)
+        },
+        .ArrayPush => {
+            let v = vm.pop()
+            if vm.heap.body(vm.top()) is .Array(a) { vm.heap.arrays[a].push(v) }
+        },
+        .ArraySplat => {
+            let list = vm.to_a_splat(vm.top())?
+            let _ = vm.pop()
+            if vm.heap.body(list) is .Array(from) && vm.heap.body(vm.top()) is .Array(a) {
+                let items = vm.heap.arrays[from].view().to_vec()
+                vm.heap.arrays[a].push_all(items)
+            }
+        },
+        .Splat => {
+            let list = vm.to_a_splat(vm.top())?
+            let copy = vm.copy_array(list)
+            vm.set_top(copy)
+        },
+        .NewHash(count) => {
+            let from = vm.ex.stack.len() - count.to_u64()
+            let hash = vm.heap.new_hash(Cls.HASH, RHash.new())
+            vm.push(hash)
+            let i: u64 = 0
+            while i < count.to_u64() {
+                let key = vm.literal_key(vm.ex.stack[from + i])
+                vm.hash_set(hash, key, vm.ex.stack[from + i + 1])?
+                i += 2
+            }
+            vm.ex.stack.truncate(from)
+            vm.push(hash)
+        },
+        .HashSet => {
+            let n = vm.ex.stack.len()
+            let key = vm.literal_key(vm.ex.stack[n - 2])
+            vm.ex.stack[n - 2] = key
+            vm.hash_set(vm.ex.stack[n - 3], key, vm.ex.stack[n - 1])?
+            vm.ex.stack.truncate(n - 2)
+        },
+        .HashSplat => {
+            let n = vm.ex.stack.len()
+            let from = vm.to_hash_splat(vm.ex.stack[n - 1])?
+            vm.push(from)
+            vm.hash_update(vm.ex.stack[n - 2], from)?
+            vm.ex.stack.truncate(n - 1)
+        },
+        .NewRange(exclusive) => {
+            let n = vm.ex.stack.len()
+            let r = vm.new_range(vm.ex.stack[n - 2], vm.ex.stack[n - 1], exclusive)?
+            vm.ex.stack.truncate(n - 2)
+            vm.push(r)
+        },
+        .ToS(_) => {
+            let v = vm.top()
+            if vm.heap.body(v) is .String(_) { return }
+            let s = vm.to_s(v)?
+            vm.set_top(s)
+        },
+        .Concat(count) => {
+            let from = vm.ex.stack.len() - count.to_u64()
+            let out = RString.new([])
+            for i in from..vm.ex.stack.len() {
+                if vm.heap.body(vm.ex.stack[i]) is .String(s) {
+                    if vm.heap.strings[s].encoding != out.encoding && !is_ascii(vm.heap.strings[s].bytes) { out.encoding = vm.heap.strings[s].encoding }
+                    out.bytes.push_bytes(vm.heap.strings[s].bytes)
+                }
+            }
+            vm.ex.stack.truncate(from)
+            let v = vm.heap.new_string(Cls.STRING, out)
+            vm.push(v)
+        },
+        .Intern => {
+            if vm.heap.body(vm.top()) is .String(s) {
+                let id = vm.symbols.intern(vm.heap.strings[s].bytes)
+                vm.set_top(.Sym(id))
+            }
+        },
+        .Expand { before, after, splat } => {
+            let list = vm.array_or_undef(vm.top())?
+            let items: Vec<Val> = if vm.heap.body(list) is .Array(a) { vm.heap.arrays[a].view().to_vec() } else { [vm.top()] }
+            let _ = vm.pop()
+            let count = items.len()
+            let first = before.to_u64()
+            let last = after.to_u64()
+            // The part after the splat starts at the end, but never before the first part is served.
+            let last_at = if splat { std.num.max(first, std.num.max(count, last) - last) } else { first }
+            if count < first + last { last_at = first }
+            let i = last
+            while i > 0 {
+                i -= 1
+                vm.push(items.get_cloned(last_at + i) ?? .Nil)
+            }
+            if splat {
+                let middle: Vec<Val> = if first < last_at && first < count { items.view_of()[first..std.num.min(last_at, count)].to_vec() } else { [] }
+                let v = vm.heap.new_array(Cls.ARRAY, RArray.from_vec(middle))
+                vm.push(v)
+            }
+            i = first
+            while i > 0 {
+                i -= 1
+                vm.push(items.get_cloned(i) ?? .Nil)
+            }
+        },
+        .Defined { what, name } => {
+            let yes = vm.defined(what, name)
+            vm.push(Val.bool(yes))
+        },
+        .DefinedCall { name, own } => {
+            let me = vm.top()
+            let entry = vm.find_method(vm.dispatch_class(me), name)
+            let yes = vm.call_problem(entry, me, if own { Call.OWN } else { 0 }) is .None
+            if !yes && !entry.found() { yes = vm.responds_to_missing(me, name, own)? }
+            vm.set_top(Val.bool(yes))
+        },
+        .DefinedConstIn(name) => {
+            let base = vm.top()
+            let yes = if vm.heap.body(base) is .Class(_) && base is .Obj(id) {
+                vm.find_const(id, name, true) is .Some(_)
+            } else {
+                vm.find_method(vm.dispatch_class(base), name).found()
+            }
+            vm.set_top(Val.bool(yes))
+        },
+        .WhenSplat(_) => {
+            let n = vm.ex.stack.len()
+            let subject = vm.ex.stack[n - 2]
+            let list = vm.to_a_splat(vm.ex.stack[n - 1])?
+            vm.ex.stack[n - 1] = list
+            let i: u64 = 0
+            let yes = false
+            while !yes && vm.heap.body(list) is .Array(a) && i < vm.heap.arrays[a].len() {
+                let item = vm.heap.arrays[a].get(i)
+                yes = if subject is .Undef { item.truthy() } else { vm.call(item, Id.CASE_EQ, [subject])?.truthy() }
+                i += 1
+            }
+            vm.set_top(Val.bool(yes))
+        },
+        _ => {},
+    }
+}
+
+pub fn is_ascii(bytes: [u8]) -> bool {
+    for b in bytes { if b >= 128 { return false } }
+    true
+}
+
+/// A new string with the contents of a literal.
+pub fn Vm.copy_literal(mut vm: Vm, literal: Val) -> Val {
+    let .String(s) = vm.heap.body(literal) else { return literal }
+    let copy = RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }
+    vm.heap.new_string(Cls.STRING, copy)
+}
+
+pub fn Vm.copy_array(mut vm: Vm, list: Val) -> Val {
+    let items: Vec<Val> = if vm.heap.body(list) is .Array(a) { vm.heap.arrays[a].view().to_vec() } else { [] }
+    vm.heap.new_array(Cls.ARRAY, RArray.from_vec(items))
+}
+
+/// A string key is copied and frozen, so that later changes to it do not reach the hash.
+pub fn Vm.literal_key(mut vm: Vm, key: Val) -> Val {
+    if vm.heap.body(key) is .String(_) && !vm.heap.is_frozen(key) && vm.class_of(key) == Cls.STRING {
+        let copy = vm.copy_literal(key)
+        vm.heap.freeze(copy)
+        return copy
+    }
+    key
+}
+
+/// `first..last`, checking that they compare.
+pub fn Vm.new_range(mut vm: Vm, first: Val, last: Val, exclusive: bool) -> Val needs { Host } fails { Unwind } {
+    let fine = first is .Nil || last is .Nil || (first is .Int(_) && last is .Int(_)) || (first is .Flo(_) && last is .Flo(_))
+    if !fine {
+        let compared = vm.call(first, Id.CMP, [last]) catch {
+            Unwind.Raise(_) => .Nil,
+            e => fail e,
+        }
+        if compared is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "bad value for range") }
+    }
+    vm.heap.new_range(Cls.RANGE, RRange { first, last, exclusive })
+}

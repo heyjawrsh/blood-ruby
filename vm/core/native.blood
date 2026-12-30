@@ -1,0 +1,122 @@
+/// The list of core classes with natives. Each has a file with its own enum of methods. To add a
+/// class, add it here in the three places.
+namespace ruby.vm
+
+/// A method written in Blood: the class file it is in, and which one there.
+@derive(Copy)
+pub enum Native {
+    Array(ArrayFn)
+    Class(ClassFn)
+    Comparable(ComparableFn)
+    Complex(ComplexFn)
+    Exception(ExceptionFn)
+    Float(FloatFn)
+    Hash(HashFn)
+    Integer(IntegerFn)
+    Io(IoFn)
+    Kernel(KernelFn)
+    Module(ModuleFn)
+    Object(ObjectFn)
+    Pattern(PatternFn)
+    Proc(ProcFn)
+    Range(RangeFn)
+    Rational(RationalFn)
+    String(StringFn)
+    Symbol(SymbolFn)
+}
+
+/// Runs a native. Gives its value, or `Undef` when it has started a frame that will give it.
+pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match n {
+        .Array(f) => f.run(mut vm, args)?,
+        .Class(f) => f.run(mut vm, args)?,
+        .Comparable(f) => f.run(mut vm, args)?,
+        .Complex(f) => f.run(mut vm, args)?,
+        .Exception(f) => f.run(mut vm, args)?,
+        .Float(f) => f.run(mut vm, args)?,
+        .Hash(f) => f.run(mut vm, args)?,
+        .Integer(f) => f.run(mut vm, args)?,
+        .Io(f) => f.run(mut vm, args)?,
+        .Kernel(f) => f.run(mut vm, args)?,
+        .Module(f) => f.run(mut vm, args)?,
+        .Object(f) => f.run(mut vm, args)?,
+        .Pattern(f) => f.run(mut vm, args)?,
+        .Proc(f) => f.run(mut vm, args)?,
+        .Range(f) => f.run(mut vm, args)?,
+        .Rational(f) => f.run(mut vm, args)?,
+        .String(f) => f.run(mut vm, args)?,
+        .Symbol(f) => f.run(mut vm, args)?,
+    }
+}
+
+/// Defines the natives of every class.
+priv fn define_natives(mut vm: Vm) {
+    ObjectFn.define(mut vm)
+    KernelFn.define(mut vm)
+    ModuleFn.define(mut vm)
+    ClassFn.define(mut vm)
+    ComparableFn.define(mut vm)
+    IntegerFn.define(mut vm)
+    FloatFn.define(mut vm)
+    RationalFn.define(mut vm)
+    ComplexFn.define(mut vm)
+    StringFn.define(mut vm)
+    SymbolFn.define(mut vm)
+    ArrayFn.define(mut vm)
+    HashFn.define(mut vm)
+    RangeFn.define(mut vm)
+    ProcFn.define(mut vm)
+    ExceptionFn.define(mut vm)
+    IoFn.define(mut vm)
+    PatternFn.define(mut vm)
+}
+
+/// The Ruby parts of the core classes, in the order they are loaded.
+priv const PRELUDE: [(str, str); 9] = [
+    ("<internal:kernel>", KERNEL_RUBY),
+    ("<internal:comparable>", COMPARABLE_RUBY),
+    ("<internal:enumerable>", ENUMERABLE_RUBY),
+    ("<internal:integer>", INTEGER_RUBY),
+    ("<internal:array>", ARRAY_RUBY),
+    ("<internal:hash>", HASH_RUBY),
+    ("<internal:range>", RANGE_RUBY),
+    ("<internal:proc>", PROC_RUBY),
+    ("<internal:env>", ENV_RUBY),
+]
+
+// Defining methods. `min` and `max` count the arguments, and `max` is `NONE` when there is no
+// limit. The interpreter checks the number before it runs the native.
+
+/// A public method.
+pub fn Vm.def(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) {
+    let id = vm.symbols.intern(name)
+    let _ = vm.add_method(class, id, Method { name: id, owner: class, visibility: .Public, body: .Native(native), min, max })
+}
+
+/// A private method, such as those of `Kernel` that are called without a receiver.
+pub fn Vm.def_private(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) {
+    let id = vm.symbols.intern(name)
+    let _ = vm.add_method(class, id, Method { name: id, owner: class, visibility: .Private, body: .Native(native), min, max })
+}
+
+/// A method of the class itself, such as `Array.new`.
+pub fn Vm.def_single(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) {
+    vm.def(vm.singleton_class(.Obj(class)), name, native, min, max)
+}
+
+/// The same as `def`, for a method that takes keywords: `vm.keywords(args)` has them, and they do
+/// not count as an argument.
+pub fn Vm.def_keywords(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) {
+    let id = vm.symbols.intern(name)
+    let _ = vm.add_method(class, id, Method { name: id, owner: class, visibility: .Public, body: .Native(native), min, max, keywords: true })
+}
+
+/// A helper for the prelude: `Primitive.name(receiver, ...)`. Programs cannot reach it.
+pub fn Vm.def_primitive(mut vm: Vm, name: str, native: Native) { vm.def(Cls.PRIMITIVE, name, native, 0, NONE) }
+
+pub fn Vm.def_alias(mut vm: Vm, class: u32, new_name: str, old_name: str) {
+    let old = vm.symbols.intern(old_name)
+    let new = vm.symbols.intern(new_name)
+    let entry = vm.search_method(class, old, 0)
+    if entry.found() { let _ = vm.add_method(class, new, vm.methods[entry.method]) }
+}

@@ -1,0 +1,66 @@
+/// Standard output and error as `IO` objects. Files come later.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum IoFn { Write, Print, Puts, Append, Flush, Fileno, IsTty, Sync, Reopen, Copied }
+
+pub fn IoFn.define(mut vm: Vm) {
+    let c = Cls.IO
+    vm.def(c, "write", .Io(.Write), 0, NONE)
+    vm.def(c, "print", .Io(.Print), 0, NONE)
+    vm.def(c, "puts", .Io(.Puts), 0, NONE)
+    vm.def(c, "<<", .Io(.Append), 1, 1)
+    vm.def(c, "reopen", .Io(.Reopen), 1, 2)
+    vm.def_private(c, "initialize_copy", .Io(.Copied), 1, 1)
+    vm.def(c, "flush", .Io(.Flush), 0, 0)
+    vm.def(c, "fileno", .Io(.Fileno), 0, 0)
+    vm.def(c, "tty?", .Io(.IsTty), 0, 0)
+    vm.def(c, "isatty", .Io(.IsTty), 0, 0)
+    vm.def(c, "sync", .Io(.IsTty), 0, 0)
+    vm.def(c, "sync=", .Io(.Sync), 1, 1)
+}
+
+pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let number = vm.ivar_get(me, vm.symbols.intern("@fileno"))
+    let out: Vec<u8> = []
+    match f {
+        .Write | .Print | .Append => { for v in vm.args_from(args, 0) { out.push_bytes(vm.bytes_of(vm.to_s(v)?)) } },
+        .Puts => {
+            if args.count == 0 { out.push('\n') }
+            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+        },
+        .Flush => {
+            vm.flush()
+            return me
+        },
+        // The number says where the output goes. A copy has a new one of its own.
+        .Reopen => {
+            let to = vm.arg(args, 0)
+            vm.ivar_set(me, vm.symbols.intern("@target"), io_target(mut vm, to))
+            return me
+        },
+        .Copied => {
+            vm.ivar_set(me, vm.symbols.intern("@target"), io_target(mut vm, vm.arg(args, 0)))
+            vm.next_fileno += 1
+            vm.ivar_set(me, vm.symbols.intern("@fileno"), .Int(vm.next_fileno))
+            return me
+        },
+        .Fileno => return number.or_nil(),
+        .IsTty => return .False,
+        .Sync => return vm.arg(args, 0),
+    }
+    let to = io_target(mut vm, me)
+    if to is .Int(2) { vm.write_err(out) } else if to is .Int(1) { vm.write_out(out) } else { fail vm.raise(Cls.IO_ERROR, "not opened for writing") }
+    match f {
+        .Write => .Int(out.len().to_i64()),
+        .Append => me,
+        _ => .Nil,
+    }
+}
+
+/// 1 or 2 for the output that writing to this object reaches.
+pub fn io_target(mut vm: Vm, io: Val) -> Val {
+    let set = vm.ivar_get(io, vm.symbols.intern("@target"))
+    if set is .Undef { vm.ivar_get(io, vm.symbols.intern("@fileno")) } else { set }
+}

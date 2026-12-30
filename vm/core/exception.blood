@@ -1,0 +1,193 @@
+/// `Exception` and its family.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ExceptionFn {
+    Initialize, MakeException, Exception, Message, ToS, Inspect, FullMessage, Detailed, Backtrace, SetTrace, Cause, Equal
+    InitName, InitKey, InitStop, InitExit, InitFrozen, InitNoMatch
+    Name, Key, Receiver, Result, Reason, ExitValue, Status, IsSuccess, Tag, Value
+}
+
+pub fn ExceptionFn.define(mut vm: Vm) {
+    let c = Cls.EXCEPTION
+    vm.def_private(c, "initialize", .Exception(.Initialize), 0, 1)
+    vm.def_keywords(vm.singleton_class(.Obj(c)), "exception", .Exception(.MakeException), 0, NONE)
+    vm.def(c, "exception", .Exception(.Exception), 0, 1)
+    vm.def(c, "message", .Exception(.Message), 0, 0)
+    vm.def_keywords(c, "detailed_message", .Exception(.Detailed), 0, 0)
+    vm.def(c, "to_s", .Exception(.ToS), 0, 0)
+    vm.def(c, "inspect", .Exception(.Inspect), 0, 0)
+    vm.def_keywords(c, "full_message", .Exception(.FullMessage), 0, 0)
+    vm.def(c, "backtrace", .Exception(.Backtrace), 0, 0)
+    vm.def(c, "set_backtrace", .Exception(.SetTrace), 1, 1)
+    vm.def(c, "cause", .Exception(.Cause), 0, 0)
+    vm.def(c, "==", .Exception(.Equal), 1, 1)
+    init_keywords(mut vm, Cls.NAME_ERROR, .InitName, 2)
+    init_keywords(mut vm, Cls.NO_METHOD_ERROR, .InitName, 3)
+    init_keywords(mut vm, Cls.KEY_ERROR, .InitKey, 1)
+    init_keywords(mut vm, Cls.FROZEN_ERROR, .InitFrozen, 1)
+    init_keywords(mut vm, Cls.NO_MATCHING_PATTERN_KEY_ERROR, .InitKey, 1)
+    init_keywords(mut vm, Cls.SYSTEM_EXIT, .InitExit, 2)
+    vm.def(Cls.NAME_ERROR, "name", .Exception(.Name), 0, 0)
+    vm.def(Cls.NAME_ERROR, "receiver", .Exception(.Receiver), 0, 0)
+    vm.def(Cls.KEY_ERROR, "key", .Exception(.Key), 0, 0)
+    vm.def(Cls.KEY_ERROR, "receiver", .Exception(.Receiver), 0, 0)
+    vm.def(Cls.FROZEN_ERROR, "receiver", .Exception(.Receiver), 0, 0)
+    vm.def(Cls.STOP_ITERATION, "result", .Exception(.Result), 0, 0)
+    vm.def(Cls.LOCAL_JUMP_ERROR, "reason", .Exception(.Reason), 0, 0)
+    vm.def(Cls.LOCAL_JUMP_ERROR, "exit_value", .Exception(.ExitValue), 0, 0)
+    vm.def(Cls.SYSTEM_EXIT, "status", .Exception(.Status), 0, 0)
+    vm.def(Cls.SYSTEM_EXIT, "success?", .Exception(.IsSuccess), 0, 0)
+    vm.def(Cls.UNCAUGHT_THROW_ERROR, "tag", .Exception(.Tag), 0, 0)
+    vm.def(Cls.UNCAUGHT_THROW_ERROR, "value", .Exception(.Value), 0, 0)
+}
+
+priv fn init_keywords(mut vm: Vm, class: u32, f: ExceptionFn, max: u32) {
+    let _ = vm.add_method(class, Id.INITIALIZE, Method {
+        name: Id.INITIALIZE, owner: class, visibility: .Private, body: .Native(.Exception(f)), min: 0, max, keywords: true,
+    })
+}
+
+pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .MakeException {
+        // `Class.exception` is `new`.
+        let with = vm.args_from(args, 0)
+        if args.keywords { with.push(vm.keywords(args)) }
+        return vm.then_call(args, me, Id.NEW, with, if args.keywords { Call.KEYWORDS } else { 0 }, args.block)?
+    }
+    let x = match vm.heap.body(me) { .Exception(x) => x, _ => fail vm.raise(Cls.TYPE_ERROR, "not an exception") }
+    match f {
+        .MakeException => .Nil,
+        .Initialize => {
+            vm.heap.exceptions[x].message = if args.count == 0 { .Undef } else { first }
+            .Nil
+        },
+        .InitName | .InitKey | .InitFrozen | .InitStop | .InitNoMatch => {
+            vm.heap.exceptions[x].message = if args.count == 0 { .Undef } else { first }
+            if args.count > 1 { vm.heap.exceptions[x].detail = vm.arg(args, 1) }
+            let options = vm.keywords(args)
+            vm.heap.exceptions[x].receiver = vm.symbol_key(options, Id.RECEIVER)
+            if f is .InitKey { vm.heap.exceptions[x].detail = vm.symbol_key(options, Id.KEY) }
+            .Nil
+        },
+        .InitExit => {
+            let status: i64 = 0
+            let message = first
+            if first is .True | .False | .Int(_) {
+                status = if first is .Int(n) { n } else if first is .True { 0 } else { 1 }
+                message = if args.count > 1 { vm.arg(args, 1) } else { .Undef }
+            } else if args.count == 0 { message = .Undef }
+            vm.heap.exceptions[x].detail = .Int(status)
+            vm.heap.exceptions[x].message = if message is .Undef { vm.new_str("exit") } else { message }
+            .Nil
+        },
+        .Exception => {
+            if args.count == 0 || me.same(first) { return me }
+            let copy = vm.call(me, vm.symbols.intern("clone"), [])?
+            if vm.heap.body(copy) is .Exception(c) { vm.heap.exceptions[c].message = first }
+            copy
+        },
+        .ToS => {
+            let m = vm.heap.exceptions[x].message
+            if m is .Undef | .Nil { return vm.new_bytes(vm.class_name(vm.class_of(me))) }
+            if vm.heap.body(m) is .String(_) { m } else { vm.to_s(m)? }
+        },
+        .Message => vm.to_s(vm.call(me, Id.TO_S, [])?)?,
+        .Detailed => vm.new_bytes(vm.detailed_message(me)?),
+        .Inspect => {
+            let class = vm.class_name(vm.class_of(me))
+            let text = vm.bytes_of(vm.to_s(me)?)
+            if text.is_empty() { return vm.new_bytes(class) }
+            let out: Vec<u8> = b"#<"
+            out.push_bytes(class)
+            out.push_str(": ")
+            // A message with line breaks is shown as a string literal.
+            if text.contains('\n') { out.push_bytes(inspect_string(RString.new(text))) } else { out.push_bytes(text) }
+            out.push('>')
+            vm.new_bytes(out)
+        },
+        .FullMessage => vm.new_bytes(vm.full_message(me)?),
+        .Backtrace => vm.backtrace_of(me),
+        .SetTrace => {
+            let list = if vm.heap.body(first) is .String(_) { vm.new_array([first]) } else { first }
+            vm.heap.exceptions[x].backtrace = list
+            list
+        },
+        .Cause => vm.heap.exceptions[x].cause,
+        .Equal => {
+            if me.same(first) { return .True }
+            if vm.class_of(me) != vm.class_of(first) { return .False }
+            let mine = vm.call(me, Id.MESSAGE, [])?
+            vm.root(mine)
+            let other = vm.call(first, Id.MESSAGE, [])?
+            Val.bool(vm.equal(mine, other)? && vm.equal(vm.backtrace_of(me), vm.backtrace_of(first))?)
+        },
+        .Name | .Key | .Result | .Reason | .Tag => {
+            let v = vm.heap.exceptions[x].detail
+            if v is .Undef && f is .Key { fail vm.raise(Cls.ARGUMENT_ERROR, "no key is available") }
+            v.or_nil()
+        },
+        .Receiver => {
+            let v = vm.heap.exceptions[x].receiver
+            if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver is available") }
+            v
+        },
+        .ExitValue | .Value => vm.heap.exceptions[x].receiver.or_nil(),
+        .Status => vm.heap.exceptions[x].detail.or_nil(),
+        .IsSuccess => Val.bool(vm.heap.exceptions[x].detail is .Int(0)),
+    }
+}
+
+/// The backtrace as an array of strings, or `nil` for an exception that was never raised.
+pub fn Vm.backtrace_of(mut vm: Vm, e: Val) -> Val {
+    let .Exception(x) = vm.heap.body(e) else { return .Nil }
+    if !(vm.heap.exceptions[x].backtrace is .Undef) { return vm.heap.exceptions[x].backtrace }
+    if vm.heap.exceptions[x].trace.is_empty() { return .Nil }
+    let lines: Vec<Val> = []
+    for t in vm.heap.exceptions[x].trace.clone() { lines.push(vm.new_bytes(vm.trace_text(t))) }
+    let list = vm.new_array(lines)
+    vm.heap.exceptions[x].backtrace = list
+    list
+}
+
+/// `message (Class)`
+priv fn Vm.detailed_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    let message = vm.bytes_of(vm.to_s(vm.call(e, Id.MESSAGE, [])?)?)
+    let class = vm.class_name(vm.class_of(e))
+    if message.is_empty() { return class }
+    // The class goes at the end of the first line.
+    let end = find_bytes(message, b"\n", 0) ?? message.len()
+    let out = message.view_of()[0..end].to_vec()
+    out.push_str(" (")
+    out.push_bytes(class)
+    out.push(')')
+    out.push_bytes(message.view_of()[end..])
+    out
+}
+
+/// What CRuby prints for an exception that nothing rescues.
+pub fn Vm.full_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    vm.root(e)
+    let lines: Vec<Vec<u8>> = []
+    for v in vm.list_items(vm.backtrace_of(e)) { lines.push(vm.bytes_of(v)) }
+    let out: Vec<u8> = []
+    if lines.len() > 0 { out.push_bytes(lines[0]) } else { out.push_bytes(vm.bytes_of(vm.get_global(Id.PROGRAM_NAME))) }
+    out.push_str(": ")
+    out.push_bytes(vm.detailed_message(e)?)
+    for i in 1..std.num.max(lines.len(), 1) {
+        out.push_str("\n\tfrom ")
+        out.push_bytes(lines[i])
+    }
+    out.push('\n')
+    if vm.heap.body(e) is .Exception(x) {
+        let cause = vm.heap.exceptions[x].cause
+        if !(cause is .Nil) && vm.start_visit(e, e) {
+            let text = vm.full_message(cause) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => [] }
+            vm.end_visit()
+            out.push_bytes(text)
+        }
+    }
+    out
+}
