@@ -214,7 +214,8 @@ priv const MIN_TIE_DIGITS: u64 = 700
 
 /// Whether the number is exactly halfway below the subnormal `rounded` and CRuby rounds it down.
 /// Its `strtod` does not round such a tie to even: it goes down unless the lower Float is all ones in
-/// at least 22 bits.
+/// at least 22 bits. Near the normal range CRuby's first estimate can also push a tie up; this does not
+/// follow that.
 priv fn is_low_tie(digits: [u8], power: i64, rounded: f64) -> bool {
     let upper = rounded.to_bits()
     if upper == 0 || upper >= (1u64 << 52) || (upper & 1) != 0 || power >= 0 { return false }

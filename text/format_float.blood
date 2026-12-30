@@ -198,8 +198,10 @@ priv fn hex_digits(x: f64, count: i64, upper: bool) -> Digits {
         point = -1021 - shift.to_i64()
     }
     let wanted = if count == 0 { 1 } else { count }
-    if wanted > 0 && wanted < 14 {
-        let drop = (52 - 4 * (wanted - 1)).to_u64()
+    if wanted > 0 && wanted < 15 {
+        // CRuby's `hdtoa` rounds by adding and subtracting 1.0 at a scale that suits the count. For 14
+        // digits, which would need no rounding, the sum passes 2.0 and loses the lowest bit too.
+        let drop: u64 = if wanted == 14 { 1 } else { (52 - 4 * (wanted - 1)).to_u64() }
         let rest = mantissa & ((1u64 << drop) - 1)
         let half = 1u64 << (drop - 1)
         mantissa = mantissa - rest

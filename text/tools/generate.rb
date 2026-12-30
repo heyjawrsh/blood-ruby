@@ -146,8 +146,8 @@ end
 
 FORMATS = %w[%d %i %u %x %X %o %b %B %e %E %f %g %G %a %A %s %p %c %%].freeze
 FLAGS = ["", " ", "#", "+", "-", "0", "+0", "-0", "0-", "# ", "#0", "+#", " 0", "+ ", " +", "-+", "#-", "#+0", "##", "00"].freeze
-WIDTHS = ["", "1", "2", "3", "5", "8", "10", "20", "33"].freeze
-PRECISIONS = ["", ".", ".0", ".1", ".2", ".3", ".5", ".10", ".17", ".20", ".25", ".40"].freeze
+WIDTHS = ["", *(1..40).map(&:to_s)].freeze
+PRECISIONS = ["", ".", *(0..40).map { ".#{_1}" }].freeze
 BAD_FORMATS = ["%", "%%", "%5%", "%-%", "%z", "%y", "%5", "%.", "%.5", "%-", "% ", "%\n", "%\0", "%é", "%1$", "%1$d", "%2$d %1$d", "%1$d %d", "%d %1$d", "%0$d", "%1$1$d", "%3$d", "%*d", "%*1$d", "%1$*2$d", "%-*d", "%.*f", "%.*2$f", "%1$.*2$f", "%**d", "%5*d", "%*5d", "%5.5.5d", "%.5.5d", "%.5+d", "%5+d", "%5 d",
                "%<a>d", "%{a}", "%<a>", "%<a", "%{a", "%<a>{b}", "%{a}d", "%d%{a}", "%<a><b>d", "%{}", "%99999999999d", "%.99999999999d", "%99999999999$d", "%2147483648d", "%.2147483648f", "%ld", "%hd", "%c%c", "%5c", "%-5c", "%.3c", "%s", "%.0s", "%5.1s", "%-5.1s|", "%s%s%s%s", "a%sb%dc", "é%5sé", "日本%-6s|", "%5s", "%-8s|", "%08s", "%+s", "%#s", "%#p", "%.2p", "%010p"].map(&:b).freeze
 
@@ -247,22 +247,34 @@ op("syminspect") do
   (0x80..0x3000).step(3) { |c| puts "syminspect #{hex([c].pack("U").b)}" }
 end
 op("stoi") do
-  (NUMBERS + H_STRINGS).each { |s| [0, 2, 8, 10, 16, 36, R.rand(3..35)].each { |r| puts "stoi #{hex(s)} #{r}" } }
+  NUMBERS.each { |s| [0, *2..36].each { |r| puts "stoi #{hex(s)} #{r}" } }
+  H_STRINGS.each { |s| [0, 2, 8, 10, 16, 36, R.rand(3..35)].each { |r| puts "stoi #{hex(s)} #{r}" } }
   [-2**70, -2**31, -37, -36, -10, -2, -1, 1, 37, 2**31, 2**70].each { |r| ["", "12", "0x1f", "zz"].each { |s| puts "stoi #{hex(s)} #{r}" } }
   30_000.times { puts "stoi #{hex(rand_number)} #{[0, 2, 3, 7, 8, 10, 10, 16, 36].sample(random: R)}" }
 end
 op("kint") do
+  (1..90).each { |n| ["", "0x", "0b", "0o", "0"].each { |p| d = Array.new(n) { R.rand(2) }.join; puts "kint #{hex("#{p}#{d}")}", "kint #{hex("-#{p}#{d.tr("01", "71")}")}", "kint #{hex(" #{p}#{d}_1 ")}" } }
   (NUMBERS + H_STRINGS).each { puts "kint #{hex(_1)}" }
   30_000.times { puts "kint #{hex(rand_number)}" }
 end
 op("kintb") do
-  (NUMBERS + H_STRINGS.sample(400, random: R)).each { |s| [0, 2, 8, 10, 16, 36, -2, -8, -10, -16, -1].each { |r| puts "kintb #{hex(s)} #{r}" } }
+  NUMBERS.each { |s| [*-36..0, *2..36].each { |r| puts "kintb #{hex(s)} #{r}" } }
+  H_STRINGS.sample(400, random: R).each { |s| [0, 2, 8, 10, 16, 36, -2, -8, -10, -16, -1].each { |r| puts "kintb #{hex(s)} #{r}" } }
   [-2**70, -2**31, -37, -36, 1, 37, 2**31, 2**70].each { |r| ["", "12", "0x1f", "zz"].each { |s| puts "kintb #{hex(s)} #{r}" } }
   20_000.times { puts "kintb #{hex(rand_number)} #{[*-36..36].sample(random: R)}" }
 end
 %w[stof kfloat].each do |name|
   op(name) do
     (NUMBERS + H_STRINGS + SUBNORMAL_TIES).each { puts "#{name} #{hex(_1)}" }
+    # Every length around the limits on digits, decimal and hex, with and without an underscore.
+    (1..90).each do |n|
+      d = Array.new(n) { R.rand(10) }.join
+      x = Array.new(n) { "0123456789abcdefABCDEF"[R.rand(22)] }.join
+      [d, "0.#{d}", "1.#{d}", "#{d}.#{d}", "0.000#{d}", "#{d}.5", "#{d}e5", "#{d}e-#{n + 300}", "0x#{x}", "0x.#{x}", "0x1.#{x}", "0x#{x}.#{x}", "0x1.#{x}p-1060", "0x#{x}p#{R.rand(-1100..1000)}"].each do |t|
+        cut = R.rand(t.index(/\d[\da-fA-F]*\z/) || 0...t.size) + 1
+        [t, "-#{t}", "#{t} ", "#{t}_1", t.dup.insert(cut, "_"), "#{t}z"].each { puts "#{name} #{hex(_1.b)}" }
+      end
+    end
     60_000.times { puts "#{name} #{hex(rand_number)}" }
   end
 end
@@ -276,6 +288,7 @@ op("iop") do
     6_000.times { emit[rand_int, R.rand(3) == 0 ? R.rand(-70..70) : rand_int] }
     if %w[** pow << >>].include?(name)
       3_000.times { emit[rand_int, R.rand(-130..130)] }
+      [0, 1, -1, 2, -2, 3, -3, 5, -5, 7, 10, -10, 2**62, -2**62, 2**63 - 1, -2**63, 2**64, -2**64 - 1].each { |a| (-135..135).each { |b| emit[a, b] } }
       E_INTS.each { |a| [0, 1, 2, 3, 61, 62, 63, 64, 65, 2**62 - 1, 2**62, 2**63, 2**65, 2**66 - 1, 2**66, 2**67, 2**130].each { |b| emit[a, b]; emit[a, -b] } }
     end
   end
@@ -297,7 +310,7 @@ end
 op("iround") do
   names = %w[round floor ceil truncate] + (EXTRA ? %w[round:even round:down] : [])
   names.each do |name|
-    E_INTS.each { |n| [-1, -2, -5, -10, -17, -18, -19, -20, -21, -22, -23, -40, -310, 0, 1, 20].each { |d| puts "iround #{name} #{n} #{d}" } }
+    E_INTS.each { |n| [*-30..2, 20, -40, -310].each { |d| puts "iround #{name} #{n} #{d}" } }
     [-2**70, -2**31 - 1, 2**31 - 1, 2**31, 2**70].each { |d| [0, 5, -5, 2**70].each { |n| puts "iround #{name} #{n} #{d}" } }
     H_INTS.each { |n| puts "iround #{name} #{n} #{R.rand(-25..2)}" }
     5_000.times { n = rand_int; puts "iround #{name} #{n} #{-R.rand(0..n.abs.to_s.size + 2)}" }
@@ -340,6 +353,24 @@ op("fmt") do
   %w[e f g a].each { |c| FLAGS.product(["", "12", "30"], ["", ".0", ".1", ".5", ".20"], [0.0, -0.0, 1.0, -1.5, 0.5, 2.5, 1e10, 1e-5, 1e100, 123456.0, 999999.5, Float::NAN, -Float::INFINITY, Float::MAX, 5e-324]) { |g, w, p, x| puts "fmt #{hex("%#{g}#{w}#{p}#{c}")} f:#{bits(x)}" if R.rand(3) == 0 } }
   (BAD_FORMATS + H_STRINGS.select { _1.include?("%") }).each { |f| ["", "i:5", "i:5 i:6", "i:5 i:-6 i:7", "s:c3a9", "f:3ff8000000000000 i:3", "n"].each { |a| format_case("fmt", [], f, a.split) } }
   [0, 1, 5, 100, 400, 1026, 1027, 1100].each { |p| [0.1, 1e300, 5e-324, 123.456, Float::MAX].each { |x| %w[f e g a].each { |c| puts "fmt #{hex("%.#{p}#{c}")} f:#{bits(x)}", "fmt #{hex("%#.#{p}#{c}")} f:#{bits(x)}" } } }
+  # Every small precision and width, for every conversion.
+  mantissas = [0, 1, 2, 3, 2**51, 2**51 + 1, 2**52 - 1, 2**52 - 2, 0xaf0cf34230dd9, *Array.new(5) { R.rand(2**52) }, *Array.new(3) { R.rand(2**26) << 26 }]
+  shapes = [0, 1, 2, 1000, 1022, 1023, 1024, 1026, 1050, 1075, 2045, 2046].flat_map { |e| mantissas.map { |m| float_bits((R.rand(2) << 63) | (e << 52) | m) } }
+  plain = [1.0, 0.5, 9.5, 99.95, 999999.5, 0.1, 1e22, 1e23, 123456789.0, 0.00012345, Float::INFINITY, Float::NAN]
+  %w[a A e E f g G].each do |c|
+    ["", *(0..20).map { ".#{_1}" }].each do |p|
+      (shapes + plain).each { |x| puts "fmt #{hex("%#{p}#{c}")} f:#{bits(x)}", "fmt #{hex("%#{FLAGS.sample(random: R)}#{WIDTHS.sample(random: R)}#{p}#{c}")} f:#{bits(x)}" }
+      FLAGS.each { |g| x = shapes.sample(random: R); puts "fmt #{hex("%#{g}#{p}#{c}")} f:#{bits(x)}", "fmt #{hex("%#{g}#{R.rand(1..40)}#{p}#{c}")} f:#{bits(-x)}" }
+      n = p.delete(".")
+      puts "fmt #{hex("%.*#{c}")} i:#{n} f:#{bits(shapes.sample(random: R))}" unless n.empty?
+    end
+  end
+  %w[d i u x X o b B].each do |c|
+    ["", *(1..24)].product(["", *(0..24).map { ".#{_1}" }]) { |w, p| 3.times { puts "fmt #{hex("%#{FLAGS.sample(random: R)}#{w}#{p}#{c}")} i:#{small.sample(random: R)}" } }
+  end
+  %w[s p c].each do |c|
+    ["", *(1..12)].product(["", *(0..12).map { ".#{_1}" }]) { |w, p| 4.times { puts "fmt #{hex("%#{["", "-", "0", "+"].sample(random: R)}#{w}#{p}#{c}")} #{argument_for("%#{c}")}" } }
+  end
   40_000.times do # Values that read as halfway cases in decimal.
     digits = R.rand(1..14)
     x = "#{R.rand(10**(digits - 1)...10**digits)}5e#{e = R.rand(2) == 0 ? -R.rand(0..digits + 2) : R.rand(-320..290)}".to_f
@@ -357,7 +388,7 @@ end
 if EXTRA
   op("fround") do
     %w[round floor ceil truncate round:even round:down].each do |name|
-      E_FLOATS.each { |x| [-400, -20, -2, -1, 0, 1, 2, 3, 13, 14, 15, 16, 17, 18, 40, 330, 2**31].each { |d| puts "fround #{name} #{bits(x)} #{d}" } }
+      E_FLOATS.each { |x| [*-23..30, -400, 40, 330, 2**31].each { |d| puts "fround #{name} #{bits(x)} #{d}" } }
       30_000.times { puts "fround #{name} #{bits(rand_float)} #{R.rand(-5..25)}" }
       30_000.times { k = R.rand(0..6); puts "fround #{name} #{bits((R.rand(-10**7..10**7) * 10 + 5) / 10.0**(k + 1))} #{k}" }
       5_000.times { x = rand_float; puts "fround #{name} #{bits(x)} #{x.finite? && x != 0 ? 14 - Math.log10(x.abs).floor + R.rand(-3..3) : 3}" }
@@ -396,4 +427,18 @@ if EXTRA
   end
 end
 
-(ONLY.empty? ? GENERATORS.keys : ONLY).each { GENERATORS.fetch(_1).call }
+# Every code point, every pair of bytes, the UTF-8 edge bytes in fours and every three-character ASCII
+# symbol: 7 million cases, so it only runs when named.
+op("sweep") do
+  (0..0x10ffff).each { |c| x = hex([c].pack("U").b); puts "sinspect utf8 #{x}", "sdump utf8 #{x}", "syminspect #{x}", "fmt 2563 i:#{c}" }
+  [*0..255].repeated_permutation(2) do |pair|
+    x = hex(pair.pack("C*"))
+    %w[utf8 ascii binary].each { |e| puts "sinspect #{e} #{x}", "sdump #{e} #{x}" }
+    puts "syminspect #{x}", *["%5s%", "%5s|", "%.1s|"].map { "fmt #{hex(_1)} s:#{x}" }, "fmt #{x} i:5"
+  end
+  edges = [0, 0x24, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff]
+  edges.repeated_permutation(4) { |four| x = hex(four.pack("C*")); puts "sinspect utf8 #{x}", "fmt 252d3673 s:#{x}" }
+  [*0x20..0x7e].repeated_permutation(3) { |three| puts "syminspect #{hex(three.pack("C*"))}" }
+end
+
+(ONLY.empty? ? GENERATORS.keys - ["sweep"] : ONLY).each { GENERATORS.fetch(_1).call }

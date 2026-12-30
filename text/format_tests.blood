@@ -54,6 +54,11 @@ test "floats round as CRuby does" {
     assert with_float("%010.3e", -1234.5) == "-1.234e+03"
     assert with_float("%a", 1.0) == "0x1p+0"
     assert with_float("%.3a", 0.1) == "0x1.99ap-4"
+    // CRuby loses the lowest bit at 13 digits.
+    let odd = std.f64.from_bits(0xc43a_f0cf_3423_0dd9)
+    assert with_float("%.12a", odd) == "-0x1.af0cf34230dep+68"
+    assert with_float("%.13a", odd) == "-0x1.af0cf34230dd8p+68"
+    assert with_float("%.14a", odd) == "-0x1.af0cf34230dd90p+68"
     assert with_float("%+5.1f|", std.f64.INFINITY) == " +Inf|"
     assert with_float("%05f", std.f64.NAN) == "  NaN"
     assert with_float("%d", 3.99) == "3"
