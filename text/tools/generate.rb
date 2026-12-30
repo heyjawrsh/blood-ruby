@@ -420,6 +420,16 @@ end
   end
 end
 
+# `regex/tools/graphemes.rb` sweeps the rules; this checks the way through here.
+GRAPHEME_PIECES = ["a", "\r", "\n", "\r\n", "\u0301", "\u200d", "\ufe0f", "\u{1f468}", "\u{1f469}", "\u{1f3fd}", "\u2764", "\u{1f1ef}", "\u{1f1f5}", "\u0915", "\u094d", "\u0937", "\u0903", "\u0600", "\u1100", "\u1161", "\u11a8", "\uac00", "\uac01", "\u200b", "é", "日", "\xff", "\xe3\x81"].map(&:b).freeze
+op("sgraph") do
+  ENCODINGS.each do |e|
+    (["".b] + H_STRINGS).each { puts "sgraph #{e} #{hex(_1)}" }
+    GRAPHEME_PIECES.repeated_permutation(2) { puts "sgraph #{e} #{hex(_1.join)}" }
+    20_000.times { puts "sgraph #{e} #{hex(R.rand(4) == 0 ? rand_text : Array.new(R.rand(1..8)) { GRAPHEME_PIECES.sample(random: R) }.join)}" }
+  end
+end
+
 RATIO_PIECES = (%w[0 1 2 7 10 12 0.5 .5 1. 00 / / / . _ __ e E e2 e-3 e+1 r R + - i j I J @ @ x 1/2 3/4 1.5 e400 e-400 0/5 1/0 3.141592653589793 1.5707963267948966 4.71238898038469] + [" ", "\n", "\0", "é", "\xff"]).map(&:b).freeze
 RATIOS = %w[1/0 0/0 1/0.0 0/3 -0/3 1e400 1e-400 -1e-400 1e99999999999 0e99999999999 -1e-99999999999 1/3e99999999999 1e99999999999999999999999 -1e-99999999999999999999999 0e999999999999999999999999 1e4611686018427387903 1e4611686018427387904
             1e4611686018427387905 1e-4611686018427387903 1e-4611686018427387904 1e-4611686018427387905 0_.5 0_/2 1.0_e5 1.5_e5 0__1 1.0__5 0_ 0_x 1.00 1.0_0e2 .0_e1 00.50_ 1/2e 1r/2 1/2r 1.5/2.5 1/-2 1/+2 1.0e-2/3e-1 1e_1 1.r 1.e5 1/x 1/0x 1.0r5

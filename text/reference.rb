@@ -28,6 +28,7 @@
 #   ssucc ENC HEX            s.succ
 #   snorm FORM ENC HEX       s.unicode_normalize(form), FORM being nfc, nfd, nfkc or nfkd
 #   snormq FORM ENC HEX      s.unicode_normalized?(form)
+#   sgraph ENC HEX           s.grapheme_clusters, `-` when there are none
 #   sundump ENC HEX          s.undump
 #   stor HEX                 s.to_r as NUM/DEN   krat HEX              Rational(s) as NUM/DEN
 #   stoc HEX                 HEX of s.to_c.inspect
@@ -162,6 +163,7 @@ def evaluate(op, f)
   when "ssucc" then arity(f, 2); bytes(f[1], encoding(f[0])).succ
   when "snorm" then arity(f, 3); bytes(f[2], encoding(f[1])).unicode_normalize(form(f[0]))
   when "snormq" then arity(f, 3); bytes(f[2], encoding(f[1])).unicode_normalized?(form(f[0]))
+  when "sgraph" then arity(f, 2); (all = bytes(f[1], encoding(f[0])).grapheme_clusters).empty? ? "" : all
   when "sundump"
     arity(f, 2)
     result = bytes(f[1], encoding(f[0])).undump

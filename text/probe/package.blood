@@ -4,5 +4,5 @@ Package {
     name: "ruby.text_probe"
     entry: "ruby.text_probe.main"
     caps: [.Stdio, .Env]
-    deps: [Dep { name: "ruby.num" }, Dep { name: "ruby.text" }]
+    deps: [Dep { name: "ruby.num" }, Dep { name: "ruby.text" }, Dep { name: "ruby.regex" }]
 }
