@@ -1,3 +1,69 @@
-/// Tests for `vm/core/range.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Range conformance cases checked against CRuby 4.1.0.
 namespace ruby.cli
+
+test "range bounds iteration membership and search" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [(1..4).to_a, (1...4).to_a, (4..1).to_a, (2**64..2**64+2).to_a].inspect", "[[1, 2, 3, 4], [1, 2, 3], [], [18446744073709551616, 18446744073709551617, 18446744073709551618]]"),
+            ("print [(\"a\"..\"c\").include?(\"bb\"), (\"a\"..\"c\").cover?(\"bb\"), (\"08\"..\"11\").to_a, (:a..:c).to_a].inspect", "[false, true, [\"08\", \"09\", \"10\", \"11\"], [:a, :b, :c]]"),
+            ("print [(1..4).cover?(2...5), (1...4).cover?(2..4), (1..).cover?(2..), (..4).cover?(..3)].inspect", "[true, false, true, true]"),
+            ("print [(1..3).overlap?(3..5), (1...3).overlap?(3..5), (4..1).overlap?(2..3), (..3).overlap?(2..)].inspect", "[true, false, false, true]"),
+            ("print [(1..10).clamp(3,7), (1...10).clamp(3,10), (1..5).clamp(20..30), (1..5).clamp(-10..0), (..5).clamp(3...7), (1..).clamp(3...)].inspect", "[3..7, 3...10, 20...20, 0...0, 3..5, 3..]"),
+            ("print [(1..5).first(3), (1..).first(3), (..5).last(3), (...5).last(3), (1...5).last, (5..1).last(-1)].inspect", "[[1, 2, 3], [1, 2, 3], [3, 4, 5], [2, 3, 4], 5, []]"),
+            ("print [(1..4).min(2), (..4).max(3), (1...4).minmax, (4..1).minmax, (\"a\"...\"d\").max].inspect", "[[1, 2], [4, 3, 2], [1, 3], [nil, nil], \"c\"]"),
+            ("print [(1..4).size, (\"a\"..\"z\").size, (1..).size, (1...3.5).size, (1..3r).size, (1..Float::INFINITY).size].inspect", "[4, nil, Infinity, 3, 3, Infinity]"),
+            ("print [(..4).count, (1..).count, (1...4).count, (\"a\"..\"d\").count, (1..5).count { |x| x.odd? }, (1..5).count(2)].inspect", "[Infinity, Infinity, 3, 4, 3, 1]"),
+            ("print [(1..4).reverse_each.to_a, (..4).reverse_each.take(3), (\"a\"..\"c\").reverse_each.to_a, (1..4).reverse_each.size].inspect", "[[4, 3, 2, 1], [4, 3, 2], [\"c\", \"b\", \"a\"], 4]"),
+            ("out=[]; (5..1).step(-2) { |x| out << x }; print out.inspect; out=[]; (1..4).step(0.5) { |x| out << x }; print out.inspect", "[5, 3, 1][1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]"),
+            ("out=[]; (\"a\"..\"f\").step(2) { |x| out << x }; print out.inspect; out=[]; (\"a\"..\"abb\").step(\"b\") { |x| out << x }; print out.inspect", "[\"a\", \"c\", \"e\"][\"a\", \"ab\", \"abb\"]"),
+            ("print [(1..4).step.class, ((1..4)%2).class, (\"a\"..\"c\").step.class].inspect", "[Enumerator::ArithmeticSequence, Enumerator::ArithmeticSequence, Enumerator]"),
+            ("print [(1..4).sum, (1...4).sum(5), (4..1).sum(9), (1..4).sum { |x| x*x }].inspect", "[10, 11, 9, 30]"),
+            ("print [(1..4)==(1.0..4.0), (1..4).eql?(1.0..4.0), (1..4).eql?(1..4), (1..4).hash==(1..4).hash].inspect", "[true, false, true, true]"),
+            ("print [(nil..nil).inspect, (nil...nil).to_s, (..4).inspect, (4..).inspect, (1..4).inspect.encoding.name, (\"a\"..\"c\").inspect.encoding.name].inspect", "[\"nil..nil\", \"...\", \"..4\", \"4..\", \"US-ASCII\", \"UTF-8\"]"),
+            ("print [(1.0..3.0).bsearch { |x| x>=2.0 }, (1..100).bsearch { |x| x>=37 }, (1..100).bsearch { |x| 37<=>x }, (1..).bsearch { |x| x>=100 }, (..1).bsearch { |x| x>=-100 }].inspect", "[2.0, 37, 37, 100, -100]"),
+            ("[(1.0..3.0), (..3)].each { |r| begin; r.each { }; rescue => e; print [e.class,e.message].inspect; end }; begin; (1..).reverse_each.size; rescue => e; print [e.class,e.message].inspect; end", "[TypeError, \"can't iterate from Float\"][TypeError, \"can't iterate from NilClass\"][TypeError, \"can't iterate from NilClass\"]"),
+            ("[:first,:min,:max].each { |m| begin; (1..3).send(m,-1); rescue=>e; print [e.class,e.message].inspect; end }; begin; (1...3.5).max; rescue=>e; print [e.class,e.message].inspect; end", "[ArgumentError, \"negative array size (or size too big)\"][ArgumentError, \"negative array size (or size too big)\"][ArgumentError, \"negative array size (or size too big)\"][TypeError, \"cannot exclude non Integer end value\"]"),
+            ("[(\"a\"..), (..\"c\"), (nil..nil)].each { |r| begin; r.include?(\"b\"); rescue=>e; print [e.class,e.message].inspect; end }", "[TypeError, \"cannot determine inclusion in beginless/endless ranges\"][TypeError, \"cannot determine inclusion in beginless/endless ranges\"][TypeError, \"cannot determine inclusion in beginless/endless ranges\"]"),
+            ("begin; (1..2).send(:initialize,3,4); rescue=>e; print [e.class,e.message,e.receiver].inspect; end; r=Range.allocate; print [r.begin,r.end,r.exclude_end?].inspect; r.send(:initialize,2,5); print [r,r.frozen?].inspect", "[FrozenError, \"can't modify frozen Range: 1..2\", 1..2][nil, nil, false][2..5, true]"),
+            ("class R < Range; end; r=R.new(1,3); print [r.class,r.frozen?].inspect; begin;r.send(:initialize,2,4);rescue=>e;print [e.class,e.message].inspect;end", "[R, false][NameError, \"'initialize' called twice\"]"),
+        ])?
+    }
+}
+
+test "range comparison rounding encodings and recursive bounds" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [(nil..nil).cover?(1...3.5), (-3...).cover?(0...2**70), (\"a\"...\"e\").each.to_a.map { |x| [x, x.encoding.name] }].inspect", "[true, true, [[\"a\", \"UTF-8\"], [\"b\", \"UTF-8\"], [\"c\", \"UTF-8\"], [\"d\", \"UTF-8\"]]]"),
+            ("out=[]; result=(-3..40).bsearch { |x| out << x; 0<=>x }; print [out,result].inspect; out=[]; result=(-7..40).bsearch { |x| out << x; x>=1 }; print [out,result].inspect", "[[18, 7, 1, -1, 0], 0][[16, 4, -2, 1, 0], 1]"),
+            ("begin; (0.5..0.5).cover?(Float::NAN); rescue=>e; print [e.class,e.message].inspect; end; begin; (..3.0) === Float::NAN; rescue=>e; print [e.class,e.message].inspect; end", "[ArgumentError, \"comparison of Float with NaN failed: comparator returned nil\"][ArgumentError, \"comparison of Float with 3.0 failed: comparator returned nil\"]"),
+            ("out=[]; (1.0..2.0).step(0.1) { |x| out << x }; print out.inspect; out=[]; (1r..2r).step(0.5) { |x| out << x }; print out.inspect", "[1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9000000000000001, 2.0][1.0, 1.5, 2.0]"),
+            ("x=Range.allocate; y=Range.allocate; x.send(:initialize,nil,y); y.send(:initialize,nil,x); print x.inspect; print [x.eql?(y), x==y].inspect", "....(... .. ...)[true, true]"),
+            ("class R < Range; def initialize(a,b); super(a+1,b+1); end; end; r=R.new(1,3); print [r,r.class,r.frozen?].inspect", "[2..4, R, false]"),
+        ])?
+    }
+}
+
+test "range initialization retains subclass instance variables" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = Range.allocate; b = Range.allocate; print [a.eql?(b), a.hash == b.hash, a.hash == (nil..nil).hash].inspect", "[true, true, true]"),
+            ("class R < Range; def initialize; @tag = ['kept']; super(1, 3); end; attr_reader :tag; end; r = R.new; 20.times { Object.new }; print [r, r.tag, r.instance_variables].inspect", "[1..3, [\"kept\"], [:@tag]]"),
+        ])?
+    }
+}
+
+
+test "range optional string conversion and clamp type names" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Order; def >(x); false; end; def <(x); false; end; end; class X; def <=>(x); Order.new; end; def succ; self; end; end; out=[]; (X.new..X.new).each { |x| out << 1; break if out.size > 2 }; print out.inspect", "[1]"),
+            ("class R < Range; def begin; 99; end; def end; 100; end; def exclude_end?; true; end; end; r=R.new(1,3); print [r.first,r.last,r.to_a,r.minmax,r.size,r.cover?(3),r.overlap?(3..5),(0..4).clamp(r)].inspect; out=[]; r.step(2) { |x| out << x }; print out.inspect", "[1, 3, [1, 2, 3], [1, 3], 3, true, true, 1..3][1, 3]"),
+            ("[nil,true,false].each { |x| begin; (1..3).clamp(x); rescue => e; print [e.class,e.message].inspect; end }", "[TypeError, \"wrong argument type nil (expected Range)\"][TypeError, \"wrong argument type true (expected Range)\"][TypeError, \"wrong argument type false (expected Range)\"]"),
+            ("class S; attr_reader :calls; def initialize; @calls=0; end; def <=>(other); 0; end; def to_str; @calls+=1; 'a'; end; end; a=S.new; out=[]; Range.new(a,'f').step(2) { |x| out << x }; print [out,a.calls].inspect", "[[\"a\", \"c\", \"e\"], 1]"),
+            ("class S; attr_reader :calls; def initialize; @calls=0; end; def <=>(other); 0; end; def to_str; @calls+=1; nil; end; def succ; self; end; end; a=S.new; r=Range.new(a,a); print [r.step(1).class,r.%(1).class,a.calls].inspect; out=[]; r.each { |x| out << x.equal?(a) }; print [out,a.calls].inspect", "[Enumerator, Enumerator, 2][[true], 3]"),
+            ("class S; def <=>(other); 0; end; def to_str; 4; end; end; r=Range.new(S.new,S.new); [:step,:%].each { |m| begin; r.send(m,1); rescue => e; print [e.class,e.message].inspect; end }", "[TypeError, \"can't convert S into String (S#to_str gives Integer)\"][TypeError, \"can't convert S into String (S#to_str gives Integer)\"]"),
+            ("[2**62,-2**62-1].each { |n| begin; ('a'..'c').step(n) {}; rescue => e; print [e.class,e.message].inspect; end }; out=[]; ('a'..'c').step(2**62-1) { |x| out << x }; print out.inspect", "[TypeError, \"no implicit conversion of Integer into String\"][TypeError, \"no implicit conversion of Integer into String\"][\"a\"]"),
+            ("out=[]; (:a..:f).step(2) { |x| out << x }; print out.inspect; out=[]; ('a'..).step(2) { |x| out << x; break if out.size==3 }; print out.inspect", "[:a, :c, :e][\"a\", \"c\", \"e\"]"),
+        ])?
+    }
+}
