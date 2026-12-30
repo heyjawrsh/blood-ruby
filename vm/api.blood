@@ -101,7 +101,7 @@ pub fn Vm.sym(mut vm: Vm, name: str) -> Val { .Sym(vm.symbols.intern(name)) }
 
 /// Calls from natives into Ruby that can be inside each other before `SystemStackError`. Each takes
 /// up to 8 KiB of native stack, measured, plus what the native itself uses.
-priv const MAX_NESTED_CALLS: u32 = 10_000
+pub const MAX_NESTED_CALLS: u32 = 10_000
 
 /// Counts a call that uses native stack. `await` takes it back.
 priv fn Vm.nest(mut vm: Vm) fails { Unwind } {

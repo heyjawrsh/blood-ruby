@@ -155,6 +155,7 @@ pub fn Vm.wait_again(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
 /// Waits inside a native that something further down on the native stack depends on: others run from
 /// here until the time has come.
 pub fn Vm.wait_here(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
+    if vm.nesting >= MAX_NESTED_CALLS { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
     let me = vm.thread
     let pc = vm.pc
     let native = vm.native
