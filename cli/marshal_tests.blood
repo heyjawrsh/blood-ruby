@@ -1,3 +1,65 @@
 /// Tests for `vm/core/marshal.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "marshal wire bytes and cyclic object links" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print Marshal.dump([nil, true, false, -124, 123, 2**70, -0.0]).bytes", "[4, 8, 91, 12, 48, 84, 70, 105, 255, 132, 105, 1, 123, 108, 43, 10, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 102, 7, 45, 48]"),
+            ("s='x'; a=[s,s]; a<<a; b=Marshal.load(Marshal.dump(a)); print b[0].equal?(b[1]), b.equal?(b[2])", "truetrue"),
+            ("print Marshal.dump([2**40,2**40,'x']).bytes", "[4, 8, 91, 8, 108, 43, 8, 0, 0, 0, 0, 0, 1, 108, 43, 8, 0, 0, 0, 0, 0, 1, 73, 34, 6, 120, 6, 58, 6, 69, 84]"),
+            ("print Marshal::MAJOR_VERSION, Marshal::MINOR_VERSION, Marshal.private_instance_methods(false).sort", "48[:dump]"),
+        ])?
+    }
+}
+
+test "marshal hooks metadata and frozen loads" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Packet; attr_reader :data; def initialize(x); @data=x; end; def marshal_dump; @data; end; def marshal_load(x); @data=x; end; end; print Marshal.load(Marshal.dump(Packet.new([1,2]))).data", "[1, 2]"),
+            ("class Legacy; def _dump(n); s='abc'; s.instance_variable_set(:@n,n); s; end; def self._load(s); [s,s.instance_variable_get(:@n),s.encoding]; end; end; print Marshal.load(Marshal.dump(Legacy.new,4))", "[\"abc\", 3, #<Encoding:UTF-8>]"),
+            ("s=Marshal.load(Marshal.dump(['x','x']),freeze:true); print s.map(&:frozen?),s[0].equal?(s[1]); print Marshal.load(Marshal.dump(String),freeze:true).frozen?", "[true, true]truefalse"),
+            ("y=[]; Marshal.load(Marshal.dump([1,:a,:a,'x']),->(v){y<<v;v}); print y", "[1, :a, true, \"x\", [1, :a, :a, \"x\"]]"),
+            ("print Marshal.load(Marshal.dump(Time.at(0,5,:nsec).utc)).nsec; print Marshal.load(Marshal.dump({a:1}.compare_by_identity)).compare_by_identity?; print Marshal.load(Marshal.dump(Set[1,2]))", "5trueSet[1, 2]"),
+            ("print Marshal.load(Marshal.dump([:é,/ab+/i,ArgumentError.new('x'),Rational(1,2),Complex(1,2)]))", "[:é, /ab+/i, #<ArgumentError: x>, (1/2), (1+2i)]"),
+        ])?
+    }
+}
+
+test "marshal version argument and malformed data errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[[],[nil,false],[nil,0]].each{|a| begin; Marshal.dump(*a); rescue=>e; print e.class,':',e.message,';'; end}", "ArgumentError:wrong number of arguments (given 0, expected 1..3);TypeError:instance of IO needed;ArgumentError:exceed depth limit;"),
+            ("['',\"\\x04\\x09\".b,\"\\x04\\x08@\\x06\".b].each{|s| begin; Marshal.load(s); rescue=>e; print e.class,':',e.message,';'; end}", "ArgumentError:marshal data too short;TypeError:incompatible marshal file format (can't be read)\n\tformat version 4.8 required; 4.9 given;ArgumentError:dump format error (unlinked);"),
+        ])?
+    }
+}
+
+test "marshal iterative traversal IO ports and callback links" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a=nil; 128.times { a=[a] }; b=Marshal.load(Marshal.dump(a)); n=0; until b.nil?; n+=1; b=b[0]; end; print n", "128"),
+            ("class Port; attr_reader :data,:binary; def initialize; @data=''.b;@i=0;end; def binmode;@binary=true;end; def write(s);@data<<s;end; def getbyte;b=@data.getbyte(@i);@i+=1;b;end; def read(n);s=@data.byteslice(@i,n);@i+=n;s;end;end; p=Port.new; print Marshal.dump([1,2],p).equal?(p),p.binary,Marshal.load(p)", "truetrue[1, 2]"),
+            ("s='x'; print Marshal.load(Marshal.dump([s,s]),proc{|v| String===v ? v+'!' : v})", "[\"x!\", \"x!\"]"),
+            ("class Nasty; def _dump(n);s='x'.b;s.instance_variable_set(:@x,self);s;end;end;begin;Marshal.dump(Nasty.new);rescue=>e;print e.class,':',e.message;end", "RuntimeError:can't dump recursive object using _dump()"),
+            ("begin;Marshal.load(Marshal.dump(/\\u00e9/),proc{7},freeze:true);rescue=>e;print e.class,':',e.message;end", "FrozenError:can't modify frozen Regexp: /u00e9/"),
+        ])?
+    }
+}
+
+test "marshal rational compatibility payload is preserved" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print Marshal.restore(\"\\x04\\bU:\\rRational[\\ai\\bi\\x06\".b, ->(x) { Integer === x ? x + 1 : x }).inspect", "(4/2)"),
+            ("[[],[3,0],[3,'x']].each{|a|begin;Marshal.load(\"\\x04\\bU:\\rRational\".b+Marshal.dump(a).byteslice(2..));rescue=>e;print e.class,':',e.message,';';end}", "ArgumentError:marshaled rational must have an array whose length is 2 but 0;ZeroDivisionError:divided by 0;TypeError:not an integer;"),
+        ])?
+    }
+}
+
+test "marshal validates struct member names before reading their values" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("Pt3=Struct.new(:x,:y); y=[];begin;Marshal.load(\"\\x04\\bS:\\bPt3\\a:\\x06xi\\x06:\\x06zi\\a\".b,proc{|v|y<<v;v});rescue=>e;print e.class,':',e.message,y;end", "TypeError:struct Pt3 not compatible (:z for :y)[1]"),
+        ])?
+    }
+}

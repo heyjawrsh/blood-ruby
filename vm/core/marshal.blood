@@ -1,16 +1,875 @@
-/// `Marshal`. Still to be written.
+/// Marshal format 4.8. Ruby owns traversal and user callbacks; primitives expose VM data.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum MarshalFn { Todo }
+pub enum MarshalFn { Info, Ivars, SetIvar, Reclass, Range, FloatText, Pair, Regexp }
 
-pub fn MarshalFn.define(mut vm: Vm) {}
-
-pub const MARSHAL_RUBY: str = ""
+pub fn MarshalFn.define(mut vm: Vm) {
+    vm.set_const(Cls.MARSHAL, vm.symbols.intern("MAJOR_VERSION"), .Int(4))
+    vm.set_const(Cls.MARSHAL, vm.symbols.intern("MINOR_VERSION"), .Int(8))
+    vm.def_primitive("marshal_info", .Marshal(.Info))
+    vm.def_primitive("marshal_ivars", .Marshal(.Ivars))
+    vm.def_primitive("marshal_set_ivar", .Marshal(.SetIvar))
+    vm.def_primitive("marshal_reclass", .Marshal(.Reclass))
+    vm.def_primitive("marshal_range", .Marshal(.Range))
+    vm.def_primitive("marshal_float", .Marshal(.FloatText))
+    vm.def_primitive("marshal_pair", .Marshal(.Pair))
+    vm.def_primitive("marshal_regexp", .Marshal(.Regexp))
+}
 
 pub fn MarshalFn.run(f: MarshalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let check = !vm.arg(args, 0).truthy()
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .Info => {
+            let tag = "o"
+            let payload = Val.Nil
+            match me {
+                .Nil => tag = "0",
+                .True => tag = "T",
+                .False => tag = "F",
+                .Int(n) => tag = if n >= -1073741824 && n <= 1073741823 { "i" } else { "l" },
+                .Flo(_) => tag = "f",
+                .Sym(_) => tag = ":",
+                _ => match vm.heap.body(me) {
+                    .Big(_) => tag = "l",
+                    .String(_) => tag = "\"",
+                    .Array(_) => tag = "[",
+                    .Hash(_) => tag = "{",
+                    .Range(r) => {
+                        tag = "r"
+                        let range = vm.heap.ranges[r]
+                        payload = vm.new_array([Val.bool(range.exclusive), range.first, range.last])
+                    },
+                    .Rational(p) | .Complex(p) => {
+                        tag = "U"
+                        let pair = vm.heap.pairs[p]
+                        payload = vm.new_array([pair.first, pair.second])
+                    },
+                    .Class(c) => {
+                        tag = if vm.heap.classes[c].kind is .Module { "m" } else { "c" }
+                    },
+                    .Proc(_) | .Method(_) => { if check { fail vm.raise(Cls.TYPE_ERROR, "no _dump_data is defined for class ${vm.class_text(vm.class_of(me))}") } },
+                    _ => {},
+                },
+            }
+            if check && me is .Obj(id) && !(vm.heap.body(me) is .Class(_)) && vm.heap.slots[id].flags & Flag.SINGLETON != 0 {
+                let c = vm.class_at(vm.heap.slots[id].class)
+                if vm.heap.classes[c].methods.len() > 0 || vm.ivar_names(.Obj(vm.heap.slots[id].class)).len() > 0 { fail vm.raise(Cls.TYPE_ERROR, "singleton can't be dumped") }
+            }
+            let extensions: Vec<Val> = []
+            if me is .Obj(id) && !(vm.heap.body(me) is .Class(_)) && vm.heap.slots[id].flags & Flag.SINGLETON != 0 {
+                let c = vm.class_at(vm.heap.slots[id].class)
+                for ancestor in vm.heap.classes[c].chain {
+                    if ancestor != vm.heap.slots[id].class { extensions.push(.Obj(ancestor)) }
+                }
+            }
+            if check && vm.is_a(me, Cls.IO) { fail vm.raise(Cls.TYPE_ERROR, "can't dump IO") }
+            if check && vm.is_a(me, Cls.ENUMERATOR) { fail vm.raise(Cls.TYPE_ERROR, "no _dump_data is defined for class ${vm.class_text(vm.class_of(me))}") }
+            if check && vm.is_a(me, Cls.MATCH_DATA) { fail vm.raise(Cls.TYPE_ERROR, "can't dump MatchData") }
+            if vm.is_a(me, Cls.REGEXP) { tag = "/" }
+            let klass = Val.Obj(vm.class_of(me))
+            let ext = vm.new_array(extensions)
+            vm.new_array([vm.new_str(tag), klass, payload, ext])
+        },
+        .Ivars => {
+            let out: Vec<Val> = []
+            let names = vm.ivar_names(me)
+            for text in ["nano_num", "nano_den", "submicro", "offset", "zone"] {
+                let name = vm.symbols.intern(text)
+                if !(vm.ivar_get(me, name) is .Undef) { names.push(name) }
+            }
+            for name in names {
+                out.push(.Sym(name))
+                out.push(vm.ivar_get(me, name))
+            }
+            if vm.heap.body(me) is .Exception(e) {
+                out.push(vm.sym("mesg"))
+                out.push(vm.heap.exceptions[e].message.or_nil())
+                out.push(vm.sym("bt"))
+                out.push(vm.heap.exceptions[e].backtrace.or_nil())
+            }
+            if vm.is_a(me, Cls.SET) {
+                out.push(vm.sym("@hash"))
+                let table = vm.ivar_get(me, vm.symbols.intern("table"))
+                if vm.heap.body(table) is .Hash(h) {
+                    let copy = vm.heap.hashes[h].clone()
+                    copy.default = .False
+                    table = vm.heap.new_hash(Cls.HASH, copy)
+                }
+                out.push(table.or_nil())
+            }
+            vm.new_array(out)
+        },
+        .SetIvar => {
+            let name = vm.to_name(vm.arg(args, 0))?
+            let value = vm.arg(args, 1)
+            if vm.heap.body(me) is .Exception(e) && vm.symbols.name(name) == b"mesg" {
+                vm.heap.exceptions[e].message = value
+            } else if vm.heap.body(me) is .Exception(e) && vm.symbols.name(name) == b"bt" {
+                vm.heap.exceptions[e].backtrace = value
+            } else if vm.is_a(me, Cls.SET) && vm.symbols.name(name) == b"@hash" {
+                vm.ivar_set(me, vm.symbols.intern("table"), value)
+            } else { vm.ivar_set(me, name, value) }
+            me
+        },
+        .Reclass => {
+            let .Obj(id) = me else { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            let .Obj(class) = vm.arg(args, 0) else { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            if !vm.inherits(class, vm.class_of(me)) { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            vm.heap.slots[id].class = class
+            me
+        },
+        .Range => {
+            let items = vm.list_items(vm.arg(args, 0))
+            if items.len() < 3 { fail vm.raise(Cls.ARGUMENT_ERROR, "bad value for range") }
+            vm.new_range(items[1], items[2], items[0].truthy())?
+        },
+        .Regexp => {
+            let .Obj(class) = me else { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            if !vm.inherits(class, Cls.REGEXP) { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            let source = vm.to_str(vm.arg(args, 0))?
+            let options = regexp_options(mut vm, vm.arg(args, 1))?
+            let .String(at) = vm.heap.body(source) else { return .Nil }
+            let bytes = vm.heap.strings[at].bytes.clone()
+            let encoding = vm.heap.strings[at].encoding
+            let re = vm.compile_regexp(bytes, options, encoding)?
+            let out = vm.heap.new_object(class)
+            vm.set_data(out, .Regexp(re))
+            out
+        },
+        .Pair => {
+            let payload = vm.arg(args, 0)
+            let .Array(a) = vm.heap.body(payload) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.type_text(payload)} (expected Array)") }
+            let rational = me.same(.Obj(Cls.RATIONAL))
+            let kind = if rational { "rational" } else { "complex" }
+            let len = vm.heap.arrays[a].len()
+            if len != 2 { fail vm.raise(Cls.ARGUMENT_ERROR, "marshaled $kind must have an array whose length is 2 but $len") }
+            let first = vm.heap.arrays[a].get(0)
+            let second = vm.heap.arrays[a].get(1)
+            if !rational { return vm.heap.new_complex(first, second) }
+            if !vm.is_integer(first) || !vm.is_integer(second) { fail vm.raise(Cls.TYPE_ERROR, "not an integer") }
+            if vm.int_compare(second, .Int(0)) is .Equal { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
+            if vm.is_negative(second) {
+                first = vm.int_arith(.Sub, .Int(0), first)?
+                vm.root(first)
+                second = vm.int_arith(.Sub, .Int(0), second)?
+            }
+            vm.heap.new_rational(first, second)
+        },
+        .FloatText => {
+            let .Flo(x) = me else { return vm.new_str("0") }
+            let text: str = ""
+            if x.is_nan() { text = "nan" } else if x.is_infinite() { text = if x < 0.0 { "-inf" } else { "inf" } } else {
+                text.push_f64_shortest(x)
+            }
+            vm.new_str(text)
+        },
     }
 }
+
+pub const MARSHAL_RUBY: str = r##"
+module Marshal
+  def dump(object = (missing = true; nil), *options)
+    raise ArgumentError, 'wrong number of arguments (given 0, expected 1..3)' if missing
+    raise ArgumentError, "wrong number of arguments (given #{options.size + 1}, expected 1..3)" if options.size > 2
+    port = nil
+    depth = -1
+    if options.size == 2
+      port = options[0]
+      depth = Primitive.to_int(options[1]) unless options[1].nil?
+      raise TypeError, 'instance of IO needed' if port.nil?
+    elsif options.size == 1
+      if Integer === options[0] && options[0] >= -(2**62) && options[0] < 2**62
+        depth = Primitive.to_int(options[0])
+      else
+        port = options[0]
+        raise TypeError, 'instance of IO needed' if port.nil?
+      end
+    end
+    unless port.nil?
+      raise TypeError, 'instance of IO needed' unless port.respond_to?(:write)
+      port.binmode if port.respond_to?(:binmode)
+    end
+    result = Marshal.send(:__encode, object, depth)
+    unless port.nil?
+      port.write(result)
+      port
+    else
+      result
+    end
+  end
+  module_function :dump
+
+  def self.load(source, callback = nil, freeze: false)
+    if String === source
+      data = source
+    elsif source.respond_to?(:to_str)
+      data = Primitive.to_string(source)
+    elsif source.respond_to?(:getbyte) && source.respond_to?(:read)
+      source.binmode if source.respond_to?(:binmode)
+      data = source
+    else
+      raise TypeError, 'instance of IO needed'
+    end
+    state = [data, 0, [], [], callback, freeze, {}, {}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity]
+    major = __byte(state)
+    minor = __byte(state)
+    if major != 4 || minor > 8
+      raise TypeError, "incompatible marshal file format (can't be read)\n\tformat version 4.8 required; #{major}.#{minor} given"
+    end
+    __read(state)
+  end
+  class << self
+    alias restore load
+    private
+
+    def __long(n)
+      return "\0".b if n == 0
+      return (n + 5).chr.b if n > 0 && n < 123
+      return ((n - 5) & 255).chr.b if n < 0 && n > -124
+      bytes = ''.b
+      x = n
+      while x != 0 && x != -1
+        bytes << (x & 255).chr
+        x >>= 8
+      end
+      ((n < 0 ? -bytes.size : bytes.size) & 255).chr.b + bytes
+    end
+
+    def __bytes(s)
+      __long(s.bytesize) + s.b
+    end
+
+    def __name(klass)
+      name = klass.name
+      if name.nil? || name.empty?
+        raise TypeError, "can't dump anonymous #{Class === klass ? 'class' : 'module'} #{klass}"
+      end
+      name
+    end
+
+    def __float_text(value)
+      return 'nan' if value.nan?
+      return value < 0 ? '-inf' : 'inf' if value.infinite?
+      return Primitive.marshal_float(value).start_with?('-') ? '-0' : '0' if value == 0
+      text = Primitive.marshal_float(value)
+      sign = text.start_with?('-') ? '-' : ''
+      text = text[1..-1] unless sign.empty?
+      parts = text.split('e')
+      exponent = parts.size == 2 ? parts[1].to_i : 0
+      parts = parts[0].split('.')
+      digits = parts.join
+      point = parts[0].size + exponent
+      while digits.start_with?('0')
+        digits = digits[1..-1]
+        point -= 1
+      end
+      while digits.end_with?('0')
+        digits = digits[0...-1]
+      end
+      if point < -3 || point > digits.size
+        sign + digits[0] + (digits.size > 1 ? '.' + digits[1..-1] : '') + 'e' + (point - 1).to_s
+      elsif point > 0
+        sign + digits[0...point] + (point < digits.size ? '.' + digits[point..-1] : '')
+      else
+        sign + '0.' + '0' * (-point) + digits
+      end
+    end
+
+    def __extensions(out, extensions, symbols)
+      extensions.each do |extension|
+        out << 'e'
+        name = __name(extension).to_sym
+        if symbols.key?(name)
+          out << ';' << __long(symbols[name])
+        else
+          symbols[name] = symbols.size
+          out << ':' << __bytes(name.to_s)
+        end
+      end
+    end
+
+    def __encode(object, limit)
+      out = "\x04\x08".b
+      symbols = {}
+      objects = {}.compare_by_identity
+      entries = 0
+      active = {}.compare_by_identity
+      work = [[:value, object, limit]]
+      until work.empty?
+        task = work.pop
+        mode, value, depth = task
+        if mode == :remember
+          active.delete(value)
+          objects[value] = entries
+          entries += 1
+          next
+        end
+        if mode == :raw
+          out << value
+          next
+        end
+        if mode == :ivars
+          out << __long(value.size / 2)
+          i = value.size - 2
+          while i >= 0
+            work << [:value, value[i + 1], depth]
+            work << [:value, value[i], depth]
+            i -= 2
+          end
+          next
+        end
+        raise ArgumentError, 'exceed depth limit' if depth == 0
+        next_depth = depth < 0 ? -1 : depth - 1
+        tag, klass, payload, extensions = Primitive.marshal_info(value, value.respond_to?(:marshal_dump, true) || value.respond_to?(:_dump, true))
+        if tag == ':'
+          if symbols.key?(value)
+            out << ';' << __long(symbols[value])
+          else
+            symbols[value] = symbols.size
+            name = value.to_s
+            if !name.ascii_only? && name.encoding != Encoding::ASCII_8BIT
+              out << 'I'
+              work << [:ivars, [:E, true], depth]
+            end
+            out << ':' << __bytes(name)
+          end
+          next
+        end
+        if tag == '0' || tag == 'T' || tag == 'F'
+          out << tag
+          next
+        end
+        if tag == 'i'
+          out << 'i' << __long(value)
+          next
+        end
+        if objects.key?(value)
+          out << '@' << __long(objects[value])
+          next
+        end
+        if tag != 'l' || value < -(2**62) || value >= 2**62
+          objects[value] = entries unless (value.respond_to?(:_dump, true) || Encoding === value) && !value.respond_to?(:marshal_dump, true)
+        end
+        entries += 1 unless (value.respond_to?(:_dump, true) || Encoding === value) && !value.respond_to?(:marshal_dump, true)
+        if value.respond_to?(:marshal_dump, true)
+          payload = value.send(:marshal_dump)
+          out << 'U'
+          work << [:value, payload, next_depth]
+          work << [:value, __name(klass).to_sym, depth]
+          next
+        end
+        ivars = Primitive.marshal_ivars(value)
+        if value.respond_to?(:_dump, true) || Encoding === value
+          raise RuntimeError, "can't dump recursive object using _dump()" if active.key?(value)
+          active[value] = true
+          data = Encoding === value ? value.name.dup.force_encoding(Encoding::US_ASCII) : value.send(:_dump, next_depth)
+          work << [:remember, value]
+          raise TypeError, '_dump() must return string' unless String === data
+          ivars = Primitive.marshal_ivars(data)
+          ivars = Primitive.marshal_ivars(value) if ivars.empty? && data.encoding == Encoding::ASCII_8BIT
+          if Time === value
+            nano = (value.to_r * 1000000000) % 1000
+            unless nano == 0
+              ivars += [:nano_num, nano.numerator, :nano_den, nano.denominator]
+              n = nano.floor
+              if n != 0
+                sub = (((n / 100) << 4) | ((n / 10) % 10)).chr.b
+                sub << ((n % 10) << 4).chr unless n % 10 == 0
+                ivars += [:submicro, sub]
+              end
+            end
+            ivars += [:offset, value.utc_offset] unless value.utc?
+            ivars += [:zone, value.zone]
+          end
+          if data.encoding != Encoding::ASCII_8BIT
+            ivars = [:E, data.encoding == Encoding::UTF_8] + ivars
+          end
+          out << 'I' unless ivars.empty?
+          work << [:ivars, ivars, depth] unless ivars.empty?
+          out << 'u'
+          work << [:raw, __bytes(data)]
+          work << [:value, __name(klass).to_sym, depth]
+          next
+        end
+        if tag == 'l'
+          n = value.abs
+          bytes = ''.b
+          while n > 0
+            bytes << (n & 255).chr
+            n >>= 8
+          end
+          bytes << "\0" if bytes.size.odd?
+          out << 'l' << (value < 0 ? '-' : '+') << __long(bytes.size / 2) << bytes
+        elsif tag == 'f'
+          out << 'f' << __bytes(__float_text(value))
+        elsif tag == 'c' || tag == 'm'
+          out << tag << __bytes(__name(value))
+        else
+          if tag == '/'
+            ivars = [:E, value.source.encoding == Encoding::UTF_8] + ivars unless value.source.encoding == Encoding::ASCII_8BIT
+          end
+          if tag == '"'
+            ivars = [:E, value.encoding == Encoding::UTF_8] + ivars unless value.encoding == Encoding::ASCII_8BIT
+          end
+          if tag != 'o' && tag != 'r' && !ivars.empty?
+            out << 'I'
+            work << [:ivars, ivars, depth]
+          end
+          __extensions(out, extensions, symbols)
+          base = tag == '"' ? String : (tag == '[' ? Array : (tag == '{' ? Hash : (tag == '/' ? Regexp : nil)))
+          if base && (klass != base || (Hash === value && value.compare_by_identity?))
+            out << 'C'
+            name = __name(klass).to_sym
+            if symbols.key?(name)
+              out << ';' << __long(symbols[name])
+            else
+              symbols[name] = symbols.size
+              out << ':' << __bytes(name.to_s)
+            end
+          end
+          if tag == '/'
+            out << '/' << __bytes(value.source) << (value.options & 255).chr
+          elsif tag == '"'
+            out << '"' << __bytes(value)
+          elsif tag == '['
+            out << '[' << __long(value.size)
+            i = value.size - 1
+            while i >= 0
+              work << [:value, value[i], next_depth]
+              i -= 1
+            end
+          elsif tag == '{'
+            raise TypeError, "can't dump hash with default proc" if value.default_proc
+            has_default = !value.default.nil?
+            out << (has_default ? '}' : '{') << __long(value.size)
+            work << [:value, value.default, next_depth] if has_default
+            pairs = value.to_a
+            i = pairs.size - 1
+            while i >= 0
+              work << [:value, pairs[i][1], next_depth]
+              work << [:value, pairs[i][0], next_depth]
+              i -= 1
+            end
+          elsif tag == 'U'
+            out << 'U'
+            work << [:value, payload, next_depth]
+            work << [:value, __name(klass).to_sym, depth]
+          elsif Struct === value
+            out << 'S'
+            fields = []
+            value.members.each { |name| fields << name << value[name] }
+            work << [:ivars, fields, next_depth]
+            work << [:value, __name(klass).to_sym, depth]
+          else
+            out << 'o'
+            if tag == 'r'
+              ivars = [:excl, payload[0], :begin, payload[1], :end, payload[2]] + ivars
+            end
+            work << [:ivars, ivars, next_depth]
+            work << [:value, __name(klass).to_sym, depth]
+          end
+        end
+      end
+      out
+    end
+
+    def __byte(s)
+      if String === s[0]
+        value = s[0].getbyte(s[1])
+        raise ArgumentError, 'marshal data too short' if value.nil?
+        s[1] += 1
+      else
+        value = s[0].getbyte
+        raise EOFError, 'end of file reached' if value.nil?
+      end
+      value
+    end
+
+    def __read_long(s)
+      n = __byte(s)
+      n -= 256 if n > 127
+      return 0 if n == 0
+      return n - 5 if n > 4
+      return n + 5 if n < -4
+      count = n.abs
+      value = n < 0 ? -1 : 0
+      i = 0
+      while i < count
+        byte = __byte(s)
+        mask = 255 << (8 * i)
+        value = (value & ~mask) | (byte << (8 * i))
+        i += 1
+      end
+      value
+    end
+
+    def __read_bytes(s)
+      n = __read_long(s)
+      raise ArgumentError, 'negative string size (or size too big)' if n < 0
+      if String === s[0]
+        raise ArgumentError, 'marshal data too short' if n > s[0].bytesize - s[1]
+        out = s[0].byteslice(s[1], n).b
+        s[1] += n
+      else
+        out = s[0].read(n)
+        raise ArgumentError, 'marshal data too short' unless String === out && out.bytesize == n
+        out = out.b
+      end
+      out
+    end
+
+    def __resolve(name)
+      path = name.to_s
+      current = Object
+      path.split('::').each do |part|
+        unless current.const_defined?(part, false)
+          raise ArgumentError, "undefined class/module #{path}"
+        end
+        current = current.const_get(part, false)
+      end
+      raise ArgumentError, "#{path} does not refer to class/module" unless Module === current
+      current
+    end
+
+    def __complete(s, value, raw, index = nil)
+      return value if raw
+      if s[7].key?(value)
+        klass = s[7].delete(value)
+        data = value
+        original = value
+        metadata = s[9].delete(value)
+        if Array === klass
+          unless klass[2]
+            text = ''.b
+            slash = false
+            data.bytes.each do |byte|
+              if slash && 'ghijklmopquyEFHIJKLNOPQRSTUVXY'.bytes.include?(byte)
+                text = text.byteslice(0, text.bytesize - 1)
+              end
+              slash = byte == 92 ? !slash : false
+              text << byte.chr
+            end
+            data = text
+          end
+          target = metadata && metadata[0] ? metadata[0] : Regexp
+          value = Primitive.marshal_regexp(target, data, klass[1])
+          if klass[3] && target == Regexp
+            raise FrozenError.new("can't modify frozen Regexp: #{value.inspect}", receiver: value)
+          end
+          index = s[3].index(original)
+          s[3][index] = value unless index.nil?
+        elsif klass == Encoding
+          value = Encoding.find(data)
+        else
+          value = klass.send(:_load, data)
+        end
+        if Time === value
+          vars = Primitive.marshal_ivars(data)
+          num = nil
+          den = 1
+          zone = nil
+          off = nil
+          i = 0
+          while i < vars.size
+            name, item = vars[i], vars[i + 1]
+            num = item if name == :nano_num
+            den = item if name == :nano_den
+            zone = item if name == :zone
+            off = item if name == :offset
+            value.instance_variable_set(name, item) if name.to_s.start_with?('@')
+            i += 2
+          end
+          value += Rational(num, den * 1000000000) if num
+          value.localtime(off) unless off.nil?
+        end
+        if metadata
+          metadata[1].each { |extension| value.extend(extension) }
+          Primitive.marshal_reclass(value, metadata[0]) if metadata[0] && !(Array === klass)
+        end
+        value.freeze if Array === klass && value.class == Regexp
+        s[3] << value unless Array === klass
+      end
+      if index.nil?
+        i = 0
+        while i < s[3].size
+          index = i if s[3][i].equal?(value)
+          i += 1
+        end
+      end
+      if s[5] && String === value && value.instance_variables.empty?
+        value = s[6][value] ||= value
+      end
+      s[8].delete(value)
+      value.freeze if s[5] && !(Module === value)
+      s[3][index] = value unless index.nil?
+      value = s[4].call(value) if s[4]
+      value
+    end
+
+    # Explicit continuations keep deeply nested input off both native and Ruby call stacks.
+    def __read(s)
+      work = [[:read, false]]
+      values = []
+      until work.empty?
+        task = work.pop
+        mode = task[0]
+        case mode
+        when :ivars
+          value = values.pop
+          n = __read_long(s)
+          raise ArgumentError, 'negative instance variable count' if n < 0
+          work << [:ivar_next, value, n, task[1]]
+        when :ivar_next
+          value, n, raw = task[1], task[2], task[3]
+          if n == 0
+            values << __complete(s, value, raw)
+          else
+            work << [:ivar_set, value, n, raw]
+            work << [:read, false]
+            work << [:read, true]
+          end
+        when :ivar_set
+          item = values.pop
+          name = values.pop
+          value, n, raw = task[1], task[2], task[3]
+          if name == :E && (item.equal?(true) || item.equal?(false))
+            pending = s[7][value]
+            pending[2] = true if Array === pending
+            if String === value
+              value.force_encoding(item ? Encoding::UTF_8 : Encoding::US_ASCII)
+            elsif Symbol === value
+              old = value
+              value = value.to_s.dup.force_encoding(item ? Encoding::UTF_8 : Encoding::US_ASCII).to_sym
+              s[2][s[2].index(old)] = value
+            end
+          elsif name == :encoding
+            value.force_encoding(item) if String === value
+          else
+            pending = s[7][value]
+            pending[3] = true if Array === pending
+            Primitive.marshal_set_ivar(value, name, item)
+          end
+          work << [:ivar_next, value, n - 1, raw]
+        when :wrapper
+          klass = __resolve(values.pop)
+          work << [:apply, task[1], task[2], klass]
+          work << [:read, true]
+        when :apply
+          value = values.pop
+          tag, raw, klass = task[1], task[2], task[3]
+          if s[7].key?(value)
+            metadata = s[9][value] ||= [nil, []]
+            if tag == 101
+              metadata[1] << klass
+            else
+              metadata[0] = klass
+            end
+          elsif tag == 101
+            value.extend(klass)
+          elsif klass == Hash && Hash === value
+            value.compare_by_identity
+          else
+            Primitive.marshal_reclass(value, klass)
+          end
+          values << __complete(s, value, raw)
+        when :class
+          klass = __resolve(values.pop)
+          tag, raw = task[1], task[2]
+          if tag == 117
+            data = __read_bytes(s)
+            unless klass == Encoding || klass.respond_to?(:_load, true)
+              raise TypeError, "class #{klass} needs to have method '_load'"
+            end
+            s[7][data] = klass
+            values << __complete(s, data, raw)
+          elsif tag == 85
+            index = s[3].size
+            value = klass == Rational || klass == Complex ? nil : klass.allocate
+            s[3] << value
+            s[8][value] = true unless value.nil?
+            work << [:userload, klass, value, index, raw]
+            work << [:read, false]
+          else
+            is_range = klass == Range || klass < Range
+            value = is_range ? nil : klass.allocate
+            index = s[3].size
+            s[3] << value
+            s[8][value] = true unless value.nil?
+            n = __read_long(s)
+            raise ArgumentError, 'negative instance variable count' if n < 0
+            if tag == 83 && n != value.members.size
+              raise TypeError, "struct #{klass} not compatible (struct size differs)"
+            end
+            work << [:fields, tag, klass, value, n, index, raw, is_range ? {} : nil, 0]
+          end
+        when :userload
+          payload = values.pop
+          klass, value, index, raw = task[1], task[2], task[3], task[4]
+          if klass == Rational || klass == Complex
+            raise TypeError, "wrong argument type #{Primitive.type_name(payload)} (expected Array)" unless Array === payload
+            value = Primitive.marshal_pair(klass, payload)
+          else
+            unless value.respond_to?(:marshal_load, true)
+              raise TypeError, "instance of #{klass} needs to have method 'marshal_load'"
+            end
+            value.send(:marshal_load, payload)
+          end
+          s[3][index] = value
+          values << __complete(s, value, raw, index)
+        when :fields
+          tag, klass, value, n, index, raw, fields, i = task[1], task[2], task[3], task[4], task[5], task[6], task[7], task[8]
+          if n == 0
+            if fields
+              value = Primitive.marshal_range(nil, [fields[:excl], fields[:begin], fields[:end]])
+              Primitive.marshal_reclass(value, klass) unless klass == Range
+              s[3][index] = value
+            end
+            values << __complete(s, value, raw, index)
+          else
+            work << [:field_name, task]
+            work << [:read, true]
+          end
+        when :field_name
+          name = values.pop
+          parent = task[1]
+          if parent[1] == 83
+            value, klass, i = parent[3], parent[2], parent[8]
+            unless name == value.members[i]
+              raise TypeError, "struct #{klass} not compatible (#{name.inspect} for #{value.members[i].inspect})"
+            end
+          end
+          work << [:field_set, parent, name]
+          work << [:read, false]
+        when :field_set
+          item = values.pop
+          name = task[2]
+          parent = task[1]
+          tag, klass, value, n, index, raw, fields, i = parent[1], parent[2], parent[3], parent[4], parent[5], parent[6], parent[7], parent[8]
+          if fields
+            fields[name] = item
+          elsif tag == 83
+            Primitive.struct_put(value, i, item)
+          else
+            Primitive.marshal_set_ivar(value, name, item)
+          end
+          work << [:fields, tag, klass, value, n - 1, index, raw, fields, i + 1]
+        when :sequence
+          tag, value, n, index, raw = task[1], task[2], task[3], task[4], task[5]
+          if n == 0
+            if tag == 125
+              work << [:default, value, index, raw]
+              work << [:read, false]
+            else
+              values << __complete(s, value, raw, index)
+            end
+          else
+            work << [:insert, tag, value, n, index, raw]
+            work << [:read, false]
+            work << [:read, false] unless tag == 91
+          end
+        when :insert
+          tag, value, n, index, raw = task[1], task[2], task[3], task[4], task[5]
+          item = values.pop
+          if tag == 91
+            value << item
+          else
+            key = values.pop
+            value[key] = item
+          end
+          work << [:sequence, tag, value, n - 1, index, raw]
+        when :default
+          value = task[1]
+          value.default = values.pop
+          values << __complete(s, value, task[3], task[2])
+        when :read
+          raw = task[1]
+          tag = __byte(s)
+          index = nil
+          case tag
+          when 48 then value = nil
+          when 84 then value = true
+          when 70 then value = false
+          when 105 then value = __read_long(s)
+          when 58
+            value = __read_bytes(s).to_sym
+            s[2] << value
+          when 59
+            n = __read_long(s)
+            raise ArgumentError, 'bad symbol' if n < 0 || n >= s[2].size
+            values << s[2][n]
+            next
+          when 64
+            n = __read_long(s)
+            raise ArgumentError, 'dump format error (unlinked)' if n < 0 || n >= s[3].size
+            value = s[3][n]
+            values << (!raw && s[4] && !s[8].key?(value) ? s[4].call(value) : value)
+            next
+          when 73
+            work << [:ivars, raw]
+            work << [:read, true]
+            next
+          when 67, 101
+            work << [:wrapper, tag, raw]
+            work << [:read, true]
+            next
+          when 111, 83, 85, 117
+            work << [:class, tag, raw]
+            work << [:read, true]
+            next
+          when 47
+            value = __read_bytes(s)
+            flags = __byte(s)
+            s[7][value] = [:regexp, flags]
+            index = s[3].size
+            s[3] << value
+          when 34
+            value = __read_bytes(s)
+            index = s[3].size
+            s[3] << value
+          when 102
+            text = __read_bytes(s).split("\0")[0]
+            value = case text
+            when 'nan' then Float::NAN
+            when 'inf' then Float::INFINITY
+            when '-inf' then -Float::INFINITY
+            else text.to_f
+            end
+            s[3] << value
+          when 108
+            sign = __byte(s)
+            raise ArgumentError, 'invalid Bignum sign' unless sign == 43 || sign == 45
+            n = __read_long(s)
+            raise ArgumentError, 'negative bignum size' if n < 0
+            value = 0
+            i = 0
+            while i < n * 2
+              value |= __byte(s) << (8 * i)
+              i += 1
+            end
+            value = -value if sign == 45
+            s[3] << value
+          when 91, 123, 125
+            n = __read_long(s)
+            raise ArgumentError, (tag == 91 ? 'negative array size' : 'negative hash size') if n < 0
+            value = tag == 91 ? [] : {}
+            index = s[3].size
+            s[3] << value
+            s[8][value] = true
+            work << [:sequence, tag, value, n, index, raw]
+            next
+          when 99, 109, 77
+            value = __resolve(__read_bytes(s))
+            s[3] << value
+          else
+            raise ArgumentError, "dump format error(0x#{tag.to_s(16)})"
+          end
+          values << __complete(s, value, raw, index)
+        end
+      end
+      values.pop
+    end
+  end
+end
+"##
