@@ -8,7 +8,7 @@
 #   BITS  the 16 hex digits of an IEEE-754 double, big-endian
 #   INT   a decimal integer of any size
 # Strings are UTF-8 unless an ENC field (utf8, ascii, binary) says otherwise. A raised exception
-# prints `E` and its class. A Rational or Complex prints `R` and the HEX of its inspect. An unknown
+# prints `E` and its class. A Rational or Complex prints `R`, a space and the HEX of its inspect. An unknown
 # operation or a line that breaks the rules above prints `?`.
 #
 #   ftos BITS                x.to_s              itos INT RADIX        n.to_s(radix)
@@ -80,7 +80,7 @@ def show(value)
   when true, false then value.to_s
   when nil then "nil"
   when Array then value.map { show(_1) }.join(" ")
-  else "R#{hex(value.inspect)}"
+  else "R #{hex(value.inspect)}"
   end
 end
 
@@ -162,11 +162,18 @@ def evaluate_extra(op, f)
   end
 end
 
+# In pieces, because macOS refuses a write of 2 GiB or more.
+def flush(output)
+  0.step(output.bytesize - 1, 1 << 28) { |at| $stdout.write(output.byteslice(at, 1 << 28)) }
+  output.clear
+end
+
 $stdin.binmode
 $stdout.binmode
 output = +""
-$stdin.each_line("\n", chomp: true) do |line|
-  op, *fields = line.split(" ", -1)
+$stdin.each_line("\n") do |line|
+  line.delete_suffix!("\n")
+  op, *fields = line.split(/ /, -1) # A " " separator would split on tabs too.
   output << begin
     show(evaluate(op, fields))
   rescue Malformed
@@ -177,8 +184,7 @@ $stdin.each_line("\n", chomp: true) do |line|
     EXTRA ? "E #{e.class} #{hex(e.message.b)}" : "E #{e.class}"
   end << "\n"
   if output.bytesize > 1 << 16
-    $stdout.write(output)
-    output.clear
+    flush(output)
   end
 end
-$stdout.write(output)
+flush(output)
