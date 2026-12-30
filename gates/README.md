@@ -7,6 +7,7 @@ Black-box checks for a Ruby 4.1 implementation. `BIN` is driven through argv, st
     $R gates/gate.rb RUNG --list             # case ids and source lines
     $R gates/gate.rb RUNG BIN --only ID      # repeatable, or --filter REGEX
     $R gates/gate.rb RUNG BIN --seed N       # replay an earlier run
+    $R gates/gate.rb RUNG BIN --bin-env KEY=VAL   # repeatable, set for BIN and never for the reference
     $R gates/gate.rb RUNG BIN --out r.json   # also --verbose, --jobs N, --timeout SECS
     $R gates/selftest.rb                     # prove the gates still discriminate, --quick for less
 
@@ -55,6 +56,6 @@ BIN runs under `sandbox-exec`. It can execute only itself. `basic`, `btest` and 
 
 Before that, a BIN is refused if it links anything outside `/usr/lib`, contains CRuby or mruby entry points, or names `dlopen` or libruby.
 
-`--no-sandbox` and `--sandbox-control` exist for the self-test. Their results are never valid.
+`--no-sandbox` and `--sandbox-control` exist for the self-test. Their results are never valid, and the line above the summary says so.
 
 `/bin/ps` does not run in the sandbox, so one `mspec-lang` example (`$0` sets the program name) always fails there.

@@ -35,7 +35,7 @@ class Gate
     return Runner.run([REF_RUBY, *args], dir:, env:, timeout: [timeout || 0, Runner::REF_TIMEOUT].max) if who == :ref && timeout.nil?
     return Runner.run([REF_RUBY, *args], dir:, env:, timeout:) if who == :ref
     cmd = opt.mode == :none ? [opt.bin, *args] : [Sandbox::EXEC, '-f', @profile, opt.bin, *args]
-    Runner.run(cmd, dir:, env:, timeout: timeout || opt.timeout)
+    Runner.run(cmd, dir:, env: env.merge(opt.bin_env), timeout: timeout || opt.timeout)
   ensure
     FileUtils.rm_rf(dir)
   end
@@ -81,6 +81,7 @@ class Gate
   def header
     puts "reference: #{REF_RUBY} (#{RUBY_DESCRIPTION})"
     puts "bin:       #{opt.bin}"
+    opt.bin_env.each { |k, v| puts "bin env:   #{k}=#{v}" }
     puts "corpus:    #{SRC}"
     puts "gate:      sha256 #{gate_sha}"
     puts "sandbox:   #{{ sandbox: 'on', none: 'OFF', control: 'on, reference install exempt' }[opt.mode]}"
@@ -88,7 +89,8 @@ class Gate
   end
 
   def invalid
-    puts '*** NOT A VALID GATE RESULT: BIN could reach a real Ruby in this mode ***' unless opt.mode == :sandbox
+    why = { none: 'sandbox off', control: 'sandbox in control mode, reference install exempt' }[opt.mode]
+    puts "NOT A VALID GATE RESULT: #{why}" if why
   end
 
   # Same as: cd gates && find . -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
@@ -107,7 +109,7 @@ class Gate
     show(failures)
     verdict = if !opt.subset? then good ? 'PASS' : 'FAIL'
               else "#{good ? 'SUBSET' : 'FAIL'} (subset of #{total} from #{rung_total} cases, says nothing about the rung)" end
-    invalid
+    invalid # stays directly above the summary, so the last two lines cannot pass for a real result
     puts "#{opt.rung}: #{pass}/#{total} (need #{need}) crashes=#{@crashes} seed=#{opt.seed} => #{verdict}"
     good ? 0 : 1
   end
@@ -115,7 +117,7 @@ class Gate
   def write_report(failures, **score)
     File.write(opt.out, JSON.pretty_generate(
       rung: opt.rung, bin: opt.bin, bin_sha256: Digest::SHA256.file(opt.bin).hexdigest, reference: RUBY_DESCRIPTION, reference_path: REF_RUBY,
-      seed: opt.seed, sandbox: opt.mode == :sandbox, mode: opt.mode, subset: opt.subset?, **score, crashes: @crashes,
+      seed: opt.seed, sandbox: opt.mode == :sandbox, mode: opt.mode, bin_env: opt.bin_env, subset: opt.subset?, **score, crashes: @crashes,
       refused: @refused || [], gate_sha256: gate_sha,
       failures: failures.map { |f| f.to_h.except(:ok).transform_values { it.is_a?(String) ? clean(it).then { |s| s.size > 20_000 ? "#{s[0, 20_000]}..." : s } : it } }
     ))

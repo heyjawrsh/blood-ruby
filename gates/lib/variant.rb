@@ -21,6 +21,7 @@ module Variant
     return unless r.success?
     spots = []
     each_node(r.value) { |n| (kind, loc = literal(n)) && kinds.include?(kind) && spots << [kind, loc] }
+    spots.uniq! { |_, loc| loc.start_offset } # 1i is an imaginary node around an integer node
     return if spots.empty?
     picked = spots.select { |kind, _| kind == :word || rng.rand(2).zero? }
     picked = [spots.sample(random: rng)] if picked.empty?

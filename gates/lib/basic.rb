@@ -53,7 +53,8 @@ class BasicRung
       spots << arg.location if !arg.is_a?(Ruby::Prism::SplatNode) && rng.rand(7).zero?
     end
     out = text.dup
-    spots.sort_by { -it.start_offset }.each { |l| out[l.start_offset...l.end_offset] = "!(#{out[l.start_offset...l.end_offset]})" }
+    # insert from the end backwards: one test_ok call sits inside the arguments of another
+    spots.flat_map { [[it.start_offset, '!('], [it.end_offset, ')']] }.sort_by { |at, _| -at }.each { |at, s| out.insert(at, s) }
     out
   end
 
