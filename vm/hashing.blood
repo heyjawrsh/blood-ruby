@@ -21,7 +21,7 @@ pub fn Vm.hash_code(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
     match v {
         .Int(i) => return mix_code(0x696e74, i.to_u64()),
         .Sym(s) => return symbol_code(s),
-        .Nil | .Undef => return mix_code(1, 1),
+        .Nil | .Undef => return mix_code(1, 4),
         .True => return mix_code(1, 2),
         .False => return mix_code(1, 3),
         // 0.0 and -0.0 are eql? to themselves only, but NaN never finds itself anyway.
