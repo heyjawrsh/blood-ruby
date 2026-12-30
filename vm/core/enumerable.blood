@@ -514,7 +514,6 @@ class Enumerator
     "#<Enumerator: #{@object.inspect}:#{@method}#{text}>"
   end
 
-  alias to_s inspect
 
   class Generator
     def initialize(block)

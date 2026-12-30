@@ -65,6 +65,8 @@ pub struct Vm {
     /// Values that natives in progress hold on to. Each interpreter loop and each call cuts it back to
     /// what it found.
     pub held: Vec<Val>
+    /// Why the last pattern did not match.
+    pub mismatch: Mismatch
     /// Compound objects that `inspect`, `==` or `hash` is in the middle of.
     pub visiting: Vec<(u32, u32)>
     /// The last number `IO#fileno` gave out.
@@ -95,7 +97,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
-        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], visiting: [], next_fileno: 4,
+        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None, visiting: [], next_fileno: 4,
     }
     vm.boot(options)
     vm
@@ -219,6 +221,9 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark_all(vm.at_exit)
     vm.heap.mark(vm.main)
     vm.heap.mark(vm.last_error)
+    let (a, b) = vm.mismatch.values()
+    vm.heap.mark(a)
+    vm.heap.mark(b)
     for v in vm.globals.values_view() { vm.heap.mark(v) }
     for id in 0..KNOWN_CLASSES.len() { vm.heap.mark_id(id.to_u32()) }
     for m in vm.methods { if m.body is .Proc(p) { vm.heap.mark_id(p) } }

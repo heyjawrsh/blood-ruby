@@ -198,7 +198,7 @@ clean up, and then use `?` on the result (see `array_inspect`).
 ### Calling Ruby
 
 `vm.call(on, Id.SUCC, [arg])?` calls a method and waits. Names without a constant in `Id`:
-`vm.symbols.intern("succ")`. Also `vm.responds(v, name)?`, `vm.equal(a, b)?`, `vm.eql(a, b)?`,
+`vm.symbols.intern("succ")`. `vm.check_call(v, name)?` does so only when `v` has the method. Also `vm.responds(v, name)?`, `vm.equal(a, b)?`, `vm.eql(a, b)?`,
 `vm.hash_code(v)?` and `vm.compare(a, b)?`. Those go straight to the answer for numbers and strings.
 
 When the call is the *last* thing the native does, end with it instead of waiting. That uses no
@@ -288,7 +288,7 @@ For all classes (`vm/core/primitive.blood`):
 
 | | |
 |---|---|
-| `Primitive.to_long(v)` | an integer that fits 64 bits, or the right error |
+| `Primitive.to_long(v)`, `to_int(v)` | an integer that fits 64 bits or 32 bits, or the right error |
 | `Primitive.to_array(v)`, `to_string(v)`, `to_hash(v)` | the implicit conversions |
 | `Primitive.to_symbol(v)` | a method name and the like, from a symbol or a string |
 | `Primitive.check_frozen(self)` | raises `FrozenError` |

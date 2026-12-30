@@ -36,7 +36,13 @@ pub enum ClassKind { Class, Module, Singleton }
 pub enum Alloc { Object, String, Array, Hash, Exception, Class, Module, None }
 
 @derive(Copy)
-pub struct Const { pub val: Val, pub private: bool = false, pub deprecated: bool = false }
+pub struct Const {
+    pub val: Val
+    pub private: bool = false
+    /// Where it was set: an index in `Vm.files`, or `NONE` for the core library.
+    pub file: u32 = NONE
+    pub line: u32 = 0
+}
 
 @derive(Copy, Eq)
 pub enum Visibility { Public, Private, Protected }
@@ -461,7 +467,8 @@ pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     vm.const_epoch += 1
     let at = vm.class_at(class)
     let private = if vm.heap.classes[at].consts.get_cloned(name) is .Some(old) { old.private } else { false }
-    vm.heap.classes[at].consts.insert(name, Const { val, private })
+    let (file, line) = vm.place()
+    vm.heap.classes[at].consts.insert(name, Const { val, private, file, line })
     if vm.heap.body(val) is .Class(named) {
         if vm.heap.classes[named].name.is_empty() && !(vm.heap.classes[named].kind is .Singleton) {
             vm.heap.classes[named].name = vm.const_path(class, name)

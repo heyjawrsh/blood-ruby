@@ -5,7 +5,7 @@ namespace ruby.vm
 @derive(Copy)
 pub enum IntegerFn {
     Add, Sub, Mul, Div, Mod, Pow, Negate, Plus, Equal, Lt, Le, Gt, Ge, Compare, And, Or, Xor, Invert, Shl, Shr, Aref, ToS, ToI, ToF, ToR
-    Hash, Succ, Pred, Abs, Size, IntDiv, DivMod, Remainder, FDiv, IsZero, IsEven, IsOdd, Chr, Coerce, BitLength, Gcd, IsInteger, Floor
+    Hash, Succ, Pred, Abs, Size, IntDiv, DivMod, Remainder, FDiv, IsZero, IsEven, IsOdd, Chr, Coerce, BitLength, Gcd, IsInteger
     Digits, ToC, Eql
 }
 
@@ -63,15 +63,61 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "bit_length", .Integer(.BitLength), 0, 0)
     vm.def(c, "gcd", .Integer(.Gcd), 1, 1)
     vm.def(c, "integer?", .Integer(.IsInteger), 0, 0)
-    for name in ["floor", "ceil", "round", "truncate"] { vm.def(c, name, .Integer(.Floor), 0, 0) }
     vm.def(c, "digits", .Integer(.Digits), 0, 1)
 }
 
 /// The methods that run a block are Ruby: see the rule in `docs/builtins.md`.
 pub const INTEGER_RUBY: str = r##"
 class Integer
+  def self.sqrt(n)
+    n = n.to_int
+    raise Math::DomainError, 'Numerical argument is out of domain - "isqrt"' if n < 0
+    return n if n < 2
+    # Newton's method, from above.
+    root = 1 << (n.bit_length + 1) / 2
+    while true
+      better = (root + n / root) / 2
+      return root if better >= root
+      root = better
+    end
+  end
+
   def ceildiv(other)
     -div(0 - other)
+  end
+
+  # With digits below zero these round to tens, hundreds and so on.
+  def floor(digits = 0)
+    digits = Primitive.to_int(digits)
+    digits < 0 ? self - self % 10**-digits : self
+  end
+
+  def ceil(digits = 0)
+    digits = Primitive.to_int(digits)
+    digits < 0 ? self + -self % 10**-digits : self
+  end
+
+  def truncate(digits = 0)
+    self < 0 ? ceil(digits) : floor(digits)
+  end
+
+  def round(digits = 0, half: nil)
+    half = half.to_s unless half.nil?
+    unless half.nil? || half == "up" || half == "even" || half == "down"
+      raise ArgumentError, "invalid rounding mode: #{half}"
+    end
+    digits = Primitive.to_int(digits)
+    return self if digits >= 0
+    # Less than half a unit, whatever the first digits are.
+    return 0 if -digits > bit_length / 3 + 1
+    unit = 10**-digits
+    size = abs
+    rest = size % unit
+    size -= rest
+    up = rest * 2 <=> unit
+    up = half == "down" || (half == "even" && (size / unit).even?) ? -1 : 1 if up == 0
+    size += unit if up > 0
+    self < 0 ? -size : size
   end
 
   def times
@@ -102,6 +148,11 @@ class Integer
       i -= 1
     end
     self
+  end
+end
+
+module Math
+  class DomainError < ArgumentError
   end
 end
 
@@ -242,7 +293,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             if base < 2 || base > 36 { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid radix $base") }
             vm.new_str(vm.int_text(me, base.to_u32()))
         },
-        .ToI | .Floor => me,
+        .ToI => me,
         .ToF => .Flo(vm.int_to_float(me)),
         .ToR => vm.heap.new_rational(me, .Int(1)),
         .ToC => vm.heap.new_complex(me, .Int(0)),

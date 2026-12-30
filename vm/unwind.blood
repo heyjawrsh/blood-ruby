@@ -255,6 +255,19 @@ pub fn Vm.trace_lines(vm: Vm) -> Vec<TraceLine> {
     out
 }
 
+/// The file, as an index in `Vm.files`, and the line of the program that is running. `NONE` in the
+/// core library.
+pub fn Vm.place(vm: Vm) -> (u32, u32) {
+    let i = vm.ex.frames.len()
+    while vm.booted && i > 0 {
+        i -= 1
+        let f = vm.ex.frames[i]
+        if vm.codes[f.code].internal { continue }
+        return (vm.codes[f.code].file, vm.line_at(if i + 1 == vm.ex.frames.len() { vm.pc } else { f.pc }))
+    }
+    (NONE, 0)
+}
+
 /// `raise` and the like are not part of the backtrace.
 priv fn Vm.is_hidden_native(vm: Vm, method: u32) -> bool {
     match vm.methods[method].body { .Native(n) => n is .Kernel(.Raise) | .Exception(.SetTrace), _ => false }

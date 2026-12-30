@@ -160,16 +160,35 @@ pub fn Vm.passed_on(mut vm: Vm, args: Args) -> Val {
 
 // Asking.
 
+/// Calls a method without arguments if `v` has it. `method_missing` gets a chance too, but not when
+/// the class says with `respond_to_missing?` what it takes.
+pub fn Vm.check_call(mut vm: Vm, v: Val, name: u32) -> Option<Val> needs { Host } fails { Unwind } {
+    let .Obj(_) = v else { return .None }
+    if vm.responds(v, name)? { return .Some(vm.call(v, name, [])?) }
+    let class = vm.dispatch_class(v)
+    let silent = vm.is_native(class, Id.RESPOND_TO_P) && vm.is_native(class, Id.RESPOND_TO_MISSING_P)
+    if !silent || vm.is_native(class, Id.METHOD_MISSING) { return .None }
+    match try vm.call(v, name, []) {
+        .Ok(r) => .Some(r),
+        .Err(u) => {
+            if u is .Raise(e) && vm.is_a(e, Cls.NO_METHOD_ERROR) { return .None }
+            fail u
+        },
+    }
+}
+
 /// `respond_to?(name)`, private methods included.
 pub fn Vm.responds(mut vm: Vm, v: Val, name: u32) -> bool needs { Host } fails { Unwind } {
     let class = vm.dispatch_class(v)
-    if !vm.is_native(class, Id.RESPOND_TO_P) { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+    let asked = vm.find_method(class, Id.RESPOND_TO_P)
+    if asked.found() && !(vm.methods[asked.method].body is .Native(_)) { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
     if vm.find_method(class, name).found() { return true }
     vm.responds_to_missing(v, name, true)?
 }
 
 pub fn Vm.responds_to_missing(mut vm: Vm, v: Val, name: u32, private: bool) -> bool needs { Host } fails { Unwind } {
-    if vm.is_native(vm.dispatch_class(v), Id.RESPOND_TO_MISSING_P) { return false }
+    let asked = vm.find_method(vm.dispatch_class(v), Id.RESPOND_TO_MISSING_P)
+    if !asked.found() || vm.methods[asked.method].body is .Native(_) { return false }
     vm.call(v, Id.RESPOND_TO_MISSING_P, [.Sym(name), Val.bool(private)])?.truthy()
 }
 
@@ -209,8 +228,7 @@ pub fn Vm.short_text(mut vm: Vm, v: Val) -> str {
 /// Converts with an implicit conversion method such as `to_str`. `.None` when `v` has none. The
 /// result is rooted, since callers go on to use what is in it.
 priv fn Vm.convert(mut vm: Vm, v: Val, name: u32, kind: str) -> Option<Val> needs { Host } fails { Unwind } {
-    if !(v is .Obj(_)) || !vm.responds(v, name)? { return .None }
-    let r = vm.call(v, name, [])?
+    let .Some(r) = vm.check_call(v, name)? else { return .None }
     vm.root(r)
     let right = match vm.heap.body(r) {
         .String(_) => name == Id.TO_STR || name == Id.TO_S,
@@ -220,11 +238,23 @@ priv fn Vm.convert(mut vm: Vm, v: Val, name: u32, kind: str) -> Option<Val> need
         _ => r is .Int(_) && (name == Id.TO_INT || name == Id.TO_I),
     }
     if right { return .Some(r) }
-    if r is .Nil && (name == Id.TO_ARY || name == Id.TO_A) { return .None }
+    if r is .Nil { return .None }
+    fail vm.wrong_conversion(v, name, kind, r)
+}
+
+/// The error when `convert` gave nothing and there has to be something.
+priv fn Vm.no_conversion(mut vm: Vm, v: Val, name: u32, kind: str) -> Unwind needs { Host } fails { Unwind } {
+    if v is .Obj(_) && vm.responds(v, name)? { return vm.wrong_conversion(v, name, kind, .Nil) }
+    let class = vm.type_text(v)
+    vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into $kind")
+}
+
+/// The error for a conversion method that gives something of the wrong kind.
+pub fn Vm.wrong_conversion(mut vm: Vm, v: Val, name: u32, kind: str, got: Val) -> Unwind {
     let class = vm.class_text(vm.class_of(v))
     let method = vm.symbols.text(name)
-    let got = vm.class_text(vm.class_of(r))
-    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class to $kind ($class#$method gives $got)")
+    let text = vm.type_text(got)
+    vm.raise(Cls.TYPE_ERROR, "can't convert $class into $kind ($class#$method gives $text)")
 }
 
 /// An integer argument: takes floats and anything with `to_int`. Gives an integer that can be big.
@@ -244,8 +274,7 @@ pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
     }
     if vm.heap.body(v) is .Big(_) { return v }
     if vm.convert(v, Id.TO_INT, "Integer")? is .Some(r) { return r }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Integer")
+    fail vm.no_conversion(v, Id.TO_INT, "Integer")?
 }
 
 /// The same, for a number that has to fit 64 bits, such as an index or a count.
@@ -260,8 +289,7 @@ pub fn Vm.to_i64(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
     let r = vm.convert(v, Id.TO_INT, "Integer")?
     if r is .Some(.Int(i)) { return i }
     if r is .Some(_) { fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'") }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Integer")
+    fail vm.no_conversion(v, Id.TO_INT, "Integer")?
 }
 
 /// The same, for a number that has to fit 32 bits, such as a depth or a number of digits.
@@ -276,8 +304,7 @@ pub fn Vm.to_i32(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
 pub fn Vm.to_str(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .String(_) { return v }
     if vm.convert(v, Id.TO_STR, "String")? is .Some(r) { return r }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into String")
+    fail vm.no_conversion(v, Id.TO_STR, "String")?
 }
 
 /// `v` as a string if it is one or has `to_str`, otherwise `Undef`.
@@ -290,8 +317,7 @@ pub fn Vm.string_or_undef(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwi
 pub fn Vm.to_ary(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     let list = vm.array_or_undef(v)?
     if !(list is .Undef) { return list }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Array")
+    fail vm.no_conversion(v, Id.TO_ARY, "Array")?
 }
 
 /// `v` as an array if it is one or has `to_ary`, otherwise `Undef`.
@@ -315,8 +341,7 @@ pub fn Vm.to_hash_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind
 pub fn Vm.to_hash(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .Hash(_) { return v }
     if vm.convert(v, Id.TO_HASH, "Hash")? is .Some(r) { return r }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Hash")
+    fail vm.no_conversion(v, Id.TO_HASH, "Hash")?
 }
 
 /// Turns a start and length, or a range, into a start and count that fit `len`. `.None` when the
@@ -531,11 +556,13 @@ pub fn Vm.receiver_text(mut vm: Vm, me: Val) -> str {
 /// Prints a warning, unless warnings are off.
 pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } {
     if vm.verbose is .Nil { return }
-    let where = ""
-    for t in vm.trace_lines() {
-        let file = std.text.from_utf8_lossy(vm.files[vm.codes[t.code].file])
-        where = "$file:${vm.line_at(t.pc)}: "
-        break
-    }
+    let (file, line) = vm.place()
+    vm.warn_at(file, line, message)
+}
+
+/// A warning about another place than where the program is.
+pub fn Vm.warn_at(mut vm: Vm, file: u32, line: u32, message: str) needs { Host } {
+    if vm.verbose is .Nil { return }
+    let where = if file == NONE { "" } else { "${std.text.from_utf8_lossy(vm.files[file])}:$line: " }
     vm.write_err("${where}warning: $message\n")
 }

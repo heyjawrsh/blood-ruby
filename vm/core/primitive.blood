@@ -3,11 +3,13 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum PrimitiveFn { ToLong, ToArray, ToString, ToHash, ToSymbol, CheckFrozen, Order, DefaultInspect, TypeName }
+pub enum PrimitiveFn { ToLong, ToInt, ToArray, ToString, ToHash, ToSymbol, CheckFrozen, Order, DefaultInspect, TypeName }
 
 pub fn PrimitiveFn.define(mut vm: Vm) {
     // An integer argument that has to fit 64 bits, such as a count or an index.
     vm.def_primitive("to_long", .Primitive(.ToLong))
+    // The same for 32 bits, where CRuby has a C `int`: digits, depth, radix.
+    vm.def_primitive("to_int", .Primitive(.ToInt))
     vm.def_primitive("to_array", .Primitive(.ToArray))
     vm.def_primitive("to_string", .Primitive(.ToString))
     vm.def_primitive("to_hash", .Primitive(.ToHash))
@@ -27,6 +29,7 @@ pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Ho
     let me = vm.recv(args)
     match f {
         .ToLong => .Int(vm.to_i64(me)?),
+        .ToInt => .Int(vm.to_i32(me)?),
         .ToArray => vm.to_ary(me)?,
         .ToString => vm.to_str(me)?,
         .ToHash => vm.to_hash(me)?,

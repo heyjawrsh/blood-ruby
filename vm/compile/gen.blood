@@ -23,6 +23,16 @@ pub struct Gen {
     nesting: u32 = 0
     /// The `exits` of the class body just compiled.
     exits: Vec<Exit> = []
+    matching: Matching = Matching {}
+}
+
+/// How the pattern being compiled is used.
+@derive(Copy)
+pub struct Matching {
+    /// It is the only one: a miss raises, with the reason in the message.
+    explain: bool = false
+    /// The local variable that keeps what `deconstruct` gave, or `NONE`.
+    taken_apart: u32 = NONE
 }
 
 pub struct Unit {

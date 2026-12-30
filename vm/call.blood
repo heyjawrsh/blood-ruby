@@ -149,12 +149,10 @@ pub fn Vm.to_block(mut vm: Vm, v: Val) -> Blk needs { Host } fails { Unwind } {
     if vm.responds(v, Id.TO_PROC)? {
         let p = vm.call(v, Id.TO_PROC, [])?
         if vm.heap.body(p) is .Proc(_) && p is .Obj(id) { return .Obj(id) }
-        let class = vm.class_text(vm.class_of(v))
-        let got = vm.class_text(vm.class_of(p))
-        fail vm.raise(Cls.TYPE_ERROR, "can't convert $class to Proc ($class#to_proc gives $got)")
+        fail vm.wrong_conversion(v, Id.TO_PROC, "Proc", p)
     }
     let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Proc)")
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Proc")
 }
 
 /// Puts the elements of the argument array in its place. With `keywords`, a hash follows it. Gives

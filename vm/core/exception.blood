@@ -26,10 +26,12 @@ pub fn ExceptionFn.define(mut vm: Vm) {
     init_keywords(mut vm, Cls.NO_METHOD_ERROR, .InitName, 3)
     init_keywords(mut vm, Cls.KEY_ERROR, .InitKey, 1)
     init_keywords(mut vm, Cls.FROZEN_ERROR, .InitFrozen, 1)
-    init_keywords(mut vm, Cls.NO_MATCHING_PATTERN_KEY_ERROR, .InitKey, 1)
+    init_keywords(mut vm, Cls.NO_MATCHING_PATTERN_KEY_ERROR, .InitNoMatch, 1)
     init_keywords(mut vm, Cls.SYSTEM_EXIT, .InitExit, 2)
     vm.def(Cls.NAME_ERROR, "name", .Exception(.Name), 0, 0)
     vm.def(Cls.NAME_ERROR, "receiver", .Exception(.Receiver), 0, 0)
+    vm.def(Cls.NO_MATCHING_PATTERN_KEY_ERROR, "matchee", .Exception(.Receiver), 0, 0)
+    vm.def(Cls.NO_MATCHING_PATTERN_KEY_ERROR, "key", .Exception(.Key), 0, 0)
     vm.def(Cls.KEY_ERROR, "key", .Exception(.Key), 0, 0)
     vm.def(Cls.KEY_ERROR, "receiver", .Exception(.Receiver), 0, 0)
     vm.def(Cls.FROZEN_ERROR, "receiver", .Exception(.Receiver), 0, 0)
@@ -68,8 +70,8 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
             vm.heap.exceptions[x].message = if args.count == 0 { .Undef } else { first }
             if args.count > 1 { vm.heap.exceptions[x].detail = vm.arg(args, 1) }
             let options = vm.keywords(args)
-            vm.heap.exceptions[x].receiver = vm.symbol_key(options, Id.RECEIVER)
-            if f is .InitKey { vm.heap.exceptions[x].detail = vm.symbol_key(options, Id.KEY) }
+            vm.heap.exceptions[x].receiver = vm.symbol_key(options, if f is .InitNoMatch { vm.symbols.intern("matchee") } else { Id.RECEIVER })
+            if f is .InitKey | .InitNoMatch { vm.heap.exceptions[x].detail = vm.symbol_key(options, Id.KEY) }
             .Nil
         },
         .InitExit => {

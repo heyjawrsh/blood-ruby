@@ -4,7 +4,7 @@ namespace ruby.vm
 @derive(Copy)
 pub enum KernelFn {
     Print, Puts, P, Raise, BlockGiven, Proc, Lambda, Exit, ExitNow, Abort, AtExit, Throw, Integer, Float, String, Array, Format, Caller
-    MethodName, CalledName, Require, CatchTag, Warn, Sleep, Binding
+    MethodName, CalledName, Require, Warn, Sleep, Binding
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
@@ -35,11 +35,11 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("require_relative", .Kernel(.Require), 1, 1)
     vm.function("warn", .Kernel(.Warn), 0, NONE)
     vm.function("sleep", .Kernel(.Sleep), 0, 1)
-    let raise = vm.search_method(k, vm.symbols.intern("raise"), 0).method
-    vm.methods[raise].keywords = true
-    let warn = vm.search_method(k, vm.symbols.intern("warn"), 0).method
-    vm.methods[warn].keywords = true
-    vm.def_primitive("catch_tag", .Kernel(.CatchTag))
+    for name in ["raise", "fail", "warn", "Integer", "Float"] {
+        let id = vm.symbols.intern(name)
+        vm.methods[vm.search_method(k, id, 0).method].keywords = true
+        vm.methods[vm.search_method(vm.singleton_class(.Obj(k)), id, 0).method].keywords = true
+    }
 }
 
 /// A `Kernel` function: a private method of every object, and a method of `Kernel` itself.
@@ -66,7 +66,38 @@ module Kernel
     yield tag
   end
 
-  private :loop, :catch
+  def Hash(value)
+    return {} if value.nil? || value == []
+    return value if Hash === value
+    table = value.to_hash if value.respond_to?(:to_hash)
+    raise TypeError, "can't convert #{value.class} into Hash" if table.nil?
+    Hash === table ? table : Primitive.to_hash(value)
+  end
+
+  def printf(*args)
+    return if args.empty?
+    out = String === args[0] ? $stdout : args.shift
+    out.write(format(*args))
+    nil
+  end
+
+  def putc(char)
+    $stdout.putc(char)
+  end
+
+  # Without the line breaks that the library puts into long values.
+  def pp(*values)
+    values.each { |value| $stdout.puts(value.inspect) }
+    values.size > 1 ? values : values[0]
+  end
+
+  module_function :loop, :catch, :Hash, :printf, :putc
+  private :pp
+
+  def display(out = $stdout)
+    out.write(self)
+    nil
+  end
 
   def tap
     yield self
@@ -81,6 +112,18 @@ module Kernel
   def yield_self
     return to_enum(:yield_self) { 1 } unless block_given?
     yield self
+  end
+end
+
+class IO
+  def printf(*args)
+    write(format(*args)) unless args.empty?
+    nil
+  end
+
+  def putc(char)
+    write(String === char ? char[0] : (Primitive.to_long(char) & 255).chr)
+    char
   end
 end
 "##
@@ -167,23 +210,23 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             fail u
         },
-        .CatchTag => .Nil,
-        .Integer => integer_function(mut vm, args)?,
-        .Float => match first {
-            .Flo(_) => first,
-            .Nil => fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Float"),
-            _ => {
-                if vm.is_integer(first) { return .Flo(vm.int_to_float(first)) }
-                if vm.heap.body(first) is .String(s) {
-                    let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
-                    if parse_float(text) is .Some(x) { return .Flo(x) }
-                    let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
-                    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Float(): $shown")
-                }
-                vm.call(first, Id.TO_F, [])?
-            },
+        .Integer => {
+            let result: Result<Val, Unwind> = try integer_function(mut vm, args)
+            quietly(mut vm, args, result)?
         },
-        .String => vm.to_s(first)?,
+        .Float => {
+            let result: Result<Val, Unwind> = try float_function(mut vm, args)
+            quietly(mut vm, args, result)?
+        },
+        .String => {
+            let text = vm.string_or_undef(first)?
+            if !(text is .Undef) { return text }
+            if first is .Obj(_) && !vm.responds(first, Id.TO_S)? {
+                let class = vm.class_text(vm.class_of(first))
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into String")
+            }
+            vm.to_s(first)?
+        },
         .Array => {
             let list = vm.array_or_undef(first)?
             if list is .Undef { vm.to_a_splat(first)? } else { list }
@@ -244,7 +287,7 @@ priv fn catch_frame(vm: Vm, tag: Val) -> Option<u64> {
         let f = vm.ex.frames[i]
         if f.method == NONE || f.flags & FrameFlag.METHOD == 0 || !vm.codes[f.code].internal { continue }
         let m = vm.methods[f.method]
-        if m.owner != Cls.KERNEL || !vm.symbols.name(m.name).eq(b"catch") { continue }
+        if !vm.symbols.name(m.name).eq(b"catch") { continue }
         let held = if f.env == NONE { vm.ex.stack[f.base] } else { vm.heap.envs[vm.env_index(f.env)].vals[0] }
         if held.same(tag) { return .Some(f.serial) }
     }
@@ -335,18 +378,58 @@ pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Un
 
 priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let v = vm.arg(args, 0)
+    let base: i64 = 0
+    if args.count > 1 && !(vm.arg(args, 1) is .Nil) {
+        base = vm.to_i32(vm.arg(args, 1))?
+        v = vm.string_or_undef(v)?
+        if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value") }
+    }
     if vm.is_integer(v) { return v }
     if v is .Flo(_) { return vm.to_integer(v)? }
     if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Integer") }
-    if vm.heap.body(v) is .String(s) {
-        let base = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
-        let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
-        if parse_integer(text, base, true) is .Some(n) { return vm.big(n) }
-        let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
-        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Integer(): $shown")
+    if !(vm.heap.body(v) is .String(_)) {
+        // An error in `to_int` does not count here.
+        let whole: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_INT)
+        if whole is .Ok(.Some(n)) && vm.is_integer(n) { return n }
+        let text = vm.string_or_undef(v)?
+        if text is .Undef {
+            let n = vm.check_call(v, Id.TO_I)?
+            if n is .Some(n) && vm.is_integer(n) { return n }
+            if n is .Some(n) { fail vm.wrong_conversion(v, Id.TO_I, "Integer", n) }
+            let class = vm.type_text(v)
+            fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Integer")
+        }
+        v = text
     }
-    if vm.responds(v, Id.TO_INT)? { return vm.to_integer(v)? }
-    if vm.responds(v, Id.TO_I)? { return vm.call(v, Id.TO_I, [])? }
+    let .String(s) = vm.heap.body(v) else { return .Nil }
+    let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+    if parse_integer(text, base, true) is .Some(n) { return vm.big(n) }
+    let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
+    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Integer(): $shown")
+}
+
+priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let v = vm.arg(args, 0)
+    if vm.is_real(v) { return .Flo(vm.real_to_float(v)) }
+    if vm.heap.body(v) is .String(s) {
+        let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+        if parse_float(text) is .Some(x) { return .Flo(x) }
+        let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
+        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Float(): $shown")
+    }
+    if v is .Obj(_) && vm.is_a(v, Cls.NUMERIC) && vm.check_call(v, Id.TO_F)? is .Some(x) && x is .Flo(_) { return x }
     let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Integer")
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Float")
+}
+
+/// `Integer` and `Float` with `exception: false`: `nil` instead of an error.
+priv fn quietly(mut vm: Vm, args: Args, result: Result<Val, Unwind>) -> Val fails { Unwind } {
+    let loud = vm.named(args, ["exception"])?[0]
+    match result {
+        .Ok(v) => v,
+        .Err(u) => {
+            if u is .Raise(e) && vm.is_a(e, Cls.STANDARD_ERROR) && loud is .False { return .Nil }
+            fail u
+        },
+    }
 }

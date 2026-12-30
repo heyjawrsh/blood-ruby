@@ -11,12 +11,17 @@ pub fn Gen.case_match(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ru
     let depth = g.unit.depth
     let done = g.label()
     if n.predicate is .Some(p) { g.expr(mut vm, t, p, true)? } else { g.push(.Nil) }
+    let outside = g.matching
+    let alone = n.conditions.len() == 1 && n.else_clause is .None
+    let matching = g.new_matching(t, alone, t.tree.nodes(n.conditions))
     for clause in t.tree.nodes(n.conditions) {
         let .InNode(c) = t.tree.node(clause) else { continue }
         let next = g.label()
         g.at_node(t, clause)
         g.push(.At(depth))
+        g.matching = matching
         g.pattern(mut vm, t, c.pattern, next)?
+        g.matching = outside
         g.emit(.Cut(depth))
         g.unit.depth = depth
         g.maybe(mut vm, t, c.statements, want)?
@@ -29,17 +34,36 @@ pub fn Gen.case_match(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ru
         g.expr(mut vm, t, e, want)?
     } else {
         g.at_node(t, id)
-        g.native(.Pattern(.NoMatch), 0)
+        g.push(if alone { .True } else { .False })
+        g.native(.Pattern(.NoMatch), 1)
         g.drop_unless(want)
     }
     g.bind(done)
+}
+
+/// What the patterns go by that one value is matched with. When it can come to more than one, they
+/// share what `deconstruct` gives.
+priv fn Gen.new_matching(mut g: Gen, t: ruby.syntax.ParseResult, explain: bool, patterns: [ruby.syntax.NodeId]) -> Matching {
+    let several = patterns.len() > 1
+    for p in patterns {
+        let inner = if t.tree.node(p) is .InNode(c) { c.pattern } else { p }
+        if t.tree.node(inner) is .AlternationPatternNode(_) { several = true }
+    }
+    if !several { return Matching { explain } }
+    let slot = g.unit.hidden_local()
+    g.push(.Nil)
+    g.store(0, slot)
+    Matching { explain, taken_apart: slot }
 }
 
 pub fn Gen.match_predicate(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, value: ruby.syntax.NodeId, pattern: ruby.syntax.NodeId) fails { TooDeep } {
     let no = g.label()
     let done = g.label()
     g.expr(mut vm, t, value, true)?
+    let outside = g.matching
+    g.matching = g.new_matching(t, false, [pattern])
     g.pattern(mut vm, t, pattern, no)?
+    g.matching = outside
     g.push(.True)
     g.emit(.Jump(done))
     g.bind(no)
@@ -55,11 +79,15 @@ pub fn Gen.match_required(
     let depth = g.unit.depth
     g.expr(mut vm, t, value, true)?
     g.push(.Dup)
+    let outside = g.matching
+    g.matching = g.new_matching(t, true, [pattern])
     g.pattern(mut vm, t, pattern, no)?
+    g.matching = outside
     g.emit(.Jump(done))
     g.bind(no)
     g.at_node(t, id)
-    g.native(.Pattern(.NoMatch), 0)
+    g.push(.True)
+    g.native(.Pattern(.NoMatch), 1)
     g.bind(done)
     g.cut(depth)
 }
@@ -99,11 +127,11 @@ priv fn Gen.pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby
         // `in pattern if condition`
         .IfNode(n) => {
             if n.statements is .Some(s) { g.pattern(mut vm, t, s, no)? }
-            g.branch(mut vm, t, n.predicate, no, false)?
+            g.guard(mut vm, t, n.predicate, no, false)?
         },
         .UnlessNode(n) => {
             if n.statements is .Some(s) { g.pattern(mut vm, t, s, no)? }
-            g.branch(mut vm, t, n.predicate, no, true)?
+            g.guard(mut vm, t, n.predicate, no, true)?
         },
         .ArrayPatternNode(n) => g.array_pattern(mut vm, t, n, no)?,
         .FindPatternNode(n) => g.find_pattern(mut vm, t, n, no)?,
@@ -116,8 +144,54 @@ priv fn Gen.pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby
 priv fn Gen.pattern_value(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, no: u32) fails { TooDeep } {
     g.expr(mut vm, t, id, true)?
     g.emit(.Swap)
+    if g.matching.explain {
+        // Keep both, for the message.
+        let at = g.unit.depth - 2
+        g.push(.At(at))
+        g.push(.At(at + 1))
+    }
     g.call_plain(mut vm, Id.CASE_EQ, 1, true)
+    if g.matching.explain { g.native(.Pattern(.NoteValue), 2) }
     g.take(.JumpUnless(no), 1)
+}
+
+/// The condition after a pattern. A miss is when it comes out as `on`.
+priv fn Gen.guard(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, condition: ruby.syntax.NodeId, no: u32, on: bool) fails { TooDeep } {
+    let matching = g.matching
+    g.matching = Matching {}
+    if !matching.explain {
+        g.branch(mut vm, t, condition, no, on)?
+        g.matching = matching
+        return
+    }
+    let failed = g.label()
+    let done = g.label()
+    g.branch(mut vm, t, condition, failed, on)?
+    g.emit(.Jump(done))
+    g.bind(failed)
+    g.push(.Nil)
+    g.native(.Pattern(.NoteGuard), 0)
+    g.take(.Pop, 1)
+    g.emit(.Jump(no))
+    g.bind(done)
+    g.matching = matching
+}
+
+/// Replaces the top value by the array that `deconstruct` gives, or `false`. The clauses of a `case`
+/// share it, so that it is only asked once. Gives what the patterns inside go by.
+priv fn Gen.deconstruct_top(mut g: Gen) -> Matching {
+    let matching = g.matching
+    if matching.taken_apart == NONE {
+        g.push(.Nil)
+        g.native(.Pattern(.Deconstruct), 1)
+    } else {
+        g.load(0, matching.taken_apart)
+        g.native(.Pattern(.Deconstruct), 1)
+        g.push(.Dup)
+        g.store(0, matching.taken_apart)
+    }
+    g.matching = Matching { explain: matching.explain }
+    matching
 }
 
 /// Checks the constant in front of an array or hash pattern. A miss goes to `failed` with the value
@@ -145,7 +219,7 @@ priv fn Gen.array_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n:
     let failed = g.label()
     let at = g.unit.depth - 1
     g.pattern_constant(mut vm, t, n.constant, failed)?
-    g.native(.Pattern(.Deconstruct), 0)
+    let matching = g.deconstruct_top()
     let before = n.requireds.len().to_i32()
     let after = n.posts.len().to_i32()
     g.push(.Dup)
@@ -172,6 +246,7 @@ priv fn Gen.array_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n:
         g.pattern(mut vm, t, p, failed)?
         i += 1
     }
+    g.matching = matching
     g.pattern_end(failed, no)
 }
 
@@ -191,7 +266,7 @@ priv fn Gen.find_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
     let at = g.unit.depth - 1
     let slot = g.unit.hidden_local()
     g.pattern_constant(mut vm, t, n.constant, failed)?
-    g.native(.Pattern(.Deconstruct), 0)
+    let matching = g.deconstruct_top()
     g.push(.Int(0))
     g.store(0, slot)
     g.bind(again)
@@ -230,6 +305,7 @@ priv fn Gen.find_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
         g.native(.Pattern(.After), 2)
         g.assign(mut vm, t, e)?
     }
+    g.matching = matching
     g.pattern_end(failed, no)
 }
 
@@ -237,6 +313,8 @@ priv fn Gen.hash_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
     let failed = g.label()
     let at = g.unit.depth - 1
     g.pattern_constant(mut vm, t, n.constant, failed)?
+    let matching = g.matching
+    g.matching = Matching { explain: matching.explain }
     let elements = t.tree.nodes(n.elements)
     let takes_rest = n.rest is .Some(r) && t.tree.node(r) is .AssocSplatNode(s) && s.value is .Some(_)
     // `deconstruct_keys` gets the keys that matter, or `nil` for all of them.
@@ -244,7 +322,8 @@ priv fn Gen.hash_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
     g.native(.Pattern(.DeconstructKeys), 1)
     if elements.is_empty() && n.rest is .None {
         g.push(.Dup)
-        g.native(.Pattern(.IsEmpty), 0)
+        g.push(.False)
+        g.native(.Pattern(.IsEmpty), 1)
         g.take(.JumpUnless(failed), 1)
     }
     for e in elements {
@@ -265,10 +344,12 @@ priv fn Gen.hash_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
         if t.tree.node(rest) is .AssocSplatNode(s) {
             if s.value is .Some(v) { g.assign(mut vm, t, v)? } else { g.take(.Pop, 1) }
         } else {
-            g.native(.Pattern(.IsEmpty), 0)
+            g.push(.True)
+            g.native(.Pattern(.IsEmpty), 1)
             g.take(.JumpUnless(failed), 1)
         }
     }
+    g.matching = matching
     g.pattern_end(failed, no)
 }
 

@@ -183,8 +183,8 @@ priv fn Vm.class_for(mut vm: Vm, base: Val, name: u32, superclass: Val) -> u32 n
     if !(superclass is .Undef) && !vm.is_class(superclass) { fail vm.raise(Cls.TYPE_ERROR, "superclass must be an instance of Class (given an instance of ${vm.class_text(vm.class_of(superclass))})") }
     let existing: Option<Const> = if within == Cls.OBJECT { vm.find_const(within, name, true) } else { vm.own_const(within, name) }
     if existing is .Some(c) {
-        let path = std.text.from_utf8_lossy(vm.const_path(within, name))
-        if !vm.is_class(c.val) { fail vm.raise(Cls.TYPE_ERROR, "$path is not a class") }
+        let path = vm.symbols.text(name)
+        if !vm.is_class(c.val) { fail vm.wrong_kind(c, name, "class") }
         let .Obj(id) = c.val else { return Cls.OBJECT }
         if superclass is .Obj(wanted) {
             let above = vm.heap.classes[vm.class_at(id)].superclass
@@ -202,13 +202,20 @@ priv fn Vm.class_for(mut vm: Vm, base: Val, name: u32, superclass: Val) -> u32 n
     class
 }
 
+/// `class` or `module` with the name of something else.
+priv fn Vm.wrong_kind(mut vm: Vm, c: Const, name: u32, kind: str) -> Unwind {
+    let text = vm.symbols.text(name)
+    // CRuby has nothing to say between the colons either.
+    let where = if c.file == NONE { ":" } else { "${std.text.from_utf8_lossy(vm.files[c.file])}:${c.line}" }
+    vm.raise(Cls.TYPE_ERROR, "$text is not a $kind\n$where: previous definition of $text was here")
+}
+
 priv fn Vm.module_for(mut vm: Vm, base: Val, name: u32) -> u32 needs { Host } fails { Unwind } {
     let within = vm.base_module(base)?
     let existing: Option<Const> = if within == Cls.OBJECT { vm.find_const(within, name, true) } else { vm.own_const(within, name) }
     if existing is .Some(c) {
         if vm.is_module(c.val) && c.val is .Obj(id) { return id }
-        let path = std.text.from_utf8_lossy(vm.const_path(within, name))
-        fail vm.raise(Cls.TYPE_ERROR, "$path is not a module")
+        fail vm.wrong_kind(c, name, "module")
     }
     let module = vm.new_module()
     vm.set_const(within, name, .Obj(module))
@@ -260,9 +267,11 @@ pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host 
 pub fn Vm.define_const(mut vm: Vm, base: Val, name: u32, val: Val) needs { Host } fails { Unwind } {
     let module = vm.base_module(base)?
     vm.check_frozen(base)?
-    if vm.own_const(module, name) is .Some(_) && !(vm.verbose is .Nil) {
+    if vm.own_const(module, name) is .Some(old) && !(vm.verbose is .Nil) {
         let path = std.text.from_utf8_lossy(vm.const_path(module, name))
         vm.warn("already initialized constant $path")
+        let text = vm.symbols.text(name)
+        if old.file != NONE { vm.warn_at(old.file, old.line, "previous definition of $text was here") }
     }
     vm.set_const(module, name, val)
     vm.hook(base, Id.CONST_ADDED, .Sym(name))?

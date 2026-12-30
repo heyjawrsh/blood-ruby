@@ -581,6 +581,13 @@ pub fn ClassFn.define(mut vm: Vm) {
     vm.def(c, "attached_object", .Class(.AttachedObject), 0, 0)
     vm.def_private(c, "inherited", .Class(.Inherited), 1, 1)
     vm.def_single(c, "new", .Class(.NewClass), 0, 1)
+    // These only come from literals and the like.
+    for class in [
+        Cls.INTEGER, Cls.FLOAT, Cls.RATIONAL, Cls.COMPLEX, Cls.SYMBOL, Cls.NIL_CLASS, Cls.TRUE_CLASS, Cls.FALSE_CLASS, Cls.METHOD, Cls.UNBOUND_METHOD, Cls.BINDING,
+    ] {
+        let single = vm.singleton_class(.Obj(class))
+        let _ = vm.add_method(single, Id.NEW, Method { name: Id.NEW, owner: single, visibility: .Public, body: .Undefined })
+    }
 }
 
 pub fn ClassFn.run(f: ClassFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
