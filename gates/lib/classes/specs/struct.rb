@@ -1,4 +1,5 @@
 ClassSpec.define 'Struct' do
+  many '.new', 'inspect'
   helper 'Point', 'Point = Struct.new(:x, :y)'
   helper 'Kw', 'Kw = Struct.new(:a, :b, keyword_init: true)'
   helper 'One', 'One = Struct.new(:v)'

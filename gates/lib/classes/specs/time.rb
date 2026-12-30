@@ -1,5 +1,6 @@
 # Never the clock and never the machine's zone: both sides run with the TZ in ClassGate::ENVIRONMENT.
 ClassSpec.define 'Time' do
+  many 'strftime', 'initialize', 'inspect', '.at', '.local'
   helper 'Zone', 'class Zone; def initialize(h); @h = h; end; def utc_to_local(t); t + @h * 3600; end; def local_to_utc(t); t - @h * 3600; end; def name; "Gate/Zone"; end; ' \
                  'def abbr(t); "GZT"; end; def dst?(t); false; end; def inspect; "Zone(#{@h})"; end; end'
   helper 'HalfZone', 'class HalfZone; def utc_to_local(t); t + 1800; end; def inspect; "HalfZone"; end; end'
@@ -109,16 +110,36 @@ ClassSpec.define 'Time' do
     r = Time.at(1).freeze; r.dup.frozen?
     r = Time.at(1).freeze; r.clone.frozen?
   C
-  hand 'inspect', "Time.at(0, 1/3r).utc.inspect\nTime.utc(2000, 1, 1, 0, 0, 1.1).inspect\nTime.utc(2000, 1, 1, 0, 0, 1.1r).inspect\nTime.new(2000, 1, 1, in: Zone.new(2)).inspect"
+  hand 'inspect', <<~'C'
+    Time.at(0, 1/3r).utc.inspect
+    Time.utc(2000, 1, 1, 0, 0, 1.1).inspect
+    Time.utc(2000, 1, 1, 0, 0, 1.1r).inspect
+    Time.new(2000, 1, 1, in: Zone.new(2)).inspect
+  C
   hand 'localtime', <<~C
     r = Time.utc(2024, 7, 1); r.localtime
     r = Time.utc(2024, 7, 1); r.localtime("+09:00"); r
     r = Time.utc(2024, 7, 1).freeze; r.localtime
     r = Time.utc(2024, 7, 1); r.localtime(Zone.new(3)).zone
   C
-  hand 'utc', "r = Time.local(2024, 7, 1); r.utc; r\nr = Time.local(2024, 7, 1).freeze; r.utc"
-  hand 'zone', "Time.new(2000, 1, 1, in: Zone.new(2)).zone\nTime.local(2000).zone\nTime.local(2000, 7).zone\nTime.new(2000, 1, 1, in: \"A\").zone"
-  hand '<=>', "Time.at(1) <=> Time.at(1.5r)\nTime.at(1) == Time.at(1).utc\nTime.at(1) == 1\nTime.at(1) < 5\nTime.at(1).between?(Time.at(0), Time.at(2))\nTime.at(5).clamp(Time.at(0), Time.at(2)).utc"
+  hand 'utc', <<~'C'
+    r = Time.local(2024, 7, 1); r.utc; r
+    r = Time.local(2024, 7, 1).freeze; r.utc
+  C
+  hand 'zone', <<~'C'
+    Time.new(2000, 1, 1, in: Zone.new(2)).zone
+    Time.local(2000).zone
+    Time.local(2000, 7).zone
+    Time.new(2000, 1, 1, in: "A").zone
+  C
+  hand '<=>', <<~'C'
+    Time.at(1) <=> Time.at(1.5r)
+    Time.at(1) == Time.at(1).utc
+    Time.at(1) == 1
+    Time.at(1) < 5
+    Time.at(1).between?(Time.at(0), Time.at(2))
+    Time.at(5).clamp(Time.at(0), Time.at(2)).utc
+  C
   hand 'initialize', <<~C
     Time.new(2024, 12, 25, in: "+09:00")
     Time.new(2024, 12, 25, 0, 0, 0, "+09:00", in: "+08:00")

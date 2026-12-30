@@ -46,7 +46,9 @@ ClassSpec.define 'Set' do
     Set[Set[], [Set[1]]].inspect
     SubSet[1].inspect
   C
-  hand 'to_s', "r = Set[1]; r << r; r.to_s"
+  hand 'to_s', <<~'C'
+    r = Set[1]; r << r; r.to_s
+  C
   hand 'flatten', <<~C
     r = Set[1]; r << r; r.flatten
     Set[Set[Set[1]], Set[1, 2]].flatten
@@ -72,8 +74,16 @@ ClassSpec.define 'Set' do
     Set[1].compare_by_identity == Set[1]
     Set[1].compare_by_identity.inspect
   C
-  hand '==', "Set[1] == SubSet[1]\nSet[[1]] == Set[[1.0]]\nSet[1] == [1]"
-  hand '<=>', "Set[1, 2] <=> Set[1]\nSet[1] <=> Set[2]\nSet[1] <=> [1]"
+  hand '==', <<~'C'
+    Set[1] == SubSet[1]
+    Set[[1]] == Set[[1.0]]
+    Set[1] == [1]
+  C
+  hand '<=>', <<~'C'
+    Set[1, 2] <=> Set[1]
+    Set[1] <=> Set[2]
+    Set[1] <=> [1]
+  C
   hand 'initialize', <<~C
     Set.new([1, 2, 3]) { |x| x * 10 }
     Set.new(1..4)

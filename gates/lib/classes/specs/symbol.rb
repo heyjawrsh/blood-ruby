@@ -31,7 +31,13 @@ ClassSpec.define 'Symbol' do
     Symbol.all_symbols.first.class
     :gate_made_this_one; Symbol.all_symbols.include?(:gate_made_this_one)
   C
-  hand '<=>', ":a <=> :b\n:b <=> :a\n:a <=> :ab\n:a <=> \"a\"\n:\"\\u00e9\" <=> :z"
+  hand '<=>', <<~'C'
+    :a <=> :b
+    :b <=> :a
+    :a <=> :ab
+    :a <=> "a"
+    :"\u00e9" <=> :z
+  C
   hand 'to_proc', <<~C
     [1, 2].map(&:to_s)
     :upcase.to_proc.call("a")
@@ -41,7 +47,12 @@ ClassSpec.define 'Symbol' do
     [[1, 2]].map(&:first)
     :then.to_proc.call(1) { |x| y << x; 5 }
   C
-  hand 'name', ":a.name.frozen?\n:a.name.equal?(:a.name)\n:a.to_s.frozen?\n:a.to_s.equal?(:a.to_s)"
+  hand 'name', <<~'C'
+    :a.name.frozen?
+    :a.name.equal?(:a.name)
+    :a.to_s.frozen?
+    :a.to_s.equal?(:a.to_s)
+  C
   hand 'match', <<~C
     r = :hello; r.match(/l(l)/); [$~[0], $1, $`]
     r = :hello; r.match(/zz/); $~
