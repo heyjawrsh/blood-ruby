@@ -1,3 +1,29 @@
-/// Tests for `vm/core/struct.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Struct behaviour checked against CRuby 4.1.0, including under GC stress.
 namespace ruby.cli
+
+test "Struct classes, slots, blocks, copying and errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("S=Struct.new(:a,:b); s=S.new(1,2); s.a=3; s.b=4; print [S.members,s.to_a,s[:a],s[-1],s.size,s.members].inspect", "[[:a, :b], [3, 4], 3, 4, 2, [:a, :b]]"),
+            ("S=Struct.new('Named',:a,:b){def total; a+b;end}; print [S.name,S[2,3].total,S.new(1).to_h].inspect", "[\"Struct::Named\", 5, {a: 1, b: nil}]"),
+            ("print [nil,true,false,1].map{|m| k=Struct.new(:a,keyword_init:m); [k.keyword_init?,k.new(a:2).to_a]}.inspect", "[[nil, [2]], [true, [2]], [false, [{a: 2}]], [true, [2]]]"),
+            ("S=Struct.new(:a,:b); print [S.new(a:1,b:2).to_a,S.new({a:1}).to_a].inspect", "[[1, 2], [{a: 1}, nil]]"),
+            ("S=Struct.new(:a,:b,keyword_init:true); print S.new({'a'=>1,b:2}).to_h.inspect", "{a: 1, b: 2}"),
+            ("S=Struct.new(:a,:b); s=S.new(1,2); print [s.each.to_a,s.each.size,s.each_pair.to_a,s.each_pair.size,s.filter{|v|v>1},s.select.size].inspect", "[[1, 2], 2, [[:a, 1], [:b, 2]], 2, [2], 2]"),
+            ("S=Struct.new(:a,:b); s=S.new(1,2); print s.to_h{|k,v|[v,k]}.inspect", "{1 => :a, 2 => :b}"),
+            ("S=Struct.new(:a,:b); s=S.new(1,2); print [s.deconstruct,s.deconstruct_keys(nil),s.deconstruct_keys([:b]),s.deconstruct_keys([:bad,:a]),s.deconstruct_keys([0,-1])].inspect", "[[1, 2], {a: 1, b: 2}, {b: 2}, {}, {0 => 1, -1 => 2}]"),
+            ("S=Struct.new(:a,:b); s=S.new({x:[3]},nil); print [s.dig(:a,:x,0),s.dig(:bad),s.dig(8),s.dig(:b,:x)].inspect", "[3, nil, nil, nil]"),
+            ("S=Struct.new(:a,:b); s=S.new(1,2); print [s.values_at(-2,-1),s.values_at(0..3),s.values_at(1...1),s.values_at(..1)].inspect", "[[1, 2], [1, 2, nil, nil], [], [1, 2]]"),
+            ("S=Struct.new(:a,:b); a=S.new(1,[2]); b=a.dup; b.a=3; print [a.to_a,b.to_a,a==S.new(1,[2]),a.eql?(S.new(1.0,[2])),{a=>5}[S.new(1,[2])]].inspect", "[[1, [2]], [3, [2]], true, false, 5]"),
+            ("S=Struct.new(:a); a=S.new; b=S.new; a.a=a; b.a=b; print [a==b,a.eql?(b),a.hash.class,a.inspect,a.to_s].inspect", "[true, true, Integer, \"#<struct S a=#<struct S:...>>\", \"#<struct S a=#<struct S:...>>\"]"),
+            ("S=Struct.new(:a); s=S.new(1).freeze; begin;s.a=2;rescue=>e;print [e.class,e.message,e.receiver.equal?(s)].inspect;end", "[FrozenError, \"can't modify frozen S: #<struct S a=1>\", true]"),
+            ("S=Struct.new(:a); s=S.new; [-2,2,:bad,nil,2**100].each{|k|begin;s[k];rescue=>e; print [e.class,e.message].inspect;end}", "[IndexError, \"offset -2 too small for struct(size:1)\"][IndexError, \"offset 2 too large for struct(size:1)\"][NameError, \"no member 'bad' in struct\"][TypeError, \"no implicit conversion of nil into Integer\"][RangeError, \"bignum too big to convert into 'long'\"]"),
+            ("[[:a,:a],[:a,:'b='],['bad',:a]].each{|args|begin;Struct.new(*args);rescue=>e;print [e.class,e.message].inspect;end}", "[ArgumentError, \"duplicate member: a\"][ArgumentError, \"invalid struct member: b=\"][NameError, \"identifier bad needs to be constant\"]"),
+            ("s=Struct.new(:a).new; [nil,false,true,5,[],[1],[1,2,3]].each{|v|begin;s.to_h{v};rescue=>e;print [e.class,e.message].inspect;end}", "[TypeError, \"wrong element type nil (expected array)\"][TypeError, \"wrong element type false (expected array)\"][TypeError, \"wrong element type true (expected array)\"][TypeError, \"wrong element type Integer (expected array)\"][ArgumentError, \"element has wrong array length (expected 2, was 0)\"][ArgumentError, \"element has wrong array length (expected 2, was 1)\"][ArgumentError, \"element has wrong array length (expected 2, was 3)\"]"),
+            ("s=Struct.new(:a,:b).new(1,2); print s.select{|v|s[0]=8;true}.inspect", "[8, 2]"),
+            ("s=Struct.new(:a).new('é');print [s.inspect,s.inspect.encoding.name].inspect", "[\"#<struct a=\\\"é\\\">\", \"UTF-8\"]"),
+            ("print Struct.new(:a,:'b c',:D,:e?).new(1,2,3,4).inspect", "#<struct a=1, :\"b c\"=2, D=3, :e?=4>"),
+            ("S=Struct.new(:a); class T<S;end; print [T.members,T.new(4).to_a].inspect", "[[:a], [4]]"),
+        ])?
+    }
+}

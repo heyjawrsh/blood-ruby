@@ -2,3 +2,4 @@
 dist/
 .serena/
 .DS_Store
+.blood-db/

@@ -1,16 +1,216 @@
-/// `Math`. Still to be written. `Host.math` has the functions of the C library.
+/// Ruby's Math module, using the host C library for floating-point results.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum MathFn { Todo }
+pub enum MathFn {
+    Acos, Acosh, Asin, Asinh, Atan, Atan2, Atanh, Cbrt, Cos, Cosh, Erf, Erfc, Exp, Expm1, Frexp, Gamma, Hypot, Ldexp, Lgamma
+    Log, Log10, Log1p, Log2, Sin, Sinh, Sqrt, Tan, Tanh
+}
 
-pub fn MathFn.define(mut vm: Vm) {}
+pub fn MathFn.define(mut vm: Vm) {
+    vm.set_superclass(Cls.MATH_DOMAIN_ERROR, Cls.STANDARD_ERROR)
+    vm.def_function(Cls.MATH, "acos", .Math(.Acos), 1, 1)
+    vm.def_function(Cls.MATH, "acosh", .Math(.Acosh), 1, 1)
+    vm.def_function(Cls.MATH, "asin", .Math(.Asin), 1, 1)
+    vm.def_function(Cls.MATH, "asinh", .Math(.Asinh), 1, 1)
+    vm.def_function(Cls.MATH, "atan", .Math(.Atan), 1, 1)
+    vm.def_function(Cls.MATH, "atan2", .Math(.Atan2), 2, 2)
+    vm.def_function(Cls.MATH, "atanh", .Math(.Atanh), 1, 1)
+    vm.def_function(Cls.MATH, "cbrt", .Math(.Cbrt), 1, 1)
+    vm.def_function(Cls.MATH, "cos", .Math(.Cos), 1, 1)
+    vm.def_function(Cls.MATH, "cosh", .Math(.Cosh), 1, 1)
+    vm.def_function(Cls.MATH, "erf", .Math(.Erf), 1, 1)
+    vm.def_function(Cls.MATH, "erfc", .Math(.Erfc), 1, 1)
+    vm.def_function(Cls.MATH, "exp", .Math(.Exp), 1, 1)
+    vm.def_function(Cls.MATH, "expm1", .Math(.Expm1), 1, 1)
+    vm.def_function(Cls.MATH, "frexp", .Math(.Frexp), 1, 1)
+    vm.def_function(Cls.MATH, "gamma", .Math(.Gamma), 1, 1)
+    vm.def_function(Cls.MATH, "hypot", .Math(.Hypot), 2, 2)
+    vm.def_function(Cls.MATH, "ldexp", .Math(.Ldexp), 2, 2)
+    vm.def_function(Cls.MATH, "lgamma", .Math(.Lgamma), 1, 1)
+    vm.def_function(Cls.MATH, "log", .Math(.Log), 1, 2)
+    vm.def_function(Cls.MATH, "log10", .Math(.Log10), 1, 1)
+    vm.def_function(Cls.MATH, "log1p", .Math(.Log1p), 1, 1)
+    vm.def_function(Cls.MATH, "log2", .Math(.Log2), 1, 1)
+    vm.def_function(Cls.MATH, "sin", .Math(.Sin), 1, 1)
+    vm.def_function(Cls.MATH, "sinh", .Math(.Sinh), 1, 1)
+    vm.def_function(Cls.MATH, "sqrt", .Math(.Sqrt), 1, 1)
+    vm.def_function(Cls.MATH, "tan", .Math(.Tan), 1, 1)
+    vm.def_function(Cls.MATH, "tanh", .Math(.Tanh), 1, 1)
+    vm.set_const(Cls.MATH, vm.symbols.intern("PI"), .Flo(std.f64.PI))
+    vm.set_const(Cls.MATH, vm.symbols.intern("E"), .Flo(std.f64.E))
+}
 
 pub const MATH_RUBY: str = ""
 
 pub fn MathFn.run(f: MathFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+    let v = vm.arg(args, 0)
+    if f is .Log | .Log2 | .Log10 | .Log1p { return math_logarithm(f, mut vm, args)? }
+    // atan2 converts its second argument first, as CRuby does.
+    if f is .Atan2 {
+        let x = math_double(mut vm, vm.arg(args, 1))?
+        let y = math_double(mut vm, v)?
+        return .Flo(Host.math(.Atan2, y, x))
     }
+    if f is .Sqrt && vm.heap.body(v) is .Complex(p) {
+        let pair = vm.heap.pairs[p]
+        let re = math_double(mut vm, pair.first)?
+        let im = math_double(mut vm, pair.second)?
+        let size = Host.math(.Hypot, re, im)
+        let real = ((size + re) / 2.0).sqrt()
+        let imag = ((size - re) / 2.0).sqrt()
+        return vm.heap.new_complex(.Flo(real), .Flo(if math_signbit(im) { -imag } else { imag }))
+    }
+    let x = math_double(mut vm, v)?
+    match f {
+        .Acos => {
+            if x < -1.0 || x > 1.0 { fail math_domain(mut vm, "acos") }
+            .Flo(Host.math(.Acos, x, 0.0))
+        },
+        .Asin => {
+            if x < -1.0 || x > 1.0 { fail math_domain(mut vm, "asin") }
+            .Flo(Host.math(.Asin, x, 0.0))
+        },
+        .Atanh => {
+            if x < -1.0 || x > 1.0 { fail math_domain(mut vm, "atanh") }
+            .Flo(Host.math(.Atanh, x, 0.0))
+        },
+        .Acosh => {
+            if x < 1.0 { fail math_domain(mut vm, "acosh") }
+            .Flo(Host.math(.Acosh, x, 0.0))
+        },
+        .Sqrt => {
+            if x < 0.0 { fail math_domain(mut vm, "sqrt") }
+            .Flo(if x == 0.0 { 0.0 } else { x.sqrt() })
+        },
+        .Hypot => .Flo(Host.math(.Hypot, x, math_double(mut vm, vm.arg(args, 1))?)),
+        .Ldexp => .Flo(ruby.num.ldexp(x, vm.to_i32(vm.arg(args, 1))?)),
+        .Frexp => {
+            let (fraction, exponent) = math_fraction(x)
+            vm.new_array([.Flo(fraction), .Int(exponent)])
+        },
+        .Gamma => {
+            if x == -std.f64.INFINITY || (x < 0.0 && x == x.floor()) { fail math_domain(mut vm, "gamma") }
+            if x == 0.0 { return .Flo(if math_signbit(x) { -std.f64.INFINITY } else { std.f64.INFINITY }) }
+            // The small factorials are exact in CRuby, unlike some tgamma implementations.
+            if x >= 1.0 && x <= 23.0 && x == x.floor() {
+                let result = ruby.num.Int.Small(1)
+                let i: i64 = 2
+                while i < x.to_i64() {
+                    result = result.mul(.Small(i)) catch { e => fail vm.ruby_error(e) }
+                    i += 1
+                }
+                return .Flo(result.to_f())
+            }
+            .Flo(Host.math(.Gamma, x, 0.0))
+        },
+        .Lgamma => {
+            if x == -std.f64.INFINITY { fail math_domain(mut vm, "lgamma") }
+            let sign: i64 = 1
+            if x == 0.0 && math_signbit(x) { sign = -1 }
+            if x < 0.0 && x != x.floor() && x.floor() % 2.0 != 0.0 { sign = -1 }
+            vm.new_array([.Flo(Host.math(.Lgamma, x, 0.0)), .Int(sign)])
+        },
+        .Asinh => .Flo(Host.math(.Asinh, x, 0.0)),
+        .Atan => .Flo(Host.math(.Atan, x, 0.0)),
+        .Cbrt => .Flo(Host.math(.Cbrt, x, 0.0)),
+        .Cos => .Flo(Host.math(.Cos, x, 0.0)),
+        .Cosh => .Flo(Host.math(.Cosh, x, 0.0)),
+        .Erf => .Flo(Host.math(.Erf, x, 0.0)),
+        .Erfc => .Flo(Host.math(.Erfc, x, 0.0)),
+        .Exp => .Flo(Host.math(.Exp, x, 0.0)),
+        .Expm1 => .Flo(Host.math(.Expm1, x, 0.0)),
+        .Sin => .Flo(Host.math(.Sin, x, 0.0)),
+        .Sinh => .Flo(Host.math(.Sinh, x, 0.0)),
+        .Tan => .Flo(Host.math(.Tan, x, 0.0)),
+        .Tanh => .Flo(Host.math(.Tanh, x, 0.0)),
+        .Atan2 | .Log | .Log2 | .Log10 | .Log1p => .Nil,
+    }
+}
+
+priv fn math_signbit(x: f64) -> bool { x.to_bits() >> 63 != 0 }
+
+priv fn math_domain(mut vm: Vm, name: str) -> Unwind {
+    vm.raise(Cls.MATH_DOMAIN_ERROR, "Numerical argument is out of domain - $name")
+}
+
+priv fn math_double(mut vm: Vm, v: Val) -> f64 needs { Host } fails { Unwind } {
+    if v is .Flo(x) { return x }
+    if vm.is_real(v) {
+        let entry = vm.find_method(vm.class_of(v), Id.TO_F)
+        if entry.found() {
+            if vm.methods[entry.method].body is .Native(.Integer(.ToF)) | .Native(.Rational(.ToF)) { return vm.real_to_float(v) }
+            let result = vm.call(v, Id.TO_F, [])?
+            if result is .Flo(x) { return x }
+            fail vm.wrong_conversion(v, Id.TO_F, "Float", result)
+        }
+    }
+    if vm.is_a(v, Cls.NUMERIC) {
+        if vm.check_call(v, Id.TO_F)? is .Some(r) {
+            if r is .Flo(x) { return x }
+            fail vm.wrong_conversion(v, Id.TO_F, "Float", r)
+        }
+    }
+    let kind = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $kind into Float")
+}
+
+// Normalize by editing the binary exponent; subnormals first get an exact scaling.
+priv fn math_fraction(x: f64) -> (f64, i64) {
+    if x == 0.0 || !x.is_finite() { return (x, 0) }
+    let y = x
+    let offset: i64 = 0
+    if x.abs() < std.f64.MIN_POSITIVE {
+        y = x * 18014398509481984.0
+        offset = -54
+    }
+    let bits = y.to_bits()
+    let exponent = ((bits >> 52) & 2047).to_i64() - 1022 + offset
+    (std.f64.from_bits((bits & 0x800fffffffffffff) | 0x3fe0000000000000), exponent)
+}
+
+priv fn math_log_split(mut vm: Vm, v: Val) -> (f64, f64) needs { Host } fails { Unwind } {
+    if vm.is_integer(v) && !vm.is_negative(v) {
+        let integer = vm.int_of(v)
+        let bits = integer.bit_length()
+        if bits >= 1024 {
+            let shift = bits - 53
+            let top = integer.shr(.Small(shift.to_i64())) catch { e => fail vm.ruby_error(e) }
+            let value = vm.int_val(top)
+            vm.root(value)
+            return (math_double(mut vm, value)?, shift.to_f64())
+        }
+    }
+    (math_double(mut vm, v)?, 0.0)
+}
+
+priv fn math_logarithm(f: MathFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let value = vm.arg(args, 0)
+    let (x, shift) = math_log_split(mut vm, value)?
+    if f is .Log1p && shift != 0.0 {
+        let plus_one = vm.int_arith(.Add, value, .Int(1))?
+        vm.root(plus_one)
+        let (top, exponent) = math_log_split(mut vm, plus_one)?
+        x = top
+        shift = exponent
+    }
+    let name = match f { .Log2 => "log2", .Log10 => "log10", .Log1p => "log1p", _ => "log" }
+    if x < (if f is .Log1p { -1.0 } else { 0.0 }) { fail math_domain(mut vm, name) }
+    if f is .Log && args.count == 2 {
+        let (base, base_shift) = math_log_split(mut vm, vm.arg(args, 1))?
+        if base < 0.0 { fail math_domain(mut vm, "log") }
+        if x == 0.0 { return .Flo(if base == 0.0 { std.f64.NAN } else { -std.f64.INFINITY }) }
+        if base == 0.0 { return .Flo(-0.0) }
+        return .Flo(ruby.num.float_div(Host.math(.Log2, x, 0.0) + shift, Host.math(.Log2, base, 0.0) + base_shift))
+    }
+    if f is .Log1p {
+        if x == -1.0 { return .Flo(-std.f64.INFINITY) }
+        return .Flo(if shift != 0.0 { Host.math(.Log, x, 0.0) + shift * 0.6931471805599453 } else { Host.math(.Log1p, x, 0.0) })
+    }
+    if x == 0.0 { return .Flo(-std.f64.INFINITY) }
+    .Flo(match f {
+        .Log2 => Host.math(.Log2, x, 0.0) + shift,
+        .Log10 => Host.math(.Log10, x, 0.0) + shift * Host.math(.Log10, 2.0, 0.0),
+        _ => Host.math(.Log, x, 0.0) + shift * 0.6931471805599453,
+    })
 }
