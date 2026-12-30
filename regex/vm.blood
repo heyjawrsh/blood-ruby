@@ -451,6 +451,9 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
         let ok: bool = match p.ops[pc] {
             .End => {
                 sc.steps = left
+                // A folded look-behind can end before the start: `(?i)(?<=ß)` steps back two
+                // characters and may read one. Onigmo takes that length for no match.
+                if s < at { return false }
                 set_spans(mut sc, p, if keep > s { s } else { keep }, s)
                 return true
             },

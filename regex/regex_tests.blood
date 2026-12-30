@@ -89,6 +89,7 @@ test "case folding" {
         Case { pat: "(?i)[ß]", sub: "SS", want: "0 2" },
         Case { pat: "(?i)k", sub: "\u{212a}", want: "0 3" },
         Case { pat: "(?i)σ", sub: "ς", want: "0 2" },
+        Case { pat: "(?i)(?<=ß)", sub: "xßy", want: "N" },
         Case { pat: "(?i)(ß)\\1", sub: "ßss", want: "N" },
     ]) == "ok"
 }

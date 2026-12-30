@@ -32,6 +32,10 @@ folds = ['ß', 'ẞ', 'ss', 'SS', 'sS', 'ſs', 'ſſ', 's', 'ſ', 'S', 'ﬁ', 'f
          'tt', 'straße', 'STRASSE', 'Strasse', 'maß', 'MASS', 'masse', 'assist', 'aßist', 'ﬅ', 'st', 'ﬆ', 'Ꭰ', 'ꭰ', 'ა', 'Ა']
 add[folds.flat_map { |f| [f, "[#{f}]", "[^#{f}]", "#{f}+", "(#{f})\\1", "(?<=#{f})x", "x#{f}y", "(?:#{f}|q)z?", "\\A#{f}\\z", "#{f}{2}", "(?-i:#{f})", "(?>#{f})"] }, folds + ['ssx', 'ßx', 'xßy', 'xssy', 'ßß', 'ssss', 'sßs'], 'i']
 add[folds.map { |f| "(?i:#{f})" }, folds]
+# A look-behind steps back by folded characters, so its body can end before the start.
+wide = ['ß', 'ss', 'ẞ', 'ﬁ', 'fi', 'ﬃ', 'ΐ', 'ᾳ', 'ŉ', 's', 'å', 'st']
+add[wide.flat_map { |f| ["(?<=#{f})", "(?<!#{f})", "(?<=x#{f})", "(?<=#{f})(?=x|y|)", "(?<=[#{f}])", "(?<=(?<!q)#{f})", "(?<=#{f})\\K", "x|(?<=#{f})"] },
+    wide.flat_map { |f| [f, "x#{f}", "#{f}x", "x#{f}y", "xx#{f}yy", "#{f}#{f}"] }, 'i']
 add[['[a-z]', '[^a-z]', '[A-Z]+', '[k-l]', '[^k]', '[\p{Lu}]', '\p{Lu}', '\p{Ll}', '\P{Lu}', '[^\p{Lu}]', '[[:upper:]]', '[[:lower:]]', '[[:^upper:]]', '(?a:[[:upper:]])', '(?a)[k]', '(?a)k', '(?a)\w', '\w', '[\w]', '[\W]', '[^\W]', '[s&&\w]', '[ß&&ß]', '[a-zß]', '[^a-zß]', '[ﬀ-ﬆ]', '[ß-ÿ]'],
     folds + %w[a Z q é É], 'i', '']
 
