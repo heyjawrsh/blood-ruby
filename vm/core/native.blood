@@ -5,18 +5,21 @@ namespace ruby.vm
 /// A method written in Blood: the class file it is in, and which one there.
 @derive(Copy)
 pub enum Native {
+    Argf(ArgfFn)
     Array(ArrayFn)
     Binding(BindingFn)
     Class(ClassFn)
     Comparable(ComparableFn)
     Complex(ComplexFn)
     Data(DataFn)
+    Dir(DirFn)
     Encoding(EncodingFn)
     Enumerable(EnumerableFn)
     Enumerator(EnumeratorFn)
     Env(EnvFn)
     Errno(ErrnoFn)
     Exception(ExceptionFn)
+    File(FileFn)
     Float(FloatFn)
     Gc(GcFn)
     Hash(HashFn)
@@ -25,6 +28,7 @@ pub enum Native {
     Kernel(KernelFn)
     KernelConvert(KernelConvertFn)
     KernelOutput(KernelOutputFn)
+    Load(LoadFn)
     Marshal(MarshalFn)
     MatchData(MatchDataFn)
     Math(MathFn)
@@ -53,26 +57,30 @@ pub enum Native {
 /// Runs a native. Gives its value, or `Undef` when it has started a frame that will give it.
 pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     match n {
+        .Argf(f) => f.run(mut vm, args)?,
         .Array(f) => f.run(mut vm, args)?,
         .Binding(f) => f.run(mut vm, args)?,
         .Class(f) => f.run(mut vm, args)?,
         .Comparable(f) => f.run(mut vm, args)?,
         .Complex(f) => f.run(mut vm, args)?,
         .Data(f) => f.run(mut vm, args)?,
+        .Dir(f) => f.run(mut vm, args)?,
         .Encoding(f) => f.run(mut vm, args)?,
         .Enumerable(f) => f.run(mut vm, args)?,
         .Enumerator(f) => f.run(mut vm, args)?,
         .Env(f) => f.run(mut vm, args)?,
         .Errno(f) => f.run(mut vm, args)?,
         .Exception(f) => f.run(mut vm, args)?,
+        .File(f) => f.run(mut vm, args)?,
         .Float(f) => f.run(mut vm, args)?,
-        .Gc(f) => f.run(mut vm, args)?,
+        .Gc(f) => f.run(mut vm, args),
         .Hash(f) => f.run(mut vm, args)?,
         .Integer(f) => f.run(mut vm, args)?,
         .Io(f) => f.run(mut vm, args)?,
         .Kernel(f) => f.run(mut vm, args)?,
         .KernelConvert(f) => f.run(mut vm, args)?,
         .KernelOutput(f) => f.run(mut vm, args)?,
+        .Load(f) => f.run(mut vm, args)?,
         .Marshal(f) => f.run(mut vm, args)?,
         .MatchData(f) => f.run(mut vm, args)?,
         .Math(f) => f.run(mut vm, args)?,
@@ -127,6 +135,10 @@ priv fn define_natives(mut vm: Vm) {
     GcFn.define(mut vm)
     HashFn.define(mut vm)
     IoFn.define(mut vm)
+    FileFn.define(mut vm)
+    DirFn.define(mut vm)
+    ArgfFn.define(mut vm)
+    LoadFn.define(mut vm)
     MarshalFn.define(mut vm)
     MatchDataFn.define(mut vm)
     MathFn.define(mut vm)
@@ -147,7 +159,7 @@ priv fn define_natives(mut vm: Vm) {
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
-priv const PRELUDE: [(str, str); 42] = [
+priv const PRELUDE: [(str, str); 46] = [
     ("<internal:kernel>", KERNEL_RUBY),
     ("<internal:kernel_convert>", KERNEL_CONVERT_RUBY),
     ("<internal:kernel_output>", KERNEL_OUTPUT_RUBY),
@@ -170,6 +182,10 @@ priv const PRELUDE: [(str, str); 42] = [
     ("<internal:hash>", HASH_RUBY),
     ("<internal:integer>", INTEGER_RUBY),
     ("<internal:io>", IO_RUBY),
+    ("<internal:file>", FILE_RUBY),
+    ("<internal:dir>", DIR_RUBY),
+    ("<internal:argf>", ARGF_RUBY),
+    ("<internal:load>", LOAD_RUBY),
     ("<internal:marshal>", MARSHAL_RUBY),
     ("<internal:match_data>", MATCH_DATA_RUBY),
     ("<internal:math>", MATH_RUBY),

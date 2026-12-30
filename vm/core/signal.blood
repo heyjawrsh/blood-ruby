@@ -1,16 +1,112 @@
-/// `Signal` and `trap`. Still to be written.
+/// `Signal`, `trap` and `SignalException`. How signals arrive is in `vm/signals.blood`.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum SignalFn { Todo }
+pub enum SignalFn { Trap, Names, NameOf, Initialize, Number }
 
-pub fn SignalFn.define(mut vm: Vm) {}
+pub fn SignalFn.define(mut vm: Vm) {
+    let c = Cls.SIGNAL
+    vm.def_function(c, "trap", .Signal(.Trap), 1, 2)
+    vm.function("trap", .Signal(.Trap), 1, 2)
+    vm.def_function(c, "list", .Signal(.Names), 0, 0)
+    vm.def_function(c, "signame", .Signal(.NameOf), 1, 1)
+    vm.def_private(Cls.SIGNAL_EXCEPTION, "initialize", .Signal(.Initialize), 0, 2)
+    vm.def(Cls.SIGNAL_EXCEPTION, "signo", .Signal(.Number), 0, 0)
+    vm.def_alias(Cls.SIGNAL_EXCEPTION, "signm", "message")
+}
 
-pub const SIGNAL_RUBY: str = ""
+pub const SIGNAL_RUBY: str = r##"
+class SignalException
+  def signm = message
+end
+"##
 
 pub fn SignalFn.run(f: SignalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .Trap => trap(mut vm, args)?,
+        .Names => {
+            let out = vm.new_hash()
+            vm.root(out)
+            for i in 0..SIGNAL_NAMES.len() { vm.hash_set(out, vm.new_str(SIGNAL_NAMES[i]), .Int(i.to_i64()))? }
+            vm.hash_set(out, vm.new_str("IOT"), .Int(6))?
+            vm.hash_set(out, vm.new_str("CLD"), .Int(20))?
+            out
+        },
+        .NameOf => {
+            let n = vm.to_i32(first)?
+            if n < 0 || n > 31 { .Nil } else { vm.new_str(SIGNAL_NAMES[n.to_u64()]) }
+        },
+        .Initialize => {
+            let .Exception(x) = vm.heap.body(me) else { return .Nil }
+            if vm.is_a(me, Cls.INTERRUPT) {
+                vm.heap.exceptions[x].message = if args.count > 0 { first } else { vm.new_str("Interrupt") }
+                vm.heap.exceptions[x].detail = .Int(2)
+                return .Nil
+            }
+            if args.count == 0 { fail vm.wrong_arguments(0, 1, 2) }
+            let n = vm.to_signal(first)?.to_i64()
+            if first is .Int(_) {
+                if n < 0 || n > 31 { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid signal number ($n)") }
+                vm.heap.exceptions[x].message = if args.count > 1 { vm.arg(args, 1) } else { vm.new_str("SIG${SIGNAL_NAMES[n.to_u64()]}") }
+            } else {
+                if args.count > 1 { fail vm.wrong_arguments(2, 1, 1) }
+                vm.heap.exceptions[x].message = vm.new_str("SIG${SIGNAL_NAMES[n.to_u64()]}")
+            }
+            vm.heap.exceptions[x].detail = .Int(n)
+            .Nil
+        },
+        .Number => if vm.heap.body(me) is .Exception(x) { vm.heap.exceptions[x].detail.or_nil() } else { .Nil },
+    }
+}
+
+/// Signals that the interpreter or the system keep for themselves.
+priv fn is_reserved(n: i32) -> bool { n == 4 || n == 8 || n == 10 || n == 11 || n == 26 }
+
+priv fn trap(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let signal = vm.to_signal(vm.arg(args, 0))?
+    if signal < 0 || signal > 31 { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid signal number ($signal)") }
+    let name = SIGNAL_NAMES[signal.to_u64()]
+    if is_reserved(signal) { fail vm.raise(Cls.ARGUMENT_ERROR, "can't trap reserved signal: SIG$name") }
+    if signal == 9 || signal == 17 { fail vm.os_error(OsError { code: 22 }, std.bytes.of_str("SIG$name")) }
+    let handler: Val = .Undef
+    let how: SignalAction = .Caught
+    if args.count > 1 {
+        let command = vm.arg(args, 1)
+        let text = if command is .Sym(s) { vm.symbols.text(s) } else if vm.heap.body(command) is .String(_) { std.text.from_utf8_lossy(vm.bytes_of(command)) } else { "?" }
+        if command is .Nil { how = .Ignored } else {
+            match text {
+                "" | "IGNORE" | "SIG_IGN" => how = .Ignored,
+                "DEFAULT" | "SIG_DFL" | "SYSTEM_DEFAULT" => how = .Default,
+                "EXIT" => handler = vm.new_str("EXIT"),
+                "?" => {
+                    if vm.heap.body(command) is .Proc(_) { handler = command } else {
+                        // Anything with `call`.
+                        let m = vm.call(command, vm.symbols.intern("method"), [vm.sym("call")])?
+                        vm.root(m)
+                        handler = vm.call(m, Id.TO_PROC, [])?
+                    }
+                },
+                _ => fail vm.raise(Cls.ARGUMENT_ERROR, "wrong trap - $text"),
+            }
+        }
+    } else {
+        if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+        handler = vm.block_val(args.block)
+    }
+    vm.root(handler)
+    let before = vm.traps.get_cloned(signal)
+    if how is .Ignored { handler = .Nil }
+    if how is .Default { let _ = vm.traps.remove(signal) } else { vm.traps.insert(signal, handler) }
+    if signal != 0 {
+        // INT and the like raise an exception by default, and have to be caught for that.
+        let raised = false
+        for n in RAISED_SIGNALS { if n == signal { raised = true } }
+        Host.on_signal(vm.signals, signal, if how is .Default && raised { .Caught } else { how })
+    }
+    match before {
+        .Some(v) => v,
+        .None => if signal == 0 { .Nil } else { vm.new_str("DEFAULT") },
     }
 }

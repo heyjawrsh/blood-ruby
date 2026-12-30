@@ -1,0 +1,391 @@
+/// Open files: the data of `IO` and `File` objects, reading and writing through their buffers, and
+/// errors of the system.
+///
+/// Descriptors 1 and 2 do not use the buffer here. What goes there passes through `vm.write_out` and
+/// `vm.write_err`, so that everything the interpreter prints comes out in order.
+namespace ruby.vm
+
+pub struct RFile {
+    /// The descriptor, -1 before `initialize` and after `close`.
+    pub fd: i32 = -1
+    /// For a pipe to a command: the descriptor to write to, when it is another one.
+    pub write_fd: i32 = -1
+    pub reads: bool = false
+    pub writes: bool = false
+    /// `initialize` has run.
+    pub made: bool = false
+    pub path: Vec<u8> = []
+    pub encoding: ruby.text.Encoding = .Utf8
+    pub binary: bool = false
+    /// What was read and not given out yet starts at `at`.
+    pub input: Vec<u8> = []
+    pub at: u64 = 0
+    /// What was written and not passed on yet.
+    pub output: Vec<u8> = []
+    pub sync: bool = false
+    /// Not a plain file, so reading can take for ever.
+    pub waits: bool = false
+    pub line: i64 = 0
+    /// The process at the other end, 0 for none.
+    pub child: i64 = 0
+    /// Leave the descriptor open when the object goes: the standard streams, and `autoclose = false`.
+    pub keep: bool = false
+}
+
+priv const CHUNK: u64 = 16_384
+priv const OUTPUT_CHUNK: u64 = 65_536
+
+/// The exception for a failed call to the system. `detail` comes after its text, as in
+/// `No such file or directory @ rb_sysopen - name`.
+pub fn Vm.os_error(mut vm: Vm, e: OsError, detail: [u8]) -> Unwind {
+    let text = std.bytes.of_str(errno_text(e.code.to_i64()))
+    if !detail.is_empty() {
+        text.push_str(if detail[0] == '@' { " " } else { " - " })
+        text.push_bytes(detail)
+    }
+    let u = vm.raise_bytes(errno_class(mut vm, e.code.to_i64()), text)
+    if u is .Raise(x) && vm.heap.body(x) is .Exception(at) { vm.heap.exceptions[at].detail = .Int(e.code.to_i64()) }
+    u
+}
+
+/// The same with the name CRuby gives for the place, and the path.
+pub fn Vm.path_error(mut vm: Vm, e: OsError, place: str, path: [u8]) -> Unwind {
+    let detail = std.bytes.of_str("@ $place - ")
+    detail.push_bytes(path)
+    vm.os_error(e, detail)
+}
+
+/// For calls whose failure changes nothing, such as closing a descriptor for good.
+pub fn ignore(result: Result<(), OsError>) {}
+
+/// A path argument: a string, or anything with `to_path`.
+pub fn Vm.to_path(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    let given = v
+    if !(vm.heap.body(v) is .String(_)) && vm.check_call(v, vm.symbols.intern("to_path"))? is .Some(p) {
+        vm.root(p)
+        given = p
+    }
+    let path = vm.bytes_of(vm.to_str(given)?)
+    for b in path { if b == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "path name contains null byte") } }
+    path
+}
+
+/// An `IO` object for a descriptor.
+pub fn Vm.new_file(mut vm: Vm, class: u32, move f: RFile) -> Val { vm.heap.new_file(class, f) }
+
+/// The place in `heap.files` of an `IO` that is open. Raises `IOError` for one that is not.
+pub fn Vm.open_file(mut vm: Vm, io: Val) -> u32 fails { Unwind } {
+    let .File(f) = vm.heap.body(io) else {
+        let class = vm.type_text(io)
+        fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected File)")
+    }
+    if !vm.heap.files[f].made { fail vm.raise(Cls.IO_ERROR, "uninitialized stream") }
+    if vm.heap.files[f].fd < 0 && vm.heap.files[f].write_fd < 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
+    f
+}
+
+pub fn Vm.file_to_read(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwind } {
+    let f = vm.open_file(io)?
+    if !vm.heap.files[f].reads || vm.heap.files[f].fd < 0 { fail vm.raise(Cls.IO_ERROR, "not opened for reading") }
+    if !vm.heap.files[f].output.is_empty() { vm.flush_file(f)? }
+    f
+}
+
+pub fn Vm.file_to_write(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwind } {
+    let f = vm.open_file(io)?
+    if !vm.heap.files[f].writes { fail vm.raise(Cls.IO_ERROR, "not opened for writing") }
+    vm.drop_input(f)
+    f
+}
+
+/// Forgets what was read ahead, and goes back to where the program thinks the file is.
+pub fn Vm.drop_input(mut vm: Vm, f: u32) needs { Host } {
+    let ahead = vm.heap.files[f].input.len() - vm.heap.files[f].at
+    if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { OsError { .. } => 0 } }
+    vm.heap.files[f].input.clear()
+    vm.heap.files[f].at = 0
+}
+
+/// Waits until a descriptor can be read from or written to. Signals are dealt with meanwhile.
+pub fn Vm.wait_for(mut vm: Vm, fd: i32, write: bool) needs { Host } fails { Unwind } {
+    loop {
+        let files: Vec<FileWait> = [FileWait { fd, write }]
+        let n = Host.wait_files(mut files, 20) catch {
+            // EINTR
+            OsError { code } => if code == 4 { 0 } else { return },
+        }
+        if n > 0 { return }
+        vm.interrupts()?
+    }
+}
+
+/// Reads another piece into the buffer. False at the end of the file.
+pub fn Vm.fill_file(mut vm: Vm, f: u32) -> bool needs { Host } fails { Unwind } {
+    if vm.heap.files[f].at >= vm.heap.files[f].input.len() {
+        vm.heap.files[f].input.clear()
+        vm.heap.files[f].at = 0
+    }
+    loop {
+        if vm.heap.files[f].waits { vm.wait_for(vm.heap.files[f].fd, false)? }
+        // Another thread or a handler can have closed it.
+        if vm.heap.files[f].fd < 0 { fail vm.raise(Cls.IO_ERROR, "stream closed in another thread") }
+        let more = Host.read_file(vm.heap.files[f].fd, CHUNK) catch {
+            OsError { code } => {
+                // EINTR, EAGAIN
+                if code == 4 || code == 35 { continue }
+                let path = vm.heap.files[f].path.clone()
+                fail vm.path_error(OsError { code }, "io_fread", path)
+            },
+        }
+        if more.is_empty() { return false }
+        vm.heap.files[f].input.push_bytes(more)
+        return true
+    }
+}
+
+/// Takes `n` bytes that are in the buffer.
+pub fn Vm.take_input(mut vm: Vm, f: u32, n: u64) -> Vec<u8> {
+    let from = vm.heap.files[f].at
+    let to = std.num.min(from + n, vm.heap.files[f].input.len())
+    let out = vm.heap.files[f].input.view_of()[from..to].to_vec()
+    vm.heap.files[f].at = to
+    out
+}
+
+/// Bytes in the buffer.
+pub fn Vm.input_ready(vm: Vm, f: u32) -> u64 { vm.heap.files[f].input.len() - vm.heap.files[f].at }
+
+/// Everything up to the end of the file, or `limit` bytes.
+pub fn Vm.read_bytes(mut vm: Vm, f: u32, limit: Option<u64>) -> Vec<u8> needs { Host } fails { Unwind } {
+    loop {
+        if limit is .Some(n) && vm.input_ready(f) >= n { return vm.take_input(f, n) }
+        if vm.input_ready(f) > RString.MAX_LEN { fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory") }
+        if !vm.fill_file(f)? { return vm.take_input(f, vm.input_ready(f)) }
+    }
+}
+
+/// The next line: up to and with `separator`, or the rest of the file without one, or at most `limit`
+/// bytes unless that is negative. An empty separator is for paragraphs. `.None` at the end.
+pub fn Vm.read_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: i64) -> Option<Vec<u8>> needs { Host } fails { Unwind } {
+    if limit == 0 { return .Some([]) }
+    let paragraph = separator is .Some(s) && s.is_empty()
+    if paragraph {
+        // Empty lines in front do not count.
+        loop {
+            if vm.input_ready(f) == 0 && !vm.fill_file(f)? { return .None }
+            if vm.heap.files[f].input[vm.heap.files[f].at] != '\n' { break }
+            vm.heap.files[f].at += 1
+        }
+    }
+    let end: Vec<u8> = if paragraph { b"\n\n" } else { separator ?? [] }
+    // What the search has been through, counted from `at`.
+    let seen: u64 = 0
+    loop {
+        let from = vm.heap.files[f].at
+        let ready = vm.input_ready(f)
+        if !end.is_empty() && ready > 0 {
+            let start = from + seen
+            let found = if end.len() == 1 { byte_from(vm.heap.files[f].input, end[0], start) } else { find_bytes(vm.heap.files[f].input, end, start) }
+            if found is .Some(at) {
+                let size = at + end.len() - from
+                if limit < 0 || size.to_i64() <= limit {
+                    let line = vm.take_input(f, size)
+                    if paragraph { vm.skip_newlines(f)? }
+                    return .Some(line)
+                }
+            }
+            seen = if ready >= end.len() { ready + 1 - end.len() } else { 0 }
+        }
+        if limit > 0 && ready >= limit.to_u64() {
+            // A character is not cut in two.
+            let size = limit.to_u64()
+            let extra: u64 = 0
+            while extra < 4 && vm.heap.files[f].encoding is .Utf8 {
+                if vm.input_ready(f) <= size && !vm.fill_file(f)? { break }
+                let next = vm.heap.files[f].input[vm.heap.files[f].at + size]
+                if next & 0xc0 != 0x80 { break }
+                size += 1
+                extra += 1
+            }
+            return .Some(vm.take_input(f, size))
+        }
+        if !vm.fill_file(f)? {
+            let rest = vm.take_input(f, vm.input_ready(f))
+            return if rest.is_empty() { .None } else { .Some(rest) }
+        }
+    }
+}
+
+priv fn Vm.skip_newlines(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
+    loop {
+        if vm.input_ready(f) == 0 && !vm.fill_file(f)? { return }
+        if vm.heap.files[f].input[vm.heap.files[f].at] != '\n' { return }
+        vm.heap.files[f].at += 1
+    }
+}
+
+priv fn byte_from(bytes: [u8], b: u8, from: u64) -> Option<u64> {
+    for i in from..bytes.len() { if bytes[i] == b { return .Some(i) } }
+    .None
+}
+
+/// The descriptor that writing goes to.
+pub fn RFile.target(f: RFile) -> i32 { if f.write_fd >= 0 { f.write_fd } else { f.fd } }
+
+/// Writes to a file that `file_to_write` gave.
+pub fn Vm.write_bytes(mut vm: Vm, f: u32, bytes: [u8]) needs { Host } fails { Unwind } {
+    let fd = vm.heap.files[f].target()
+    if fd == 1 {
+        vm.write_out(bytes)
+        if vm.heap.files[f].sync { vm.flush() }
+        return
+    }
+    if fd == 2 {
+        vm.write_err(bytes)
+        return
+    }
+    vm.heap.files[f].output.push_bytes(bytes)
+    if vm.heap.files[f].sync || vm.heap.files[f].output.len() >= OUTPUT_CHUNK { vm.flush_file(f)? }
+}
+
+/// Passes on what `write_bytes` holds back.
+pub fn Vm.flush_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
+    let fd = vm.heap.files[f].target()
+    if fd == 1 { vm.flush() }
+    if vm.heap.files[f].output.is_empty() { return }
+    let bytes = std.mem.take(mut vm.heap.files[f].output)
+    if vm.push_out(fd, bytes) is .Some(e) {
+        let path = vm.heap.files[f].path.clone()
+        fail vm.os_error(e, path)
+    }
+}
+
+/// Writes everything, however many calls it takes. Gives the error if there is one.
+priv fn Vm.push_out(mut vm: Vm, fd: i32, bytes: [u8]) -> Option<OsError> needs { Host } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try Host.write_file(fd, bytes[at..]) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if e.code == 4 { continue }
+                if e.code == 35 {
+                    let files: Vec<FileWait> = [FileWait { fd, write: true }]
+                    let _ = Host.wait_files(mut files, 1000) catch { OsError { .. } => 0 }
+                    continue
+                }
+                return .Some(e)
+            },
+        }
+    }
+    .None
+}
+
+/// Closes both ends. The buffer is written first.
+pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
+    let flushed = try vm.flush_file(f)
+    let fd = vm.heap.files[f].fd
+    let write_fd = vm.heap.files[f].write_fd
+    vm.heap.files[f].fd = -1
+    vm.heap.files[f].write_fd = -1
+    vm.heap.files[f].input.clear()
+    vm.heap.files[f].at = 0
+    if write_fd >= 0 && write_fd != fd { ignore(try Host.close_file(write_fd)) }
+    if fd >= 0 { ignore(try Host.close_file(fd)) }
+    let child = vm.heap.files[f].child
+    if child != 0 {
+        vm.heap.files[f].child = 0
+        vm.wait_process(child)?
+    }
+    flushed?
+}
+
+/// Writes out and closes the files whose objects the collector has freed.
+pub fn Vm.close_lost(mut vm: Vm) needs { Host } {
+    for f in std.mem.take(mut vm.heap.lost_files) {
+        if !f.output.is_empty() { let _ = vm.push_out(f.target(), f.output) }
+        if f.write_fd > 2 && f.write_fd != f.fd { ignore(try Host.close_file(f.write_fd)) }
+        if f.fd > 2 { ignore(try Host.close_file(f.fd)) }
+    }
+}
+
+/// Writes out every buffer, at the end of the program.
+pub fn Vm.flush_all(mut vm: Vm) needs { Host } {
+    vm.flush()
+    for i in 0..vm.heap.files.len() {
+        if vm.heap.files[i].target() >= 0 && !vm.heap.files[i].output.is_empty() {
+            // The program is over: nobody is left to tell.
+            let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => vm.heap.files[i].output.clear() }
+        }
+    }
+}
+
+// Opening.
+
+pub const WRITE_ONLY: i32 = 1
+pub const READ_WRITE: i32 = 2
+pub const FILE_APPEND: i32 = 0x8
+pub const FILE_CREATE: i32 = 0x200
+pub const FILE_TRUNCATE: i32 = 0x400
+pub const FILE_EXCLUSIVE: i32 = 0x800
+/// Programs started from this one do not get it.
+pub const FILE_PRIVATE: i32 = 0x100_0000
+
+/// How to open a file: what `"r+b:utf-8"` and the keywords say.
+@derive(Copy)
+pub struct OpenMode { pub flags: i32 = 0, pub binary: bool = false, pub encoding: Option<ruby.text.Encoding> = .None }
+
+/// Reads a mode, a string or a number.
+pub fn Vm.open_mode(mut vm: Vm, v: Val) -> OpenMode needs { Host } fails { Unwind } {
+    if v is .Nil | .Undef { return OpenMode {} }
+    if v is .Int(_) { return OpenMode { flags: vm.to_i32(v)?.to_i32() } }
+    let whole = vm.bytes_of(vm.to_str(v)?)
+    let end = find_bytes(whole, b":", 0) ?? whole.len()
+    let mode = OpenMode {}
+    let bad = whole.is_empty()
+    for i in 0..end {
+        match whole[i] {
+            'r' if i == 0 => {},
+            'w' if i == 0 => mode.flags = WRITE_ONLY | FILE_CREATE | FILE_TRUNCATE,
+            'a' if i == 0 => mode.flags = WRITE_ONLY | FILE_CREATE | FILE_APPEND,
+            '+' if i > 0 => mode.flags = (mode.flags & ~WRITE_ONLY) | READ_WRITE,
+            'b' if i > 0 => mode.binary = true,
+            't' if i > 0 => {},
+            'x' if i > 0 && whole[0] == 'w' => mode.flags |= FILE_EXCLUSIVE,
+            _ => bad = true,
+        }
+    }
+    if end == 0 { bad = true }
+    if bad {
+        let text = std.text.from_utf8_lossy(whole)
+        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid access mode $text")
+    }
+    if end < whole.len() { mode.encoding = file_encoding(whole[end + 1..]) }
+    mode
+}
+
+/// The encoding that text from a file gets, by the name after the colon of a mode. The second name, to
+/// convert to, does not count here.
+pub fn file_encoding(name: [u8]) -> Option<ruby.text.Encoding> {
+    let end = find_bytes(name, b":", 0) ?? name.len()
+    let small: Vec<u8> = []
+    for b in name[0..end] { small.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    match std.text.from_utf8_lossy(small) {
+        "utf-8" | "bom|utf-8" => .Some(.Utf8),
+        "us-ascii" | "ascii" => .Some(.UsAscii),
+        "ascii-8bit" | "binary" => .Some(.Binary),
+        _ => .None,
+    }
+}
+
+/// Fills in a file object for a descriptor opened with `mode`.
+pub fn Vm.set_up_file(mut vm: Vm, f: u32, fd: i32, mode: OpenMode, path: [u8]) needs { Host } {
+    let access = mode.flags & 3
+    vm.heap.files[f].fd = fd
+    vm.heap.files[f].made = true
+    vm.heap.files[f].reads = access != WRITE_ONLY
+    vm.heap.files[f].writes = access != 0
+    vm.heap.files[f].binary = mode.binary
+    vm.heap.files[f].encoding = mode.encoding ?? (if mode.binary { ruby.text.Encoding.Binary } else { ruby.text.Encoding.Utf8 })
+    vm.heap.files[f].path = path.to_vec()
+    vm.heap.files[f].waits = match try Host.file_info(fd) { .Ok(i) => i.mode & 0xf000 != 0x8000, .Err(_) => true }
+}

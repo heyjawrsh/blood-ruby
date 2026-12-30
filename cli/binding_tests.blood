@@ -1,3 +1,22 @@
 /// Tests for `vm/core/binding.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "eval sees and changes the variables around it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = 1; eval(\"a += 1; b = 5\"); print a, defined?(b).inspect, eval(\"[a, __FILE__, __LINE__]\", nil, \"f.rb\", 7)", "2nil[2, \"f.rb\", 7]"),
+            ("def m(x) = binding; b = m(4); b.local_variable_set(:y, 6); eval(\"z = x + y\", b); print b.local_variables, b.eval(\"z\"), b.local_variable_defined?(:q), b.receiver", "[:z, :y, :x]10falsemain"),
+
+            ("begin; eval(\"1 +\"); rescue SyntaxError; print \"bad\"; end; print eval(\"BEGIN { print 1 }; 2\")", "bad12"),
+        ])?
+    }
+}
+
+test "instance_eval and class_eval take text" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class A; X = 3; end; A.class_eval(\"def f = X; @c = 1\"); print A.new.f, A.instance_variable_get(:@c); o = Object.new; o.instance_eval(\"@v = 2; def g = @v\"); print o.g, o.singleton_methods", "312[:g]"),
+        ])?
+    }
+}

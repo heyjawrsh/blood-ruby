@@ -1,16 +1,350 @@
-/// `ObjectSpace` with `WeakMap` and `WeakKeyMap`. Still to be written.
+/// `ObjectSpace` with `WeakMap` and `WeakKeyMap`.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum ObjectSpaceFn { Todo }
+pub enum ObjectSpaceFn { List, Counts, AddFinalizer, DropFinalizers, NewWeak, WeakGet, WeakKey, WeakSet, WeakDelete, WeakPairs, WeakClear }
 
-pub fn ObjectSpaceFn.define(mut vm: Vm) {}
+pub fn ObjectSpaceFn.define(mut vm: Vm) {
+    vm.def_primitive("objects", .ObjectSpace(.List))
+    vm.def_primitive("object_counts", .ObjectSpace(.Counts))
+    vm.def_primitive("add_finalizer", .ObjectSpace(.AddFinalizer))
+    vm.def_primitive("drop_finalizers", .ObjectSpace(.DropFinalizers))
+    vm.def_primitive("weak_new", .ObjectSpace(.NewWeak))
+    // These two give `Undef`'s stand-in, the map itself, when there is no such key.
+    vm.def_primitive("weak_get", .ObjectSpace(.WeakGet))
+    vm.def_primitive("weak_key", .ObjectSpace(.WeakKey))
+    vm.def_primitive("weak_set", .ObjectSpace(.WeakSet))
+    vm.def_primitive("weak_delete", .ObjectSpace(.WeakDelete))
+    vm.def_primitive("weak_pairs", .ObjectSpace(.WeakPairs))
+    vm.def_primitive("weak_clear", .ObjectSpace(.WeakClear))
+}
 
-pub const OBJECT_SPACE_RUBY: str = ""
+pub const OBJECT_SPACE_RUBY: str = r##"
+module ObjectSpace
+  class << self
+    def each_object(mod = nil)
+      return to_enum(:each_object, mod || false) unless block_given?
+      raise TypeError, "class or module required" unless mod.nil? || mod == false || Module === mod
+      found = Primitive.objects(mod || nil)
+      found.each { |object| yield object }
+      found.size
+    end
+
+    def garbage_collect(full_mark: true, immediate_mark: true, immediate_sweep: true) = Primitive.gc_start(nil)
+
+    def count_objects(result = {})
+      raise TypeError, "non-hash given" unless Hash === result
+      Primitive.object_counts(nil).each { |name, count| result[name] = count }
+      result
+    end
+
+    def define_finalizer(object, callable = (missing = true; nil), &block)
+      if missing
+        raise ArgumentError, "tried to create Proc object without a block" unless block
+        callable = block
+      end
+      raise ArgumentError, "cannot define finalizer for #{object.class}" if Integer === object || Symbol === object || Float === object || nil == object || true == object || false == object
+      raise ArgumentError, "wrong type argument #{callable.class} (should be callable)" unless callable.respond_to?(:call, true)
+      Primitive.add_finalizer(object, callable)
+      [0, callable]
+    end
+
+    def undefine_finalizer(object)
+      Primitive.check_frozen(object)
+      Primitive.drop_finalizers(object)
+      object
+    end
+  end
+
+  class WeakMap
+    include Enumerable
+
+    def self.allocate = Primitive.weak_new(super, true)
+    def self.new = allocate
+
+    def [](key)
+      found = Primitive.weak_get(self, key)
+      found.equal?(self) ? nil : found
+    end
+
+    def []=(key, value)
+      Primitive.weak_set(self, key, value)
+    end
+
+    def key?(key) = !Primitive.weak_get(self, key).equal?(self)
+    alias include? key?
+    alias member? key?
+
+    def delete(key)
+      found = Primitive.weak_delete(self, key)
+      return found unless found.equal?(self)
+      block_given? ? yield(key) : nil
+    end
+
+    def size = Primitive.weak_pairs(self).size
+    alias length size
+    def keys = Primitive.weak_pairs(self).map { |key, _| key }
+    def values = Primitive.weak_pairs(self).map { |_, value| value }
+
+    def each
+      raise LocalJumpError, "no block given" unless block_given?
+      Primitive.weak_pairs(self).each { |key, value| yield key, value }
+      self
+    end
+    alias each_pair each
+
+    def each_key
+      raise LocalJumpError, "no block given" unless block_given?
+      keys.each { |key| yield key }
+      self
+    end
+
+    def each_value
+      raise LocalJumpError, "no block given" unless block_given?
+      values.each { |value| yield value }
+      self
+    end
+
+    def inspect
+      start = Primitive.default_inspect(self).chop
+      show = ->(value) { Integer === value || Symbol === value || nil == value || true == value || false == value || Float === value ? value.inspect : Primitive.default_inspect(value) }
+      pairs = Primitive.weak_pairs(self).map { |key, value| "#{show.(key)} => #{show.(value)}" }
+      pairs.empty? ? "#{start}>" : "#{start}: #{pairs.join(", ")}>"
+    end
+  end
+
+  class WeakKeyMap
+    def self.allocate = Primitive.weak_new(super, false)
+    def self.new = allocate
+
+    def [](key)
+      found = Primitive.weak_get(self, key)
+      found.equal?(self) ? nil : found
+    end
+
+    def []=(key, value)
+      raise ArgumentError, "WeakKeyMap keys must be garbage collectable" if Integer === key || Symbol === key || Float === key || nil == key || true == key || false == key
+      Primitive.weak_set(self, key, value)
+    end
+
+    def key?(key) = !Primitive.weak_get(self, key).equal?(self)
+
+    def getkey(key)
+      found = Primitive.weak_key(self, key)
+      found.equal?(self) ? nil : found
+    end
+
+    def delete(key)
+      found = Primitive.weak_delete(self, key)
+      return found unless found.equal?(self)
+      block_given? ? yield(key) : nil
+    end
+
+    def clear
+      Primitive.weak_clear(self)
+      self
+    end
+
+    def inspect = "#{Primitive.default_inspect(self).chop} size=#{Primitive.weak_pairs(self).size}>"
+  end
+end
+"##
+
+/// A table that does not keep its objects alive.
+pub struct RWeak {
+    /// Keys are the same only when they are one object. Otherwise by `eql?`, and then the table keeps its
+    /// values alive as long as their keys.
+    pub by_identity: bool
+    /// Entries by the hash code of the key.
+    pub buckets: Map<u64, Vec<RPair>>
+}
 
 pub fn ObjectSpaceFn.run(f: ObjectSpaceFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .List => {
+            let wanted = if me is .Obj(id) { id } else { NONE }
+            let out: Vec<Val> = []
+            for i in 0..vm.heap.slots.len() {
+                let slot = vm.heap.slots[i]
+                if slot.class == NONE || slot.body is .Free || i == Cls.PRIMITIVE.to_u64() { continue }
+                if slot.body is .Class(c) && vm.heap.classes[c].kind is .Singleton { continue }
+                let v: Val = .Obj(i.to_u32())
+                if v.same(vm.library) { continue }
+                if wanted == NONE || vm.is_a(v, wanted) { out.push(v) }
+            }
+            vm.new_array(out)
+        },
+        .Counts => {
+            let names: [str; 14] = [
+                "TOTAL", "FREE", "T_OBJECT", "T_CLASS", "T_MODULE", "T_FLOAT", "T_STRING", "T_ARRAY", "T_HASH", "T_BIGNUM", "T_FILE", "T_DATA", "T_COMPLEX", "T_RATIONAL",
+            ]
+            let counts: Vec<i64> = Vec.filled(names.len(), 0)
+            counts[0] = vm.heap.slots.len().to_i64()
+            for slot in vm.heap.slots {
+                let at: u64 = match slot.body {
+                    .Free => 1,
+                    .Object(_) => 2,
+                    .Class(c) => if vm.heap.classes[c].kind is .Module { 4 } else { 3 },
+                    .String(_) => 6,
+                    .Array(_) => 7,
+                    .Hash(_) => 8,
+                    .Big(_) => 9,
+                    .File(_) => 10,
+                    .Complex(_) => 12,
+                    .Rational(_) => 13,
+                    _ => 11,
+                }
+                counts[at] += 1
+            }
+            let out: Vec<Val> = []
+            for i in 0..names.len() { out.push(vm.new_array([vm.sym(names[i]), .Int(counts[i])])) }
+            vm.new_array(out)
+        },
+        .AddFinalizer => {
+            let .Obj(id) = me else {
+                let class = vm.class_text(vm.class_of(me))
+                fail vm.raise(Cls.ARGUMENT_ERROR, "cannot define finalizer for $class")
+            }
+            vm.check_frozen(me)?
+            let list: Vec<Val> = vm.heap.finalizers.get_cloned(id) ?? []
+            list.push(first)
+            vm.heap.finalizers.insert(id, list)
+            vm.heap.slots[id].flags |= Flag.FINALIZED
+            .Nil
+        },
+        .DropFinalizers => {
+            if me is .Obj(id) {
+                let _ = vm.heap.finalizers.remove(id)
+                vm.heap.slots[id].flags &= ~Flag.FINALIZED
+            }
+            .Nil
+        },
+        .NewWeak => {
+            vm.set_data(me, .Weak(RWeak { by_identity: first.truthy(), buckets: Map.new() }))
+            me
+        },
+        .WeakGet | .WeakKey | .WeakDelete => {
+            let (code, at) = find(mut vm, me, first)?
+            if at == NONE { return me }
+            let d = vm.data_at(me)
+            if vm.heap.data[d] is .Weak(w) {
+                let list = w.buckets.get_cloned(code) ?? []
+                let entry = list[at]
+                if f is .WeakKey { return entry.first }
+                if f is .WeakDelete {
+                    let _ = list.remove(at.to_u64()) ?? entry
+                    let data = vm.take_data(me)
+                    if move data is .Weak(w) {
+                        if list.is_empty() { let _ = w.buckets.shift_remove(code) } else { w.buckets.insert(code, list) }
+                        vm.set_data(me, .Weak(w))
+                    }
+                }
+                return entry.second
+            }
+            me
+        },
+        .WeakSet => {
+            let value = vm.arg(args, 1)
+            let (code, at) = find(mut vm, me, first)?
+            let data = vm.take_data(me)
+            if move data is .Weak(w) {
+                let list = w.buckets.get_cloned(code) ?? []
+                if at == NONE { list.push(RPair { first, second: value }) } else { list[at].second = value }
+                w.buckets.insert(code, list)
+                vm.set_data(me, .Weak(w))
+            }
+            value
+        },
+        .WeakPairs => {
+            let pairs: Vec<RPair> = []
+            let d = vm.data_at(me)
+            if d != NONE && vm.heap.data[d] is .Weak(w) { for list in w.buckets.values_view() { for p in list { pairs.push(p) } } }
+            let out: Vec<Val> = []
+            for p in pairs { out.push(vm.new_array([p.first, p.second])) }
+            vm.new_array(out)
+        },
+        .WeakClear => {
+            vm.set_data(me, .Weak(RWeak { by_identity: false, buckets: Map.new() }))
+            .Nil
+        },
     }
+}
+
+/// The hash code of `key` in a weak table, and where in that bucket the key is, or `NONE`.
+priv fn find(mut vm: Vm, table: Val, key: Val) -> (u64, u32) needs { Host } fails { Unwind } {
+    let d = vm.data_at(table)
+    if d == NONE { return (0, NONE) }
+    let by_identity = if vm.heap.data[d] is .Weak(w) { w.by_identity } else { true }
+    let code = if by_identity { identity_code(key) } else { vm.hash_code(key)? }
+    let list: Vec<RPair> = if vm.heap.data[d] is .Weak(w) { w.buckets.get_cloned(code) ?? [] } else { [] }
+    for i in 0..list.len() {
+        if list[i].first.same(key) || (!by_identity && vm.eql(list[i].first, key)?) { return (code, i.to_u32()) }
+    }
+    (code, NONE)
+}
+
+priv fn identity_code(v: Val) -> u64 {
+    match v {
+        .Undef | .Nil => 0,
+        .False => 1,
+        .True => 2,
+        .Int(n) => (n.to_f64() * 8.0).to_bits() | 3,
+        .Flo(x) => x.to_bits(),
+        .Sym(s) => (s.to_u64() << 3) | 4,
+        .Obj(id) => (id.to_u64() << 3) | 5,
+    }
+}
+
+/// Takes out what the collector is about to free. Between `trace` and `sweep`.
+pub fn Heap.clean_weak(mut h: Heap) {
+    for i in 0..h.data.len() {
+        if !(h.data[i] is .Weak(_)) { continue }
+        let data = std.mem.replace(mut h.data[i], .None)
+        if move data is .Weak(w) {
+            for code in w.buckets.keys_view().to_vec() {
+                let old = w.buckets.get_cloned(code) ?? []
+                let kept: Vec<RPair> = []
+                for p in old { if h.is_marked(p.first) && h.is_marked(p.second) { kept.push(p) } }
+                if kept.is_empty() { let _ = w.buckets.shift_remove(code) } else if kept.len() != old.len() { w.buckets.insert(code, kept) }
+            }
+            h.data[i] = .Weak(w)
+        }
+    }
+}
+
+priv fn Heap.is_marked(h: Heap, v: Val) -> bool { if v is .Obj(id) { h.slots[id].flags & Flag.MARKED != 0 } else { true } }
+
+/// Runs the finalizers of objects that are gone. What goes wrong in one is only printed.
+pub fn Vm.run_finalizers(mut vm: Vm) needs { Host } {
+    while !vm.heap.finished.is_empty() {
+        let last = vm.heap.finished.len() - 1
+        let (number, list) = vm.heap.finished[last].clone()
+        vm.heap.finished.truncate(last)
+        let before = vm.held.len()
+        for f in list { vm.root(f) }
+        for f in list {
+            let result = try vm.call(f, Id.CALL, [.Int(number)])
+            if result is .Err(.Raise(e)) && !(vm.verbose is .Nil) {
+                vm.root(e)
+                let shown = std.text.from_utf8_lossy(vm.quick_inspect(f))
+                vm.warn("Exception in finalizer $shown")
+                match try vm.full_message(e) { .Ok(text) => vm.write_err(text), .Err(_) => {} }
+            }
+        }
+        vm.held.truncate(before)
+    }
+}
+
+/// At the end of the program: every finalizer that is left.
+pub fn Vm.finish_objects(mut vm: Vm) needs { Host } {
+    vm.run_finalizers()
+    for i in 0..vm.heap.finalizers.len() {
+        let id = vm.heap.finalizers.keys_view()[i]
+        let list = vm.heap.finalizers.values_view()[i].clone()
+        vm.heap.finished.push((vm.heap.object_id(id), list))
+    }
+    vm.heap.finalizers = Map.new()
+    vm.run_finalizers()
 }

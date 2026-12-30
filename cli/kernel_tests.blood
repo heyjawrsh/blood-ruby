@@ -1,3 +1,22 @@
 /// Tests for `vm/core/kernel.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "special global variables check what they get" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; $$$$ = 1; rescue NameError => e; print e.message; end; begin; $$, = 1; rescue TypeError => e; print e.message; end; $$; = nil; $$stdout = $$stdout; begin; $$stdout = 1; rescue TypeError => e; print e.message; end", "$$$$ is a read-only variablevalue of $$, must be String$$stdout must have write method, Integer given"),
+            ("def m = $$_ = \"in\"; $$_ = \"out\"; print m, $$_; $$. = 7; print $$.; alias $$zed $$.; print $$zed, defined?($$nope).inspect, global_variables.include?(:$$zed)", "inout77niltrue"),
+            ("trace_var(:$$t, proc { |v| print v }); $$t = 1; $$t, x = 2, 3; untrace_var(:$$t); $$t = 4; trace_var(:$$t) { $$t = 9 }; $$t = 5; print $$t", "129"),
+        ])?
+    }
+}
+
+test "files are loaded, once with require and each time with load" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("f = \"./req#{$$$$}.rb\"; File.write(f, \"$$n = $$n.to_i + 1; class Zed; end; return; $$n = 9\"); at_exit { File.unlink(f) }; print require(f), require(f), $$n, load(f), $$n; begin; require \"no/way\"; rescue LoadError => e; print e.message, e.path; end", "truefalse1true2cannot load such file -- no/wayno/way"),
+            ("n = \"aut#{$$$$}\"; File.write(\"#{n}.rb\", \"module Lazy; V = 1; end\"); at_exit { File.unlink(\"#{n}.rb\") }; $$: << \".\"; autoload(:Lazy, n); print Object.autoload?(:Lazy) == n, defined?(Lazy), Object.const_defined?(:Lazy), Lazy::V, autoload?(:Lazy).inspect; module Lazy; print V; end", "trueconstanttrue1nil1"),
+        ])?
+    }
+}

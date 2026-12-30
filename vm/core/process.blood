@@ -1,9 +1,14 @@
-/// `Process`, `Process::Status`, and the `Kernel` functions about the process: `exit`, `abort`, `at_exit`,
-/// `sleep`.
+/// `Process`, `Process::Status`, the `Kernel` functions about the process (`exit`, `abort`, `at_exit`,
+/// `sleep`), and those that start others (`spawn`, `system`, backquotes, `exec`, `fork`, `IO.popen`).
+///
+/// Starting another program is `fork` and then `exec`, both in the prelude: the child sets up its files
+/// in Ruby, and tells the parent through a pipe when the program cannot be started.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum ProcessFn { Exit, ExitNow, Abort, AtExit, Sleep }
+pub enum ProcessFn {
+    Exit, ExitNow, Abort, AtExit, Sleep, ProcessId(IdKind), Kill, Fork, Exec, Wait, Dup, CloseFile, Clock, CpuTime, StatusOf, FlushAll, WriteFile, ReadFile, LastStatus, SetSignals
+}
 
 pub fn ProcessFn.define(mut vm: Vm) {
     vm.function("exit", .Process(.Exit), 0, 1)
@@ -11,11 +16,345 @@ pub fn ProcessFn.define(mut vm: Vm) {
     vm.function("abort", .Process(.Abort), 0, 1)
     vm.function("at_exit", .Process(.AtExit), 0, 0)
     vm.function("sleep", .Process(.Sleep), 0, 1)
+    let p = Cls.PROCESS
+    vm.def_function(p, "exit", .Process(.Exit), 0, 1)
+    vm.def_function(p, "exit!", .Process(.ExitNow), 0, 1)
+    vm.def_function(p, "abort", .Process(.Abort), 0, 1)
+    vm.def_function(p, "kill", .Process(.Kill), 2, NONE)
+    let ids: [(str, IdKind); 6] = [
+        ("pid", .Process), ("ppid", .Parent), ("uid", .User), ("euid", .EffectiveUser), ("gid", .Group), ("egid", .EffectiveGroup),
+    ]
+    for (name, kind) in ids { vm.def_function(p, name, .Process(.ProcessId(kind)), 0, 0) }
+    vm.def_function(p, "last_status", .Process(.LastStatus), 0, 0)
+    vm.def_primitive("process_fork", .Process(.Fork))
+    vm.def_primitive("process_exec", .Process(.Exec))
+    vm.def_primitive("process_wait", .Process(.Wait))
+    vm.def_primitive("process_dup", .Process(.Dup))
+    vm.def_primitive("process_close", .Process(.CloseFile))
+    vm.def_primitive("process_clock", .Process(.Clock))
+    vm.def_primitive("process_cpu_time", .Process(.CpuTime))
+    vm.def_primitive("process_status", .Process(.StatusOf))
+    vm.def_primitive("process_flush", .Process(.FlushAll))
+    vm.def_primitive("process_write", .Process(.WriteFile))
+    vm.def_primitive("process_read", .Process(.ReadFile))
 }
 
-pub const PROCESS_RUBY: str = ""
+pub const PROCESS_RUBY: str = r##"
+module Process
+  WNOHANG = 1
+  WUNTRACED = 2
+  CLOCK_REALTIME = 0
+  CLOCK_MONOTONIC = 6
+  CLOCK_MONOTONIC_RAW = 4
+  CLOCK_UPTIME_RAW = 8
+  CLOCK_PROCESS_CPUTIME_ID = 12
+  CLOCK_THREAD_CPUTIME_ID = 16
+  RLIM_INFINITY = 9223372036854775807
+  PRIO_PROCESS = 0
+  PRIO_PGRP = 1
+  PRIO_USER = 2
+
+  class Status
+    def pid = @pid
+    def to_i = @status
+    def exited? = @status & 127 == 0
+    def exitstatus = exited? ? @status >> 8 & 255 : nil
+    def signaled? = @status & 127 != 0 && @status & 127 != 127
+    def termsig = signaled? ? @status & 127 : nil
+    def stopped? = @status & 127 == 127
+    def stopsig = stopped? ? @status >> 8 & 255 : nil
+    def coredump? = @status & 128 != 0
+    def success? = exited? ? exitstatus == 0 : nil
+    def ==(other) = Status === other ? to_i == other.to_i : to_i == other
+
+    def to_s
+      text = "pid #{@pid}"
+      text += " exit #{exitstatus}" if exited?
+      if signaled?
+        name = Signal.signame(termsig)
+        text += name ? " SIG#{name} (signal #{termsig})" : " signal #{termsig}"
+      end
+      text += " (core dumped)" if coredump? && signaled?
+      text
+    end
+
+    def inspect = "#<#{self.class}: #{self}>"
+
+    def self.wait(pid = -1, flags = 0)
+      Process.wait(pid, flags)
+      Process.last_status
+    end
+  end
+
+  Tms = nil
+
+  class << self
+    def wait(pid = -1, flags = 0) = Primitive.process_wait(Primitive.to_int(pid), flags || 0)
+    alias waitpid wait
+
+    def wait2(pid = -1, flags = 0)
+      done = wait(pid, flags)
+      done && [done, $?]
+    end
+    alias waitpid2 wait2
+
+    def waitall
+      out = []
+      loop { out << wait2 }
+    rescue Errno::ECHILD
+      out
+    end
+
+    def detach(pid)
+      Thread.new { wait(pid); $? }
+    end
+
+    def clock_gettime(clock, unit = :float_second)
+      time = Primitive.process_clock(clock)
+      case unit
+      when :float_second then time / 1_000_000_000.0
+      when :float_millisecond then time / 1_000_000.0
+      when :float_microsecond then time / 1_000.0
+      when :second then time.div(1_000_000_000)
+      when :millisecond then time.div(1_000_000)
+      when :microsecond then time.div(1_000)
+      when :nanosecond then time
+      else raise ArgumentError, "unexpected unit: #{unit}"
+      end
+    end
+
+    def clock_getres(clock, unit = :float_second)
+      Primitive.process_clock(clock)
+      unit == :nanosecond ? 1000 : unit == :float_second ? 1.0e-06 : 0
+    end
+
+    def spawn(*command, **options) = __start(command, options)
+    def exec(*command, **options) = Kernel.exec(*command, **options)
+    def fork(&block) = Kernel.fork(&block)
+    def daemon(...) = raise(NotImplementedError, "daemon() function is unimplemented on this machine")
+    def warmup = true
+    def argv0 = $0
+    def setproctitle(title) = title
+
+    # Starts a program and gives its process number. With a block, that runs in the child first.
+    def __start(command, options, &setup)
+      environment = Hash === command[0] ? command.shift : {}
+      raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if command.empty?
+      words, given = __words(command)
+      read, write = Primitive.io_pipe(nil)
+      Primitive.process_flush(nil)
+      pid = Primitive.process_fork(nil)
+      if pid == 0
+        begin
+          setup&.call
+          __redirect(options)
+          __exec(words, given, environment, options)
+        rescue SystemCallError => e
+          Primitive.process_write(write, "#{e.errno} #{e.message.split(" - ", 2)[1]}")
+        rescue Exception => e
+          Primitive.process_write(write, "0 #{e.class}: #{e.message}")
+        end
+        exit!(127)
+      end
+      Primitive.process_close(write)
+      problem = Primitive.process_read(read)
+      Primitive.process_close(read)
+      return pid if problem.empty?
+      Primitive.process_wait(pid, 0)
+      code, text = problem.split(" ", 2)
+      raise ArgumentError, text if code == "0"
+      raise SystemCallError.new(text, code.to_i)
+    end
+
+    SHELL_WORDS__ = %w[! . : break case continue do done elif else esac eval exec exit export fi for if in readonly return set shift then times trap unset until while].freeze
+    private_constant :SHELL_WORDS__
+
+    # The program with its words, and the name it was given by. A single string with anything special in it
+    # goes to the shell.
+    def __words(command)
+      first = command[0]
+      if Array === first
+        raise ArgumentError, "wrong first argument" if first.size != 2
+        return [[Primitive.to_string(first[1]), *command.drop(1).map { |word| Primitive.to_string(word) }], Primitive.to_string(first[0])]
+      end
+      words = command.map { |word| Primitive.to_string(word) }
+      words.each { |word| raise ArgumentError, "string contains null byte" if word.include?("\0") }
+      if words.size == 1
+        text = words[0]
+        raise Errno::ENOENT, text if text.strip.empty?
+        words = text.split
+        special = "*?{}[]<>()~&|\\$;'`\"\n#=%"
+        if text.each_char.any? { |char| special.include?(char) } || SHELL_WORDS__.include?(words[0])
+          return [["sh", "-c", text], "/bin/sh"]
+        end
+      end
+      [words, words[0]]
+    end
+
+    def __exec(words, name, environment, options)
+      Dir.chdir(options[:chdir]) if options[:chdir]
+      File.umask(options[:umask]) if options[:umask]
+      all = options[:unsetenv_others] ? {} : ENV.to_h
+      environment.each do |key, value|
+        key = Primitive.to_string(key)
+        value.nil? ? all.delete(key) : all[key] = Primitive.to_string(value)
+      end
+      list = all.map { |key, value| "#{key}=#{value}" }
+      paths = name.include?("/") ? [name] : (ENV["PATH"] || "/usr/bin:/bin").split(":").map { |dir| "#{dir.empty? ? "." : dir}/#{name}" }
+      failure = Errno::ENOENT.new(name)
+      paths.each do |path|
+        next unless File.file?(path)
+        begin
+          Primitive.process_exec(path, words, list)
+        rescue Errno::ENOENT, Errno::ENOTDIR
+        rescue SystemCallError => e
+          # A script without a first line for the system.
+          Primitive.process_exec("/bin/sh", ["sh", path, *words.drop(1)], list) if Errno::ENOEXEC === e
+          failure = e.class.new(name)
+        end
+      end
+      raise failure
+    end
+
+    def __redirect(options)
+      # What a target is a copy of is looked at before anything changes.
+      options.each do |key, value|
+        next if %i[chdir umask unsetenv_others pgroup new_pgroup close_others exception].include?(key)
+        targets = (Array === key ? key : [key]).map { |target| __number(target, key) }
+        if value == :close
+          targets.each { |target| Primitive.process_close(target) }
+          next
+        end
+        source =
+          case value
+          when String then IO.sysopen(value, targets.include?(0) ? "r" : "w", 0644)
+          when Array
+            value[0] == :child ? __number(value[1], key) : IO.sysopen(value[0], value[1] || "r", value[2] || 0644)
+          else __number(value, key)
+          end
+        targets.each { |target| Primitive.process_dup(source, target) }
+      end
+    end
+
+    def __number(value, key)
+      case value
+      when :in then 0
+      when :out then 1
+      when :err then 2
+      when Integer then value
+      when IO then value.fileno
+      else
+        raise ArgumentError, "wrong exec redirect action" unless value.respond_to?(:to_io)
+        value.to_io.fileno
+      end
+    end
+    private :__words, :__number
+  end
+end
+
+module Kernel
+  def fork
+    Primitive.process_flush(nil)
+    pid = Primitive.process_fork(nil)
+    return pid == 0 ? nil : pid unless pid == 0 && block_given?
+    status = 0
+    begin
+      yield
+    ensure
+      # Like the end of a program: `at_exit` blocks, and the message of an exception.
+      exit(0) if $!.nil?
+    end
+  end
+
+  def exec(*command, **options)
+    environment = Hash === command[0] ? command.shift : {}
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if command.empty?
+    words, name = Process.__send__(:__words, command)
+    Primitive.process_flush(nil)
+    Process.__redirect(options)
+    Process.__exec(words, name, environment, options)
+  end
+
+  def spawn(*command, **options) = Process.__start(command, options)
+
+  def system(*command, exception: false, **options)
+    pid = Process.__start(command, options)
+    Process.wait(pid)
+    return true if $?.success?
+    raise "Command failed with exit #{$?.exitstatus}: #{command.find { |word| String === word }}" if exception
+    $?.success?
+  rescue SystemCallError
+    raise if exception
+    nil
+  end
+
+  def `(command)
+    read, write = IO.pipe
+    pid = Process.__start([Primitive.to_string(command)], { out: write.fileno })
+    write.close
+    text = read.read
+    read.close
+    Process.wait(pid)
+    text
+  end
+
+  module_function :fork, :exec, :spawn, :system, :`
+end
+
+class IO
+  def self.popen(environment = nil, command, mode: "r", **options)
+    command, mode, environment = environment, command, nil if String === command && !(Hash === environment) && !environment.nil?
+    if Array === command && Hash === command[0]
+      environment, *command = command
+    end
+    if Array === command && Hash === command[-1]
+      options = command[-1].merge(options)
+      command = command[0..-2]
+    end
+    mode = mode.to_s
+    reads = mode.start_with?("r") || mode.include?("+")
+    writes = !mode.start_with?("r") || mode.include?("+")
+    from_child = Primitive.io_pipe(nil) if reads
+    to_child = Primitive.io_pipe(nil) if writes
+    files = {}
+    files[:in] = to_child[0] if writes
+    files[:out] = from_child[1] if reads
+    options = files.merge(options)
+    if command == "-"
+      Primitive.process_flush(nil)
+      pid = Primitive.process_fork(nil)
+      if pid == 0
+        Process.__redirect(options)
+        [from_child, to_child].each { |ends| ends&.each { |fd| Primitive.process_close(fd) } }
+        return nil unless block_given?
+        begin
+          yield nil
+        ensure
+          exit(0) if $!.nil?
+        end
+      end
+    else
+      words = Array === command ? command : [command]
+      words = [environment, *words] if environment
+      pid = Process.__start(words, options)
+    end
+    Primitive.process_close(to_child[0]) if writes
+    Primitive.process_close(from_child[1]) if reads
+    io = reads ? new(from_child[0], mode.include?("b") ? "rb" : "r") : new(to_child[1], "w")
+    io.sync = true if writes
+    Primitive.io_set_child(io, pid, reads && writes ? to_child[1] : nil)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      io.close unless io.closed?
+    end
+  end
+end
+"##
 
 pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
     let first = vm.arg(args, 0)
     match f {
         .Exit | .ExitNow => {
@@ -25,10 +364,8 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
                 .Nil => if args.count == 0 { 0 } else { vm.to_i64(first)? },
                 _ => vm.to_i64(first)?,
             }
-            if f is .ExitNow { fail Unwind.Fatal(status.to_u8()) }
-            let u = vm.raise(Cls.SYSTEM_EXIT, "exit")
-            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(status) }
-            fail u
+            if f is .ExitNow { fail Unwind.Fatal((status & 255).to_u8()) }
+            fail vm.exit_error(status)
         },
         .Abort => {
             let message = "exit"
@@ -51,18 +388,127 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
             p
         },
         .Sleep => {
-            vm.flush()
-            if args.count == 0 || first is .Nil { fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "sleep without a time is not supported yet") }
-            if !vm.is_real(first) {
-                let class = vm.class_text(vm.class_of(first))
-                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
-            }
-            let seconds = vm.real_to_float(first)
-            if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
-            if !(seconds < 1.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
             let start = Host.ticks()
-            Host.sleep((seconds * 1.0e9).to_i64())
+            if args.count == 0 || first is .Nil { vm.pause(-1)? } else {
+                if !vm.is_real(first) {
+                    let class = vm.class_text(vm.class_of(first))
+                    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
+                }
+                let seconds = vm.real_to_float(first)
+                if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
+                if !(seconds < 9.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
+                vm.pause((seconds * 1.0e9).to_i64())?
+            }
             .Int((Host.ticks() - start + 500_000_000) / 1_000_000_000)
         },
+        .ProcessId(kind) => .Int(Host.process_id(kind)),
+        .LastStatus => vm.child_status,
+        .Kill => {
+            let signal = vm.to_signal(first)?
+            for v in vm.args_from(args, 1) {
+                let pid = vm.to_i64(v)?
+                if pid > 0x7fff_ffff || pid < -0x7fff_ffff { fail vm.system_error("ESRCH", "") }
+                Host.send_signal(pid, signal) catch { e => fail vm.os_error(e, []) }
+            }
+            // One to this very process counts at once.
+            vm.interrupts()?
+            .Int(args.count.to_i64() - 1)
+        },
+        .Fork => {
+            let pid = Host.fork(vm.caught_signals()) catch { e => fail vm.path_error(e, "fork(2)", []) }
+            if pid == 0 {
+                vm.forked = true
+                vm.watch_signals()
+            }
+            .Int(pid)
+        },
+        .FlushAll => {
+            vm.flush()
+            .Nil
+        },
+        .Exec => {
+            let path = vm.to_path(me)?
+            let words: Vec<Vec<u8>> = []
+            for v in vm.list_items(first) { words.push(vm.bytes_of(v)) }
+            let environment: Vec<Vec<u8>> = []
+            for v in vm.list_items(vm.arg(args, 1)) { environment.push(vm.bytes_of(v)) }
+            vm.flush_all()
+            Host.execute(path, words, environment, vm.caught_signals()) catch { e => fail vm.os_error(e, path) }
+            .Nil
+        },
+        .Wait => {
+            let pid = if me is .Int(n) { n } else { -1 }
+            let flags = if first is .Int(n) { n } else { 0 }
+            match vm.wait_any(pid, (flags & 3).to_i32())? {
+                .Ok((got, _)) => if got == 0 { .Nil } else { .Int(got) },
+                .Err(e) => fail vm.os_error(e, []),
+            }
+        },
+        .Dup => {
+            let from = vm.to_i32(me)?.to_i32()
+            let to = vm.to_i32(first)?.to_i32()
+            // `dup2` to itself does nothing, but the file has to stay open in the new program.
+            if from == to { let _ = Host.file_control(from, 2, 0) catch { OsError { .. } => 0 } } else { let _ = Host.copy_file(from, to) catch { e => fail vm.os_error(e, []) } }
+            .Nil
+        },
+        .CloseFile => {
+            let fd = vm.to_i32(me)?.to_i32()
+            ignore(try Host.close_file(fd))
+            .Nil
+        },
+        .Clock => match vm.to_i64(me)? {
+            0 => .Int(Host.now()),
+            4 | 6 | 8 | 5 | 9 => .Int(Host.ticks()),
+            12 | 16 => .Int(Host.cpu_time()),
+            _ => fail vm.path_error(OsError { code: 22 }, "clock_gettime", []),
+        },
+        .CpuTime => .Int(Host.cpu_time()),
+        .StatusOf => vm.new_status(vm.to_i64(me)?, vm.to_i32(first)?.to_i32()),
+        .WriteFile => {
+            let fd = vm.to_i32(me)?.to_i32()
+            let bytes = vm.bytes_of(first)
+            let _ = Host.write_file(fd, bytes) catch { OsError { .. } => 0 }
+            .Nil
+        },
+        .ReadFile => {
+            let fd = vm.to_i32(me)?.to_i32()
+            let out: Vec<u8> = []
+            loop {
+                match try Host.read_file(fd, 4096) {
+                    .Ok(part) => {
+                        if part.is_empty() { break }
+                        out.push_bytes(part)
+                    },
+                    .Err(e) => if e.code != 4 { break },
+                }
+            }
+            vm.new_bytes(out)
+        },
+        .SetSignals => .Nil,
     }
+}
+
+/// A signal by number or name, with or without `SIG`. Negative or with `-` in front, for a group.
+pub fn Vm.to_signal(mut vm: Vm, v: Val) -> i32 needs { Host } fails { Unwind } {
+    if v is .Int(_) {
+        let n = vm.to_i32(v)?
+        return n.to_i32()
+    }
+    let text = if v is .Sym(s) { vm.symbols.text(s) } else {
+        let s = vm.string_or_undef(v)?
+        if s is .Undef {
+            let class = vm.type_text(v)
+            fail vm.raise(Cls.ARGUMENT_ERROR, "bad signal type $class")
+        }
+        std.text.from_utf8_lossy(vm.bytes_of(s))
+    }
+    let bytes = std.bytes.of_str(text)
+    let group = !bytes.is_empty() && bytes[0] == '-'
+    let name = bytes.view_of()[(if group { 1u64 } else { 0 })..]
+    if std.bytes.starts_with(name, b"SIG") { name = name[3..] }
+    for i in 0..SIGNAL_NAMES.len() {
+        if std.bytes.eq(std.bytes.of_str(SIGNAL_NAMES[i]), name) { return if group { -i.to_i32() } else { i.to_i32() } }
+    }
+    let shown = std.text.from_utf8_lossy(name)
+    fail vm.raise(Cls.ARGUMENT_ERROR, "unsupported signal 'SIG$shown'")
 }

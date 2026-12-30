@@ -1,0 +1,388 @@
+/// `require`, `load`, `autoload` and `__dir__`, and the hooks of global variables. Finding and running a
+/// file is here; the order of things is in the prelude part.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum LoadFn {
+    Find, FindToLoad, RunFile, Dir, CallerPath, AutoloadPath, SetAutoload, StillMissing, StartLoading, EndLoading, Traces, GlobalNames
+}
+
+pub fn LoadFn.define(mut vm: Vm) {
+    vm.function("__dir__", .Load(.Dir), 0, 0)
+    vm.function("global_variables", .Load(.GlobalNames), 0, 0)
+    vm.def_primitive("load_find", .Load(.Find))
+    vm.def_primitive("load_find_file", .Load(.FindToLoad))
+    vm.def_primitive("load_run", .Load(.RunFile))
+    vm.def_primitive("load_caller_path", .Load(.CallerPath))
+    vm.def_primitive("load_start", .Load(.StartLoading))
+    vm.def_primitive("load_end", .Load(.EndLoading))
+    vm.def_primitive("load_forget", .Load(.StillMissing))
+    vm.def_primitive("autoload_set", .Load(.SetAutoload))
+    vm.def_primitive("autoload_path", .Load(.AutoloadPath))
+    vm.def_primitive("global_traces", .Load(.Traces))
+}
+
+pub const LOAD_RUBY: str = r##"
+module Kernel
+  def require(path)
+    path = Primitive.to_path(path)
+    found = Primitive.load_find(path)
+    raise LoadError.__missing(path) if found.nil?
+    return false unless found
+    return false unless Primitive.load_start(found)
+    begin
+      Primitive.load_run(found, nil)
+      $" << found.freeze
+    ensure
+      Primitive.load_end(found)
+    end
+    true
+  end
+
+  def require_relative(path)
+    path = Primitive.to_path(path)
+    from = Primitive.load_caller_path(nil)
+    raise LoadError, "cannot infer basepath" unless from
+    require(File.expand_path(path, File.dirname(from)))
+  end
+
+  def load(path, wrap = false)
+    path = Primitive.to_path(path)
+    found = Primitive.load_find_file(path)
+    raise LoadError.__missing(path) unless found
+    around = Module === wrap ? wrap : wrap ? Module.new : nil
+    Primitive.load_run(found, around)
+    true
+  end
+
+  def autoload(name, path)
+    on = Module === self ? self : Object
+    on.autoload(name, path)
+  end
+
+  def autoload?(name, inherit = true)
+    on = Module === self ? self : Object
+    on.autoload?(name, inherit)
+  end
+
+  def trace_var(name, command = nil, &block)
+    raise ArgumentError, "tried to create Proc object without a block" unless command || block
+    return untrace_var(name) if command.nil? && !block
+    Primitive.global_traces(name.to_sym, true).unshift(command || block)
+    nil
+  end
+
+  def untrace_var(name, command = nil)
+    traces = Primitive.global_traces(name.to_sym, false)
+    raise NameError.new("undefined global variable #{name}", name.to_sym) if traces.nil?
+    if command
+      return nil unless traces.include?(command)
+      traces.delete(command)
+      return [command]
+    end
+    found = traces.dup
+    traces.clear
+    found
+  end
+
+  module_function :require, :require_relative, :load, :autoload, :autoload?, :trace_var, :untrace_var
+end
+
+class LoadError
+  attr_reader :path
+
+  def self.__missing(path)
+    error = new("cannot load such file -- #{path}")
+    error.__path = path
+    error
+  end
+
+  def __path=(path)
+    instance_variable_set(:@path, path)
+  end
+end
+
+class Module
+  def autoload(name, path)
+    name = Primitive.to_symbol(name)
+    raise NameError.new("autoload must be constant name: #{name}", name) unless name.to_s =~ /\A[[:upper:]]/
+    path = Primitive.to_path(path)
+    raise ArgumentError, "empty file name" if path.empty?
+    Primitive.autoload_set(self, name, path)
+    nil
+  end
+
+  def autoload?(name, inherit = true)
+    Primitive.autoload_path(self, Primitive.to_symbol(name), inherit)
+  end
+end
+
+# What the interpreter itself calls. The name of this module goes away once the prelude is loaded.
+module Library__
+  # The value of a constant that a file has to define first.
+  def self.autoload(mod, name, path)
+    require(path)
+    Primitive.load_forget(mod, name)
+    mod.const_get(name)
+  end
+
+  def self.traced(name, value)
+    @running ||= {}
+    return if @running[name]
+    @running[name] = true
+    begin
+      Primitive.global_traces(name, false).dup.each do |command|
+        String === command ? eval(command, TOPLEVEL_BINDING) : command.call(value)
+      end
+    ensure
+      @running.delete(name)
+    end
+  end
+end
+"##
+
+pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Find => find_feature(mut vm, vm.bytes_of(me))?,
+        .FindToLoad => {
+            let path = vm.bytes_of(me)
+            let found = vm.find_in_load_path(path, false)?
+            if found is .Nil && is_file(path) { found = vm.new_bytes(path) }
+            found
+        },
+        .RunFile => run_file(mut vm, args, vm.bytes_of(me), first)?,
+        .Dir => {
+            let .Some(i) = vm.caller_frame() else { return .Nil }
+            let code = vm.ex.frames[i].code
+            let file = vm.codes[code].file
+            if vm.real_files.get_cloned(file) is .Some(real) { return vm.new_bytes(path_parent(real, 1)) }
+            let path = vm.files[file].clone()
+            if std.bytes.starts_with(path, b"(eval at ") { return .Nil }
+            vm.new_bytes(path_parent(path, 1))
+        },
+        .CallerPath => {
+            let .Some(i) = vm.caller_frame() else { return .Nil }
+            let file = vm.codes[vm.ex.frames[i].code].file
+            if vm.real_files.get_cloned(file) is .Some(real) { return vm.new_bytes(real) }
+            let path = vm.files[file].clone()
+            if std.bytes.starts_with(path, b"(eval at ") { return .Nil }
+            vm.new_bytes(path_expand(path, vm.current_directory()?))
+        },
+        .StartLoading => {
+            let path = vm.bytes_of(me)
+            for p in vm.loading { if std.bytes.eq(p, path) { return .False } }
+            vm.loading.push(path)
+            .True
+        },
+        .EndLoading => {
+            let path = vm.bytes_of(me)
+            let rest: Vec<Vec<u8>> = []
+            for p in vm.loading { if !std.bytes.eq(p, path) { rest.push(p.clone()) } }
+            vm.loading = rest
+            .Nil
+        },
+        .SetAutoload => {
+            if me is .Obj(class) && first is .Sym(name) {
+                if vm.own_const(class, name) is .Some(c) && !(c.val is .Undef) { return .Nil }
+                vm.set_const(class, name, .Undef)
+                let at = vm.class_at(class)
+                let path = vm.symbols.intern(vm.bytes_of(vm.arg(args, 1)))
+                if vm.heap.classes[at].consts.get_cloned(name) is .Some(c) { vm.heap.classes[at].consts.insert(name, Const { autoload: path, ..c }) }
+            }
+            .Nil
+        },
+        .StillMissing => {
+            // The file did not define it, so the name is free again.
+            if me is .Obj(class) && first is .Sym(name) && vm.own_const(class, name) is .Some(c) && c.val is .Undef {
+                let _ = vm.heap.classes[vm.class_at(class)].consts.shift_remove(name)
+                vm.const_epoch += 1
+            }
+            .Nil
+        },
+        .AutoloadPath => {
+            let .Obj(class) = me else { return .Nil }
+            let .Sym(name) = first else { return .Nil }
+            let .Some(c) = vm.find_const(class, name, vm.arg(args, 1).truthy()) else { return .Nil }
+            if c.val is .Undef { vm.new_bytes(vm.symbols.name(c.autoload).to_vec()) } else { .Nil }
+        },
+        .Traces => {
+            let .Sym(name) = me else { return .Nil }
+            let id = vm.global_aliases.get_cloned(name) ?? name
+            if vm.traces.get_cloned(id) is .Some(list) { return list }
+            if !first.truthy() { return if vm.is_global_defined(name) { vm.new_array([]) } else { .Nil } }
+            let list = vm.new_array([])
+            vm.traces.insert(id, list)
+            if !vm.is_global_defined(name) { vm.globals.insert(id, .Nil) }
+            list
+        },
+        .GlobalNames => {
+            let names: Vec<Val> = []
+            for name in vm.global_names() { names.push(.Sym(name)) }
+            vm.new_array(names)
+        },
+    }
+}
+
+/// Core features that other implementations load from a file.
+priv const BUILT_IN: [str; 7] = ["thread", "rational", "complex", "enumerator", "fiber", "set", "pathname"]
+
+priv fn is_file(path: [u8]) -> bool needs { Host } {
+    match try Host.path_info(path, true) { .Ok(i) => i.mode & 0xf000 != 0x4000, .Err(_) => false }
+}
+
+/// Whether a path is complete by itself: it does not go through `$LOAD_PATH`.
+priv fn is_explicit(path: [u8]) -> bool {
+    std.bytes.starts_with(path, b"/") || std.bytes.starts_with(path, b"./") || std.bytes.starts_with(path, b"../") || std.bytes.starts_with(path, b"~")
+}
+
+/// What `require` has to do: `nil` when there is no such file, `false` when it is loaded already, and
+/// otherwise the path to load.
+priv fn find_feature(mut vm: Vm, path: [u8]) -> Val needs { Host } fails { Unwind } {
+    let plain = if std.bytes.ends_with(path, b".rb") { path[0..path.len() - 3] } else { path }
+    for name in BUILT_IN { if std.bytes.eq(std.bytes.of_str(name), plain) { return .False } }
+    let features = vm.list_items(vm.get_global(vm.symbols.intern("$$\"")))
+    if !is_explicit(path) {
+        // A feature can be named there without its directory.
+        let full = plain.to_vec()
+        full.push_bytes(b".rb")
+        for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, full) { return .False } }
+    }
+    let found = vm.find_in_load_path(path, true)?
+    if found is .Nil { return .Nil }
+    let real = vm.bytes_of(found)
+    for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, real) { return .False } }
+    found
+}
+
+/// The full path of a file to load, or `nil`. With `ruby` the name can come without `.rb`.
+pub fn Vm.find_in_load_path(mut vm: Vm, path: [u8], ruby: bool) -> Val needs { Host } fails { Unwind } {
+    let names: Vec<Vec<u8>> = []
+    if !ruby || std.bytes.ends_with(path, b".rb") { names.push(path.to_vec()) }
+    if ruby {
+        let longer = path.to_vec()
+        longer.push_bytes(b".rb")
+        names.push(longer)
+    }
+    let dirs: Vec<Vec<u8>> = []
+    let here = vm.current_directory()?
+    if std.bytes.starts_with(path, b"~") {
+        for i in 0..names.len() {
+            let home = vm.home_directory()?
+            home.push_bytes(names[i].view_of()[1..])
+            names[i] = home
+        }
+        dirs.push(here)
+    } else if is_explicit(path) { dirs.push(here) } else {
+        for v in vm.list_items(vm.get_global(vm.symbols.intern("$$:"))) { dirs.push(path_expand(vm.to_path(v)?, here)) }
+    }
+    for dir in dirs {
+        for name in names {
+            let full = path_expand(name, dir)
+            if is_file(full) { return vm.new_bytes(full) }
+        }
+    }
+    .Nil
+}
+
+/// Ends a native by running a file at the top level, or inside the module `around`.
+priv fn run_file(mut vm: Vm, args: Args, path: [u8], around: Val) -> Val needs { Host } fails { Unwind } {
+    let source = vm.read_whole(path)?
+    let code = vm.compile_file(source, path, vm.symbols.intern("<top (required)>"))?
+    let self_val = vm.main
+    let module = Cls.OBJECT
+    let parent = NONE
+    if around is .Obj(m) {
+        self_val = vm.copy_main(m)
+        module = m
+        vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: .Private, module_function: false })
+        parent = vm.scopes.len().to_u32() - 1
+    }
+    vm.scopes.push(Scope { module, parent, eval: false, visibility: .Private, module_function: false })
+    let scope = vm.scopes.len().to_u32() - 1
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(self_val)
+    vm.enter_body(code, at, scope, FrameFlag.TOP)?
+    vm.move_result(at, args.at)
+    vm.passed_on(args)
+}
+
+/// Another `main`, which has the methods of `module` too.
+priv fn Vm.copy_main(mut vm: Vm, module: u32) -> Val {
+    let copy = vm.heap.new_object(Cls.OBJECT)
+    vm.root(copy)
+    let class = vm.singleton_class(copy)
+    let _ = vm.include_module(class, module)
+    let to_s = vm.search_method(vm.singleton_class(vm.main), Id.TO_S, 0)
+    if to_s.found() {
+        for name in [Id.TO_S, Id.INSPECT] { let _ = vm.add_method(class, name, vm.methods[to_s.method]) }
+    }
+    copy
+}
+
+/// All of a file. Raises `LoadError` when that is not possible.
+pub fn Vm.read_whole(mut vm: Vm, path: [u8]) -> Vec<u8> needs { Host } fails { Unwind } {
+    let fd = Host.open_file(path, 0, 0) catch { e => fail vm.load_error(e, path) }
+    let out: Vec<u8> = []
+    loop {
+        match try Host.read_file(fd, 65_536) {
+            .Ok(part) => {
+                if part.is_empty() { break }
+                out.push_bytes(part)
+            },
+            .Err(e) => if e.code != 4 {
+                ignore(try Host.close_file(fd))
+                fail vm.load_error(e, path)
+            },
+        }
+    }
+    ignore(try Host.close_file(fd))
+    out
+}
+
+priv fn Vm.load_error(mut vm: Vm, e: OsError, path: [u8]) -> Unwind {
+    let text = std.bytes.of_str("${errno_text(e.code.to_i64())} -- ")
+    text.push_bytes(path)
+    vm.raise_bytes(Cls.LOAD_ERROR, text)
+}
+
+/// Compiles the text of a file.
+pub fn Vm.compile_file(mut vm: Vm, source: [u8], path: [u8], label: u32) -> u32 needs { Host } fails { Unwind } {
+    let parsed = vm.parse_source(source, ruby.syntax.ParseOptions { path: path.to_vec() })?
+    vm.files.push(path.to_vec())
+    let file = vm.files.len().to_u32() - 1
+    match try vm.real_path(path, [], false) { .Ok(real) => vm.real_files.insert(file, real), .Err(_) => {} }
+    let code = vm.compile(parsed, file, false) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+    vm.codes[code].name = label
+    code
+}
+
+/// Calls a function of the prelude's own module. Its value comes on top of the stack once the
+/// interpreter goes on, which has to be right after this.
+pub fn Vm.start_library(mut vm: Vm, name: str, with: [Val]) needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(vm.library)
+    for v in with { vm.ex.stack.push(v) }
+    vm.dispatch(vm.symbols.intern(name), at, with.len().to_u32(), Call.OWN, .None)?
+}
+
+/// The value of a constant that was found, once the file that has to define it is loaded. Waits for
+/// that.
+pub fn Vm.const_value(mut vm: Vm, module: u32, name: u32, c: Const) -> Val needs { Host } fails { Unwind } {
+    if !(c.val is .Undef) { return c.val }
+    let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
+    vm.root(path)
+    vm.call(vm.library, vm.symbols.intern("autoload"), [.Obj(module), .Sym(name), path])?
+}
+
+/// Leaves out a constant whose file is being loaded right now: to that file it is not there yet.
+pub fn Vm.settled(mut vm: Vm, c: Option<Const>) -> Option<Const> needs { Host } fails { Unwind } {
+    let .Some(found) = c else { return .None }
+    if !(found.val is .Undef) || vm.loading.is_empty() { return c }
+    let path = vm.find_in_load_path(vm.symbols.name(found.autoload).to_vec(), true)?
+    if path is .Nil { return c }
+    let full = vm.bytes_of(path)
+    for p in vm.loading { if std.bytes.eq(p, full) { return .None } }
+    c
+}

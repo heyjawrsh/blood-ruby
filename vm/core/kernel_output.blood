@@ -57,11 +57,10 @@ pub fn KernelOutputFn.run(f: KernelOutputFn, mut vm: Vm, args: Args) -> Val need
     match f {
         .Print => {
             let list = vm.args_from(args, 0)
-            if list.is_empty() { list.push(vm.get_global(vm.symbols.intern("$$_"))) }
-            for v in list {
-                let s = vm.to_s(v)?
-                vm.write_to(Id.STDOUT, vm.bytes_of(s))?
-            }
+            if list.is_empty() { list.push(vm.get_global(Id.LAST_LINE)) }
+            let out: Vec<u8> = []
+            vm.print_text(list, mut out)?
+            vm.write_to(Id.STDOUT, out)?
             .Nil
         },
         .Puts => {
@@ -119,7 +118,7 @@ pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unw
 pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Unwind } {
     let io = vm.get_global(name)
     if io is .Obj(id) && vm.heap.slots[id].class == Cls.IO && vm.is_native(Cls.IO, Id.WRITE) {
-        if io_target(mut vm, io) is .Int(2) { vm.write_err(bytes) } else { vm.write_out(bytes) }
+        vm.write_bytes(vm.file_to_write(io)?, bytes)?
         return
     }
     let s = vm.new_bytes(bytes.to_vec())

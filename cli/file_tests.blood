@@ -1,0 +1,23 @@
+/// Tests for `vm/core/file.blood` and `vm/core/dir.blood`, pairs of a program and the output CRuby 4.1.0
+/// gives. See `docs/builtins.md`.
+namespace ruby.cli
+
+test "paths are taken apart, joined and completed" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print File.basename(\"a/b.rb\", \".rb\"), File.dirname(\"/a/b/c\", 2), File.extname(\"a/.b.c\"), File.split(\"/x\"), File.join(\"a/\", \"/b\", [\"c\"])", "b/a.c[\"/\", \"x\"]a/b/c"),
+            ("print File.expand_path(\"../b/./c\", \"/a\"), File.expand_path(\"a\", \"//\"), File.expand_path(\"/..\"), File.absolute_path?(\"/a\")", "/b/c//a/true"),
+            ("print File.fnmatch(\"*.{a,b}\", \"x.b\", File::FNM_EXTGLOB), File.fnmatch(\"*\", \".x\"), File.fnmatch(\"**/c\", \"a/b/c\", File::FNM_PATHNAME), File.fnmatch(\"[!a-c]?\", \"de\")", "truefalsetruetrue"),
+        ])?
+    }
+}
+
+test "the file system is asked and changed" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("d = \"dir#{$$$$}.tmp\"; Dir.mkdir(d); Dir.chdir(d) { File.write(\"a.b\", \"xy\"); File.symlink(\"a.b\", \"l\"); print Dir.children(\".\").sort, Dir[\"*.b\"], File.symlink?(\"l\"), File.readlink(\"l\"), File.size?(\"l\"), File.identical?(\"l\", \"a.b\"); File.rename(\"a.b\", \"c\"); print File.exist?(\"l\"), File.unlink(\"l\", \"c\"), Dir.empty?(\".\") }; Dir.rmdir(d); print Dir.exist?(d)", "[\"a.b\", \"l\"][\"a.b\"]truea.b2truefalse2truefalse"),
+            ("f = \"st#{$$$$}.tmp\"; File.write(f, \"abc\"); File.chmod(0640, f); s = File.stat(f); File.unlink(f); print s.size, s.mode.to_s(8), s.file?, s.directory?, s.ftype, File.stat(\"/\").directory?, test(?d, \"/\")", "3100640truefalsefiletruetrue"),
+            ("begin; Dir.mkdir(\"/\"); rescue SystemCallError => e; print e.class; end; begin; Dir.rmdir(\"nope\"); rescue SystemCallError => e; print e.message; end", "Errno::EEXISTNo such file or directory @ dir_s_rmdir - nope"),
+        ])?
+    }
+}

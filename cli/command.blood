@@ -13,6 +13,25 @@ priv struct Command {
     warnings: u8 = 1
     /// `--enable-frozen-string-literal` and `--disable-frozen-string-literal`.
     frozen_strings: Option<bool> = .None
+    /// `-n`, `-p`, `-l`, `-a` and `-x`, which change what the parser makes of the program.
+    loops: bool = false
+    prints: bool = false
+    chomp: bool = false
+    split: bool = false
+    embedded: bool = false
+    /// `-s`: arguments such as `-name=value` set global variables.
+    switches: bool = false
+    /// `-i`, with what to add to the names of the files as they were.
+    in_place: Option<Vec<u8>> = .None
+    /// `-d`
+    debug: bool = false
+    /// `-0` and `-F`
+    record_end: Option<Option<Vec<u8>>> = .None
+    field_end: Option<Vec<u8>> = .None
+    /// `-I`, `-r` and `-C`
+    load_path: Vec<Vec<u8>> = []
+    libraries: Vec<Vec<u8>> = []
+    directory: Vec<u8> = []
     /// The program's own arguments, `ARGV`.
     args: Vec<Vec<u8>> = []
 }
@@ -37,44 +56,184 @@ priv enum Program {
 priv struct UsageError { message: str }
 
 priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
-    let action = Action.Run
-    let version = false
-    let warnings: u8 = 1
-    let frozen_strings: Option<bool> = .None
+    let c = Command {}
     let inline: Option<Vec<u8>> = .None
+    let at = read_options(mut c, args, mut inline)?
+    if move inline is .Some(code) { c.program = .Inline(code) } else if at < args.len() {
+        c.program = if std.bytes.eq(args[at], b"-") { .Stdin } else { .File(args[at].clone()) }
+        at += 1
+    }
+    c.args = args[at..].to_vec()
+    c
+}
+
+/// Reads options up to the first word that is none. Gives the place of that. `inline` is the code of
+/// `-e`.
+priv fn read_options(mut c: Command, args: [Vec<u8>], mut inline: Option<Vec<u8>>) -> u64 fails { UsageError } {
     let at: u64 = 0
     while at < args.len() {
-        let arg = std.text.from_utf8_lossy(args[at])
-        if arg == "-" || !arg.starts_with("-") { break }
+        let arg = args[at].view_of()
+        if arg.len() < 2 || arg[0] != '-' { break }
         at += 1
-        if arg == "--" { break }
-        match arg {
-            "-c" => action = .CheckSyntax,
-            "--ast-stats" => action = .AstStats,
-            "-v" | "--version" => version = true,
-            "-W0" => warnings = 0,
-            "-W1" => warnings = 1,
-            "-w" | "-W" | "-W2" => warnings = 2,
-            "--enable-frozen-string-literal" | "--enable=frozen-string-literal" => frozen_strings = .Some(true),
-            "--disable-frozen-string-literal" | "--disable=frozen-string-literal" => frozen_strings = .Some(false),
-            "-e" => {
-                if at >= args.len() { fail UsageError { message: "no code specified for -e" } }
-                let code = if move inline is .Some(earlier) { earlier } else { [] }
-                code.push_bytes(args[at])
-                code.push('\n')
-                inline = .Some(code)
-                at += 1
-            },
-            _ => fail UsageError { message: "invalid option $arg" },
+        if arg[1] == '-' {
+            if arg.len() == 2 { break }
+            read_long(mut c, std.text.from_utf8_lossy(arg))?
+            continue
+        }
+        // Single letters can follow each other in one word.
+        let i: u64 = 1
+        while i < arg.len() {
+            let letter = arg[i]
+            i += 1
+            // Most of those that take a value also take it from the next word.
+            let value: Option<Vec<u8>> = .None
+            match letter {
+                'e' | 'I' | 'r' | 'C' => {
+                    if i < arg.len() { value = .Some(arg[i..].to_vec()) } else if at < args.len() {
+                        value = .Some(args[at].clone())
+                        at += 1
+                    }
+                    i = arg.len()
+                },
+                'i' | 'F' | 'K' | 'E' | 'x' => {
+                    value = .Some(arg[i..].to_vec())
+                    i = arg.len()
+                },
+                _ => {},
+            }
+            match letter {
+                'a' => c.split = true,
+                'c' => c.action = .CheckSyntax,
+                'd' => c.debug = true,
+                'l' => c.chomp = true,
+                'n' => c.loops = true,
+                'p' => {
+                    c.prints = true
+                    c.loops = true
+                },
+                's' => c.switches = true,
+                'v' => {
+                    c.version = true
+                    c.warnings = 2
+                },
+                'w' => c.warnings = 2,
+                'W' => {
+                    c.warnings = 2
+                    if i < arg.len() && arg[i] >= '0' && arg[i] <= '9' {
+                        c.warnings = std.num.min(arg[i] - '0', 2)
+                        i += 1
+                    } else if i < arg.len() && arg[i] == ':' {
+                        // `-W:no-deprecated` and the like: there are no such warnings.
+                        c.warnings = 1
+                        i = arg.len()
+                    }
+                },
+                'e' => {
+                    let .Some(text) = value else { fail UsageError { message: "no code specified for -e" } }
+                    let code = if move inline is .Some(earlier) { earlier } else { [] }
+                    code.push_bytes(text)
+                    code.push('\n')
+                    inline = .Some(code)
+                },
+                'I' => if value is .Some(dir) { c.load_path.push(dir) },
+                'r' => if value is .Some(name) { c.libraries.push(name) },
+                'C' => {
+                    let .Some(dir) = value else { fail UsageError { message: "Can't chdir" } }
+                    c.directory = dir
+                },
+                'i' => c.in_place = value,
+                'F' => c.field_end = value,
+                'x' => {
+                    c.embedded = true
+                    if value is .Some(dir) && !dir.is_empty() { c.directory = dir }
+                },
+                // Source is in UTF-8 unless it says otherwise.
+                'K' | 'E' | 'U' | 'S' => {},
+                '0' => {
+                    let code: u32 = 0
+                    let digits: u32 = 0
+                    while i < arg.len() && digits < 3 && arg[i] >= '0' && arg[i] <= '7' {
+                        code = code * 8 + (arg[i] - '0').to_u32()
+                        i += 1
+                        digits += 1
+                    }
+                    c.record_end = .Some(if code > 255 { .None } else if code == 0 && digits > 0 { .Some([]) } else { .Some([code.to_u8()]) })
+                },
+                '-' | '\r' => {},
+                _ => {
+                    let shown = std.text.from_utf8_lossy([letter])
+                    fail UsageError { message: "invalid option -$shown  (-h will show valid options)" }
+                },
+            }
         }
     }
-    let program = if move inline is .Some(code) {
-        Program.Inline(code)
-    } else if at >= args.len() {
-        Program.Stdin
-    } else {
-        at += 1
-        if std.bytes.eq(args[at - 1], b"-") { Program.Stdin } else { Program.File(args[at - 1].clone()) }
+    at
+}
+
+priv fn read_long(mut c: Command, arg: str) fails { UsageError } {
+    match arg {
+        "--ast-stats" => c.action = .AstStats,
+        "--version" => c.version = true,
+        "--verbose" => c.warnings = 2,
+        "--enable-frozen-string-literal" | "--enable=frozen-string-literal" => c.frozen_strings = .Some(true),
+        "--disable-frozen-string-literal" | "--disable=frozen-string-literal" => c.frozen_strings = .Some(false),
+        _ => {
+            // Features that this interpreter does not have cannot be switched on or off either.
+            if arg.starts_with("--enable") || arg.starts_with("--disable") || arg.starts_with("--encoding") || arg.starts_with("--external-encoding") || arg.starts_with("--parser") { return }
+            fail UsageError { message: "invalid option $arg  (-h will show valid options)" }
+        },
     }
-    Command { action, version, program, warnings, frozen_strings, args: args[at..].to_vec() }
+}
+
+/// Reads the options on the line of the program that starts with `#!`, if that names ruby.
+priv fn read_first_line(mut c: Command, source: [u8]) fails { UsageError } {
+    let at: u64 = 0
+    while at < source.len() {
+        let end = at
+        while end < source.len() && source[end] != '\n' { end += 1 }
+        let line = source[at..end]
+        if std.bytes.starts_with(line, b"#!") {
+            let i: u64 = 0
+            while i + 4 <= line.len() && !std.bytes.starts_with(line[i..], b"ruby") { i += 1 }
+            if i + 4 <= line.len() {
+                while i < line.len() && line[i] != ' ' { i += 1 }
+                let words: Vec<Vec<u8>> = []
+                let word: Vec<u8> = []
+                for b in line[i..] {
+                    if b == ' ' || b == '\t' || b == '\r' {
+                        if !word.is_empty() { words.push(std.mem.replace(mut word, [])) }
+                    } else { word.push(b) }
+                }
+                if !word.is_empty() { words.push(word) }
+                let inline: Option<Vec<u8>> = .None
+                let _ = read_options(mut c, words, mut inline)?
+                return
+            }
+        }
+        // With `-x` the program starts further down.
+        if !c.embedded { return }
+        at = end + 1
+    }
+}
+
+/// `-s`: takes the switches out of the program's arguments. Gives variables with their values.
+priv fn take_switches(mut c: Command) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let out: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+    if !c.switches { return out }
+    let at: u64 = 0
+    while at < c.args.len() {
+        let arg = c.args[at].view_of()
+        if arg.is_empty() || arg[0] != '-' { break }
+        at += 1
+        if arg.len() == 1 || std.bytes.eq(arg, b"--") { break }
+        let name: Vec<u8> = b"$"
+        let i: u64 = 1
+        while i < arg.len() && arg[i] != '=' {
+            name.push(if arg[i] == '-' { '_' } else { arg[i] })
+            i += 1
+        }
+        out.push((name, if i < arg.len() { .Some(arg[i + 1..].to_vec()) } else { .None }))
+    }
+    c.args = c.args.view_of()[at..].to_vec()
+    out
 }

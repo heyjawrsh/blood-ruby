@@ -36,6 +36,13 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     vm.set_constants()
     vm.set_globals(options)
     for part in PRELUDE { if part.1 != "" { vm.load_prelude(part.0, part.1) } }
+    let library = vm.symbols.intern("Library__")
+    vm.library = vm.const_of(Cls.OBJECT, "Library__")
+    let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(library)
+    if options.in_place is .Some(extension) {
+        let v = vm.new_bytes(extension.clone())
+        vm.ivar_set(vm.const_of(Cls.OBJECT, "ARGF"), vm.symbols.intern("inplace"), v)
+    }
     vm.booted = true
     vm.basics_changed = false
 }
@@ -46,6 +53,7 @@ priv fn known_alloc(id: u32, classes: [ClassData], above: u32) -> Alloc {
         Cls.ARRAY => .Array,
         Cls.HASH => .Hash,
         Cls.EXCEPTION => .Exception,
+        Cls.IO => .File,
         Cls.CLASS => .Class,
         Cls.MODULE => .Module,
         Cls.INTEGER | Cls.FLOAT | Cls.RATIONAL | Cls.COMPLEX | Cls.SYMBOL | Cls.NIL_CLASS | Cls.TRUE_CLASS | Cls.FALSE_CLASS | Cls.PROC
@@ -97,29 +105,17 @@ priv fn Vm.set_constants(mut vm: Vm) {
     vm.set_const(Cls.OBJECT, vm.symbols.intern("RUBY_PATCHLEVEL"), .Int(0))
 }
 
-priv fn Vm.set_globals(mut vm: Vm, options: Options) {
-    let stdout = vm.heap.new_object(Cls.IO)
-    let stderr = vm.heap.new_object(Cls.IO)
-    let stdin = vm.heap.new_object(Cls.IO)
-    let fileno = vm.symbols.intern("fileno")
-    vm.ivar_set(stdin, fileno, .Int(0))
-    vm.ivar_set(stdout, fileno, .Int(1))
-    vm.ivar_set(stderr, fileno, .Int(2))
+priv fn Vm.set_globals(mut vm: Vm, options: Options) needs { Host } {
+    let stdin = vm.new_file(Cls.IO, RFile { fd: 0, made: true, reads: true, path: b"<STDIN>", waits: true, keep: true })
+    let stdout = vm.new_file(Cls.IO, RFile { fd: 1, made: true, writes: true, path: b"<STDOUT>", keep: true })
+    let stderr = vm.new_file(Cls.IO, RFile { fd: 2, made: true, writes: true, path: b"<STDERR>", sync: true, keep: true })
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDIN"), stdin)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDOUT"), stdout)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDERR"), stderr)
     vm.globals.insert(vm.symbols.intern("$$stdin"), stdin)
     vm.globals.insert(Id.STDOUT, stdout)
     vm.globals.insert(Id.STDERR, stderr)
-    vm.globals.insert(vm.symbols.intern("$$VERBOSE"), vm.verbose)
-    vm.globals.insert(vm.symbols.intern("$$DEBUG"), .False)
-    vm.globals.insert(vm.symbols.intern("$$,"), .Nil)
-    let newline = vm.new_str("\n")
-    vm.heap.freeze(newline)
-    vm.globals.insert(vm.symbols.intern("$$/"), newline)
-    let name = vm.new_bytes(options.program_name.clone())
-    vm.globals.insert(Id.PROGRAM_NAME, name)
-    vm.global_aliases.insert(vm.symbols.intern("$$PROGRAM_NAME"), Id.PROGRAM_NAME)
+    vm.set_up_globals(options)
     let args: Vec<Val> = []
     for a in options.args { args.push(vm.new_bytes(a.clone())) }
     let argv = vm.new_array(args)

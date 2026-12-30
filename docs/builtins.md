@@ -76,8 +76,10 @@ Where things are when the name does not say it:
 | `kernel.blood` | `raise`, `catch`, `loop`, `proc`, `caller`, `tap` |
 | `kernel_convert.blood` | `Integer()`, `Float()`, `String()`, `Array()`, `Hash()`, `format` |
 | `kernel_output.blood` | `puts`, `p`, `print`, `pp`, `warn`, and the module `Warning` |
-| `process.blood` | `Process`, `exit`, `abort`, `at_exit`, `sleep` |
+| `process.blood` | `Process`, `exit`, `abort`, `at_exit`, `sleep`, `spawn`, `system`, backquotes, `fork`, `IO.popen` |
 | `signal.blood` | `Signal`, `trap` |
+| `load.blood` | `require`, `load`, `autoload`, `__dir__`, `trace_var` |
+| `file.blood`, `dir.blood`, `argf.blood` | `File`, `File::Stat`, `FileTest`, `Dir`; `ARGF`, `gets`, `open` |
 | `object.blood` | methods of every object: `dup`, `send`, `inspect`, `instance_variable_get` |
 | `nil.blood` | `nil`, `true` and `false` |
 | `method.blood` | `Method` and `UnboundMethod` |
@@ -474,7 +476,7 @@ bytes), `vm.match_count(m)`, `vm.match_string(m)`, `vm.match_regexp(m)`, `vm.nam
 
 ## The outside
 
-`ruby.vm` cannot reach the operating system. What it needs is in `service Host` in `vm/vm.blood`:
+`ruby.vm` cannot reach the operating system. What it needs is in `service Host` in `vm/host.blood`:
 output, random bytes, the clocks, the time zone, the numbers of the process and its user, math. If you
 need more, report it. Print with `vm.write_out(bytes)`, not `Host.write`: it is buffered.
 

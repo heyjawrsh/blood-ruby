@@ -5,7 +5,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum KernelFn {
-    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Require, Eval, LocalVariables
+    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Eval, LocalVariables
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
@@ -20,8 +20,6 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("__callee__", .Kernel(.CalledName), 0, 0)
     vm.function("eval", .Kernel(.Eval), 1, 4)
     vm.function("local_variables", .Kernel(.LocalVariables), 0, 0)
-    vm.function("require", .Kernel(.Require), 1, 1)
-    vm.function("require_relative", .Kernel(.Require), 1, 1)
 }
 
 /// A `Kernel` function: a private method of every object, and a method of `Kernel` itself.
@@ -134,8 +132,6 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for name in vm.variable_names(place.env) { names.push(.Sym(name)) }
             vm.new_array(names)
         },
-        // Libraries are not there yet. The ones that are part of the core need no loading.
-        .Require => .False,
     }
 }
 

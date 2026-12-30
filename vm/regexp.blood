@@ -219,7 +219,7 @@ pub fn Vm.named_group(mut vm: Vm, m: Val, name: [u8]) -> Option<u64> {
 
 /// The scope whose `$~` the program sees now: that of the method around the running code, leaving out
 /// the core library.
-priv fn Vm.match_scope(vm: Vm) -> Option<Outer> {
+pub fn Vm.match_scope(vm: Vm) -> Option<Outer> {
     let i = vm.ex.frames.len()
     while i > 0 {
         i -= 1

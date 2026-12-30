@@ -12,7 +12,7 @@ priv fn printed(code: str) -> str needs { ruby.libc.Native, ruby.syntax.Parser }
 priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.libc.Native, ruby.syntax.Parser } fails { std.Malformed } {
     let command = Command { program: .Inline(std.bytes.of_str(code)), warnings: 0, gc_stress }
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
-        let status = run(command)
+        let status = run(mut command)
         let out = std.sys.Stdio.Capture.stdout_text()?
         if status == 0 { out } else { "$out[status $status] ${std.sys.Stdio.Capture.stderr_text()?}" }
     }

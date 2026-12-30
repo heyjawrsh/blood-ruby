@@ -51,7 +51,7 @@ priv fn errno_of(mut vm: Vm, class: u32) -> Val {
 }
 
 /// The class for an error number: `SystemCallError` itself when there is none.
-priv fn errno_class(mut vm: Vm, code: i64) -> u32 {
+pub fn errno_class(mut vm: Vm, code: i64) -> u32 {
     for (name, number, _) in SYSTEM_ERRORS {
         if number != code { continue }
         if vm.own_const(Cls.ERRNO, vm.symbols.intern(name)) is .Some(k) && k.val is .Obj(id) { return id }
@@ -59,7 +59,7 @@ priv fn errno_class(mut vm: Vm, code: i64) -> u32 {
     Cls.SYSTEM_CALL_ERROR
 }
 
-priv fn errno_text(code: i64) -> str {
+pub fn errno_text(code: i64) -> str {
     for (_, number, text) in SYSTEM_ERRORS { if number == code { return text.clone() } }
     "Unknown error: $code"
 }

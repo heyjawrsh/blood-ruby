@@ -1,16 +1,100 @@
-/// `GC`. Still to be written. `vm.request_collection()` starts a collection.
+/// `GC`. A collection happens at the next safepoint, which is as soon as `GC.start` has returned.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum GcFn { Todo }
+pub enum GcFn { Start, Count, Stress, SetStress, Disable, Enable, Counters }
 
-pub fn GcFn.define(mut vm: Vm) {}
+pub fn GcFn.define(mut vm: Vm) {
+    vm.def_primitive("gc_start", .Gc(.Start))
+    vm.def_single(Cls.GC, "count", .Gc(.Count), 0, 0)
+    vm.def_single(Cls.GC, "stress", .Gc(.Stress), 0, 0)
+    vm.def_single(Cls.GC, "stress=", .Gc(.SetStress), 1, 1)
+    vm.def_single(Cls.GC, "disable", .Gc(.Disable), 0, 0)
+    vm.def_single(Cls.GC, "enable", .Gc(.Enable), 0, 0)
+    // Collections, live objects, free places.
+    vm.def_primitive("gc_counters", .Gc(.Counters))
+}
 
-pub const GC_RUBY: str = ""
+pub const GC_RUBY: str = r##"
+module GC
+  INTERNAL_CONSTANTS = { DEBUG: false, RVALUE_SIZE: 40, RBASIC_SIZE: 16, RVALUE_OVERHEAD: 0, RVALUE_OLD_AGE: 3 }.freeze
+  OPTS = [].freeze
 
-pub fn GcFn.run(f: GcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+  def garbage_collect(full_mark: true, immediate_mark: true, immediate_sweep: true) = Primitive.gc_start(nil)
+
+  class << self
+    def start(full_mark: true, immediate_mark: true, immediate_sweep: true) = Primitive.gc_start(nil)
+
+    def stat(key = nil)
+      count, live, free = Primitive.gc_counters(nil)
+      all = {
+        count: count, time: 0, heap_allocated_pages: 0, heap_live_slots: live, heap_free_slots: free, heap_available_slots: live + free,
+        minor_gc_count: 0, major_gc_count: count, total_allocated_objects: live, total_freed_objects: 0
+      }
+      case key
+      when nil then all
+      when Hash then key.update(all)
+      when Symbol then all.fetch(key) { raise ArgumentError, "unknown key: #{key}" }
+      else raise TypeError, "non-hash or symbol given"
+      end
+    end
+
+    def stat_heap(heap = nil, key = nil) = {}
+    def latest_gc_info(key = nil) = Symbol === key ? nil : {}
+    def config(options = nil) = { rgengc_allow_full_mark: true, implementation: "default" }
+    def measure_total_time = true
+    def measure_total_time=(on)
+    end
+    def total_time = 0
+    def verify_internal_consistency = nil
+  end
+
+  module Profiler
+    class << self
+      def enabled? = @enabled || false
+
+      def enable
+        @enabled = true
+        nil
+      end
+
+      def disable
+        @enabled = false
+        nil
+      end
+
+      def clear = nil
+      def raw_data = []
+      def result = ""
+      def report(out = $stdout) = nil
+      def total_time = 0.0
+    end
+  end
+end
+"##
+
+pub fn GcFn.run(f: GcFn, mut vm: Vm, args: Args) -> Val {
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .Start => {
+            vm.collect_now = true
+            vm.request_collection()
+            .Nil
+        },
+        .Count => .Int(vm.heap.runs.to_i64()),
+        .Stress => Val.bool(vm.heap.stress),
+        .SetStress => {
+            let on = vm.arg(args, 0)
+            vm.heap.set_stress(on.truthy())
+            on
+        },
+        .Disable | .Enable => {
+            let before = Val.bool(vm.heap.paused)
+            vm.heap.paused = f is .Disable
+            before
+        },
+        .Counters => {
+            let live = vm.heap.live().to_i64()
+            vm.new_array([.Int(vm.heap.runs.to_i64()), .Int(live), .Int(vm.heap.slots.len().to_i64() - live)])
+        },
     }
 }

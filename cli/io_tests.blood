@@ -1,3 +1,43 @@
 /// Tests for `vm/core/io.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "files are read by line, by bytes and as a whole" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; print File.readlines(f, chomp: true), File.read(f, 3), File.read(f, 3, 4); File.foreach(f) { |l| print l.size }", "[\"one\", \"two\", \"three\"]onetwo445"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; File.open(f) { |i| print i.gets, i.lineno, $$., i.getc, i.pos, i.gets(\"e\"), i.eof?, i.read, i.gets.inspect, i.read, i.read(1).inspect }", "one\n11t5wo\nthrefalseenilnil"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; File.open(f) { |i| i.ungetc(\"ab\"); print i.gets(2), i.gets(nil, 4), i.each_line(chomp: true).to_a }", "abone\n[\"two\", \"three\"]"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; File.open(f) { |i| i.seek(-3, IO::SEEK_END); print i.read; i.rewind; print i.readline, i.pread(3, 1); begin; i.read; i.readline; rescue EOFError => e; print e.message; end }", "reeone\nne\nend of file reached"),
+        ])?
+    }
+}
+
+test "files are written, and errors say what went wrong" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; File.open(f, \"a\") { |o| o.puts [1, [2]], \"x\"; o << 3 << :b; o.print \"p\"; o.printf(\"%d\", 4) }; print File.read(f)[8..]", "three1\n2\nx\n3bp4"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; File.open(f, \"r+\") { |o| o.gets; o.write(\"TW\"); o.seek(0); print o.read; o.truncate(2) }; print File.size(f)", "one\nTWo\nthree2"),
+            ("begin; File.open(\"no/such\"); rescue SystemCallError => e; print e.class, e.message; end", "Errno::ENOENTNo such file or directory @ rb_sysopen - no/such"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; i = File.open(f); begin; i.write(\"a\"); rescue IOError => e; print e.message; end; i.close; begin; i.read; rescue IOError => e; print e.message; end; print i.closed?", "not opened for writingclosed streamtrue"),
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; begin; File.open(f, \"wx\"); rescue Errno::EEXIST => e; print e.class; end; begin; File.open(f, \"z\"); rescue ArgumentError => e; print e.message; end", "Errno::EEXISTinvalid access mode z"),
+        ])?
+    }
+}
+
+test "pipes carry bytes, and select tells when" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("r, w = IO.pipe; print IO.select([r], [w], nil, 0).map(&:size); w << \"ab\"; w.close; print IO.select([r])[0].size, r.read, r.eof?", "[0, 1, 0]1abtrue"),
+            ("r, w = IO.pipe; begin; r.read_nonblock(1); rescue IO::WaitReadable; print \"wait\"; end; print r.read_nonblock(1, exception: false); r.close; begin; w.syswrite(\"a\"); rescue Errno::EPIPE => e; print e.message; end", "waitwait_readableBroken pipe"),
+        ])?
+    }
+}
+
+test "ARGF goes through the files of ARGV" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("f = \"io#{$$$$}.tmp\"; File.write(f, \"one\\ntwo\\nthree\"); at_exit { File.unlink(f) }; ARGV.replace([f, f]); print gets, $$_, ARGF.lineno, ARGF.filename == f, readlines.size, gets.inspect, $$.", "one\none\n1true5nil6"),
+        ])?
+    }
+}

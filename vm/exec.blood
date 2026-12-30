@@ -132,6 +132,11 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
         vm.safepoint()
         let top = vm.ex.frames.len() - 1
         let pc = vm.ex.frames[top].pc
+        vm.countdown -= 1
+        if vm.countdown == 0 {
+            vm.pc = pc
+            vm.interrupts()?
+        }
         let base = vm.ex.frames[top].base.to_u64()
         // Index in `heap.envs` of the local variables, or `NONE` while they are on the stack.
         let env = vm.env_index(vm.ex.frames[top].env)
@@ -241,8 +246,15 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     vm.push(v)
                 },
                 .SetGlobal(name) => {
-                    vm.set_global(name, vm.top())?
-                    let _ = vm.pop()
+                    let v = vm.top()
+                    vm.set_global(name, v)?
+                    if !vm.traces.is_empty() && vm.traces.contains(vm.global_aliases.get_cloned(name) ?? name) {
+                        // The instruction after this one drops the value of the call.
+                        let _ = vm.pop()
+                        vm.ex.frames[top].pc = pc
+                        vm.start_library("traced", [.Sym(vm.global_aliases.get_cloned(name) ?? name), v])?
+                        break
+                    }
                 },
                 .GetCvar(name) => {
                     let v = vm.get_cvar(vm.ex.frames[top].scope, name)?
@@ -255,7 +267,9 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 .GetConst(site) => {
                     let s = vm.const_sites[site]
                     if s.epoch == vm.const_epoch && s.scope == vm.ex.frames[top].scope { vm.push(s.val) } else {
+                        vm.ex.frames[top].pc = pc
                         let v = vm.load_const(site, vm.ex.frames[top].scope)?
+                        if v is .Undef { break }
                         vm.push(v)
                     }
                 },
@@ -282,7 +296,14 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                         pc = to
                     }
                 },
-                .Safepoint => vm.safepoint(),
+                .Safepoint => {
+                    vm.safepoint()
+                    vm.countdown -= 1
+                    if vm.countdown == 0 {
+                        vm.ex.frames[top].pc = pc
+                        vm.interrupts()?
+                    }
+                },
                 .Once { literal, to } => {
                     if !(vm.literals[literal] is .Undef) {
                         vm.push(vm.literals[literal])
@@ -716,7 +737,7 @@ pub fn Vm.capture(mut vm: Vm, index: u64) -> u32 {
         let vals = vm.ex.stack.view_of()[from..to].to_vec()
         let env = vm.heap.new_env(REnv {
             vals, code: f.code, parent, self_val: vm.ex.stack[from - 1], block, serial: f.serial, flags: f.flags & ~FrameFlag.LAST,
-            method: f.method, pos: f.pos, scope: f.scope, last_match: f.last_match,
+            method: f.method, pos: f.pos, scope: f.scope, last_match: f.last_match, last_line: .Nil,
         })
         vm.ex.frames[at].env = if env is .Obj(id) { id } else { NONE }
     }

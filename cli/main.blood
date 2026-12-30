@@ -23,6 +23,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     // The main thread's stack is too small for deep programs, and its size is not ours to set.
     let options = std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }
     provide { ruby.libc.Native, ruby.prism.Native } {
+        // Signals go to the interpreter's thread.
+        let _ = hold_signals(~FAULTS)
         let thread = match move std.sys.Thread.spawn(command, options, { move command => execute(command) }) {
             .Ok(thread) => thread,
             .Err(_) => {
@@ -34,14 +36,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     }
 }
 
-priv fn execute(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.prism.Native } {
-    provide { ruby.prism.Live } { run(command) }
+priv fn execute(move command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.prism.Native } {
+    provide { ruby.prism.Live } { run(mut command) }
 }
 
-priv fn run(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
+priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     if command.version {
         let status = print("$VERSION\n")
         if command.action is .Run && command.program is .Stdin { return status }
+    }
+    if !command.directory.is_empty() {
+        let result = try ruby.libc.Native.chdir(ruby.libc.c_text(command.directory))
+        if result is .Err(_) {
+            let dir = std.text.from_utf8_lossy(command.directory)
+            std.sys.Stdio.eprintln("blood-ruby: Can't chdir to $dir (fatal)")
+            return 1
+        }
     }
     let source = read_program(command.program) catch {
         std.sys.IoError { path, kind } => {
@@ -49,6 +59,14 @@ priv fn run(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std
             return 1
         },
     }
+    read_first_line(mut command, source) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("blood-ruby: $message (RuntimeError)")
+            return 1
+        },
+    }
+    let globals = take_switches(mut command)
+    if command.debug { globals.push((b"$DEBUG", .None)) }
     let options = program_options(command)
     let parsed = ruby.syntax.Parser.parse(source, options) catch {
         ruby.syntax.ParseFailure.TooLarge => {
@@ -72,7 +90,9 @@ priv fn run(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std
         .Run => {
             let settings = ruby.vm.Options {
                 gc_stress: command.gc_stress, warnings: command.warnings, program_name: options.path.clone(), args: command.args.clone(),
-                environment: command.environment.clone(),
+                environment: command.environment.clone(), load_path: command.load_path.clone(), libraries: command.libraries.clone(),
+                split: command.split, chomp: command.chomp, prints: command.prints, globals, in_place: command.in_place.clone(),
+                record_end: command.record_end.clone(), field_end: command.field_end.clone(),
             }
             interpret(parsed, options.path, settings)
         },
@@ -96,11 +116,17 @@ priv fn read_program(program: Program) -> Vec<u8> needs { std.sys.Fs, std.sys.St
 priv fn program_options(command: Command) -> ruby.syntax.ParseOptions {
     let main_script = !(command.action is .AstStats)
     let frozen_string_literal = command.frozen_strings
+    let command_line: u8 = 0
+    if command.split { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_A }
+    if command.chomp { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_L }
+    if command.loops { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_N }
+    if command.prints { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_P }
+    if command.embedded { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_X }
     match command.program {
-        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script, frozen_string_literal },
+        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script, frozen_string_literal, command_line },
         .Inline(_) => ruby.syntax.ParseOptions {
-            path: b"-e", main_script, frozen_string_literal, command_line: ruby.syntax.ParseOptions.COMMAND_LINE_E,
+            path: b"-e", main_script, frozen_string_literal, command_line: command_line | ruby.syntax.ParseOptions.COMMAND_LINE_E,
         },
-        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script, frozen_string_literal },
+        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script, frozen_string_literal, command_line },
     }
 }

@@ -1,3 +1,11 @@
 /// Tests for `vm/core/gc.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "collection is asked for, switched off and counted" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("n = GC.count; GC.start; [1]; print GC.count > n, GC.disable, GC.disable, GC.enable, GC.enable, GC.stat(:count).class", "truefalsetruetruefalseInteger"),
+        ])?
+    }
+}

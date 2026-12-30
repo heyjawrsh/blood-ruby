@@ -1,68 +1,850 @@
-/// Standard output and error as `IO` objects. Files come later.
+/// `IO`. The data of a file and its buffers are in `vm/files.blood`, `File` is in `file.blood`.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum IoFn { Write, Print, Puts, Append, Flush, Fileno, IsTty, Sync, Reopen, Copied }
+pub enum IoFn {
+    Initialize, FileInitialize, Copied, Sysopen, Pipe, Select, Write, Print, Puts, Append, Syswrite, Read, Readpartial, ReadNonblock, WriteNonblock, Pread, Pwrite
+    Gets, Readline, Line, Getc, Readchar, Getbyte, Readbyte, Ungetc, Ungetbyte, IsEof, Close, CloseRead, CloseWrite, IsClosed, Flush, Fsync, Fileno, IsTty, Sync, SetSync, Tell
+    Seek, Rewind, Lineno, SetLineno, Binmode, IsBinmode, External, SetEncoding, Info, Reopen, Pid, Inspect, ToIo, Autoclose, SetAutoclose, OnExec, SetOnExec, Path
+    Fcntl, Wait, SetChild
+}
 
 pub fn IoFn.define(mut vm: Vm) {
     let c = Cls.IO
+    vm.def_single(c, "sysopen", .Io(.Sysopen), 1, 3)
+    vm.def_primitive("io_pipe", .Io(.Pipe))
+    vm.def_primitive("io_select", .Io(.Select))
+    vm.def_primitive("io_line", .Io(.Line))
+    vm.def_primitive("io_set_child", .Io(.SetChild))
+    init_with_keywords(mut vm, c, .Initialize, 1, 3)
+    init_with_keywords(mut vm, Cls.FILE, .FileInitialize, 1, 3)
+    vm.def_private(c, "initialize_copy", .Io(.Copied), 1, 1)
     vm.def(c, "write", .Io(.Write), 0, NONE)
     vm.def(c, "print", .Io(.Print), 0, NONE)
     vm.def(c, "puts", .Io(.Puts), 0, NONE)
     vm.def(c, "<<", .Io(.Append), 1, 1)
-    vm.def(c, "reopen", .Io(.Reopen), 1, 2)
-    vm.def_private(c, "initialize_copy", .Io(.Copied), 1, 1)
+    vm.def(c, "syswrite", .Io(.Syswrite), 1, 1)
+    vm.def_keywords(c, "write_nonblock", .Io(.WriteNonblock), 1, 1)
+    vm.def(c, "pwrite", .Io(.Pwrite), 2, 2)
+    vm.def(c, "read", .Io(.Read), 0, 2)
+    vm.def(c, "readpartial", .Io(.Readpartial), 1, 2)
+    vm.def(c, "sysread", .Io(.Readpartial), 1, 2)
+    vm.def_keywords(c, "read_nonblock", .Io(.ReadNonblock), 1, 2)
+    vm.def(c, "pread", .Io(.Pread), 2, 3)
+    vm.def_keywords(c, "gets", .Io(.Gets), 0, 2)
+    vm.def_keywords(c, "readline", .Io(.Readline), 0, 2)
+    vm.def(c, "getc", .Io(.Getc), 0, 0)
+    vm.def(c, "readchar", .Io(.Readchar), 0, 0)
+    vm.def(c, "getbyte", .Io(.Getbyte), 0, 0)
+    vm.def(c, "readbyte", .Io(.Readbyte), 0, 0)
+    vm.def(c, "ungetc", .Io(.Ungetc), 1, 1)
+    vm.def(c, "ungetbyte", .Io(.Ungetbyte), 1, 1)
+    vm.def(c, "eof?", .Io(.IsEof), 0, 0)
+    vm.def(c, "eof", .Io(.IsEof), 0, 0)
+    vm.def(c, "close", .Io(.Close), 0, 0)
+    vm.def(c, "close_read", .Io(.CloseRead), 0, 0)
+    vm.def(c, "close_write", .Io(.CloseWrite), 0, 0)
+    vm.def(c, "closed?", .Io(.IsClosed), 0, 0)
     vm.def(c, "flush", .Io(.Flush), 0, 0)
+    vm.def(c, "fsync", .Io(.Fsync), 0, 0)
+    vm.def(c, "fdatasync", .Io(.Fsync), 0, 0)
     vm.def(c, "fileno", .Io(.Fileno), 0, 0)
+    vm.def(c, "to_i", .Io(.Fileno), 0, 0)
     vm.def(c, "tty?", .Io(.IsTty), 0, 0)
     vm.def(c, "isatty", .Io(.IsTty), 0, 0)
-    vm.def(c, "sync", .Io(.IsTty), 0, 0)
-    vm.def(c, "sync=", .Io(.Sync), 1, 1)
+    vm.def(c, "sync", .Io(.Sync), 0, 0)
+    vm.def(c, "sync=", .Io(.SetSync), 1, 1)
+    vm.def(c, "pos", .Io(.Tell), 0, 0)
+    vm.def(c, "tell", .Io(.Tell), 0, 0)
+    vm.def(c, "pos=", .Io(.Seek), 1, 1)
+    vm.def(c, "seek", .Io(.Seek), 1, 2)
+    vm.def(c, "sysseek", .Io(.Seek), 1, 2)
+    vm.def(c, "rewind", .Io(.Rewind), 0, 0)
+    vm.def(c, "lineno", .Io(.Lineno), 0, 0)
+    vm.def(c, "lineno=", .Io(.SetLineno), 1, 1)
+    vm.def(c, "binmode", .Io(.Binmode), 0, 0)
+    vm.def(c, "binmode?", .Io(.IsBinmode), 0, 0)
+    vm.def(c, "external_encoding", .Io(.External), 0, 0)
+    vm.def_keywords(c, "set_encoding", .Io(.SetEncoding), 1, 2)
+    vm.def(c, "stat", .Io(.Info), 0, 0)
+    vm.def_keywords(c, "reopen", .Io(.Reopen), 1, 2)
+    vm.def(c, "pid", .Io(.Pid), 0, 0)
+    vm.def(c, "inspect", .Io(.Inspect), 0, 0)
+    vm.def(c, "to_io", .Io(.ToIo), 0, 0)
+    vm.def(c, "path", .Io(.Path), 0, 0)
+    vm.def(c, "to_path", .Io(.Path), 0, 0)
+    vm.def(c, "autoclose?", .Io(.Autoclose), 0, 0)
+    vm.def(c, "autoclose=", .Io(.SetAutoclose), 1, 1)
+    vm.def(c, "close_on_exec?", .Io(.OnExec), 0, 0)
+    vm.def(c, "close_on_exec=", .Io(.SetOnExec), 1, 1)
+    vm.def(c, "fcntl", .Io(.Fcntl), 1, 2)
+    vm.def_primitive("io_wait", .Io(.Wait))
+    let numbers: [(str, i64); 6] = [("SEEK_SET", 0), ("SEEK_CUR", 1), ("SEEK_END", 2), ("READABLE", 1), ("PRIORITY", 2), ("WRITABLE", 4)]
+    for (name, n) in numbers { vm.set_const(c, vm.symbols.intern(name), .Int(n)) }
 }
 
-pub const IO_RUBY: str = ""
+priv fn init_with_keywords(mut vm: Vm, class: u32, f: IoFn, min: u32, max: u32) {
+    let _ = vm.add_method(class, Id.INITIALIZE, Method {
+        name: Id.INITIALIZE, owner: class, visibility: .Private, body: .Native(.Io(f)), min, max, keywords: true,
+    })
+}
+
+pub const IO_RUBY: str = r##"
+class IO
+  include Enumerable
+
+  module WaitReadable; end
+  module WaitWritable; end
+  class TimeoutError < IOError; end
+  class EAGAINWaitReadable < Errno::EAGAIN; include WaitReadable; end
+  class EAGAINWaitWritable < Errno::EAGAIN; include WaitWritable; end
+  class EINPROGRESSWaitReadable < Errno::EINPROGRESS; include WaitReadable; end
+  class EINPROGRESSWaitWritable < Errno::EINPROGRESS; include WaitWritable; end
+  EWOULDBLOCKWaitReadable = EAGAINWaitReadable
+  EWOULDBLOCKWaitWritable = EAGAINWaitWritable
+
+  def self.open(*args, **options)
+    io = new(*args, **options)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      io.close unless io.closed?
+    end
+  end
+
+  def self.for_fd(*args, **options)
+    new(*args, **options)
+  end
+
+  def self.try_convert(value)
+    return value if IO === value
+    value.to_io if value.respond_to?(:to_io)
+  end
+
+  def self.pipe(*encodings, **options)
+    read, write = Primitive.io_pipe(nil)
+    ends = [new(read, "r"), new(write, "w")]
+    ends[0].set_encoding(*encodings) unless encodings.empty?
+    ends[1].sync = true
+    return ends unless block_given?
+    begin
+      yield ends
+    ensure
+      ends.each { |io| io.close unless io.closed? }
+    end
+  end
+
+  def self.select(reads, writes = nil, errors = nil, timeout = nil)
+    if !timeout.nil?
+      raise TypeError, "can't convert #{timeout.class} into time interval" unless Numeric === timeout
+      raise ArgumentError, "time interval must not be negative" if timeout < 0
+    end
+    lists = [reads, writes, errors].map { |list| list.nil? ? [] : Primitive.to_array(list) }
+    ready = Primitive.io_select(lists[0].map { |io| __io(io) }, lists[1].map { |io| __io(io) }, timeout.nil? ? nil : timeout.to_f)
+    return nil if ready.nil?
+    [lists[0].values_at(*ready[0]), lists[1].values_at(*ready[1]), []]
+  end
+
+  def self.__io(value)
+    io = try_convert(value)
+    raise TypeError, "wrong argument type #{value.class} (expected IO)" if io.nil?
+    io
+  end
+  private_class_method :__io
+
+  def self.read(path, length = nil, offset = nil, mode: "r", **options)
+    raise ArgumentError, "negative length #{length} given" if length && length < 0
+    File.open(path, mode, **options) do |io|
+      io.seek(offset) if offset
+      io.read(length)
+    end
+  end
+
+  def self.binread(path, length = nil, offset = nil)
+    read(path, length, offset, mode: "rb")
+  end
+
+  def self.write(path, text, offset = nil, mode: nil, perm: 0666, **options)
+    mode ||= offset ? File::WRONLY | File::CREAT : "w"
+    File.open(path, mode, perm, **options) do |io|
+      io.seek(offset) if offset
+      io.write(text)
+    end
+  end
+
+  def self.binwrite(path, text, offset = nil, mode: nil, **options)
+    mode ||= offset ? File::WRONLY | File::CREAT : "wb"
+    write(path, text, offset, mode: mode, **options)
+  end
+
+  def self.readlines(path, *args, chomp: false, **options)
+    File.open(path, **options) { |io| io.readlines(*args, chomp: chomp) }
+  end
+
+  def self.foreach(path, *args, chomp: false, **options, &block)
+    return to_enum(:foreach, path, *args, chomp: chomp, **options) unless block
+    File.open(path, **options) { |io| io.each_line(*args, chomp: chomp, &block) }
+    nil
+  end
+
+  def self.copy_stream(from, to, length = nil, offset = nil)
+    opened = []
+    unless from.respond_to?(:read) || from.respond_to?(:readpartial)
+      opened << (from = File.open(from, "rb"))
+    end
+    opened << (to = File.open(to, "wb")) unless to.respond_to?(:write)
+    if offset
+      back = from.pos
+      from.seek(offset)
+    end
+    count = 0
+    while length.nil? || count < length
+      want = length ? [length - count, 16384].min : 16384
+      begin
+        part = from.respond_to?(:read) ? from.read(want) : from.readpartial(want)
+      rescue EOFError
+        break
+      end
+      break if part.nil? || part.empty?
+      to.write(part)
+      count += part.bytesize
+    end
+    from.seek(back) if back
+    count
+  ensure
+    opened&.each(&:close)
+  end
+
+  def each_line(*args, chomp: false)
+    return to_enum(__callee__, *args, chomp: chomp) unless block_given?
+    raise ArgumentError, "invalid limit: 0 for #{__callee__}" if args[-1] == 0
+    while (line = Primitive.io_line(self, args, chomp))
+      yield line
+    end
+    self
+  end
+  alias each each_line
+
+  def readlines(*args, chomp: false)
+    raise ArgumentError, "invalid limit: 0 for readlines" if args[-1] == 0
+    out = []
+    while (line = Primitive.io_line(self, args, chomp))
+      out << line
+    end
+    out
+  end
+
+  def each_char
+    return to_enum(:each_char) unless block_given?
+    while (char = getc)
+      yield char
+    end
+    self
+  end
+
+  def each_codepoint
+    return to_enum(:each_codepoint) unless block_given?
+    each_char { |char| yield char.ord }
+  end
+
+  def each_byte
+    return to_enum(:each_byte) unless block_given?
+    while (byte = getbyte)
+      yield byte
+    end
+    self
+  end
+
+  def internal_encoding
+    nil
+  end
+
+  def set_encoding_by_bom
+    raise ArgumentError, "ASCII incompatible encoding needs binmode" unless binmode?
+    nil
+  end
+
+  def advise(advice, offset = 0, length = 0)
+    raise TypeError, "no implicit conversion of #{advice.class} into Symbol" unless Symbol === advice
+    raise NotImplementedError, "Unsupported advice: #{advice.inspect}" unless %i[normal sequential random willneed dontneed noreuse].include?(advice)
+    nil
+  end
+
+  def timeout
+    @timeout
+  end
+
+  def timeout=(seconds)
+    @timeout = seconds
+  end
+
+  def wait_readable(timeout = nil)
+    Primitive.io_wait(self, 1, timeout&.to_f) ? self : nil
+  end
+
+  def wait_writable(timeout = nil)
+    Primitive.io_wait(self, 4, timeout&.to_f) ? self : nil
+  end
+
+  def wait_priority(timeout = nil)
+    nil
+  end
+
+  def wait(*args)
+    timeout = args.find { |arg| arg.nil? || Float === arg || (Integer === arg && args.size == 1) }
+    write = args.include?(:write) || args.include?(:w) || (args.size == 2 && Integer === args[0] && args[0] & 4 != 0)
+    write ? wait_writable(timeout) : wait_readable(timeout)
+  end
+end
+"##
 
 pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
-    let number = vm.ivar_get(me, vm.symbols.intern("fileno"))
-    let out: Vec<u8> = []
+    let first = vm.arg(args, 0)
     match f {
-        .Write | .Print | .Append => { for v in vm.args_from(args, 0) { out.push_bytes(vm.bytes_of(vm.to_s(v)?)) } },
-        .Puts => {
-            if args.count == 0 { out.push('\n') }
-            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+        .Initialize => {
+            let fd = vm.to_i32(first)?.to_i32()
+            let mode = file_mode(mut vm, args, 1)?
+            let now = Host.file_control(fd, 3, 0) catch { e => fail vm.os_error(e, []) }
+            // Without a mode it takes that of the descriptor.
+            if vm.arg(args, 1) is .Nil && mode.flags == 0 { mode.flags = now & 3 }
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            vm.set_up_file(at, fd, mode, [])
+            if vm.named_or(args, "autoclose") is .False { vm.heap.files[at].keep = true }
+            if fd <= 2 { vm.heap.files[at].keep = true }
+            let path = vm.named_or(args, "path")
+            if !(path is .Undef | .Nil) { vm.heap.files[at].path = vm.to_path(path)? }
+            if mode.flags & FILE_APPEND != 0 { let _ = Host.seek_file(fd, 0, 2) catch { OsError { .. } => 0 } }
+            .Nil
         },
-        .Flush => {
-            vm.flush()
-            return me
+        .FileInitialize => {
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            if vm.heap.files[at].made { fail vm.raise(Cls.RUNTIME_ERROR, "reinitializing File") }
+            if first is .Int(_) { return IoFn.Initialize.run(mut vm, args)? }
+            let path = vm.to_path(first)?
+            let mode = file_mode(mut vm, args, 1)?
+            let bits = vm.arg(args, 2)
+            if bits is .Nil { bits = vm.named_or(args, "perm") }
+            let permissions = if bits is .Nil | .Undef { 0x1b6 } else { vm.to_i64(bits)? }
+            let fd = Host.open_file(path, mode.flags | FILE_PRIVATE, permissions.to_i32()) catch { e => fail vm.path_error(e, "rb_sysopen", path) }
+            vm.set_up_file(at, fd, mode, path)
+            .Nil
         },
-        // The number says where the output goes. A copy has a new one of its own.
-        .Reopen => {
-            let to = vm.arg(args, 0)
-            vm.ivar_set(me, vm.symbols.intern("target"), io_target(mut vm, to))
-            return me
+        .Sysopen => {
+            let path = vm.to_path(first)?
+            let mode = vm.open_mode(vm.arg(args, 1))?
+            let permissions = if args.count > 2 { vm.to_i64(vm.arg(args, 2))? } else { 0x1b6 }
+            .Int((Host.open_file(path, mode.flags | FILE_PRIVATE, permissions.to_i32()) catch { e => fail vm.path_error(e, "rb_sysopen", path) }).to_i64())
         },
         .Copied => {
-            vm.ivar_set(me, vm.symbols.intern("target"), io_target(mut vm, vm.arg(args, 0)))
-            vm.next_fileno += 1
-            vm.ivar_set(me, vm.symbols.intern("fileno"), .Int(vm.next_fileno))
-            return me
+            let from = vm.open_file(first)?
+            if vm.heap.files[from].output.len() > 0 { vm.flush_file(from)? }
+            let .File(at) = vm.heap.body(me) else { return me }
+            let fd = Host.copy_file(vm.heap.files[from].fd, -1) catch { e => fail vm.os_error(e, []) }
+            let _ = Host.file_control(fd, 2, 1) catch { OsError { .. } => 0 }
+            vm.heap.files[at] = RFile {
+                fd, made: true, reads: vm.heap.files[from].reads, writes: vm.heap.files[from].writes, path: vm.heap.files[from].path.clone(),
+                encoding: vm.heap.files[from].encoding, binary: vm.heap.files[from].binary, waits: vm.heap.files[from].waits, sync: vm.heap.files[from].sync,
+                line: vm.heap.files[from].line,
+            }
+            me
         },
-        .Fileno => return number.or_nil(),
-        .IsTty => return .False,
-        .Sync => return vm.arg(args, 0),
-    }
-    let to = io_target(mut vm, me)
-    if to is .Int(2) { vm.write_err(out) } else if to is .Int(1) { vm.write_out(out) } else { fail vm.raise(Cls.IO_ERROR, "not opened for writing") }
-    match f {
-        .Write => .Int(out.len().to_i64()),
-        .Append => me,
-        _ => .Nil,
+        .Pipe => {
+            let (read, write) = Host.pipe() catch { e => fail vm.os_error(e, []) }
+            for fd in [read, write] { let _ = Host.file_control(fd, 2, 1) catch { OsError { .. } => 0 } }
+            vm.new_array([.Int(read.to_i64()), .Int(write.to_i64())])
+        },
+        .Select => select(mut vm, vm.list_items(me), vm.list_items(first), vm.arg(args, 1))?,
+        .Write | .Print | .Append | .Puts => {
+            // `<<` and the others go through `write`, which a subclass can have changed.
+            let out: Vec<u8> = []
+            if f is .Puts {
+                if args.count == 0 { out.push('\n') }
+                for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+            } else {
+                let list = vm.args_from(args, 0)
+                if f is .Print && list.is_empty() { list.push(vm.get_global(Id.LAST_LINE)) }
+                if f is .Print { vm.print_text(list, mut out)? } else { for v in list { out.push_bytes(vm.bytes_of(vm.to_s(v)?)) } }
+            }
+            let own = f is .Write || vm.is_native(vm.dispatch_class(me), Id.WRITE)
+            if !own {
+                let s = vm.new_bytes(out)
+                let _ = vm.call(me, Id.WRITE, [s])?
+                return if f is .Append { me } else { .Nil }
+            }
+            // Writing nothing does not even look at whether the file is open.
+            if f is .Write && args.count > 0 && out.is_empty() { return .Int(0) }
+            vm.write_bytes(vm.file_to_write(me)?, out)?
+            match f {
+                .Write => .Int(out.len().to_i64()),
+                .Append => me,
+                _ => .Nil,
+            }
+        },
+        .Syswrite | .WriteNonblock => {
+            let bytes = vm.bytes_of(vm.to_s(first)?)
+            let at = vm.file_to_write(me)?
+            vm.flush_file(at)?
+            if vm.heap.files[at].target() == 1 { vm.flush() }
+            loop {
+                match try Host.write_file(vm.heap.files[at].target(), bytes) {
+                    .Ok(n) => return .Int(n.to_i64()),
+                    .Err(e) => {
+                        if e.code == 35 && f is .Syswrite { vm.wait_for(vm.heap.files[at].target(), true)? } else if e.code != 4 { fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+                    },
+                }
+            }
+        },
+        .Read => {
+            let at = vm.file_to_read(me)?
+            let buffer = vm.arg(args, 1)
+            if !(buffer is .Nil) { vm.check_frozen(vm.to_str(buffer)?)? }
+            if first is .Nil {
+                let bytes = vm.read_bytes(at, .None)?
+                return give_bytes(mut vm, bytes, vm.heap.files[at].encoding, buffer)
+            }
+            let size = vm.to_i64(first)?
+            if size < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative length $size given") }
+            let bytes = vm.read_bytes(at, .Some(size.to_u64()))?
+            let none = bytes.is_empty() && size > 0
+            let v = give_bytes(mut vm, bytes, .Binary, buffer)
+            if none { .Nil } else { v }
+        },
+        .Readpartial | .ReadNonblock => {
+            let size = vm.to_i64(first)?
+            if size < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative length $size given") }
+            let at = vm.file_to_read(me)?
+            let buffer = vm.arg(args, 1)
+            if size == 0 { return give_bytes(mut vm, [], .Binary, buffer) }
+            if vm.input_ready(at) == 0 {
+                if f is .ReadNonblock {
+                    let files: Vec<FileWait> = [FileWait { fd: vm.heap.files[at].fd, write: false }]
+                    let n = Host.wait_files(mut files, 0) catch { e => fail vm.os_error(e, []) }
+                    if n == 0 {
+                        if vm.named_or(args, "exception") is .False { return vm.sym("wait_readable") }
+                        let u = vm.system_error("EAGAIN", "read would block")
+                        let class = vm.const_of(Cls.IO, "EAGAINWaitReadable")
+                        if u is .Raise(.Obj(e)) && class is .Obj(k) { vm.heap.slots[e].class = k }
+                        fail u
+                    }
+                }
+                if !vm.fill_file(at)? {
+                    if f is .ReadNonblock && vm.named_or(args, "exception") is .False { return .Nil }
+                    let _ = give_bytes(mut vm, [], .Binary, buffer)
+                    fail vm.raise(Cls.EOF_ERROR, "end of file reached")
+                }
+            }
+            let bytes = vm.take_input(at, std.num.min(size.to_u64(), vm.input_ready(at)))
+            give_bytes(mut vm, bytes, .Binary, buffer)
+        },
+        .Pread | .Pwrite => {
+            let at = if f is .Pread { vm.file_to_read(me)? } else { vm.file_to_write(me)? }
+            vm.flush_file(at)?
+            let fd = vm.heap.files[at].fd
+            let to = vm.to_i64(vm.arg(args, 1))?
+            let size = if f is .Pread { vm.to_i64(first)? } else { 0 }
+            if size < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative string size (or size too big)") }
+            let text = if f is .Pwrite { vm.bytes_of(vm.to_s(first)?) } else { [] }
+            let back = Host.seek_file(fd, 0, 1) catch { e => fail vm.os_error(e, []) }
+            let _ = Host.seek_file(fd, to, 0) catch { e => fail vm.os_error(e, []) }
+            let result: Result<Val, OsError> = if f is .Pread {
+                match try Host.read_file(fd, size.to_u64()) { .Ok(bytes) => .Ok(give_bytes(mut vm, bytes, .Binary, .Nil)), .Err(e) => .Err(e) }
+            } else {
+                match try Host.write_file(fd, text) { .Ok(n) => .Ok(.Int(n.to_i64())), .Err(e) => .Err(e) }
+            }
+            let _ = Host.seek_file(fd, back, 0) catch { OsError { .. } => 0 }
+            let v = match result { .Ok(v) => v, .Err(e) => fail vm.os_error(e, []) }
+            if f is .Pread && size > 0 && vm.bytes_of(v).is_empty() { fail vm.raise(Cls.EOF_ERROR, "end of file reached") }
+            v
+        },
+        .Gets | .Readline => {
+            let chomp = vm.named(args, ["chomp"])?[0].or_nil().truthy()
+            let line = next_line(mut vm, me, vm.args_from(args, 0), chomp)?
+            vm.set_global(Id.LAST_LINE, line)?
+            if line is .Nil && f is .Readline { fail vm.raise(Cls.EOF_ERROR, "end of file reached") }
+            line
+        },
+        .Line => next_line(mut vm, me, vm.list_items(first), vm.arg(args, 1).truthy())?,
+        .Getc | .Readchar => {
+            let at = vm.file_to_read(me)?
+            if vm.input_ready(at) == 0 && !vm.fill_file(at)? {
+                if f is .Readchar { fail vm.raise(Cls.EOF_ERROR, "end of file reached") }
+                return .Nil
+            }
+            let size: u64 = 1
+            if vm.heap.files[at].encoding is .Utf8 {
+                let c = vm.heap.files[at].input[vm.heap.files[at].at]
+                let want: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+                while vm.input_ready(at) < want && vm.fill_file(at)? {}
+                if vm.input_ready(at) >= want { size = std.num.max(utf8_len(vm.heap.files[at].input, vm.heap.files[at].at), 1) }
+            }
+            let bytes = vm.take_input(at, size)
+            vm.heap.new_string(Cls.STRING, RString { bytes, encoding: vm.heap.files[at].encoding })
+        },
+        .Getbyte | .Readbyte => {
+            let at = vm.file_to_read(me)?
+            if vm.input_ready(at) == 0 && !vm.fill_file(at)? {
+                if f is .Readbyte { fail vm.raise(Cls.EOF_ERROR, "end of file reached") }
+                return .Nil
+            }
+            .Int(vm.take_input(at, 1)[0].to_i64())
+        },
+        .Ungetc | .Ungetbyte => {
+            let at = vm.file_to_read(me)?
+            if first is .Nil { return .Nil }
+            let bytes: Vec<u8> = if first is .Int(n) && f is .Ungetbyte { [(n & 255).to_u8()] } else if first is .Int(n) {
+                let char: Vec<u8> = []
+                if n < 0 || n > 0x10ffff { fail vm.raise(Cls.RANGE_ERROR, "$n out of char range") }
+                let _ = char.push_scalar(n.to_u32())
+                char
+            } else { vm.bytes_of(vm.to_str(first)?) }
+            bytes.push_bytes(vm.heap.files[at].input.view_of()[vm.heap.files[at].at..])
+            vm.heap.files[at].input = bytes
+            vm.heap.files[at].at = 0
+            .Nil
+        },
+        .IsEof => {
+            let at = vm.file_to_read(me)?
+            Val.bool(vm.input_ready(at) == 0 && !vm.fill_file(at)?)
+        },
+        .Close => {
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            if vm.heap.files[at].fd >= 0 || vm.heap.files[at].write_fd >= 0 {
+                if vm.heap.files[at].target() == 1 { vm.flush() }
+                vm.close_file(at)?
+            }
+            .Nil
+        },
+        .CloseRead | .CloseWrite => {
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            if vm.heap.files[at].fd < 0 && vm.heap.files[at].write_fd < 0 { return .Nil }
+            let reading = f is .CloseRead
+            let both = vm.heap.files[at].reads && vm.heap.files[at].writes
+            if !both {
+                if vm.heap.files[at].reads != reading { fail vm.raise(Cls.IO_ERROR, if reading { "closing non-duplex IO for reading" } else { "closing non-duplex IO for writing" }) }
+                vm.close_file(at)?
+                return .Nil
+            }
+            if vm.heap.files[at].write_fd < 0 { fail vm.raise(Cls.IO_ERROR, if reading { "closing non-duplex IO for reading" } else { "closing non-duplex IO for writing" }) }
+            if reading {
+                ignore(try Host.close_file(vm.heap.files[at].fd))
+                vm.heap.files[at].fd = -1
+                vm.heap.files[at].reads = false
+            } else {
+                vm.flush_file(at)?
+                ignore(try Host.close_file(vm.heap.files[at].write_fd))
+                vm.heap.files[at].write_fd = -1
+                vm.heap.files[at].writes = false
+            }
+            .Nil
+        },
+        .IsClosed => {
+            let .File(at) = vm.heap.body(me) else { return .True }
+            if !vm.heap.files[at].made { fail vm.raise(Cls.IO_ERROR, "uninitialized stream") }
+            Val.bool(vm.heap.files[at].fd < 0 && vm.heap.files[at].write_fd < 0)
+        },
+        .Flush => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            me
+        },
+        .Fsync => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            Host.file_op(.Sync, vm.heap.files[at].fd, 0) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            .Int(0)
+        },
+        .Fileno => .Int(vm.heap.files[vm.open_file(me)?].fd.to_i64()),
+        .IsTty => Val.bool(Host.is_terminal(vm.heap.files[vm.open_file(me)?].fd)),
+        .Sync => Val.bool(vm.heap.files[vm.open_file(me)?].sync),
+        .SetSync => {
+            let at = vm.open_file(me)?
+            vm.heap.files[at].sync = first.truthy()
+            if first.truthy() { vm.flush_file(at)? }
+            first
+        },
+        .Tell => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            .Int(pos - vm.input_ready(at).to_i64())
+        },
+        .Seek => {
+            let at = vm.open_file(me)?
+            let how = vm.arg(args, 1)
+            let from: i32 = if how is .Sym(s) {
+                match vm.symbols.text(s) {
+                    "SET" => 0,
+                    "CUR" => 1,
+                    "END" => 2,
+                    _ => {
+                        let text = vm.symbols.text(s)
+                        fail vm.raise(Cls.ARGUMENT_ERROR, "unknown whence: $text")
+                    },
+                }
+            } else if how is .Nil { 0 } else { vm.to_i32(how)?.to_i32() }
+            let offset = vm.to_i64(first)?
+            vm.flush_file(at)?
+            vm.drop_input(at)
+            let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            // `pos=` and `sysseek` give the position.
+            .Int(if args.count == 1 || from != 0 { if args.count == 2 && !(how is .Nil) { 0 } else { pos } } else { 0 })
+        },
+        .Rewind => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            vm.drop_input(at)
+            let _ = Host.seek_file(vm.heap.files[at].fd, 0, 0) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            vm.heap.files[at].line = 0
+            .Int(0)
+        },
+        .Lineno => .Int(vm.heap.files[vm.file_to_read(me)?].line),
+        .SetLineno => {
+            let at = vm.file_to_read(me)?
+            vm.heap.files[at].line = vm.to_i32(first)?
+            first
+        },
+        .Binmode => {
+            let at = vm.open_file(me)?
+            vm.heap.files[at].binary = true
+            vm.heap.files[at].encoding = .Binary
+            me
+        },
+        .IsBinmode => Val.bool(vm.heap.files[vm.open_file(me)?].binary),
+        .External => {
+            let at = vm.open_file(me)?
+            if vm.heap.files[at].writes && !vm.heap.files[at].reads && !vm.heap.files[at].binary { return .Nil }
+            vm.encoding_val(vm.heap.files[at].encoding)
+        },
+        .SetEncoding => {
+            let at = vm.open_file(me)?
+            if first is .Nil { vm.heap.files[at].encoding = .Utf8 } else if vm.encoding_of(first) is .Some(e) { vm.heap.files[at].encoding = e } else {
+                vm.heap.files[at].encoding = file_encoding(vm.bytes_of(vm.to_str(first)?)) ?? .Utf8
+            }
+            me
+        },
+        .Info => {
+            let at = vm.open_file(me)?
+            let info = Host.file_info(vm.heap.files[at].fd) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            vm.new_stat(info)
+        },
+        .Reopen => reopen(mut vm, me, args)?,
+        .Pid => {
+            let child = vm.heap.files[vm.open_file(me)?].child
+            if child == 0 { .Nil } else { .Int(child) }
+        },
+        .SetChild => {
+            // The reading end gets the process, and perhaps the end to write to.
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            if first is .Int(pid) { vm.heap.files[at].child = pid }
+            if vm.arg(args, 1) is .Int(fd) {
+                vm.heap.files[at].write_fd = fd.to_i32()
+                vm.heap.files[at].writes = true
+                vm.heap.files[at].sync = true
+            }
+            me
+        },
+        .Inspect => {
+            let .File(at) = vm.heap.body(me) else { return vm.new_bytes(vm.any_to_s(me)) }
+            let out: Vec<u8> = b"#<"
+            out.push_bytes(vm.class_name(vm.class_of(me)))
+            out.push(':')
+            let open = vm.heap.files[at].fd >= 0 || vm.heap.files[at].write_fd >= 0
+            if !vm.heap.files[at].made { return vm.new_bytes(vm.any_to_s(me)) }
+            if !vm.heap.files[at].path.is_empty() { out.push_bytes(vm.heap.files[at].path) } else if open {
+                out.push_str("fd ")
+                out.push_i64(vm.heap.files[at].fd.to_i64())
+            }
+            if !open { out.push_str(if vm.heap.files[at].path.is_empty() { "(closed)" } else { " (closed)" }) }
+            out.push('>')
+            vm.new_bytes(out)
+        },
+        .ToIo => me,
+        .Path => {
+            let .File(at) = vm.heap.body(me) else { return .Nil }
+            if vm.heap.files[at].path.is_empty() { .Nil } else { vm.new_bytes(vm.heap.files[at].path.clone()) }
+        },
+        .Autoclose => Val.bool(!vm.heap.files[vm.open_file(me)?].keep),
+        .SetAutoclose => {
+            let at = vm.open_file(me)?
+            vm.heap.files[at].keep = !first.truthy()
+            first
+        },
+        .OnExec => {
+            let at = vm.open_file(me)?
+            let flags = Host.file_control(vm.heap.files[at].fd, 1, 0) catch { e => fail vm.os_error(e, []) }
+            Val.bool(flags & 1 != 0)
+        },
+        .SetOnExec => {
+            let at = vm.open_file(me)?
+            let _ = Host.file_control(vm.heap.files[at].fd, 2, if first.truthy() { 1 } else { 0 }) catch { e => fail vm.os_error(e, []) }
+            first
+        },
+        .Fcntl => {
+            let value = if args.count > 1 { vm.to_i32(vm.arg(args, 1))? } else { 0 }
+            let command = vm.to_i32(first)?.to_i32()
+            let at = vm.open_file(me)?
+            let r = Host.file_control(vm.heap.files[at].fd, command, value.to_i32()) catch { e => fail vm.os_error(e, []) }
+            .Int(r.to_i64())
+        },
+        .Wait => {
+            let write = first is .Int(4)
+            let at = vm.open_file(me)?
+            if !write && vm.input_ready(at) > 0 { return .True }
+            let reads: Vec<Val> = if write { [] } else { [me] }
+            let writes: Vec<Val> = if write { [me] } else { [] }
+            let ready = select(mut vm, reads, writes, vm.arg(args, 1))?
+            Val.bool(!(ready is .Nil))
+        },
     }
 }
 
-/// 1 or 2 for the output that writing to this object reaches.
-pub fn io_target(mut vm: Vm, io: Val) -> Val {
-    let set = vm.ivar_get(io, vm.symbols.intern("target"))
-    if set is .Undef { vm.ivar_get(io, vm.symbols.intern("fileno")) } else { set }
+/// The mode among the arguments, at `from`, or in the keywords `mode`, `flags`, `binmode` and
+/// `encoding`.
+priv fn file_mode(mut vm: Vm, args: Args, from: u32) -> OpenMode needs { Host } fails { Unwind } {
+    let given = vm.arg(args, from)
+    let named = vm.named_or(args, "mode")
+    if !(given is .Nil) && !(named is .Undef) { fail vm.raise(Cls.ARGUMENT_ERROR, "mode specified twice") }
+    let mode = vm.open_mode(if given is .Nil { named } else { given })?
+    let flags = vm.named_or(args, "flags")
+    if !(flags is .Undef | .Nil) { mode.flags |= vm.to_i32(flags)?.to_i32() }
+    if vm.named_or(args, "binmode").truthy_or(false) { mode.binary = true }
+    for name in ["encoding", "external_encoding"] {
+        let v = vm.named_or(args, name)
+        if v is .Undef | .Nil { continue }
+        mode.encoding = if vm.encoding_of(v) is .Some(e) { .Some(e) } else { file_encoding(vm.bytes_of(vm.to_str(v)?)) }
+    }
+    mode
+}
+
+/// The value of one keyword, `Undef` when it is not there. Does not mind others.
+pub fn Vm.named_or(mut vm: Vm, args: Args, name: str) -> Val { vm.symbol_key(vm.keywords(args), vm.symbols.intern(name)) }
+
+pub fn Val.truthy_or(v: Val, missing: bool) -> bool { if v is .Undef { missing } else { v.truthy() } }
+
+/// What `print` writes: the values with `$,` between them and `$\` at the end.
+pub fn Vm.print_text(mut vm: Vm, list: [Val], mut out: Vec<u8>) needs { Host } fails { Unwind } {
+    let between = vm.get_global(vm.symbols.intern("$$,"))
+    for i in 0..list.len() {
+        if i > 0 && vm.heap.body(between) is .String(s) { out.push_bytes(vm.heap.strings[s].bytes) }
+        out.push_bytes(vm.bytes_of(vm.to_s(list[i])?))
+    }
+    let end = vm.get_global(vm.symbols.intern("$$\\"))
+    if vm.heap.body(end) is .String(s) { out.push_bytes(vm.heap.strings[s].bytes) }
+}
+
+/// The value of a constant of `class`, `nil` when there is none.
+pub fn Vm.const_of(mut vm: Vm, class: u32, name: str) -> Val {
+    if vm.own_const(class, vm.symbols.intern(name)) is .Some(c) { c.val } else { .Nil }
+}
+
+/// Bytes as a new string, or in the string that the caller gave for them.
+priv fn give_bytes(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding, buffer: Val) -> Val {
+    if vm.heap.body(buffer) is .String(s) {
+        vm.heap.strings[s].bytes = bytes
+        return buffer
+    }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+
+/// The next line of a file or `nil`, by the arguments of `gets`: a separator, a limit, or both.
+priv fn next_line(mut vm: Vm, io: Val, given: [Val], chomp: bool) -> Val needs { Host } fails { Unwind } {
+    let separator: Option<Vec<u8>> = .Some(b"\n")
+    let default = vm.get_global(vm.symbols.intern("$$/"))
+    if vm.heap.body(default) is .String(_) { separator = .Some(vm.bytes_of(default)) } else if default is .Nil { separator = .None }
+    let limit: i64 = -1
+    if given.len() > 0 {
+        let v = given[0]
+        let text = if v is .Nil { Val.Nil } else { vm.string_or_undef(v)? }
+        if text is .Nil { separator = .None } else if !(text is .Undef) { separator = .Some(vm.bytes_of(text)) } else { limit = vm.to_i64(v)? }
+        if given.len() > 1 && !(given[1] is .Nil) { limit = vm.to_i64(given[1])? }
+    }
+    let f = vm.file_to_read(io)?
+    let .Some(line) = vm.read_line(f, separator, limit)? else { return .Nil }
+    if limit != 0 {
+        vm.heap.files[f].line += 1
+        vm.last_line_number = vm.heap.files[f].line
+    }
+    if chomp && separator is .Some(s) {
+        let end: Vec<u8> = if s.is_empty() { b"\n" } else { s.clone() }
+        while std.bytes.ends_with(line, end) {
+            line.truncate(line.len() - end.len())
+            if std.bytes.eq(end, b"\n") && line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+            if !s.is_empty() { break }
+        }
+    }
+    vm.heap.new_string(Cls.STRING, RString { bytes: line, encoding: vm.heap.files[f].encoding })
+}
+
+/// Waits for files to be ready. Gives the places in both lists of those that are, or `nil` when the time
+/// is up.
+priv fn select(mut vm: Vm, reads: [Val], writes: [Val], timeout: Val) -> Val needs { Host } fails { Unwind } {
+    let ready_reads: Vec<Val> = []
+    let files: Vec<FileWait> = []
+    for i in 0..reads.len() {
+        let f = vm.file_to_read(reads[i])?
+        if vm.input_ready(f) > 0 { ready_reads.push(.Int(i.to_i64())) }
+        files.push(FileWait { fd: vm.heap.files[f].fd, write: false })
+    }
+    for v in writes { files.push(FileWait { fd: vm.heap.files[vm.file_to_write(v)?].target(), write: true }) }
+    if ready_reads.len() > 0 { return vm.new_array([vm.new_array(ready_reads), vm.new_array([])]) }
+    let left: i64 = if timeout is .Flo(s) { if s >= 9.0e9 { -1 } else { (s * 1.0e9).to_i64() } } else { -1 }
+    let start = Host.ticks()
+    loop {
+        let spent = Host.ticks() - start
+        let slice: i32 = if left < 0 { 20 } else { std.num.min(std.num.max((left - spent + 999_999) / 1_000_000, 0), 20).to_i32() }
+        let n = Host.wait_files(mut files, slice) catch { e => if e.code == 4 { 0 } else { fail vm.os_error(e, []) } }
+        if n > 0 {
+            let write_list: Vec<Val> = []
+            for i in 0..files.len() {
+                if !files[i].ready { continue }
+                if i < reads.len() { ready_reads.push(.Int(i.to_i64())) } else { write_list.push(.Int((i - reads.len()).to_i64())) }
+            }
+            return vm.new_array([vm.new_array(ready_reads), vm.new_array(write_list)])
+        }
+        vm.interrupts()?
+        if left >= 0 && Host.ticks() - start >= left { return .Nil }
+    }
+}
+
+/// `reopen`: the descriptor stays and leads to another file.
+priv fn reopen(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Unwind } {
+    let at = vm.open_file(me)?
+    let first = vm.arg(args, 0)
+    vm.flush_file(at)?
+    vm.heap.files[at].input.clear()
+    vm.heap.files[at].at = 0
+    let fd = vm.heap.files[at].fd
+    let other = first
+    if !(vm.heap.body(first) is .File(_)) && vm.check_call(first, vm.symbols.intern("to_io"))? is .Some(io) {
+        vm.root(io)
+        other = io
+    }
+    if vm.heap.body(other) is .File(from) {
+        let _ = vm.open_file(other)?
+        vm.flush_file(from)?
+        let _ = Host.copy_file(vm.heap.files[from].fd, fd) catch { e => fail vm.os_error(e, []) }
+        vm.heap.files[at].reads = vm.heap.files[from].reads
+        vm.heap.files[at].writes = vm.heap.files[from].writes
+        vm.heap.files[at].waits = vm.heap.files[from].waits
+        vm.heap.files[at].path = vm.heap.files[from].path.clone()
+        if fd > 2 { let _ = Host.file_control(fd, 2, 1) catch { OsError { .. } => 0 } }
+        return me
+    }
+    let path = vm.to_path(first)?
+    let mode = file_mode(mut vm, args, 1)?
+    if vm.arg(args, 1) is .Nil && mode.flags == 0 && vm.heap.files[at].writes {
+        mode.flags = if vm.heap.files[at].reads { READ_WRITE } else { WRITE_ONLY | FILE_CREATE | FILE_TRUNCATE }
+    }
+    let opened = Host.open_file(path, mode.flags | FILE_PRIVATE, 0x1b6) catch { e => fail vm.path_error(e, "rb_sysopen", path) }
+    let copied = try Host.copy_file(opened, fd)
+    ignore(try Host.close_file(opened))
+    if copied is .Err(e) { fail vm.os_error(e, path) }
+    let keep = vm.heap.files[at].keep
+    let sync = vm.heap.files[at].sync
+    vm.set_up_file(at, fd, mode, path)
+    vm.heap.files[at].keep = keep
+    vm.heap.files[at].sync = sync
+    me
 }

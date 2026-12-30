@@ -10,6 +10,9 @@ pub enum RData {
     Random(Twister)
     Regexp(ruby.regex.Regex)
     Match(RMatch)
+    Stat(FileInfo)
+    /// The one exception: this holds values, and the collector takes them out.
+    Weak(RWeak)
 }
 
 /// Where the data of `v` is in `vm.heap.data`, or `NONE`. Read it there with `match`.

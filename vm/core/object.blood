@@ -303,6 +303,7 @@ priv fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fail
         },
         .Class(_) => vm.copy_class(id),
         .Method(m) => vm.heap.new_method(class, vm.heap.methods[m]),
+        .File(_) => vm.heap.new_file(class, RFile {}),
         .Free | .Env(_) | .Big(_) | .Rational(_) | .Complex(_) | .Pending(_) => return me,
     }
     if !(vm.heap.slots[id].body is .Object(_)) { for n in vm.ivar_names(me) { vm.ivar_set(copy, n, vm.ivar_get(me, n)) } }

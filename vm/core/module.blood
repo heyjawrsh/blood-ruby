@@ -275,7 +275,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for part in text.split("::") {
                 if part.is_empty() { continue }
                 let found = vm.find_const(c, vm.symbols.intern(part), inherit)
-                let .Some(k) = found else { return .False }
+                let .Some(k) = vm.settled(found)? else { return .False }
                 if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
             }
             .True
@@ -301,7 +301,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
             }
             vm.const_epoch += 1
-            old.val
+            old.val.or_nil()
         },
         .ConstMissing => {
             let name = vm.to_name(first)?
@@ -322,7 +322,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .CvarGet => {
             let name = cvar_name(mut vm, first)?
-            let .Some(owner) = vm.cvar_owner(class, name) else {
+            let .Some(owner) = vm.checked_cvar_owner(class, name)? else {
                 let variable = vm.symbols.text(name)
                 let on = vm.class_text(class)
                 fail vm.name_error(Cls.NAME_ERROR, "uninitialized class variable $variable in $on", name, me)
@@ -331,7 +331,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .CvarSet => {
             let name = cvar_name(mut vm, first)?
-            let owner = vm.cvar_owner(class, name) ?? class
+            let owner = vm.checked_cvar_owner(class, name)? ?? class
             vm.check_frozen(.Obj(owner))?
             let o = vm.class_at(owner)
             vm.heap.classes[o].cvars.insert(name, vm.arg(args, 1))
@@ -512,7 +512,7 @@ priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { 
             fail vm.raise(Cls.TYPE_ERROR, "$shown does not refer to class/module")
         }
         on = if result is .Obj(id) { id } else { on }
-        result = if vm.find_const(on, name, inherit) is .Some(c) { c.val } else { vm.const_missing(on, name)? }
+        result = if vm.settled(vm.find_const(on, name, inherit))? is .Some(c) { vm.const_value(on, name, c)? } else { vm.const_missing(on, name)? }
     }
     result
 }
@@ -700,6 +700,7 @@ pub fn Vm.allocate(mut vm: Vm, class: u32) -> Val fails { Unwind } {
         .Array => vm.heap.new_array(class, RArray.new()),
         .Hash => vm.heap.new_hash(class, RHash.new()),
         .Exception => vm.heap.new_exception(class, RException.new(.Undef)),
+        .File => vm.heap.new_file(class, RFile {}),
         .Class | .Module | .None => {
             let name = vm.class_text(class)
             fail vm.raise(Cls.TYPE_ERROR, "allocator undefined for $name")

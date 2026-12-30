@@ -1,7 +1,56 @@
-/// The functions, under their C names. Square roots are exact everywhere, so `f64.sqrt` does.
+/// The functions, under their C names, and the C structures they take. Square roots are exact everywhere, so `f64.sqrt` does.
 namespace ruby.libc
 
 pub shareable extern service Native {
+    // Paths and other strings end in a zero byte: see `c_text`.
+    fn open(@ptr path: [u8], flags: i32, ...mode: i32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn lseek(fd: i32, offset: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup"
+    fn dup2(fd: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn pipe(mut ends: Pipe) -> i32 fails { std.os.Errno } = "pipe"
+    fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fchmod(fd: i32, mode: u16) -> i32 fails { std.os.Errno } = "fchmod"
+    fn poll(mut files: PollBatch, count: u32, milliseconds: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn stat(@ptr path: [u8], mut out: Stat) -> i32 fails { std.os.Errno } = "stat"
+    fn lstat(@ptr path: [u8], mut out: Stat) -> i32 fails { std.os.Errno } = "lstat"
+    fn fstat(fd: i32, mut out: Stat) -> i32 fails { std.os.Errno } = "fstat"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
+    fn mkdir(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "mkdir"
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename"
+    fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link"
+    fn symlink(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "symlink"
+    fn chmod(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "chmod"
+    fn truncate(@ptr path: [u8], size: i64) -> i32 fails { std.os.Errno } = "truncate"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn mkfifo(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "mkfifo"
+    fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
+    fn readlink(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    fn getdirentries(fd: i32, mut out: [u8], mut base: i64) -> i64 fails { std.os.Errno } = "__getdirentries64"
+    /// The address of the text, 0 when it failed.
+    fn getcwd(mut out: [u8]) -> u64 = "getcwd"
+    fn umask(mask: u16) -> u16 = "umask"
+    fn utimes(@ptr path: [u8], times: Times) -> i32 fails { std.os.Errno } = "utimes"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn execve(@ptr path: [u8], @ptr args: [u64], @ptr environment: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    /// `handler` is 0 for the default and 1 to ignore the signal.
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    // A `sigset_t` has 32 bits here, signal `n` is bit `n - 1`.
+    fn pthread_sigmask(how: i32, set: SignalSet, mut old: SignalSet) -> i32 = "pthread_sigmask"
+    fn sigpending(mut set: SignalSet) -> i32 = "sigpending"
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    /// Takes `changes` in and gives at most `room` events out, waiting no longer than `timeout`.
+    fn kevent(queue: i32, change: Event, changes: i32, mut events: EventBatch, room: i32, timeout: TimeSpec) -> i32 fails { std.os.Errno } = "kevent"
+    fn _exit(status: i32) = "_exit"
     fn pow(x: f64, y: f64) -> f64 = "pow"
     fn cbrt(x: f64) -> f64 = "cbrt"
     fn exp(x: f64) -> f64 = "exp"
@@ -39,6 +88,95 @@ pub shareable extern service Native {
     fn localtime_r(mut seconds: i64, mut tm: Tm) -> i64 = "localtime_r"
     /// `format` is the C string itself, up to seven bytes of it.
     fn strftime(mut out: ShortText, max: u64, mut format: i64, mut tm: Tm) -> u64 = "strftime"
+}
+
+/// A string as C takes it, with a zero byte at the end.
+pub fn c_text(bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    out.push(0)
+    out
+}
+
+/// Goes on as another program, with these words and this environment. Only comes back when it fails.
+pub fn replace_process(path: [u8], args: [Vec<u8>], environment: [Vec<u8>]) needs { Native } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Native.execve(c_text(path), addresses(args), addresses(environment))?
+    }
+}
+
+/// The addresses of C copies of the words, with a zero at the end. Good while the arena is there.
+priv fn addresses(words: [Vec<u8>]) -> Vec<u64> needs { std.mem.Arena } {
+    let out: Vec<u64> = []
+    for w in words { if (try std.ffi.CStr.from_bytes(w)).ok() is .Some(c) { out.push(c.as_ptr()) } }
+    out.push(0)
+    out
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Pipe { pub read: i32, pub write: i32 }
+
+@derive(Copy)
+@repr(C)
+pub struct SignalSet { pub bits: u32 }
+
+/// A `struct kevent`.
+@derive(Copy)
+@repr(C)
+pub struct Event { pub ident: u64, pub filter: i16, pub flags: u16, pub extra: u32, pub data: i64, pub user: u64 }
+
+@derive(Copy)
+@repr(C)
+pub struct EventBatch { pub items: [Event; 32] }
+
+@derive(Copy)
+@repr(C)
+pub struct Poll { pub fd: i32, pub events: i16, pub ready: i16 }
+
+@derive(Copy)
+@repr(C)
+pub struct PollBatch { pub items: [Poll; 64] }
+
+@derive(Copy)
+@repr(C)
+pub struct TimeSpec { pub seconds: i64, pub nanoseconds: i64 }
+
+/// Two `struct timeval`: when it was read and when it was changed. The second half is microseconds.
+@derive(Copy)
+@repr(C)
+pub struct Times { pub accessed: TimeSpec, pub changed: TimeSpec }
+
+/// `struct stat` of 64 bit macOS.
+@derive(Copy)
+@repr(C)
+pub struct Stat {
+    pub device: i32
+    pub mode: u16
+    pub links: u16
+    pub inode: u64
+    pub user: u32
+    pub group: u32
+    pub special: i32
+    pub gap: i32
+    pub accessed: TimeSpec
+    pub modified: TimeSpec
+    pub changed: TimeSpec
+    pub born: TimeSpec
+    pub size: i64
+    pub blocks: i64
+    pub block_size: i32
+    pub flags: u32
+    pub generation: u32
+    pub spare: i32
+    pub more: [i64; 2]
+}
+
+pub fn Stat.empty() -> Stat {
+    let zero = TimeSpec { seconds: 0, nanoseconds: 0 }
+    Stat {
+        device: 0, mode: 0, links: 0, inode: 0, user: 0, group: 0, special: 0, gap: 0, accessed: zero, modified: zero, changed: zero, born: zero,
+        size: 0, blocks: 0, block_size: 0, flags: 0, generation: 0, spare: 0, more: [0; 2],
+    }
 }
 
 /// `struct tm`, as words.

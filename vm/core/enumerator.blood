@@ -10,9 +10,9 @@ pub fn EnumeratorFn.define(mut vm: Vm) {}
 
 pub const ENUMERATOR_RUBY: str = r##"
 module Kernel
-  def to_enum(method = :each, *args, &size)
+  def to_enum(method = :each, *args, **options, &size)
     enum = Enumerator.allocate
-    enum.__send__(:setup, self, Primitive.to_symbol(method), args, size)
+    enum.__send__(:setup, self, Primitive.to_symbol(method), args, size, options)
     enum
   end
 
@@ -25,18 +25,19 @@ class Enumerator
     setup(Generator.new(block), :each, [], size)
   end
 
-  def setup(object, method, args, size)
+  def setup(object, method, args, size, options = {})
     @object = object
     @method = method
     @args = args
     @size = size
+    @options = options
     self
   end
   private :setup
 
   def each(*more, &block)
     return self unless block
-    @object.__send__(@method, *@args, *more, &block)
+    @object.__send__(@method, *@args, *more, **@options, &block)
   end
 
   def size

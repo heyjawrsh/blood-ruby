@@ -1,3 +1,23 @@
 /// Tests for `vm/core/process.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "other programs run, and give their output and status" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print `echo a; exit 3`, $$?.exitstatus, $$?.success?, system(\"exit 2\"), system(\"/no/such/x\").inspect, $$?.class", "a\n3falsefalsenilProcess::Status"),
+            ("r, w = IO.pipe; pid = spawn({ \"A\" => \"b\" }, \"echo $$A; echo e >&2\", out: w, err: [:child, :out]); w.close; print Process.wait(pid) == pid, r.read", "trueb\ne\n"),
+            ("IO.popen(\"cat\", \"r+\") { |i| i << \"in\"; i.close_write; print i.read }; print $$?.exitstatus, IO.popen([\"echo\", \"a  b\"], &:read)", "in0a  b\n"),
+            ("begin; `/no/such/x`; rescue Errno::ENOENT => e; print e.message; end; begin; exec(\"/no/such/x\"); rescue Errno::ENOENT => e; print e.message; end", "No such file or directory - /no/such/xNo such file or directory - /no/such/x"),
+        ])?
+    }
+}
+
+test "a fork is a second process" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("r, w = IO.pipe; a = 1; pid = fork { a += 1; w << a; exit!(4) }; w.close; Process.wait(pid); print r.read, a, $$?.exitstatus", "214"),
+            ("r, w = IO.pipe; pid = fork { w.close; r.read }; Process.kill(:TERM, pid); print Process.wait2(pid)[1].termsig; begin; Process.wait; rescue Errno::ECHILD => e; print e.message; end", "15No child processes"),
+        ])?
+    }
+}

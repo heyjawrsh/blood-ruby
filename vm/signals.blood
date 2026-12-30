@@ -1,0 +1,127 @@
+/// Signals, and everything else that waits: `sleep` and child processes.
+///
+/// The system collects the signals the program wants to know about in a queue, and the interpreter looks
+/// into it now and then: at safepoints, and all the time while it waits for something. So a handler runs between
+/// two instructions like any other code.
+namespace ruby.vm
+
+/// Names without `SIG`, by number.
+pub const SIGNAL_NAMES: [str; 32] = [
+    "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "URG", "STOP", "TSTP"
+    "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2",
+]
+
+/// Signals that raise an exception unless there is a handler: HUP, INT, QUIT, ALRM, TERM, USR1, USR2.
+pub const RAISED_SIGNALS: [i32; 7] = [1, 2, 3, 14, 15, 30, 31]
+
+/// Safepoints between two looks at what else is going on.
+pub const PATIENCE: u32 = 2_000
+
+/// Runs the handlers of signals that have arrived. Raises what they raise.
+pub fn Vm.interrupts(mut vm: Vm) needs { Host } fails { Unwind } {
+    vm.countdown = PATIENCE
+    if !vm.heap.finished.is_empty() { vm.run_finalizers() }
+    // Not while a handler runs: it would find itself on top of itself.
+    if vm.handling || vm.signals < 0 { return }
+    for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) }
+    while vm.arrived.len() > 0 {
+        // Lowest number first, as the system would.
+        vm.arrived.sort()
+        vm.arrived.reverse()
+        let signal = vm.arrived.pop() ?? 0
+        let handler = vm.traps.get_cloned(signal) ?? .Undef
+        if handler is .Undef { fail vm.signal_error(signal) }
+        if vm.heap.body(handler) is .Proc(_) && handler is .Obj(p) {
+            vm.handling = true
+            let result = try vm.call_block(.Obj(p), [.Int(signal.to_i64())])
+            vm.handling = false
+            if result is .Err(u) { fail u }
+        } else if vm.heap.body(handler) is .String(_) {
+            // `trap("INT", "EXIT")`
+            fail vm.exit_error(0)
+        }
+    }
+}
+
+/// Has the system collect the signals that matter. At the start, and again after `fork`.
+pub fn Vm.watch_signals(mut vm: Vm) needs { Host } {
+    if vm.signals >= 0 { ignore(try Host.close_file(vm.signals)) }
+    let (queue, arrived) = Host.watch_signals(vm.caught_signals())
+    vm.signals = queue
+    vm.arrived = arrived
+}
+
+/// The signals that raise something or have a handler.
+pub fn Vm.caught_signals(vm: Vm) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for signal in RAISED_SIGNALS { if !(vm.traps.get_cloned(signal) is .Some(.Nil)) { out.push(signal) } }
+    for i in 0..vm.traps.len() {
+        let signal = vm.traps.keys_view()[i]
+        let known = signal == 0 || vm.traps.values_view()[i] is .Nil
+        for n in out { if n == signal { known = true } }
+        if !known { out.push(signal) }
+    }
+    out
+}
+
+/// `SignalException`, or `Interrupt` for INT.
+pub fn Vm.signal_error(mut vm: Vm, signal: i32) -> Unwind {
+    let name = SIGNAL_NAMES[std.num.min(signal.to_u64(), 31)]
+    let u = if signal == 2 { vm.raise(Cls.INTERRUPT, "") } else { vm.raise(Cls.SIGNAL_EXCEPTION, "SIG$name") }
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(signal.to_i64()) }
+    u
+}
+
+pub fn Vm.exit_error(mut vm: Vm, status: i64) -> Unwind {
+    let u = vm.raise(Cls.SYSTEM_EXIT, "exit")
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(status) }
+    u
+}
+
+/// Waits so many nanoseconds, for ever when that is negative.
+pub fn Vm.pause(mut vm: Vm, nanoseconds: i64) needs { Host } fails { Unwind } {
+    let start = Host.ticks()
+    loop {
+        vm.interrupts()?
+        let left = if nanoseconds < 0 { 10_000_000 } else { nanoseconds - (Host.ticks() - start) }
+        if left <= 0 { return }
+        let before = Host.ticks()
+        Host.sleep(std.num.min(left, 10_000_000))
+        // A clock that stands still, as in tests: the time is up.
+        if Host.ticks() == before { return }
+    }
+}
+
+/// Waits for a child to end, and sets `$?`.
+pub fn Vm.wait_process(mut vm: Vm, pid: i64) needs { Host } fails { Unwind } {
+    let _ = vm.wait_any(pid, 0)?
+}
+
+/// Waits for `pid`, or any child for -1. `flags` 1 does not wait. Sets `$?` when one has ended.
+pub fn Vm.wait_any(mut vm: Vm, pid: i64, flags: i32) -> Result<(i64, i32), OsError> needs { Host } fails { Unwind } {
+    let nap: i64 = 200_000
+    loop {
+        match try Host.wait_child(pid, flags | 1) {
+            .Ok((got, status)) => {
+                if got != 0 {
+                    vm.child_status = vm.new_status(got, status)
+                    return .Ok((got, status))
+                }
+                if flags & 1 != 0 { return .Ok((0, 0)) }
+            },
+            .Err(e) => { if e.code != 4 { return .Err(e) } },
+        }
+        vm.interrupts()?
+        Host.sleep(nap)
+        nap = std.num.min(nap * 2, 5_000_000)
+    }
+}
+
+/// A `Process::Status`.
+pub fn Vm.new_status(mut vm: Vm, pid: i64, status: i32) -> Val {
+    let v = vm.heap.new_object(Cls.PROCESS_STATUS)
+    vm.ivar_set(v, vm.symbols.intern("pid"), .Int(pid))
+    vm.ivar_set(v, vm.symbols.intern("status"), .Int(status.to_i64()))
+    vm.heap.freeze(v)
+    v
+}

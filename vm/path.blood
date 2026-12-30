@@ -1,0 +1,276 @@
+/// File names as `File` and `Dir` treat them. Nothing here looks at the file system.
+namespace ruby.vm
+
+/// A path without the slashes at its end, except when it is nothing else.
+priv fn trimmed(path: [u8]) -> u64 {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    end
+}
+
+/// Where the last name in `path[0..end]` starts.
+priv fn name_start(path: [u8], end: u64) -> u64 {
+    let at = end
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    at
+}
+
+/// `File.basename`
+pub fn path_name(path: [u8], suffix: [u8]) -> Vec<u8> {
+    let end = trimmed(path)
+    if end == 1 && path[0] == '/' { return b"/" }
+    let name = path[name_start(path, end)..end]
+    if std.bytes.eq(suffix, b".*") {
+        if std.bytes.eq(name, b"..") { return name.to_vec() }
+        let dot = name.len()
+        while dot > 1 {
+            dot -= 1
+            if name[dot] == '.' { return name[0..dot].to_vec() }
+        }
+        return name.to_vec()
+    }
+    if !suffix.is_empty() && suffix.len() < name.len() && std.bytes.ends_with(name, suffix) { return name[0..name.len() - suffix.len()].to_vec() }
+    name.to_vec()
+}
+
+/// `File.dirname`
+pub fn path_parent(path: [u8], levels: u64) -> Vec<u8> {
+    let end = path.len()
+    for _ in 0..levels {
+        while end > 0 && path[end - 1] == '/' { end -= 1 }
+        while end > 0 && path[end - 1] != '/' { end -= 1 }
+        let rest = end
+        while end > 0 && path[end - 1] == '/' { end -= 1 }
+        if end == 0 { return if rest > 0 || (path.len() > 0 && path[0] == '/') { b"/" } else { b"." } }
+    }
+    path[0..end].to_vec()
+}
+
+/// `File.extname`
+pub fn path_extension(path: [u8]) -> Vec<u8> {
+    let name = path_name(path, [])
+    let first: u64 = 0
+    while first < name.len() && name[first] == '.' { first += 1 }
+    let dot = name.len()
+    while dot > first {
+        dot -= 1
+        if name[dot] == '.' { return name.view_of()[dot..].to_vec() }
+    }
+    []
+}
+
+/// `File.expand_path` for a path that does not start with `~`: absolute, without `.`, `..` and double
+/// slashes. `base` has to be absolute.
+pub fn path_expand(path: [u8], base: [u8]) -> Vec<u8> {
+    let whole: Vec<u8> = []
+    if path.is_empty() || path[0] != '/' {
+        whole.push_bytes(base)
+        if base.is_empty() || base[base.len() - 1] != '/' { whole.push('/') }
+    }
+    whole.push_bytes(path)
+    // Slashes at the very start stay as many as they are.
+    let root: u64 = 0
+    while root < whole.len() && whole[root] == '/' { root += 1 }
+    let out = whole.view_of()[0..root].to_vec()
+    let at = root
+    while at < whole.len() {
+        let end = at
+        while end < whole.len() && whole[end] != '/' { end += 1 }
+        let name = whole.view_of()[at..end]
+        if std.bytes.eq(name, b"..") {
+            while out.len() > root && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > root { out.truncate(out.len() - 1) }
+        } else if !name.is_empty() && !std.bytes.eq(name, b".") {
+            if out.len() > root { out.push('/') }
+            out.push_bytes(name)
+        }
+        at = end + 1
+    }
+    // A base with several slashes and nothing after them.
+    out
+}
+
+/// Adds a part to what `File.join` has so far: exactly the slashes that one side brings, or one.
+pub fn path_join(mut out: Vec<u8>, part: [u8]) {
+    let after = !part.is_empty() && part[0] == '/'
+    if after { while out.len() > 0 && out[out.len() - 1] == '/' { out.truncate(out.len() - 1) } } else if out.is_empty() || out[out.len() - 1] != '/' {
+        out.push('/')
+    }
+    out.push_bytes(part)
+}
+
+pub const MATCH_NO_ESCAPE: i64 = 1
+pub const MATCH_PATH: i64 = 2
+pub const MATCH_DOTS: i64 = 4
+pub const MATCH_ANY_CASE: i64 = 8
+pub const MATCH_BRACES: i64 = 16
+
+/// `File.fnmatch`
+pub fn path_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
+    if flags & MATCH_BRACES != 0 {
+        for p in expand_braces(pattern, flags) { if path_matches(p, text, flags & ~MATCH_BRACES) { return true } }
+        return false
+    }
+    if flags & MATCH_PATH == 0 { return name_matches(pattern, text, flags) }
+    // Name by name. `**/` stands for any number of them; remember the last one to come back to.
+    let p: u64 = 0
+    let t: u64 = 0
+    let retry: Option<(u64, u64)> = .None
+    loop {
+        if pattern.len() >= p + 3 && std.bytes.eq(pattern[p..p + 3], b"**/") {
+            while pattern.len() >= p + 3 && std.bytes.eq(pattern[p..p + 3], b"**/") { p += 3 }
+            retry = .Some((p, t))
+        }
+        let p_end = segment_end(pattern, p)
+        let t_end = segment_end(text, t)
+        let last = p_end == pattern.len()
+        if name_matches(pattern[p..p_end], text[t..t_end], flags) && last == (t_end == text.len()) {
+            if last { return true }
+            p = p_end + 1
+            t = t_end + 1
+            continue
+        }
+        let .Some((from, start)) = retry else { return false }
+        // `**/` takes one more name, but none that starts with a dot.
+        let end = segment_end(text, start)
+        if end == text.len() || (flags & MATCH_DOTS == 0 && start < text.len() && text[start] == '.') { return false }
+        p = from
+        t = end + 1
+        retry = .Some((from, t))
+    }
+}
+
+priv fn segment_end(text: [u8], from: u64) -> u64 {
+    let at = std.num.min(from, text.len())
+    while at < text.len() && text[at] != '/' { at += 1 }
+    at
+}
+
+/// Matches one name, without looking at slashes.
+pub fn name_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
+    let escapes = flags & MATCH_NO_ESCAPE == 0
+    if !text.is_empty() && text[0] == '.' && flags & MATCH_DOTS == 0 {
+        let literal = !pattern.is_empty() && (pattern[0] == '.' || (escapes && pattern.len() > 1 && pattern[0] == '\\' && pattern[1] == '.'))
+        if !literal { return false }
+    }
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where the last `*` was, and the text it goes on from.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if p < pattern.len() && pattern[p] == '*' {
+            while p < pattern.len() && pattern[p] == '*' { p += 1 }
+            star = .Some((p, t))
+            continue
+        }
+        let fits = false
+        if t == text.len() { if p == pattern.len() { return true } } else if p < pattern.len() {
+            let size = std.num.max(utf8_len(text, t), 1)
+            let (yes, next) = match pattern[p] {
+                '?' => (true, p + 1),
+                '[' => set_matches(pattern, p, text[t..t + size], flags),
+                _ => {
+                    let at = if escapes && pattern[p] == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
+                    (same_letter(pattern[at], text[t], flags), at + 1)
+                },
+            }
+            if yes {
+                fits = true
+                p = next
+                t += if pattern[next - 1] == '?' || pattern[next - 1] == ']' { size } else { 1 }
+            }
+        }
+        if fits { continue }
+        let .Some((from, start)) = star else { return false }
+        if start >= text.len() { return false }
+        p = from
+        t = start + std.num.max(utf8_len(text, start), 1)
+        star = .Some((from, t))
+    }
+}
+
+priv fn same_letter(a: u8, b: u8, flags: i64) -> bool { a == b || (flags & MATCH_ANY_CASE != 0 && small(a) == small(b)) }
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// `[a-z]` from `from` on. Says whether it matches, and where the pattern goes on.
+priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64) -> (bool, u64) {
+    let p = from + 1
+    let not = p < pattern.len() && (pattern[p] == '!' || pattern[p] == '^')
+    if not { p += 1 }
+    let code = code_point(char)
+    if flags & MATCH_ANY_CASE != 0 && code < 128 { code = small(code.to_u8()).to_u32() }
+    let found = false
+    while p < pattern.len() && pattern[p] != ']' {
+        let (low, next) = set_letter(pattern, p, flags)
+        p = next
+        let high = low
+        if p + 1 < pattern.len() && pattern[p] == '-' && pattern[p + 1] != ']' {
+            let (h, after) = set_letter(pattern, p + 1, flags)
+            high = h
+            p = after
+        }
+        if code >= low && code <= high { found = true }
+    }
+    // Without its `]` it matches nothing.
+    if p >= pattern.len() { return (false, pattern.len()) }
+    (found != not, p + 1)
+}
+
+/// The character at `at` in a set, and where the next one is.
+priv fn set_letter(pattern: [u8], at: u64, flags: i64) -> (u32, u64) {
+    let i = if flags & MATCH_NO_ESCAPE == 0 && pattern[at] == '\\' && at + 1 < pattern.len() { at + 1 } else { at }
+    let size = std.num.max(utf8_len(pattern, i), 1)
+    let c = code_point(pattern[i..i + size])
+    (if flags & MATCH_ANY_CASE != 0 && c < 128 { small(c.to_u8()).to_u32() } else { c }, i + size)
+}
+
+/// The patterns that `{a,b}` stands for.
+pub fn expand_braces(pattern: [u8], flags: i64) -> Vec<Vec<u8>> {
+    let done: Vec<Vec<u8>> = []
+    let waiting: Vec<Vec<u8>> = [pattern.to_vec()]
+    // The first pair of braces of each, until none has any. Last in, first out keeps the order.
+    while waiting.len() > 0 && done.len() < 10_000 {
+        let p = waiting.pop() ?? []
+        let .Some((open, close, commas)) = first_braces(p, flags) else {
+            done.push(p)
+            continue
+        }
+        let parts: Vec<Vec<u8>> = []
+        let from = open + 1
+        for i in 0..commas.len() + 1 {
+            let to = if i < commas.len() { commas[i] } else { close }
+            let whole = p.view_of()[0..open].to_vec()
+            whole.push_bytes(p.view_of()[from..to])
+            whole.push_bytes(p.view_of()[close + 1..])
+            parts.push(whole)
+            from = to + 1
+        }
+        while parts.len() > 0 { waiting.push(parts.pop() ?? []) }
+    }
+    done
+}
+
+priv fn first_braces(p: [u8], flags: i64) -> Option<(u64, u64, Vec<u64>)> {
+    let open: Option<u64> = .None
+    let depth: u64 = 0
+    let commas: Vec<u64> = []
+    let i: u64 = 0
+    while i < p.len() {
+        match p[i] {
+            '\\' if flags & MATCH_NO_ESCAPE == 0 => i += 1,
+            '{' => {
+                depth += 1
+                if depth == 1 { open = .Some(i) }
+            },
+            '}' if depth > 0 => {
+                depth -= 1
+                if depth == 0 && open is .Some(at) { return .Some((at, i, commas)) }
+            },
+            ',' if depth == 1 => commas.push(i),
+            _ => {},
+        }
+        i += 1
+    }
+    .None
+}

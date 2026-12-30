@@ -13,12 +13,7 @@ pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, intern
     let main = vm.symbols.intern("<main>")
     g.open_unit(mut vm, .Program, main, 1)
     g.add_locals(source, n.locals)
-    // `BEGIN { }` is only allowed at the top, and runs before everything else.
-    if source.tree.node(n.statements) is .StatementsNode(s) {
-        for id in source.tree.nodes(s.body) {
-            if source.tree.node(id) is .PreExecutionNode(b) { g.maybe(mut vm, source, b.statements, false)? }
-        }
-    }
+    g.run_first(mut vm, source, n.statements)?
     g.expr(mut vm, source, n.statements, true)?
     g.emit(.Ret)
     g.finish(mut vm)
@@ -46,9 +41,18 @@ pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, c
     let name = vm.symbols.intern("eval")
     g.open_unit(mut vm, .Eval, name, std.num.max(source.lines.line(0), 0).to_u32())
     g.add_locals(source, n.locals)
+    g.run_first(mut vm, source, n.statements)?
     g.expr(mut vm, source, n.statements, true)?
     g.emit(.Ret)
     g.finish(mut vm)
+}
+
+/// `BEGIN { }` is only allowed at the top, and runs before everything else.
+priv fn Gen.run_first(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, statements: ruby.syntax.NodeId) fails { TooDeep } {
+    let .StatementsNode(s) = t.tree.node(statements) else { return }
+    for id in t.tree.nodes(s.body) {
+        if t.tree.node(id) is .PreExecutionNode(b) { g.maybe(mut vm, t, b.statements, false)? }
+    }
 }
 
 /// Starts the code of a method, block or body.
@@ -312,8 +316,16 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .PostExecutionNode(n) => {
             let code = g.plain_block(mut vm, t, id, n.statements)?
+            // Once, however often the program comes by.
+            let done = g.label()
+            let literal = vm.literals.len().to_u32()
+            vm.literals.push(.Undef)
+            g.emit(.Once { literal, to: done })
             g.emit(.AtExit(code))
-            g.constant(.Nil, want)
+            g.push(.Nil)
+            g.emit(.KeepOnce(literal))
+            g.bind(done)
+            g.drop_unless(want)
         },
         // Has run already, see `Vm.compile`.
         .PreExecutionNode(_) => g.constant(.Nil, want),
@@ -364,7 +376,16 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .BackReferenceReadNode(n) => g.constant(.GetGlobal(g.name(n.name)), want),
         .NumberedReferenceReadNode(n) => g.constant(.LastGroup(n.number), want),
-        .XStringNode(_) | .InterpolatedXStringNode(_) => g.unsupported(mut vm, "a command in backquotes", want),
+        .XStringNode(n) => {
+            g.push(.SelfVal)
+            g.string(mut vm, t, id, n.unescaped)
+            g.backquotes(mut vm, want)
+        },
+        .InterpolatedXStringNode(n) => {
+            g.push(.SelfVal)
+            g.interpolated(mut vm, t, n.parts)?
+            g.backquotes(mut vm, want)
+        },
         // Parts of other nodes, compiled with those. They are never an expression of their own.
         .AlternationPatternNode(_) | .ArgumentsNode(_) | .ArrayPatternNode(_) | .AssocNode(_) | .AssocSplatNode(_)
             | .BlockArgumentNode(_) | .BlockLocalVariableNode(_) | .BlockNode(_) | .BlockParameterNode(_) | .BlockParametersNode(_)
@@ -501,6 +522,13 @@ priv fn Gen.interpolated_regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResu
     g.emit(.NewRegexp(regexp_bits(t.tree.flags(id))))
     if once { g.emit(.KeepOnce(literal)) }
     g.bind(done)
+}
+
+/// Runs the command on top, with `self` below it.
+priv fn Gen.backquotes(mut g: Gen, mut vm: Vm, want: bool) {
+    let name = vm.symbols.intern("`")
+    g.call_site(mut vm, name, 1, Call.OWN, NONE)
+    g.drop_unless(want)
 }
 
 /// `if /re/`: the regexp on top against `$_`.

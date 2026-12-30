@@ -1,42 +1,6 @@
 /// The interpreter: its state, its way to the outside, and running a program from start to end.
 namespace ruby.vm
 
-/// Everything the interpreter needs from outside. `ruby.cli` implements it with real files, tests
-/// in memory.
-pub service Host {
-    /// Writes all of `bytes` to standard output (1) or standard error (2). False when it failed.
-    fn write(to: u8, bytes: [u8]) -> bool;
-    fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure };
-    /// `n` random bytes.
-    fn random(n: u64) -> Vec<u8>;
-    /// Nanoseconds since 1970 in UTC.
-    fn now() -> i64;
-    /// Nanoseconds on a clock that is never set back.
-    fn ticks() -> i64;
-    fn sleep(nanoseconds: i64);
-    /// Seconds east of UTC in the local time zone, at a time in nanoseconds since 1970.
-    fn zone_offset(at: i64) -> i64;
-    /// A function of the C library. `y` is only for those that take two arguments.
-    fn math(f: MathOp, x: f64, y: f64) -> f64;
-    /// The number of this process, of its user and the like.
-    fn process_id(which: IdKind) -> i64;
-    /// Processor time that this process has used, in nanoseconds.
-    fn cpu_time() -> i64;
-    /// The short name of the local time zone, such as `CET`, at a time in nanoseconds since 1970.
-    fn zone_name(at: i64) -> Vec<u8>;
-}
-
-@derive(Copy, Eq)
-pub enum IdKind { Process, Parent, User, EffectiveUser, Group, EffectiveGroup }
-
-/// Functions whose last bit depends on the C library, under their C names. `Gamma` is `tgamma`, and
-/// `Lgamma` gives the logarithm without the sign. `sqrt` is not here: `x.sqrt()` is exact.
-@derive(Copy, Eq)
-pub enum MathOp {
-    Pow, Cbrt, Exp, Expm1, Log, Log1p, Log2, Log10, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Hypot, Erf, Erfc
-    Gamma, Lgamma
-}
-
 pub struct Vm {
     pub heap: Heap
     pub symbols: Symbols
@@ -92,8 +56,35 @@ pub struct Vm {
     pub visiting: Vec<(u32, u32)>
     /// The `Encoding` objects. See `vm.encoding_val`.
     pub encodings: Vec<Val>
-    /// The last number `IO#fileno` gave out.
-    pub next_fileno: i64
+    /// Safepoints left until the next look at signals.
+    pub countdown: u32
+    /// Handlers of signals by number: a `Proc`, a string for `exit`, or `nil` for nothing at all.
+    pub traps: Map<i32, Val>
+    /// The descriptor that signals come from, -1 for none, and those taken from there.
+    pub signals: i32
+    pub arrived: Vec<i32>
+    /// A signal handler is running.
+    pub handling: bool
+    /// `$?`
+    pub child_status: Val
+    /// `$.`
+    pub last_line_number: i64
+    /// The module with the prelude functions that the interpreter calls.
+    pub library: Val
+    /// What `trace_var` added, newest first, by the name of the variable.
+    pub traces: Map<u32, Val>
+    /// Files that `require` is in the middle of.
+    pub loading: Vec<Vec<u8>>
+    /// The paths of loaded files without symbolic links, by their index in `files`.
+    pub real_files: Map<u32, Vec<u8>>
+    /// `GC.start` was called, so collect even when that is disabled.
+    pub collect_now: bool
+    /// Working memory of `collect`.
+    priv finalizer_values: Vec<Val>
+    /// This process began as a `fork` of another.
+    pub forked: bool
+    /// From `-r`
+    pub libraries: Vec<Vec<u8>>
 }
 
 /// One thread of control: a value stack and the calls running on it. A fiber has its own.
@@ -110,6 +101,21 @@ pub struct Options {
     pub args: Vec<Vec<u8>> = []
     /// `ENV`, as `NAME=value`.
     pub environment: Vec<Vec<u8>> = []
+    /// `$LOAD_PATH`
+    pub load_path: Vec<Vec<u8>> = []
+    /// `$-a`, `$-l` and `$-p`
+    pub split: bool = false
+    pub chomp: bool = false
+    pub prints: bool = false
+    /// Global variables from `-s`. Without a value, `true`.
+    pub globals: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+    /// `$-i`
+    pub in_place: Option<Vec<u8>> = .None
+    /// `$/` from `-0`, and `$;` from `-F`
+    pub record_end: Option<Option<Vec<u8>>> = .None
+    pub field_end: Option<Vec<u8>> = .None
+    /// To `require` before the program: `-r`.
+    pub libraries: Vec<Vec<u8>> = []
 }
 
 /// An interpreter with the core classes and no program yet.
@@ -121,7 +127,9 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
-        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], next_fileno: 4,
+        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
+        traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(),
     }
     vm.boot(options)
     vm
@@ -129,15 +137,40 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
 
 /// Runs a parsed program and everything that comes after it, and gives the exit status.
 pub fn Vm.run_program(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -> u8 needs { Host } {
-    let status = vm.finish_program(try { let _ = vm.run_source(source, path)? })
-    vm.flush()
+    vm.watch_signals()
+    let status = vm.finish_program(try {
+        for name in vm.libraries {
+            let feature = vm.new_bytes(name.clone())
+            let _ = vm.call(vm.main, vm.symbols.intern("require"), [feature])?
+        }
+        vm.set_up_data(source, path)
+        let _ = vm.run_source(source, path)?
+    })
+    vm.flush_all()
+    // A copy made by `fork` has nothing around the interpreter to go back to.
+    if vm.forked { Host.quit(status) }
     status
+}
+
+/// `DATA`: the program's file, open at what comes after `__END__`.
+priv fn Vm.set_up_data(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) needs { Host } {
+    let .Some(loc) = source.data_loc else { return }
+    let .Ok(fd) = try Host.open_file(path, 0, 0) else { return }
+    // Past the line with `__END__` itself.
+    let start = loc.start().to_i64() + 7
+    let next = try Host.seek_file(fd, start, 0)
+    if next is .Ok(_) {
+        while (try Host.read_file(fd, 1)) is .Ok(b) && b.len() == 1 { if b[0] == '\n' { break } }
+    }
+    let file = vm.new_file(Cls.FILE, RFile { fd, made: true, reads: true, path: path.to_vec() })
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("DATA"), file)
 }
 
 /// Runs a parsed program and gives its last value.
 pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -> Val needs { Host } fails { Unwind } {
     vm.files.push(path.to_vec())
     let file = vm.files.len().to_u32() - 1
+    match try vm.real_path(path, [], false) { .Ok(real) => vm.real_files.insert(file, real), .Err(_) => {} }
     let code = vm.compile(source, file, false) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
     }
@@ -157,6 +190,8 @@ pub fn Vm.run_top(mut vm: Vm, code: u32) -> Val needs { Host } fails { Unwind } 
 /// What happens once the program itself is over: `at_exit` blocks, then the error message.
 priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs { Host } {
     let last = outcome
+    // `trap("EXIT")` comes before the `at_exit` blocks.
+    if vm.traps.get_cloned(0) is .Some(handler) && vm.heap.body(handler) is .Proc(_) { vm.at_exit.push(handler) }
     while true {
         if last is .Err(.Fatal(status)) { return status }
         vm.last_error = if last is .Err(.Raise(e)) { e } else { .Nil }
@@ -166,13 +201,16 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         vm.visiting.clear()
         vm.native = NONE
         vm.nesting = 0
-        if vm.at_exit.is_empty() { break }
+        if vm.at_exit.is_empty() {
+            vm.finish_objects()
+            break
+        }
         let block = vm.at_exit[vm.at_exit.len() - 1]
         vm.at_exit.truncate(vm.at_exit.len() - 1)
         vm.ex.stack.push(block)
         let result: Result<(), Unwind> = try {
             let id = if block is .Obj(id) { id } else { NONE }
-            let _ = vm.call_block(.Obj(id), [])?
+            let _ = vm.call_block(.Obj(id), [.Int(0)])?
         }
         // Another exception takes the place of the one before.
         if result is .Err(_) { last = result }
@@ -191,6 +229,15 @@ priv fn Vm.report_uncaught(mut vm: Vm, e: Val) -> u8 needs { Host } {
     if vm.is_a(e, Cls.SYSTEM_EXIT) {
         return if vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) { n.to_u8() } else { 0 }
     }
+    let signal: i32 = 0
+    if vm.is_a(e, Cls.SIGNAL_EXCEPTION) && vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) {
+        signal = n.to_i32()
+        // The process ends by that signal, and only `Interrupt` says so itself.
+        if signal != 2 {
+            vm.end_by_signal(signal)
+            return 1
+        }
+    }
     vm.ex.stack.push(e)
     let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => vm.class_name(vm.class_of(e)) }
     let stderr = vm.get_global(Id.STDERR)
@@ -198,7 +245,15 @@ priv fn Vm.report_uncaught(mut vm: Vm, e: Val) -> u8 needs { Host } {
     vm.ex.stack.push(s)
     let written = try { let _ = vm.call(stderr, Id.WRITE, [s])? }
     if written is .Err(_) { return 1 }
+    if signal != 0 { vm.end_by_signal(signal) }
     1
+}
+
+/// Ends the process as the signal would have.
+priv fn Vm.end_by_signal(mut vm: Vm, signal: i32) needs { Host } {
+    vm.flush_all()
+    Host.on_signal(vm.signals, signal, .Default)
+    ignore(try Host.send_signal(Host.process_id(.Process), signal))
 }
 
 // Output.
@@ -229,14 +284,22 @@ pub fn Vm.flush(mut vm: Vm) needs { Host } {
 /// where every live value is on the value stack, in a frame, or reachable from there. See
 /// `docs/builtins.md` for what that asks of natives.
 @inline
-pub fn Vm.safepoint(mut vm: Vm) { if vm.heap.debt >= vm.heap.limit { vm.collect() } }
+pub fn Vm.safepoint(mut vm: Vm) needs { Host } {
+    if vm.heap.debt >= vm.heap.limit {
+        vm.collect()
+        if !vm.heap.lost_files.is_empty() { vm.close_lost() }
+        // The finalizers run at the next look at what else is going on.
+        if !vm.heap.finished.is_empty() { vm.countdown = 1 }
+    }
+}
 
 /// Makes the next safepoint collect, which is as soon as the native has returned.
 pub fn Vm.request_collection(mut vm: Vm) { vm.heap.debt = std.num.max(vm.heap.debt, vm.heap.limit) }
 
 @inline(never)
 priv fn Vm.collect(mut vm: Vm) {
-    if vm.heap.paused { return }
+    if vm.heap.paused && !vm.collect_now { return }
+    vm.collect_now = false
     vm.heap.mark_all(vm.ex.stack)
     vm.heap.mark_all(vm.held)
     for f in vm.ex.frames {
@@ -251,6 +314,10 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark_all(vm.encodings)
     vm.heap.mark(vm.main)
     vm.heap.mark(vm.last_error)
+    vm.heap.mark(vm.child_status)
+    vm.heap.mark(vm.library)
+    for v in vm.traces.values_view() { vm.heap.mark(v) }
+    for v in vm.traps.values_view() { vm.heap.mark(v) }
     let (a, b) = vm.mismatch.values()
     vm.heap.mark(a)
     vm.heap.mark(b)
@@ -258,7 +325,12 @@ priv fn Vm.collect(mut vm: Vm) {
     for id in 0..KNOWN_CLASSES.len() { vm.heap.mark_id(id.to_u32()) }
     for m in vm.methods { if m.body is .Proc(p) { vm.heap.mark_id(p) } }
     for s in vm.scopes { vm.heap.mark_id(s.module) }
+    for list in vm.heap.finalizers.values_view() { for v in list { vm.finalizer_values.push(v) } }
+    for (_, list) in vm.heap.finished { for v in list { vm.finalizer_values.push(v) } }
+    vm.heap.mark_all(vm.finalizer_values)
+    vm.finalizer_values.clear()
     vm.heap.trace()
+    vm.heap.clean_weak()
     vm.forget_dead_classes()
     vm.heap.sweep()
 }

@@ -33,7 +33,7 @@ pub struct ClassData {
 pub enum ClassKind { Class, Module, Singleton }
 
 @derive(Copy, Eq)
-pub enum Alloc { Object, String, Array, Hash, Exception, Class, Module, None }
+pub enum Alloc { Object, String, Array, Hash, Exception, File, Class, Module, None }
 
 @derive(Copy)
 pub struct Const {
@@ -42,6 +42,8 @@ pub struct Const {
     /// Where it was set: an index in `Vm.files`, or `NONE` for the core library.
     pub file: u32 = NONE
     pub line: u32 = 0
+    /// The file to load for the value, as a symbol, while `val` is `Undef`.
+    pub autoload: u32 = NONE
 }
 
 @derive(Copy, Eq)
@@ -464,6 +466,25 @@ pub fn Vm.find_scoped_const(vm: Vm, scope: u32, name: u32) -> Option<Const> {
     vm.own_const(Cls.OBJECT, name)
 }
 
+/// The module where code in `scope` finds the constant `name`.
+pub fn Vm.const_owner(vm: Vm, scope: u32, name: u32) -> u32 {
+    let s = scope
+    let innermost = NONE
+    while s != NONE {
+        let here = vm.scopes[s]
+        if !here.eval {
+            if innermost == NONE { innermost = here.module }
+            if here.parent != NONE && vm.own_const(here.module, name) is .Some(_) { return here.module }
+        }
+        s = here.parent
+    }
+    if innermost != NONE {
+        if vm.own_const(innermost, name) is .Some(_) { return innermost }
+        for owner in vm.heap.classes[vm.class_at(innermost)].mro { if vm.own_const(owner, name) is .Some(_) { return owner } }
+    }
+    Cls.OBJECT
+}
+
 /// Sets a constant. A class or module without a name takes the constant's.
 pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     vm.const_epoch += 1
@@ -499,6 +520,27 @@ pub fn Vm.cvar_owner(vm: Vm, class: u32, name: u32) -> Option<u32> {
         if vm.heap.classes[vm.class_at(owner)].cvars.contains(name) { found = .Some(owner) }
     }
     found
+}
+
+/// The same for a use of the variable. A class in between that has one of its own loses it, but the
+/// variable of a module must not be hidden like that.
+pub fn Vm.checked_cvar_owner(mut vm: Vm, class: u32, name: u32) -> Option<u32> fails { Unwind } {
+    let first = NONE
+    let last = NONE
+    for owner in vm.heap.classes[vm.class_at(class)].mro {
+        if vm.heap.classes[vm.class_at(owner)].cvars.contains(name) {
+            if first == NONE { first = owner }
+            last = owner
+        }
+    }
+    if first == NONE { return .None }
+    if first != last {
+        let variable = vm.symbols.text(name)
+        let front = vm.class_text(first)
+        let target = vm.class_text(last)
+        fail vm.raise(Cls.RUNTIME_ERROR, "class variable $variable of $front is overtaken by $target")
+    }
+    .Some(last)
 }
 
 /// The class that `@@x` in `scope` belongs to.

@@ -1,0 +1,263 @@
+/// `ARGF`, the `Kernel` functions that read from it, and `open`. All in Ruby.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum ArgfFn { Todo }
+
+pub fn ArgfFn.define(mut vm: Vm) {}
+
+pub const ARGF_RUBY: str = r##"
+class << (ARGF = Object.new)
+  include Enumerable
+
+  def argv = ARGV
+  def to_s = "ARGF"
+  alias inspect to_s
+
+  # Goes on to the next file when there is none open. False when there are no more.
+  def __advance
+    return true if @io
+    if !@started
+      @started = true
+      @line ||= 0
+      if ARGV.empty?
+        @name = "-"
+        @io = $stdin
+        return true
+      end
+    end
+    return false if ARGV.empty?
+    @name = ARGV.shift
+    @io = @name == "-" ? $stdin : File.open(@name)
+    if @inplace && @name != "-"
+      if @inplace.empty?
+        File.unlink(@name)
+      else
+        File.rename(@name, @name + @inplace)
+      end
+      @out = File.open(@name, "w", @io.stat.mode & 07777)
+      $stdout = @out
+    end
+    true
+  end
+  private :__advance
+
+  def __finish
+    @io.close unless @io.equal?($stdin) || @io.closed?
+    @io = nil
+    if @out
+      @out.close
+      @out = nil
+      $stdout = STDOUT
+    end
+  end
+  private :__finish
+
+  def inplace_mode = @inplace
+
+  def inplace_mode=(extension)
+    @inplace = extension.nil? ? nil : extension.to_s
+  end
+
+  def filename
+    __advance
+    @name || "-"
+  end
+  alias path filename
+
+  def file
+    __advance
+    @io
+  end
+
+  def lineno = @line || 0
+
+  def lineno=(number)
+    @line = number
+    $. = number
+  end
+
+  def gets(*args, chomp: false)
+    line = nil
+    while __advance
+      line = @io.gets(*args, chomp: chomp)
+      break if line
+      # At the end of standard input there is nothing after it.
+      if @io.equal?($stdin) && ARGV.empty?
+        break
+      end
+      __finish
+    end
+    if line
+      @line = (@line || 0) + 1
+      $. = @line
+    end
+    $_ = line
+  end
+
+  def readline(*args, chomp: false)
+    gets(*args, chomp: chomp) || raise(EOFError, "end of file reached")
+  end
+
+  def readlines(*args, chomp: false)
+    out = []
+    while (line = gets(*args, chomp: chomp))
+      out << line
+    end
+    out
+  end
+  alias to_a readlines
+
+  def each_line(*args, chomp: false)
+    return to_enum(__callee__, *args, chomp: chomp) unless block_given?
+    while (line = gets(*args, chomp: chomp))
+      yield line
+    end
+    self
+  end
+  alias each each_line
+
+  def read(length = nil)
+    out = +""
+    while (length.nil? || out.bytesize < length) && __advance
+      part = @io.read(length && length - out.bytesize)
+      out << part if part
+      break if length && out.bytesize >= length
+      break if @io.equal?($stdin) && ARGV.empty?
+      __finish
+    end
+    out
+  end
+
+  def __take(name)
+    while __advance
+      value = @io.__send__(name)
+      return value if value
+      return nil if @io.equal?($stdin) && ARGV.empty?
+      __finish
+    end
+  end
+  private :__take
+
+  def getc = __take(:getc)
+  def getbyte = __take(:getbyte)
+  def readchar = getc || raise(EOFError, "end of file reached")
+  def readbyte = getbyte || raise(EOFError, "end of file reached")
+
+  def each_char
+    return to_enum(:each_char) unless block_given?
+    while (char = getc)
+      yield char
+    end
+    self
+  end
+
+  def each_byte
+    return to_enum(:each_byte) unless block_given?
+    while (byte = getbyte)
+      yield byte
+    end
+    self
+  end
+
+  def eof?
+    raise IOError, "ARGF is not opened for reading" unless __advance
+    @io.eof?
+  end
+  alias eof eof?
+
+  def skip
+    __finish if @io
+    self
+  end
+
+  def close
+    __advance
+    __finish if @io
+    self
+  end
+
+  def closed?
+    __advance
+    @io.nil? || @io.closed?
+  end
+
+  def fileno = file.fileno
+  alias to_i fileno
+  def to_io = file.to_io
+  def pos = file.pos
+  alias tell pos
+  def pos=(position)
+    file.pos = position
+  end
+  def seek(*args) = file.seek(*args)
+  def rewind = file.rewind
+  def binmode = self
+  def binmode? = false
+  def external_encoding = Encoding.default_external
+  def internal_encoding = nil
+  def write(*parts) = $stdout.write(*parts)
+  def print(*parts) = $stdout.print(*parts)
+  def puts(*parts) = $stdout.puts(*parts)
+end
+
+module Kernel
+  def gets(*args, chomp: false) = ARGF.gets(*args, chomp: chomp)
+  def readline(*args, chomp: false) = ARGF.readline(*args, chomp: chomp)
+  def readlines(*args, chomp: false) = ARGF.readlines(*args, chomp: chomp)
+
+  def open(path, *args, **options, &block)
+    if path.respond_to?(:to_open)
+      result = path.to_open(*args, **options)
+      return block ? yield(result) : result
+    end
+    File.open(path, *args, **options, &block)
+  end
+
+  def select(*args) = IO.select(*args)
+
+  def test(command, file, other = nil)
+    command = command.ord if String === command
+    case command.chr
+    when "e" then File.exist?(file)
+    when "f" then File.file?(file)
+    when "d" then File.directory?(file)
+    when "l" then File.symlink?(file)
+    when "r" then File.readable?(file)
+    when "w" then File.writable?(file)
+    when "x" then File.executable?(file)
+    when "R" then File.readable_real?(file)
+    when "W" then File.writable_real?(file)
+    when "X" then File.executable_real?(file)
+    when "s" then File.size?(file)
+    when "z" then File.zero?(file)
+    when "o", "O" then File.owned?(file)
+    when "G" then File.grpowned?(file)
+    when "p" then File.pipe?(file)
+    when "S" then File.socket?(file)
+    when "b" then File.blockdev?(file)
+    when "c" then File.chardev?(file)
+    when "u" then File.setuid?(file)
+    when "g" then File.setgid?(file)
+    when "k" then File.sticky?(file)
+    when "M" then File.mtime(file)
+    when "A" then File.atime(file)
+    when "C" then File.ctime(file)
+    when "-" then File.identical?(file, other)
+    when "=" then File.mtime(file) == File.mtime(other)
+    when "<" then File.mtime(file) < File.mtime(other)
+    when ">" then File.mtime(file) > File.mtime(other)
+    else raise ArgumentError, "unknown command '#{command.chr}'"
+    end
+  end
+
+  module_function :gets, :readline, :readlines, :open, :select, :test
+end
+"##
+
+pub fn ArgfFn.run(f: ArgfFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

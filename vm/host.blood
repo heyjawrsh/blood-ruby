@@ -1,0 +1,132 @@
+/// The interpreter's way to the outside.
+namespace ruby.vm
+
+/// Everything the interpreter needs from outside. `ruby.cli` implements it with real files, tests
+/// in memory.
+pub service Host {
+    /// Writes all of `bytes` to standard output (1) or standard error (2). False when it failed.
+    /// Other files go through `write_file`.
+    fn write(to: u8, bytes: [u8]) -> bool;
+    fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure };
+    /// `n` random bytes.
+    fn random(n: u64) -> Vec<u8>;
+    /// Nanoseconds since 1970 in UTC.
+    fn now() -> i64;
+    /// Nanoseconds on a clock that is never set back.
+    fn ticks() -> i64;
+    fn sleep(nanoseconds: i64);
+    /// Seconds east of UTC in the local time zone, at a time in nanoseconds since 1970.
+    fn zone_offset(at: i64) -> i64;
+    /// A function of the C library. `y` is only for those that take two arguments.
+    fn math(f: MathOp, x: f64, y: f64) -> f64;
+    /// The number of this process, of its user and the like.
+    fn process_id(which: IdKind) -> i64;
+    /// Processor time that this process has used, in nanoseconds.
+    fn cpu_time() -> i64;
+    /// The short name of the local time zone, such as `CET`, at a time in nanoseconds since 1970.
+    fn zone_name(at: i64) -> Vec<u8>;
+
+    // Files, by the descriptors of the operating system. Paths may not contain a zero byte: check that
+    // first. Numbers for flags are those of the system, which Ruby programs see too.
+
+    fn open_file(path: [u8], flags: i32, mode: i32) -> i32 fails { OsError };
+    fn close_file(fd: i32) fails { OsError };
+    /// At most `limit` bytes. None at all means the end.
+    fn read_file(fd: i32, limit: u64) -> Vec<u8> fails { OsError };
+    /// How many bytes were written, which can be fewer than given.
+    fn write_file(fd: i32, bytes: [u8]) -> u64 fails { OsError };
+    /// `from` is 0 for the start, 1 for the current position, 2 for the end. Gives the new position.
+    fn seek_file(fd: i32, offset: i64, from: i32) -> i64 fails { OsError };
+    fn is_terminal(fd: i32) -> bool;
+    /// A second descriptor for the same file, `to` itself when that is not negative.
+    fn copy_file(fd: i32, to: i32) -> i32 fails { OsError };
+    /// The end to read from and the one to write to.
+    fn pipe() -> (i32, i32) fails { OsError };
+    fn file_control(fd: i32, command: i32, value: i32) -> i32 fails { OsError };
+    /// `flock` and the like: things done to an open file that give nothing back.
+    fn file_op(op: FileOp, fd: i32, value: i64) fails { OsError };
+    /// Waits until one of the files is ready, at most so many milliseconds, or for ever when that is
+    /// negative. Sets `ready` in each.
+    fn wait_files(mut files: Vec<FileWait>, milliseconds: i32) -> u64 fails { OsError };
+
+    fn path_info(path: [u8], follow: bool) -> FileInfo fails { OsError };
+    fn file_info(fd: i32) -> FileInfo fails { OsError };
+    /// Changes in the file system. `other` is the second path, `value` a mode or a size.
+    fn path_op(op: PathOp, path: [u8], other: [u8], value: i64) fails { OsError };
+    fn read_link(path: [u8]) -> Vec<u8> fails { OsError };
+    /// The names in a directory, without `.` and `..`.
+    fn directory_entries(path: [u8]) -> Vec<Vec<u8>> fails { OsError };
+    fn working_directory() -> Vec<u8> fails { OsError };
+    /// Sets the mode bits that new files do not get, and gives the earlier ones.
+    fn mode_mask(mask: i32) -> i32;
+    /// Times in nanoseconds since 1970.
+    fn set_times(path: [u8], accessed: i64, changed: i64) fails { OsError };
+
+    // Processes.
+
+    /// 0 in the new process, its number in this one. `caught` are the signals that are. The new process has to
+    /// call `watch_signals` next.
+    fn fork(caught: [i32]) -> i64 fails { OsError };
+    /// Goes on as another program. Only comes back when it fails.
+    fn execute(path: [u8], args: [Vec<u8>], environment: [Vec<u8>], caught: [i32]) fails { OsError };
+    /// Waits for a child: `pid`, or any for -1. `flags` 1 does not wait. Gives its number, 0 when there is
+    /// none yet, and the status as the system codes it.
+    fn wait_child(pid: i64, flags: i32) -> (i64, i32) fails { OsError };
+    fn send_signal(pid: i64, signal: i32) fails { OsError };
+    /// Starts to catch these signals. Gives the descriptor that collects them, and those that are there already.
+    fn watch_signals(caught: [i32]) -> (i32, Vec<i32>);
+    /// What a signal does to this process from now on.
+    fn on_signal(queue: i32, signal: i32, how: SignalAction);
+    /// The signals that arrived since the last time, out of those that are to be `Caught`.
+    fn next_signals(queue: i32) -> Vec<i32>;
+    /// Ends the process at once.
+    fn quit(status: u8);
+}
+
+/// Why a call to the system failed: its `errno`. `vm.os_error` makes the exception.
+@derive(Copy, Eq, Show)
+pub struct OsError { pub code: i32 }
+
+@derive(Copy, Eq)
+pub enum SignalAction { Default, Ignored, Caught }
+
+@derive(Copy, Eq)
+pub enum FileOp { Lock, Sync, SyncData, Truncate, Chmod }
+
+@derive(Copy, Eq)
+pub enum PathOp { Unlink, RemoveDirectory, MakeDirectory, Rename, Link, SymbolicLink, Chmod, Truncate, Enter, MakePipe, Access }
+
+/// A file to wait for: to read from it, or to write to it.
+@derive(Copy)
+pub struct FileWait { pub fd: i32, pub write: bool, pub ready: bool = false }
+
+/// What the system knows about a file. Times are in nanoseconds since 1970.
+@derive(Copy)
+pub struct FileInfo {
+    pub device: i64
+    pub inode: i64
+    /// Kind and permissions, as the system codes them.
+    pub mode: i64
+    pub links: i64
+    pub user: i64
+    pub group: i64
+    pub special: i64
+    pub size: i64
+    pub blocks: i64
+    pub block_size: i64
+    pub accessed: i64
+    pub modified: i64
+    pub changed: i64
+    pub born: i64
+}
+
+@derive(Copy, Eq)
+pub enum IdKind { Process, Parent, User, EffectiveUser, Group, EffectiveGroup }
+
+/// Functions whose last bit depends on the C library, under their C names. `Gamma` is `tgamma`, and
+/// `Lgamma` gives the logarithm without the sign. `sqrt` is not here: `x.sqrt()` is exact.
+@derive(Copy, Eq)
+pub enum MathOp {
+    Pow, Cbrt, Exp, Expm1, Log, Log1p, Log2, Log10, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Hypot, Erf, Erfc
+    Gamma, Lgamma
+}

@@ -65,7 +65,275 @@ priv layer Live: ruby.vm.Host needs { ruby.libc.Native, std.sys.Clock, std.sys.R
 
     fn zone_name(at: i64) -> Vec<u8> { ruby.libc.zone_name(at.div_floor(1_000_000_000)) }
 
+    fn open_file(path: [u8], flags: i32, mode: i32) -> i32 fails { ruby.vm.OsError } {
+        ruby.libc.Native.open(ruby.libc.c_text(path), flags, mode) catch { e => fail failure(e) }
+    }
+
+    fn close_file(fd: i32) fails { ruby.vm.OsError } { let _ = ruby.libc.Native.close(fd) catch { e => fail failure(e) } }
+
+    fn read_file(fd: i32, limit: u64) -> Vec<u8> fails { ruby.vm.OsError } {
+        let out: Vec<u8> = Vec.filled(limit, 0)
+        let n = ruby.libc.Native.read(fd, mut out) catch { e => fail failure(e) }
+        out.truncate(n.to_u64())
+        out
+    }
+
+    fn write_file(fd: i32, bytes: [u8]) -> u64 fails { ruby.vm.OsError } {
+        (ruby.libc.Native.write(fd, bytes) catch { e => fail failure(e) }).to_u64()
+    }
+
+    fn seek_file(fd: i32, offset: i64, from: i32) -> i64 fails { ruby.vm.OsError } {
+        ruby.libc.Native.lseek(fd, offset, from) catch { e => fail failure(e) }
+    }
+
+    fn is_terminal(fd: i32) -> bool { ruby.libc.Native.isatty(fd) == 1 }
+
+    fn copy_file(fd: i32, to: i32) -> i32 fails { ruby.vm.OsError } {
+        if to < 0 { return ruby.libc.Native.dup(fd) catch { e => fail failure(e) } }
+        ruby.libc.Native.dup2(fd, to) catch { e => fail failure(e) }
+    }
+
+    fn pipe() -> (i32, i32) fails { ruby.vm.OsError } {
+        let ends = ruby.libc.Pipe { read: 0, write: 0 }
+        let _ = ruby.libc.Native.pipe(mut ends) catch { e => fail failure(e) }
+        (ends.read, ends.write)
+    }
+
+    fn file_control(fd: i32, command: i32, value: i32) -> i32 fails { ruby.vm.OsError } {
+        ruby.libc.Native.fcntl(fd, command, value) catch { e => fail failure(e) }
+    }
+
+    fn file_op(op: ruby.vm.FileOp, fd: i32, value: i64) fails { ruby.vm.OsError } {
+        let result = match op {
+            .Lock => try ruby.libc.Native.flock(fd, value.to_i32()),
+            .Sync | .SyncData => try ruby.libc.Native.fsync(fd),
+            .Truncate => try ruby.libc.Native.ftruncate(fd, value),
+            .Chmod => try ruby.libc.Native.fchmod(fd, (value & 0xffff).to_u16()),
+        }
+        if result is .Err(e) { fail failure(e) }
+    }
+
+    fn wait_files(mut files: Vec<ruby.vm.FileWait>, milliseconds: i32) -> u64 fails { ruby.vm.OsError } {
+        let batch = ruby.libc.PollBatch { items: [ruby.libc.Poll { fd: -1, events: 0, ready: 0 }; 64] }
+        // More than the batch holds count as ready, so nobody waits for ever.
+        let count = std.num.min(files.len(), 64)
+        for i in 0..count { batch.items[i] = ruby.libc.Poll { fd: files[i].fd, events: if files[i].write { 4 } else { 1 }, ready: 0 } }
+        let _ = ruby.libc.Native.poll(mut batch, count.to_u32(), if files.len() > count { 0 } else { milliseconds }) catch { e => fail failure(e) }
+        let ready: u64 = 0
+        for i in 0..files.len() {
+            files[i].ready = i >= count || batch.items[i].ready != 0
+            if files[i].ready { ready += 1 }
+        }
+        ready
+    }
+
+    fn path_info(path: [u8], follow: bool) -> ruby.vm.FileInfo fails { ruby.vm.OsError } {
+        let out = ruby.libc.Stat.empty()
+        let text = ruby.libc.c_text(path)
+        let result = if follow { try ruby.libc.Native.stat(text, mut out) } else { try ruby.libc.Native.lstat(text, mut out) }
+        if result is .Err(e) { fail failure(e) }
+        info(out)
+    }
+
+    fn file_info(fd: i32) -> ruby.vm.FileInfo fails { ruby.vm.OsError } {
+        let out = ruby.libc.Stat.empty()
+        let _ = ruby.libc.Native.fstat(fd, mut out) catch { e => fail failure(e) }
+        info(out)
+    }
+
+    fn path_op(op: ruby.vm.PathOp, path: [u8], other: [u8], value: i64) fails { ruby.vm.OsError } {
+        let a = ruby.libc.c_text(path)
+        let b = ruby.libc.c_text(other)
+        let mode = (value & 0xffff).to_u16()
+        let result = match op {
+            .Unlink => try ruby.libc.Native.unlink(a),
+            .RemoveDirectory => try ruby.libc.Native.rmdir(a),
+            .MakeDirectory => try ruby.libc.Native.mkdir(a, mode),
+            .Rename => try ruby.libc.Native.rename(a, b),
+            .Link => try ruby.libc.Native.link(a, b),
+            .SymbolicLink => try ruby.libc.Native.symlink(a, b),
+            .Chmod => try ruby.libc.Native.chmod(a, mode),
+            .Truncate => try ruby.libc.Native.truncate(a, value),
+            .Enter => try ruby.libc.Native.chdir(a),
+            .MakePipe => try ruby.libc.Native.mkfifo(a, mode),
+            .Access => try ruby.libc.Native.access(a, value.to_i32()),
+        }
+        if result is .Err(e) { fail failure(e) }
+    }
+
+    fn read_link(path: [u8]) -> Vec<u8> fails { ruby.vm.OsError } {
+        let out: Vec<u8> = Vec.filled(1024, 0)
+        let n = ruby.libc.Native.readlink(ruby.libc.c_text(path), mut out) catch { e => fail failure(e) }
+        out.truncate(n.to_u64())
+        out
+    }
+
+    fn directory_entries(path: [u8]) -> Vec<Vec<u8>> fails { ruby.vm.OsError } {
+        // O_DIRECTORY | O_CLOEXEC
+        let fd = ruby.libc.Native.open(ruby.libc.c_text(path), 0x0110_0000, 0) catch { e => fail failure(e) }
+        let names: Vec<Vec<u8>> = []
+        let result = try read_entries(fd, mut names)
+        let _ = ruby.libc.Native.close(fd) catch { std.os.Errno { .. } => 0 }
+        if result is .Err(e) { fail failure(e) }
+        names
+    }
+
+    fn working_directory() -> Vec<u8> fails { ruby.vm.OsError } {
+        let out: Vec<u8> = Vec.filled(1024, 0)
+        // ENOENT: the directory is gone.
+        if ruby.libc.Native.getcwd(mut out) == 0 { fail ruby.vm.OsError { code: 2 } }
+        let end: u64 = 0
+        while end < out.len() && out[end] != 0 { end += 1 }
+        out.truncate(end)
+        out
+    }
+
+    fn mode_mask(mask: i32) -> i32 { ruby.libc.Native.umask((mask & 0xffff).to_u16()).to_i32() }
+
+    fn set_times(path: [u8], accessed: i64, changed: i64) fails { ruby.vm.OsError } {
+        let time = ruby.libc.Times { accessed: time_value(accessed), changed: time_value(changed) }
+        let _ = ruby.libc.Native.utimes(ruby.libc.c_text(path), time) catch { e => fail failure(e) }
+    }
+
+    fn fork(caught: [i32]) -> i64 fails { ruby.vm.OsError } {
+        // Signals wait until the new process can catch them itself. While they are ignored they would be
+        // lost instead.
+        let _ = hold_signals(~FAULTS)
+        for n in caught { let _ = ruby.libc.Native.signal(n, 0) }
+        let result = try ruby.libc.Native.fork()
+        if result is .Ok(0) { return 0 }
+        for n in caught { quieten(n) }
+        let _ = hold_signals(0)
+        match result { .Ok(pid) => pid.to_i64(), .Err(e) => fail failure(e) }
+    }
+
+    fn execute(path: [u8], args: [Vec<u8>], environment: [Vec<u8>], caught: [i32]) fails { ruby.vm.OsError } {
+        // The new program starts with every signal as usual, but those that were to be ignored stay so.
+        for n in caught { let _ = ruby.libc.Native.signal(n, 0) }
+        let _ = ruby.libc.Native.signal(SIGPIPE, 0)
+        let result = try ruby.libc.replace_process(path, args, environment)
+        for n in caught { quieten(n) }
+        let _ = ruby.libc.Native.signal(SIGPIPE, 1)
+        if result is .Err(e) { fail failure(e) }
+    }
+
+    fn wait_child(pid: i64, flags: i32) -> (i64, i32) fails { ruby.vm.OsError } {
+        let status: i32 = 0
+        let got = ruby.libc.Native.waitpid(pid.to_i32(), mut status, flags) catch { e => fail failure(e) }
+        (got.to_i64(), status)
+    }
+
+    fn send_signal(pid: i64, signal: i32) fails { ruby.vm.OsError } {
+        let _ = ruby.libc.Native.kill(pid.to_i32(), signal) catch { e => fail failure(e) }
+    }
+
+    fn watch_signals(caught: [i32]) -> (i32, Vec<i32>) {
+        let queue = ruby.libc.Native.kqueue() catch { std.os.Errno { .. } => return (-1, []) }
+        // Not for programs that this one starts.
+        let _ = ruby.libc.Native.fcntl(queue, 2, 1) catch { std.os.Errno { .. } => 0 }
+        for n in caught { listen(queue, n, true) }
+        // Those that came since `fork`.
+        let waiting = ruby.libc.SignalSet { bits: 0 }
+        let _ = ruby.libc.Native.sigpending(mut waiting)
+        let arrived: Vec<i32> = []
+        for n in caught { if waiting.bits & (1u32 << (n - 1).to_u32()) != 0 { arrived.push(n) } }
+        for n in caught { quieten(n) }
+        // A write to a closed pipe is an error of that write.
+        let _ = ruby.libc.Native.signal(SIGPIPE, 1)
+        let _ = hold_signals(0)
+        (queue, arrived)
+    }
+
+    fn on_signal(queue: i32, signal: i32, how: ruby.vm.SignalAction) {
+        listen(queue, signal, how is .Caught)
+        if how is .Caught { quieten(signal) } else { let _ = ruby.libc.Native.signal(signal, if how is .Ignored { 1 } else { 0 }) }
+    }
+
+    fn next_signals(queue: i32) -> Vec<i32> {
+        let events = NO_EVENTS
+        let change = events.items[0]
+        let got = ruby.libc.Native.kevent(queue, change, 0, mut events, 32, ruby.libc.TimeSpec { seconds: 0, nanoseconds: 0 }) catch { std.os.Errno { .. } => 0 }
+        let out: Vec<i32> = []
+        for i in 0..got.to_u64() { out.push(events.items[i].ident.to_i32()) }
+        out
+    }
+
+    fn quit(status: u8) { ruby.libc.Native._exit(status.to_i32()) }
+
     fn zone_offset(at: i64) -> i64 { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at }) catch { std.sys.IoError { .. } => 0 } }
+}
+
+priv const SIGPIPE: i32 = 13
+/// URG, CONT, CHLD, IO, WINCH and INFO
+priv const HARMLESS: [i32; 6] = [16, 19, 20, 23, 28, 29]
+priv const EVENT_SIGNAL: i16 = -6
+priv const EVENT_ADD: u16 = 0x1
+priv const EVENT_DELETE: u16 = 0x2
+priv const EVENT_CLEAR: u16 = 0x20
+/// ILL, TRAP, ABRT, FPE, BUS and SEGV come from the thread itself, and cannot wait.
+pub const FAULTS: u32 = 0x4b8
+
+/// Holds back the signals in `bits`, and no others, in this thread.
+pub fn hold_signals(bits: u32) -> u32 needs { ruby.libc.Native } {
+    let before = ruby.libc.SignalSet { bits: 0 }
+    let _ = ruby.libc.Native.pthread_sigmask(3, ruby.libc.SignalSet { bits }, mut before)
+    before.bits
+}
+
+/// Has the process do nothing when the signal comes. The queue still hears of it. Signals that do nothing
+/// by default stay at that: ignoring CHLD would throw away the status of children.
+priv fn quieten(signal: i32) needs { ruby.libc.Native } {
+    for n in HARMLESS { if n == signal {
+        let _ = ruby.libc.Native.signal(signal, 0)
+        return
+    } }
+    let _ = ruby.libc.Native.signal(signal, 1)
+}
+
+/// Has the queue collect the signal, or no longer.
+priv fn listen(queue: i32, signal: i32, on: bool) needs { ruby.libc.Native } {
+    let change = ruby.libc.Event {
+        ident: signal.to_u64(), filter: EVENT_SIGNAL, flags: if on { EVENT_ADD | EVENT_CLEAR } else { EVENT_DELETE }, extra: 0, data: 0, user: 0,
+    }
+    let none = NO_EVENTS
+    let _ = ruby.libc.Native.kevent(queue, change, 1, mut none, 0, ruby.libc.TimeSpec { seconds: 0, nanoseconds: 0 }) catch { std.os.Errno { .. } => 0 }
+}
+
+priv const NO_EVENTS: ruby.libc.EventBatch = ruby.libc.EventBatch { items: [ruby.libc.Event { ident: 0, filter: 0, flags: 0, extra: 0, data: 0, user: 0 }; 32] }
+
+priv fn failure(e: std.os.Errno) -> ruby.vm.OsError { ruby.vm.OsError { code: e.code } }
+
+priv fn time_value(nanoseconds: i64) -> ruby.libc.TimeSpec {
+    ruby.libc.TimeSpec { seconds: nanoseconds.div_floor(1_000_000_000), nanoseconds: nanoseconds.rem_floor(1_000_000_000) / 1000 }
+}
+
+priv fn time_of(t: ruby.libc.TimeSpec) -> i64 { t.seconds.saturating_mul(1_000_000_000).saturating_add(t.nanoseconds) }
+
+priv fn info(s: ruby.libc.Stat) -> ruby.vm.FileInfo {
+    ruby.vm.FileInfo {
+        device: s.device.to_i64(), inode: (s.inode & 0x7fff_ffff_ffff_ffff).to_i64(), mode: s.mode.to_i64(), links: s.links.to_i64(), user: s.user.to_i64(),
+        group: s.group.to_i64(), special: s.special.to_i64(), size: s.size, blocks: s.blocks, block_size: s.block_size.to_i64(),
+        accessed: time_of(s.accessed), modified: time_of(s.modified), changed: time_of(s.changed), born: time_of(s.born),
+    }
+}
+
+/// Reads a directory. An entry has its length at byte 16, that of the name at 18, and the name from 21 on.
+priv fn read_entries(fd: i32, mut names: Vec<Vec<u8>>) needs { ruby.libc.Native } fails { std.os.Errno } {
+    let buffer: Vec<u8> = Vec.filled(32_768, 0)
+    let base: i64 = 0
+    while true {
+        let n = ruby.libc.Native.getdirentries(fd, mut buffer, mut base)?.to_u64()
+        if n == 0 { break }
+        let at: u64 = 0
+        while at + 21 <= n {
+            let size = buffer[at + 16].to_u64() | (buffer[at + 17].to_u64() << 8)
+            let length = buffer[at + 18].to_u64() | (buffer[at + 19].to_u64() << 8)
+            if size == 0 || at + 21 + length > n { break }
+            let name = buffer.view_of()[at + 21..at + 21 + length].to_vec()
+            if !std.bytes.eq(name, b".") && !std.bytes.eq(name, b"..") { names.push(name) }
+            at += size
+        }
+    }
 }
 
 /// Runs a parsed program and gives the exit status.

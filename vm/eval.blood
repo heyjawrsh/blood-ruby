@@ -191,7 +191,7 @@ pub fn Vm.add_variable(mut vm: Vm, env: u32, name: u32, v: Val) -> u32 {
     })
     let made = vm.heap.new_env(REnv {
         vals: [v], code: vm.codes.len().to_u32() - 1, parent: env, self_val: vm.heap.envs[around].self_val, block: .None, serial: 0,
-        flags: FrameFlag.BLOCK, method: vm.heap.envs[around].method, pos: vm.heap.envs[around].pos, scope: vm.heap.envs[around].scope, last_match: NONE,
+        flags: FrameFlag.BLOCK, method: vm.heap.envs[around].method, pos: vm.heap.envs[around].pos, scope: vm.heap.envs[around].scope, last_match: NONE, last_line: .Nil,
     })
     if made is .Obj(id) { id } else { env }
 }

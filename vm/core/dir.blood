@@ -1,0 +1,295 @@
+/// `Dir`. A `Dir` object has all its names from the start.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum DirFn { Pwd, Enter, Make, Remove, Names, Glob, Home }
+
+pub fn DirFn.define(mut vm: Vm) {
+    let c = Cls.DIR
+    vm.def_single(c, "pwd", .Dir(.Pwd), 0, 0)
+    vm.def_single(c, "getwd", .Dir(.Pwd), 0, 0)
+    vm.def_single(c, "mkdir", .Dir(.Make), 1, 2)
+    for name in ["rmdir", "unlink", "delete"] { vm.def_single(c, name, .Dir(.Remove), 1, 1) }
+    vm.def_primitive("dir_enter", .Dir(.Enter))
+    // The names in a directory, without `.` and `..`.
+    vm.def_primitive("dir_names", .Dir(.Names))
+    // `Primitive.dir_glob(pattern, flags, base, sort)`
+    vm.def_primitive("dir_glob", .Dir(.Glob))
+    vm.def_primitive("dir_home", .Dir(.Home))
+}
+
+pub const DIR_RUBY: str = r##"
+class Dir
+  include Enumerable
+
+  class << self
+    def open(path, encoding: nil)
+      dir = new(path)
+      return dir unless block_given?
+      begin
+        yield dir
+      ensure
+        dir.close
+      end
+    end
+
+    def chdir(path = (missing = true; Primitive.dir_home(nil)))
+      return Primitive.dir_enter(path) unless block_given?
+      back = pwd
+      Primitive.dir_enter(path)
+      begin
+        yield(missing ? path : Primitive.to_path(path))
+      ensure
+        Primitive.dir_enter(back)
+      end
+    end
+
+    def exist?(path) = File.directory?(path)
+
+    def empty?(path)
+      File.directory?(path) && Primitive.dir_names(path).empty?
+    end
+
+    def children(path, encoding: nil) = Primitive.dir_names(path)
+    def entries(path, encoding: nil) = [".", ".."].concat(Primitive.dir_names(path))
+
+    def each_child(path, encoding: nil, &block)
+      return to_enum(:each_child, path) unless block
+      children(path).each(&block)
+      nil
+    end
+
+    def foreach(path, encoding: nil, &block)
+      return to_enum(:foreach, path) unless block
+      entries(path).each(&block)
+      nil
+    end
+
+    def [](*patterns, base: nil, sort: true)
+      patterns.flatten.flat_map { |pattern| Primitive.dir_glob(pattern, 0, base, sort) }
+    end
+
+    def glob(patterns, flags = 0, base: nil, sort: true, &block)
+      raise ArgumentError, "expected true or false as sort: #{sort.inspect}" unless sort == true || sort == false
+      patterns = [patterns] unless Array === patterns
+      found = patterns.flat_map { |pattern| Primitive.dir_glob(pattern, flags, base, sort) }
+      return found unless block
+      found.each(&block)
+      nil
+    end
+
+    def home(user = nil)
+      return Primitive.dir_home(nil) if user.nil?
+      raise ArgumentError, "user #{user} doesn't exist"
+    end
+  end
+
+  def initialize(path, encoding: nil)
+    @path = Primitive.to_path(path)
+    @names = [".", ".."].concat(Primitive.dir_names(path))
+    @at = 0
+  end
+
+  def path = @path
+  alias to_path path
+
+  def __names
+    raise IOError, "closed directory" if @names.nil?
+    @names
+  end
+  private :__names
+
+  def read
+    names = __names
+    return nil if @at >= names.size
+    @at += 1
+    names[@at - 1]
+  end
+
+  def each
+    return to_enum(:each) unless block_given?
+    while (name = read)
+      yield name
+    end
+    self
+  end
+
+  def children = __names.drop([@at, 2].max)
+
+  def each_child(&block)
+    return to_enum(:each_child) unless block
+    children.each(&block)
+    self
+  end
+
+  def rewind
+    __names
+    @at = 0
+    self
+  end
+
+  def tell
+    __names
+    @at
+  end
+  alias pos tell
+
+  def seek(position)
+    __names
+    @at = position
+    self
+  end
+
+  def pos=(position)
+    seek(position)
+    position
+  end
+
+  def chdir(&block) = Dir.chdir(@path, &block)
+
+  def close
+    @names = nil
+  end
+
+  def inspect = "#<#{self.class}:#{@path}>"
+end
+"##
+
+pub fn DirFn.run(f: DirFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Pwd => vm.new_bytes(vm.current_directory()?),
+        .Enter => {
+            let path = vm.to_path(me)?
+            Host.path_op(.Enter, path, [], 0) catch { e => fail vm.path_error(e, "chdir_path", path) }
+            .Int(0)
+        },
+        .Make => {
+            let path = vm.to_path(first)?
+            let mode = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0x1ff }
+            Host.path_op(.MakeDirectory, path, [], mode) catch { e => fail vm.path_error(e, "dir_s_mkdir", path) }
+            .Int(0)
+        },
+        .Remove => {
+            let path = vm.to_path(first)?
+            Host.path_op(.RemoveDirectory, path, [], 0) catch { e => fail vm.path_error(e, "dir_s_rmdir", path) }
+            .Int(0)
+        },
+        .Names => {
+            let path = vm.to_path(me)?
+            let names = Host.directory_entries(path) catch { e => fail vm.path_error(e, "dir_initialize", path) }
+            let out: Vec<Val> = []
+            for n in names { out.push(vm.new_bytes(n.clone())) }
+            vm.new_array(out)
+        },
+        .Glob => {
+            let pattern = vm.to_path(me)?
+            let base_arg = vm.arg(args, 1)
+            let base: Vec<u8> = if base_arg is .Nil { [] } else { vm.to_path(base_arg)? }
+            let flags = if first is .Int(n) { n } else { 0 }
+            let sorted = vm.arg(args, 2).truthy()
+            let out: Vec<Val> = []
+            for p in expand_braces(pattern, flags) {
+                let found: Vec<Vec<u8>> = []
+                glob(p, base, flags, sorted, mut found)
+                for name in found { out.push(vm.new_bytes(name.clone())) }
+            }
+            vm.new_array(out)
+        },
+        .Home => vm.new_bytes(vm.home_directory()?),
+    }
+}
+
+/// Where a search has got to: the path so far, and the byte in the pattern to go on from.
+priv struct GlobStep { path: Vec<u8>, at: u64 }
+
+/// The files that match a pattern without braces.
+priv fn glob(pattern: [u8], base: [u8], flags: i64, sorted: bool, mut found: Vec<Vec<u8>>) needs { Host } {
+    if pattern.is_empty() { return }
+    let root: u64 = 0
+    while root < pattern.len() && pattern[root] == '/' { root += 1 }
+    let waiting: Vec<GlobStep> = [GlobStep { path: pattern[0..root].to_vec(), at: root }]
+    while waiting.len() > 0 && found.len() < 10_000_000 {
+        let step = waiting.pop() ?? GlobStep { path: [], at: pattern.len() }
+        if step.at >= pattern.len() {
+            if !step.path.is_empty() && exists(step.path, base) { found.push(step.path) }
+            continue
+        }
+        let end = find_bytes(pattern, b"/", step.at) ?? pattern.len()
+        let name = pattern[step.at..end]
+        let last = end == pattern.len()
+        let next = if last { end } else { end + 1 }
+        // Pushed in reverse at the end, so that the first one is taken first.
+        let steps: Vec<GlobStep> = []
+        if std.bytes.eq(name, b"**") && !last {
+            while next + 3 <= pattern.len() && std.bytes.eq(pattern[next..next + 3], b"**/") { next += 3 }
+            steps.push(GlobStep { path: step.path.clone(), at: next })
+            for n in names_in_directory(step.path, base, sorted) {
+                if n[0] == '.' && flags & MATCH_DOTS == 0 { continue }
+                let path = step.path.clone()
+                path.push_bytes(n)
+                if !is_directory(path, base, false) { continue }
+                path.push('/')
+                steps.push(GlobStep { path, at: step.at })
+            }
+        } else if !is_magic(name, flags) {
+            let path = step.path.clone()
+            path.push_bytes(plain_name(name, flags))
+            if last { if exists(path, base) { found.push(path) } } else {
+                path.push('/')
+                if exists(path, base) { steps.push(GlobStep { path, at: next }) }
+            }
+        } else {
+            let names = names_in_directory(step.path, base, sorted)
+            if flags & MATCH_DOTS != 0 { names.insert(0, b".") ?? () }
+            for n in names {
+                if !name_matches(name, n, flags) { continue }
+                let path = step.path.clone()
+                path.push_bytes(n)
+                if last { found.push(path) } else if is_directory(path, base, true) {
+                    path.push('/')
+                    steps.push(GlobStep { path, at: next })
+                }
+            }
+        }
+        while steps.len() > 0 { waiting.push(steps.pop() ?? GlobStep { path: [], at: pattern.len() }) }
+    }
+}
+
+priv fn is_magic(name: [u8], flags: i64) -> bool {
+    for b in name { if b == '*' || b == '?' || b == '[' { return true } }
+    flags & MATCH_ANY_CASE != 0
+}
+
+/// The name without its backslashes.
+priv fn plain_name(name: [u8], flags: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < name.len() {
+        if name[i] == '\\' && flags & MATCH_NO_ESCAPE == 0 && i + 1 < name.len() { i += 1 }
+        out.push(name[i])
+        i += 1
+    }
+    out
+}
+
+priv fn under(path: [u8], base: [u8]) -> Vec<u8> {
+    if base.is_empty() || (!path.is_empty() && path[0] == '/') { return if path.is_empty() { b"." } else { path.to_vec() } }
+    let out = base.to_vec()
+    out.push('/')
+    out.push_bytes(path)
+    out
+}
+
+priv fn exists(path: [u8], base: [u8]) -> bool needs { Host } { (try Host.path_info(under(path, base), false)) is .Ok(_) }
+
+priv fn is_directory(path: [u8], base: [u8], follow: bool) -> bool needs { Host } {
+    match try Host.path_info(under(path, base), follow) { .Ok(i) => i.mode & 0xf000 == 0x4000, .Err(_) => false }
+}
+
+priv fn names_in_directory(path: [u8], base: [u8], sorted: bool) -> Vec<Vec<u8>> needs { Host } {
+    let names = match try Host.directory_entries(under(path, base)) { .Ok(n) => n, .Err(_) => [] }
+    if sorted { names.sort_by { a, b => std.bytes.cmp(a, b) } }
+    names
+}

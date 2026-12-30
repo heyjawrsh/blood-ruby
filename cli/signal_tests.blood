@@ -1,3 +1,15 @@
 /// Tests for `vm/core/signal.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "a trap runs between two instructions, and gives the one before" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print trap(:USR1) { |n| print n }; Process.kill(:USR1, $$$$); 3000.times { }; print trap(\"USR1\", \"DEFAULT\").class, trap(\"SIGUSR1\", nil)", "DEFAULT30ProcDEFAULT"),
+            ("begin; Process.kill(\"USR2\", $$$$); sleep; rescue SignalException => e; print e.class, e.message, e.signo; end; begin; Process.kill(\"INT\", $$$$); sleep; rescue Interrupt => e; print e.signo; end", "SignalExceptionSIGUSR2312"),
+            ("trap(:TERM) { raise \"stop\" }; begin; Process.kill(:TERM, $$$$); sleep; rescue => e; print e.message; end; print Signal.signame(9), Signal.list[\"HUP\"]", "stopKILL1"),
+            ("begin; trap(\"KILL\") { }; rescue => e; print e.message; end; begin; trap(\"SEGV\") { }; rescue => e; print e.message; end; begin; trap(\"ZORK\") { }; rescue => e; print e.message; end", "Invalid argument - SIGKILLcan't trap reserved signal: SIGSEGVunsupported signal 'SIGZORK'"),
+            ("at_exit { print 1 }; trap(\"EXIT\") { print 2 }", "21"),
+        ])?
+    }
+}

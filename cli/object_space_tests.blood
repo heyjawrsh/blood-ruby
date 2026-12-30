@@ -1,3 +1,22 @@
 /// Tests for `vm/core/object_space.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "objects are found, and finalizers run when they are gone" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Q; end; a = Q.new; print ObjectSpace.each_object(Q).to_a == [a], ObjectSpace.each_object(Class) { }.class, ObjectSpace.each_object(Q.singleton_class).to_a", "trueInteger[Q]"),
+            ("$$n = 0; def f = 9.times { ObjectSpace.define_finalizer(Object.new, proc { $$n += 1 }) }; f; GC.start; 3000.times { }; print $$n > 4; ObjectSpace.define_finalizer(\"x\".dup, proc { |i| print i.class })", "trueInteger"),
+
+        ])?
+    }
+}
+
+test "weak tables do not keep their keys" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("w = ObjectSpace::WeakMap.new; k = \"a\"; w[k] = 1; def f(w) = 50.times { w[Object.new] = \"v\" }; f(w); GC.start; print w.size < 40, w[k], w[\"a\"].inspect, w.key?(k), w.delete(k), w.delete(k) { 2 }", "true1niltrue12"),
+            ("w = ObjectSpace::WeakKeyMap.new; k = \"a\"; w[k] = 1; print w[\"a\"], w.getkey(\"a\").equal?(k), w.delete(\"a\"), w[\"a\"].inspect; begin; w[1] = 2; rescue ArgumentError => e; print e.message; end", "1true1nilWeakKeyMap keys must be garbage collectable"),
+        ])?
+    }
+}

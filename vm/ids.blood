@@ -140,8 +140,15 @@ pub const Id.PRE_MATCH: u32 = 130
 pub const Id.POST_MATCH: u32 = 131
 pub const Id.LAST_GROUP: u32 = 132
 pub const Id.LAST_LINE: u32 = 133
+pub const Id.CHILD_STATUS: u32 = 134
+pub const Id.LINE_NUMBER: u32 = 135
+pub const Id.PROCESS_ID: u32 = 136
+pub const Id.ARGF: u32 = 137
+pub const Id.FILENAME: u32 = 138
+pub const Id.IN_PLACE: u32 = 139
+pub const Id.WARNING_LEVEL: u32 = 140
 
-priv const KNOWN_NAMES: [str; 134] = [
+priv const KNOWN_NAMES: [str; 141] = [
     "initialize",
     "method_missing",
     "respond_to?",
@@ -276,6 +283,13 @@ priv const KNOWN_NAMES: [str; 134] = [
     "$$'",
     "$$+",
     "$$_",
+    "$$?",
+    "$$.",
+    "$$$$",
+    "$$<",
+    "$$FILENAME",
+    "$$-i",
+    "$$-W",
 ]
 
 /// Object ids of classes and modules, such as `Cls.STRING`.
@@ -377,11 +391,15 @@ pub const Cls.YIELDER: u32 = 91
 pub const Cls.GENERATOR: u32 = 92
 pub const Cls.WEAK_MAP: u32 = 93
 pub const Cls.WEAK_KEY_MAP: u32 = 94
+pub const Cls.FILE: u32 = 95
+pub const Cls.FILE_STAT: u32 = 96
+pub const Cls.FILE_TEST: u32 = 97
+pub const Cls.DIR: u32 = 98
 
 /// `within` is the class or module that has the constant.
 pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false, within: u32 = Cls.OBJECT }
 
-priv const KNOWN_CLASSES: [KnownClass; 95] = [
+priv const KNOWN_CLASSES: [KnownClass; 99] = [
     KnownClass { name: "BasicObject" },
     KnownClass { name: "Object", superclass: Cls.BASIC_OBJECT },
     KnownClass { name: "Module", superclass: Cls.OBJECT },
@@ -477,4 +495,8 @@ priv const KNOWN_CLASSES: [KnownClass; 95] = [
     KnownClass { name: "Generator", superclass: Cls.OBJECT, within: Cls.ENUMERATOR },
     KnownClass { name: "WeakMap", superclass: Cls.OBJECT, within: Cls.OBJECT_SPACE },
     KnownClass { name: "WeakKeyMap", superclass: Cls.OBJECT, within: Cls.OBJECT_SPACE },
+    KnownClass { name: "File", superclass: Cls.IO },
+    KnownClass { name: "Stat", superclass: Cls.OBJECT, within: Cls.FILE },
+    KnownClass { name: "FileTest", module: true },
+    KnownClass { name: "Dir", superclass: Cls.OBJECT },
 ]

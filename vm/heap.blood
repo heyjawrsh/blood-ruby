@@ -33,6 +33,8 @@ pub enum Body {
     Method(u32)
     /// Index in `Heap.pendings`: an unwind that an `ensure` clause has interrupted.
     Pending(u32)
+    /// Index in `Heap.files`: an `IO`.
+    File(u32)
 }
 
 @derive(Copy)
@@ -51,6 +53,8 @@ pub const Flag.SINGLETON: u32 = 0x4
 pub const Flag.SIDE_IVARS: u32 = 0x8
 /// `object_id` was asked for: it is in `Heap.object_ids`.
 pub const Flag.HAS_ID: u32 = 0x10
+/// Has finalizers, in `Heap.finalizers`.
+pub const Flag.FINALIZED: u32 = 0x40
 /// A string literal's value without a magic comment.
 pub const Flag.LITERAL: u32 = 0x20
 
@@ -79,6 +83,9 @@ pub struct Heap {
     pub pairs: Vec<RPair>
     pub methods: Vec<RMethod>
     pub pendings: Vec<Unwind>
+    pub files: Vec<RFile>
+    /// Files whose objects are gone, still to be closed: see `Vm.close_lost`.
+    pub lost_files: Vec<RFile>
     pub data: Vec<RData>
     pub side_ivars: Map<u32, RObject>
     pub object_ids: Map<u32, i64>
@@ -95,6 +102,10 @@ pub struct Heap {
     pub paused: bool
     /// Collections so far.
     pub runs: u64
+    /// What `ObjectSpace.define_finalizer` gave, by object.
+    pub finalizers: Map<u32, Vec<Val>>
+    /// Finalizers whose objects are gone, with the objects' numbers. See `Vm.run_finalizers`.
+    pub finished: Vec<(i64, Vec<Val>)>
 }
 
 /// Unused indices of each pool.
@@ -113,6 +124,7 @@ pub struct FreeLists {
     pairs: Vec<u32> = []
     methods: Vec<u32> = []
     pendings: Vec<u32> = []
+    files: Vec<u32> = []
     data: Vec<u32> = []
 }
 
@@ -121,8 +133,8 @@ priv const FIRST_LIMIT: u64 = 100_000
 pub fn Heap.new(stress: bool) -> Heap {
     Heap {
         slots: [], objects: [], classes: [], strings: [], arrays: [], hashes: [], ranges: [], procs: [], envs: [],
-        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
-        next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, paused: false, runs: 0,
+        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], files: [], lost_files: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
+        next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, paused: false, runs: 0, finalizers: Map.new(), finished: [],
     }
 }
 
@@ -223,6 +235,11 @@ pub fn Heap.new_pending(mut h: Heap, u: Unwind) -> Val {
     h.add(NONE, 0, .Pending(at))
 }
 
+pub fn Heap.new_file(mut h: Heap, class: u32, move f: RFile) -> Val {
+    let at = place(mut h.files, mut h.free.files, f)
+    h.add(class, 0, .File(at))
+}
+
 /// A place for `RObject.data`. Use `Vm.set_data`.
 pub fn Heap.new_data(mut h: Heap) -> u32 { place(mut h.data, mut h.free.data, .None) }
 
@@ -289,8 +306,14 @@ pub fn Heap.trace(mut h: Heap) {
             for v in o.vals { reach(mut h.slots, mut h.gray, v) }
         }
         match slot.body {
-            .Free | .String(_) | .Big(_) => {},
-            .Object(at) => { for v in h.objects[at].vals { reach(mut h.slots, mut h.gray, v) } },
+            .Free | .String(_) | .Big(_) | .File(_) => {},
+            .Object(at) => {
+                for v in h.objects[at].vals { reach(mut h.slots, mut h.gray, v) }
+                let data = h.objects[at].data
+                if data != NONE && h.data[data] is .Weak(w) && !w.by_identity {
+                    for list in w.buckets.values_view() { for p in list { reach(mut h.slots, mut h.gray, p.second) } }
+                }
+            },
             .Class(at) => {
                 reach_id(mut h.slots, mut h.gray, h.classes[at].superclass)
                 reach(mut h.slots, mut h.gray, h.classes[at].attached)
@@ -324,6 +347,7 @@ pub fn Heap.trace(mut h: Heap) {
                 reach(mut h.slots, mut h.gray, h.envs[at].self_val)
                 if h.envs[at].block is .Obj(b) { reach_id(mut h.slots, mut h.gray, b) }
                 reach_id(mut h.slots, mut h.gray, h.envs[at].last_match)
+                reach(mut h.slots, mut h.gray, h.envs[at].last_line)
             },
             .Exception(at) => {
                 reach(mut h.slots, mut h.gray, h.exceptions[at].message)
@@ -348,6 +372,12 @@ pub fn Heap.trace(mut h: Heap) {
     }
 }
 
+/// `GC.stress=`
+pub fn Heap.set_stress(mut h: Heap, on: bool) {
+    h.stress = on
+    h.set_limit()
+}
+
 /// Frees every unmarked object and clears the marks.
 pub fn Heap.sweep(mut h: Heap) {
     for i in 0..h.slots.len() {
@@ -361,11 +391,22 @@ pub fn Heap.sweep(mut h: Heap) {
     }
     h.runs += 1
     h.debt = 0
-    if !h.stress { h.limit = std.num.max(FIRST_LIMIT, h.live()) }
+    h.set_limit()
+}
+
+/// With stress, every safepoint collects as long as the heap is small, which it is in all programs but
+/// those that test a big one. Those would take hours, so they collect less often the bigger it gets.
+priv fn Heap.set_limit(mut h: Heap) {
+    let live = h.live()
+    h.limit = if h.stress { live.saturating_sub(20_000) / 20 } else { std.num.max(FIRST_LIMIT, live) }
 }
 
 priv fn Heap.release(mut h: Heap, id: u32, slot: Slot) {
     if slot.flags & Flag.SIDE_IVARS != 0 { let _ = h.side_ivars.remove(id) }
+    if slot.flags & Flag.FINALIZED != 0 && h.finalizers.remove(id) is .Some(list) {
+        h.finished.push((h.object_id(id), list))
+        let _ = h.object_ids.remove(id)
+    }
     if slot.flags & Flag.HAS_ID != 0 { let _ = h.object_ids.remove(id) }
     match slot.body {
         .Free => {},
@@ -411,6 +452,11 @@ priv fn Heap.release(mut h: Heap, id: u32, slot: Slot) {
         .Rational(at) | .Complex(at) => h.free.pairs.push(at),
         .Method(at) => h.free.methods.push(at),
         .Pending(at) => h.free.pendings.push(at),
+        .File(at) => {
+            let f = std.mem.replace(mut h.files[at], RFile {})
+            if !f.keep && (f.fd >= 0 || f.write_fd >= 0) { h.lost_files.push(f) }
+            h.free.files.push(at)
+        },
     }
     h.slots[id] = Slot { class: NONE, flags: 0, body: .Free }
     h.free.slots.push(id)

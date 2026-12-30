@@ -1,0 +1,544 @@
+/// `File`, `File::Stat` and `FileTest`. What names mean is in `vm/path.blood`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum FileFn {
+    Basename, Dirname, Extname, Expand, Absolute, IsAbsolute, Join, Matches, StatOf, Lstat, StatNew, StatField(StatField), Exists, CanAccess, Unlink, Rename, Symlink, Link
+    Readlink, Chmod, Truncate, TruncateSelf, ChmodSelf, Mkfifo, SetTimes, Umask, Realpath, Realdirpath, Flock, ToPath, Path
+}
+
+/// A part of `File::Stat`.
+@derive(Copy)
+pub enum StatField { Device, Inode, Mode, Links, User, Group, Special, Size, Blocks, BlockSize, Accessed, Modified, Changed, Born }
+
+pub fn FileFn.define(mut vm: Vm) {
+    let c = Cls.FILE
+    vm.def_single(c, "basename", .File(.Basename), 1, 2)
+    vm.def_single(c, "dirname", .File(.Dirname), 1, 2)
+    vm.def_single(c, "extname", .File(.Extname), 1, 1)
+    vm.def_single(c, "expand_path", .File(.Expand), 1, 2)
+    vm.def_single(c, "absolute_path", .File(.Absolute), 1, 2)
+    vm.def_single(c, "absolute_path?", .File(.IsAbsolute), 1, 1)
+    vm.def_single(c, "join", .File(.Join), 0, NONE)
+    vm.def_single(c, "fnmatch", .File(.Matches), 2, 3)
+    vm.def_single(c, "fnmatch?", .File(.Matches), 2, 3)
+    vm.def_single(c, "rename", .File(.Rename), 2, 2)
+    vm.def_single(c, "symlink", .File(.Symlink), 2, 2)
+    vm.def_single(c, "link", .File(.Link), 2, 2)
+    vm.def_single(c, "readlink", .File(.Readlink), 1, 1)
+    vm.def_single(c, "unlink", .File(.Unlink), 0, NONE)
+    vm.def_single(c, "delete", .File(.Unlink), 0, NONE)
+    vm.def_single(c, "chmod", .File(.Chmod), 1, NONE)
+    vm.def_single(c, "truncate", .File(.Truncate), 2, 2)
+    vm.def_single(c, "mkfifo", .File(.Mkfifo), 1, 2)
+    vm.def_single(c, "umask", .File(.Umask), 0, 1)
+    vm.def_single(c, "realpath", .File(.Realpath), 1, 2)
+    vm.def_single(c, "realdirpath", .File(.Realdirpath), 1, 2)
+    vm.def_single(c, "path", .File(.Path), 1, 1)
+    vm.def(c, "truncate", .File(.TruncateSelf), 1, 1)
+    vm.def(c, "chmod", .File(.ChmodSelf), 1, 1)
+    vm.def(c, "flock", .File(.Flock), 1, 1)
+    // `Primitive.file_stat(path, name)`: a `File::Stat`, or an error that names the caller.
+    vm.def_primitive("file_stat", .File(.StatOf))
+    vm.def_primitive("file_lstat", .File(.Lstat))
+    vm.def_primitive("file_exists", .File(.Exists))
+    vm.def_primitive("file_access", .File(.CanAccess))
+    vm.def_primitive("file_set_times", .File(.SetTimes))
+    vm.def_primitive("to_path", .File(.ToPath))
+    let s = Cls.FILE_STAT
+    vm.def_private(s, "initialize", .File(.StatNew), 1, 1)
+    let fields: [(str, StatField); 9] = [
+        ("dev", .Device), ("ino", .Inode), ("mode", .Mode), ("nlink", .Links), ("uid", .User), ("gid", .Group), ("rdev", .Special), ("size", .Size)
+        ("blocks", .Blocks),
+    ]
+    for (name, field) in fields { vm.def(s, name, .File(.StatField(field)), 0, 0) }
+    vm.def(s, "blksize", .File(.StatField(.BlockSize)), 0, 0)
+    let times: [(str, StatField); 4] = [("stat_atime", .Accessed), ("stat_mtime", .Modified), ("stat_ctime", .Changed), ("stat_birthtime", .Born)]
+    for (name, field) in times { vm.def_primitive(name, .File(.StatField(field))) }
+}
+
+pub const FILE_RUBY: str = r##"
+class File
+  module Constants
+    RDONLY = 0
+    WRONLY = 1
+    RDWR = 2
+    APPEND = 8
+    CREAT = 512
+    EXCL = 2048
+    NONBLOCK = 4
+    TRUNC = 1024
+    NOCTTY = 131072
+    BINARY = 0
+    SHARE_DELETE = 0
+    SYNC = 128
+    DSYNC = 4194304
+    NOFOLLOW = 256
+    LOCK_SH = 1
+    LOCK_EX = 2
+    LOCK_NB = 4
+    LOCK_UN = 8
+    NULL = "/dev/null".freeze
+    FNM_NOESCAPE = 1
+    FNM_PATHNAME = 2
+    FNM_DOTMATCH = 4
+    FNM_CASEFOLD = 8
+    FNM_EXTGLOB = 16
+    FNM_SYSCASE = 0
+    FNM_SHORTNAME = 0
+  end
+  SEPARATOR = Separator = "/".freeze
+  ALT_SEPARATOR = nil
+  PATH_SEPARATOR = ":".freeze
+
+  class Stat
+    include Comparable
+
+    def <=>(other)
+      mtime <=> other.mtime if Stat === other
+    end
+
+    def atime = __time(Primitive.stat_atime(self))
+    def mtime = __time(Primitive.stat_mtime(self))
+    def ctime = __time(Primitive.stat_ctime(self))
+    def birthtime = __time(Primitive.stat_birthtime(self))
+
+    def __time(nanoseconds)
+      Time.at(nanoseconds.div(1_000_000_000), nanoseconds % 1_000_000_000, :nsec)
+    end
+    private :__time
+
+    def dev_major = dev >> 24 & 0xff
+    def dev_minor = dev & 0xffffff
+    def rdev_major = rdev >> 24 & 0xff
+    def rdev_minor = rdev & 0xffffff
+
+    def ftype
+      case mode & 0170000
+      when 0100000 then "file"
+      when 0040000 then "directory"
+      when 0020000 then "characterSpecial"
+      when 0060000 then "blockSpecial"
+      when 0010000 then "fifo"
+      when 0120000 then "link"
+      when 0140000 then "socket"
+      else "unknown"
+      end
+    end
+
+    def file? = mode & 0170000 == 0100000
+    def directory? = mode & 0170000 == 0040000
+    def chardev? = mode & 0170000 == 0020000
+    def blockdev? = mode & 0170000 == 0060000
+    def pipe? = mode & 0170000 == 0010000
+    def symlink? = mode & 0170000 == 0120000
+    def socket? = mode & 0170000 == 0140000
+    def setuid? = mode & 04000 != 0
+    def setgid? = mode & 02000 != 0
+    def sticky? = mode & 01000 != 0
+    def zero? = size == 0
+    def size? = size == 0 ? nil : size
+    def owned? = uid == Process.euid
+    def grpowned? = gid == Process.egid
+    def world_readable? = mode & 4 == 0 ? nil : mode & 0777
+    def world_writable? = mode & 2 == 0 ? nil : mode & 0777
+    def readable? = __allowed?(4, Process.euid, Process.egid)
+    def writable? = __allowed?(2, Process.euid, Process.egid)
+    def executable? = __allowed?(1, Process.euid, Process.egid)
+    def readable_real? = __allowed?(4, Process.uid, Process.gid)
+    def writable_real? = __allowed?(2, Process.uid, Process.gid)
+    def executable_real? = __allowed?(1, Process.uid, Process.gid)
+
+    def __allowed?(bit, user, group)
+      return bit != 1 || mode & 0111 != 0 if user == 0
+      return mode & bit << 6 != 0 if uid == user
+      return mode & bit << 3 != 0 if gid == group
+      mode & bit != 0
+    end
+    private :__allowed?
+
+    def inspect
+      parts = %w[dev ino mode nlink uid gid rdev size blksize blocks].map do |name|
+        value = __send__(name)
+        "#{name}=#{name == "mode" ? "0" + value.to_s(8) : name.end_with?("dev") ? "0x" + value.to_s(16) : value}"
+      end
+      parts.concat(%w[atime mtime ctime birthtime].map { |name| "#{name}=#{__send__(name).inspect}" })
+      "#<#{self.class} #{parts.join(", ")}>"
+    end
+  end
+
+  # The questions that `File` and `FileTest` both answer. A file that is not there has no as answer.
+  module Questions__
+    def exist?(path) = Primitive.file_exists(path)
+    def file?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.file? : false
+    def directory?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.directory? : false
+    def symlink?(path) = (stat = Primitive.file_lstat(path, nil)) ? stat.symlink? : false
+    def pipe?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.pipe? : false
+    def socket?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.socket? : false
+    def blockdev?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.blockdev? : false
+    def chardev?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.chardev? : false
+    def setuid?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.setuid? : false
+    def setgid?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.setgid? : false
+    def sticky?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.sticky? : false
+    def owned?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.owned? : false
+    def grpowned?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.grpowned? : false
+    def zero?(path) = (stat = Primitive.file_stat(path, nil)) ? stat.zero? : false
+    def empty?(path) = zero?(path)
+    def size(path) = Primitive.file_stat(path, "rb_file_s_size").size
+    def size?(path) = Primitive.file_stat(path, nil)&.size?
+    def world_readable?(path) = Primitive.file_stat(path, nil)&.world_readable?
+    def world_writable?(path) = Primitive.file_stat(path, nil)&.world_writable?
+    def readable?(path) = Primitive.file_access(path, 4)
+    def writable?(path) = Primitive.file_access(path, 2)
+    def executable?(path) = Primitive.file_access(path, 1)
+    def readable_real?(path) = Primitive.file_access(path, 4)
+    def writable_real?(path) = Primitive.file_access(path, 2)
+    def executable_real?(path) = Primitive.file_access(path, 1)
+
+    def identical?(one, other)
+      a = Primitive.file_stat(one, nil)
+      b = Primitive.file_stat(other, nil)
+      a && b ? a.dev == b.dev && a.ino == b.ino : false
+    end
+  end
+  extend Questions__
+
+  class << self
+    def stat(path) = Primitive.file_stat(path, "rb_file_s_stat")
+    def lstat(path) = Primitive.file_lstat(path, "rb_file_s_lstat")
+    def ftype(path) = Primitive.file_lstat(path, "rb_file_s_ftype").ftype
+    def atime(path) = Primitive.file_stat(path, "rb_file_s_atime").atime
+    def mtime(path) = Primitive.file_stat(path, "rb_file_s_mtime").mtime
+    def ctime(path) = Primitive.file_stat(path, "rb_file_s_ctime").ctime
+    def birthtime(path) = Primitive.file_stat(path, "rb_file_s_birthtime").birthtime
+
+    def split(path)
+      [dirname(path), basename(path)]
+    end
+
+    def utime(accessed, changed, *paths)
+      times = [accessed, changed].map { |time| time.nil? ? nil : (time.to_r * 1_000_000_000).to_i }
+      paths.each { |path| Primitive.file_set_times(path, times[0], times[1]) }
+      paths.size
+    end
+  end
+
+  def size
+    flush if sync == false && !closed?
+    stat.size
+  end
+
+  def lstat = File.lstat(path)
+  def atime = stat.atime
+  def mtime = stat.mtime
+  def ctime = stat.ctime
+  def birthtime = stat.birthtime
+end
+
+class IO
+  include File::Constants
+end
+
+module FileTest
+  extend File::Questions__
+end
+
+class File
+  remove_const(:Questions__)
+end
+"##
+
+/// A `File::Stat`.
+pub fn Vm.new_stat(mut vm: Vm, info: FileInfo) -> Val {
+    let v = vm.heap.new_object(Cls.FILE_STAT)
+    vm.set_data(v, .Stat(info))
+    v
+}
+
+priv fn given_path(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .File(f) && vm.heap.files[f].path.is_empty() { fail vm.raise(Cls.IO_ERROR, "File is unnamed (TMPFILE?)") }
+    vm.to_path(v)?
+}
+
+pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    let second = vm.arg(args, 1)
+    match f {
+        .Basename => {
+            let path = vm.to_path(first)?
+            let suffix = if args.count > 1 { vm.bytes_of(vm.to_str(second)?) } else { [] }
+            vm.new_bytes(path_name(path, suffix))
+        },
+        .Dirname => {
+            let levels = if args.count > 1 { vm.to_i32(second)? } else { 1 }
+            if levels < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative level: $levels") }
+            let path = vm.to_path(first)?
+            vm.new_bytes(if levels == 0 { path } else { path_parent(path, levels.to_u64()) })
+        },
+        .Extname => vm.new_bytes(path_extension(vm.to_path(first)?)),
+        .Expand | .Absolute => vm.new_bytes(expand(mut vm, vm.to_path(first)?, second, f is .Expand)?),
+        .IsAbsolute => {
+            let path = vm.to_path(first)?
+            Val.bool(!path.is_empty() && path[0] == '/')
+        },
+        .Join => {
+            let out: Vec<u8> = []
+            let started = false
+            join(mut vm, vm.args_from(args, 0), mut out, mut started)?
+            vm.new_bytes(out)
+        },
+        .Matches => {
+            let pattern = vm.bytes_of(vm.to_str(first)?)
+            let path = vm.to_path(second)?
+            Val.bool(path_matches(pattern, path, if args.count > 2 { vm.to_i32(vm.arg(args, 2))? } else { 0 }))
+        },
+        .StatOf | .Lstat => {
+            // The receiver is the path or an `IO`, the argument the name for the error.
+            let follow = f is .StatOf
+            let result: Result<FileInfo, OsError> = if vm.heap.body(me) is .File(_) && follow {
+                try Host.file_info(vm.heap.files[vm.open_file(me)?].fd)
+            } else {
+                let path = vm.to_path(me)?
+                match try Host.path_info(path, follow) {
+                    .Ok(i) => .Ok(i),
+                    .Err(e) => {
+                        if vm.heap.body(first) is .String(_) { fail vm.path_error(e, std.text.from_utf8_lossy(vm.bytes_of(first)), path) }
+                        .Err(e)
+                    },
+                }
+            }
+            match result {
+                .Ok(info) => vm.new_stat(info),
+                .Err(e) => if first is .Nil { .Nil } else { fail vm.os_error(e, []) },
+            }
+        },
+        .StatNew => {
+            let path = vm.to_path(first)?
+            let info = Host.path_info(path, true) catch { e => fail vm.os_error(e, path) }
+            vm.set_data(me, .Stat(info))
+            .Nil
+        },
+        .StatField(field) => {
+            let at = vm.data_at(me)
+            if at != NONE && vm.heap.data[at] is .Stat(i) {
+                return .Int(match field {
+                    .Device => i.device, .Inode => i.inode, .Mode => i.mode, .Links => i.links, .User => i.user, .Group => i.group, .Special => i.special,
+                    .Size => i.size, .Blocks => i.blocks, .BlockSize => i.block_size, .Accessed => i.accessed, .Modified => i.modified,
+                    .Changed => i.changed, .Born => i.born,
+                })
+            }
+            fail vm.raise(Cls.TYPE_ERROR, "uninitialized File::Stat")
+        },
+        .Exists => {
+            if vm.heap.body(me) is .File(_) { return Val.bool((try Host.file_info(vm.heap.files[vm.open_file(me)?].fd)) is .Ok(_)) }
+            let path = vm.to_path(me)?
+            Val.bool((try Host.path_info(path, true)) is .Ok(_))
+        },
+        .CanAccess => {
+            let path = vm.to_path(me)?
+            Val.bool((try Host.path_op(.Access, path, [], if first is .Int(n) { n } else { 0 })) is .Ok(_))
+        },
+        .Unlink => {
+            for v in vm.args_from(args, 0) {
+                let path = vm.to_path(v)?
+                Host.path_op(.Unlink, path, [], 0) catch { e => fail vm.path_error(e, "apply2files", path) }
+            }
+            .Int(args.count.to_i64())
+        },
+        .Rename | .Symlink | .Link => {
+            let from = vm.to_path(first)?
+            let to = vm.to_path(second)?
+            let (op, place): (PathOp, str) = match f {
+                .Rename => (.Rename, "rb_file_s_rename"),
+                .Symlink => (.SymbolicLink, "rb_file_s_symlink"),
+                _ => (.Link, "rb_file_s_link"),
+            }
+            Host.path_op(op, from, to, 0) catch {
+                e => {
+                    let both: Vec<u8> = ['(']
+                    both.push_bytes(from)
+                    both.push_str(", ")
+                    both.push_bytes(to)
+                    both.push(')')
+                    fail vm.path_error(e, place, both)
+                },
+            }
+            .Int(0)
+        },
+        .Readlink => {
+            let path = vm.to_path(first)?
+            vm.new_bytes(Host.read_link(path) catch { e => fail vm.path_error(e, "rb_readlink", path) })
+        },
+        .Chmod => {
+            let mode = vm.to_i64(first)?
+            for v in vm.args_from(args, 1) {
+                let path = vm.to_path(v)?
+                Host.path_op(.Chmod, path, [], mode) catch { e => fail vm.path_error(e, "apply2files", path) }
+            }
+            .Int(args.count.to_i64() - 1)
+        },
+        .Truncate => {
+            let path = vm.to_path(first)?
+            let size = vm.to_i64(second)?
+            Host.path_op(.Truncate, path, [], size) catch { e => fail vm.path_error(e, "rb_file_s_truncate", path) }
+            .Int(0)
+        },
+        .TruncateSelf | .ChmodSelf => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            let value = vm.to_i64(first)?
+            Host.file_op(if f is .ChmodSelf { .Chmod } else { .Truncate }, vm.heap.files[at].fd, value) catch {
+                e => fail vm.os_error(e, vm.heap.files[at].path.clone()),
+            }
+            .Int(0)
+        },
+        .Flock => {
+            let at = vm.open_file(me)?
+            vm.flush_file(at)?
+            let how = vm.to_i32(first)?
+            // Not in one long call, so that signals and threads get their turn.
+            loop {
+                match try Host.file_op(.Lock, vm.heap.files[at].fd, how | 4) {
+                    .Ok(_) => return .Int(0),
+                    .Err(e) => {
+                        if e.code == 35 && how & 4 != 0 { return .False }
+                        if e.code != 35 && e.code != 4 { fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+                    },
+                }
+                vm.pause(1_000_000)?
+            }
+        },
+        .Mkfifo => {
+            let path = vm.to_path(first)?
+            let mode = if args.count > 1 { vm.to_i64(second)? } else { 0x1b6 }
+            Host.path_op(.MakePipe, path, [], mode) catch { e => fail vm.path_error(e, "rb_file_s_mkfifo", path) }
+            .Int(0)
+        },
+        .SetTimes => {
+            let path = vm.to_path(me)?
+            let now = Host.now()
+            let accessed = if first is .Int(n) { n } else { now }
+            Host.set_times(path, accessed, if second is .Int(n) { n } else { now }) catch { e => fail vm.path_error(e, "apply2files", path) }
+            .Nil
+        },
+        .Umask => {
+            if args.count > 0 { return .Int(Host.mode_mask(vm.to_i32(first)?.to_i32()).to_i64()) }
+            let now = Host.mode_mask(0)
+            let _ = Host.mode_mask(now)
+            .Int(now.to_i64())
+        },
+        .Realpath | .Realdirpath => {
+            let path = vm.to_path(first)?
+            let base: Vec<u8> = if second is .Nil { [] } else { vm.to_path(second)? }
+            vm.new_bytes(vm.real_path(path, base, f is .Realdirpath)?)
+        },
+        .ToPath => vm.new_bytes(vm.to_path(me)?),
+        .Path => vm.new_bytes(given_path(mut vm, first)?),
+    }
+}
+
+/// `~` and the current directory come in here.
+priv fn expand(mut vm: Vm, path: [u8], base: Val, home: bool) -> Vec<u8> needs { Host } fails { Unwind } {
+    if home && !path.is_empty() && path[0] == '~' {
+        let end = find_bytes(path, b"/", 0) ?? path.len()
+        if end > 1 {
+            let user = std.text.from_utf8_lossy(path[1..end])
+            fail vm.raise(Cls.ARGUMENT_ERROR, "user $user doesn't exist")
+        }
+        let at = vm.home_directory()?
+        return path_expand(path[std.num.min(end + 1, path.len())..], at)
+    }
+    if !path.is_empty() && path[0] == '/' { return path_expand(path, []) }
+    let from = if base is .Nil { vm.current_directory()? } else { expand(mut vm, vm.to_path(base)?, .Nil, home)? }
+    path_expand(path, from)
+}
+
+pub fn Vm.current_directory(mut vm: Vm) -> Vec<u8> needs { Host } fails { Unwind } {
+    Host.working_directory() catch { e => fail vm.path_error(e, "rb_dir_getwd", []) }
+}
+
+/// What `HOME` says.
+pub fn Vm.home_directory(mut vm: Vm) -> Vec<u8> needs { Host } fails { Unwind } {
+    let env = vm.const_of(Cls.OBJECT, "ENV")
+    let name = vm.new_str("HOME")
+    vm.root(name)
+    let home = vm.call(env, Id.AREF, [name])?
+    if home is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "couldn't find HOME environment -- expanding '~'") }
+    vm.bytes_of(home)
+}
+
+priv fn join(mut vm: Vm, parts: [Val], mut out: Vec<u8>, mut started: bool) needs { Host } fails { Unwind } {
+    for v in parts {
+        if vm.heap.body(v) is .Array(_) {
+            if !vm.start_visit(v, v)? { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array") }
+            let items = vm.list_items(v)
+            let result = try join(mut vm, items, mut out, mut started)
+            vm.end_visit()
+            result?
+            continue
+        }
+        let part = vm.to_path(v)?
+        if started { path_join(mut out, part) } else { out.push_bytes(part) }
+        started = true
+    }
+}
+
+/// The path without symbolic links. `loose` lets the last name be missing.
+pub fn Vm.real_path(mut vm: Vm, path: [u8], base: [u8], loose: bool) -> Vec<u8> needs { Host } fails { Unwind } {
+    let start: Vec<u8> = if (!path.is_empty() && path[0] == '/') || (!base.is_empty() && base[0] == '/') { base.to_vec() } else {
+        let here = vm.current_directory()?
+        if !base.is_empty() { path_join(mut here, base) }
+        here
+    }
+    let whole = if !path.is_empty() && path[0] == '/' { path.to_vec() } else {
+        path_join(mut start, path)
+        start
+    }
+    // Names still to go through, the next one last.
+    let left: Vec<Vec<u8>> = []
+    push_names(mut left, whole)
+    let out: Vec<u8> = []
+    let links: u64 = 0
+    while left.len() > 0 {
+        let name = left.pop() ?? []
+        if std.bytes.eq(name, b".") { continue }
+        if std.bytes.eq(name, b"..") {
+            while out.len() > 0 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        let next = out.clone()
+        next.push('/')
+        next.push_bytes(name)
+        match try Host.path_info(next, false) {
+            .Ok(i) => {
+                if i.mode & 0xf000 == 0xa000 {
+                    links += 1
+                    if links > 100 { fail vm.path_error(OsError { code: 62 }, "realpath_rec", next) }
+                    let to = Host.read_link(next) catch { e => fail vm.path_error(e, "rb_readlink", next) }
+                    if !to.is_empty() && to[0] == '/' { out.clear() }
+                    push_names(mut left, to)
+                    continue
+                }
+            },
+            .Err(e) => {
+                if loose { if left.is_empty() { return next } else { fail vm.path_error(e, "realpath_rec", next) } }
+                fail vm.path_error(e, "rb_check_realpath_internal", path)
+            },
+        }
+        out = next
+    }
+    if out.is_empty() { b"/" } else { out }
+}
+
+priv fn push_names(mut left: Vec<Vec<u8>>, path: [u8]) {
+    let names: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < path.len() {
+        let end = find_bytes(path, b"/", at) ?? path.len()
+        if end > at { names.push(path[at..end].to_vec()) }
+        at = end + 1
+    }
+    while names.len() > 0 { left.push(names.pop() ?? []) }
+}

@@ -7,7 +7,7 @@ priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.libc.Nat
     let command = read_command(words)?
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.write("t.rb", code.to_vec())?
-        let status = run(command)
+        let status = run(mut command)
         (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
     }
 }
@@ -44,7 +44,7 @@ test "the environment is in ENV" {
         let command = read_command([b"-e", b"print ENV['A'], ENV['B'].inspect, ENV.fetch('C', 1), ENV.to_h"])?
         command.environment = [b"A=x=y", b"B="]
         provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
-            assert run(command) == 0
+            assert run(mut command) == 0
             assert std.sys.Stdio.Capture.stdout_text()? == "x=y\"\"1{\"A\" => \"x=y\", \"B\" => \"\"}"
         }
     }

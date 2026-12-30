@@ -64,7 +64,10 @@ priv fn Gen.store_place(mut g: Gen, p: Place) {
     match p {
         .Local { up, slot } => g.store(up, slot),
         .Ivar(site) => g.take(.SetIvar(site), 1),
-        .Global(name) => g.take(.SetGlobal(name), 1),
+        .Global(name) => {
+            g.emit(.SetGlobal(name))
+            g.take(.Pop, 1)
+        },
         .Cvar(name) => g.take(.SetCvar(name), 1),
         .Const { name, .. } => {
             g.push(.ConstBase)
