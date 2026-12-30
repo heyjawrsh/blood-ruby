@@ -59,8 +59,9 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
             if f is .PreMatch { vm.byte_slice(str, 0, from) } else { vm.byte_slice(str, to, end) }
         },
         .Begin | .End => {
-            let i = match_index(mut vm, me, first)?
-            if i is .None || (i is .Some(n) && n >= count) {
+            // Unlike `[]`, these do not count from the end.
+            let i = if first is .Int(n) && n < 0 { Option<u64>.None } else { match_index(mut vm, me, first)? }
+            if i is .None {
                 let n = vm.to_i64(first)?
                 fail vm.raise(Cls.INDEX_ERROR, "index $n out of matches")
             }
