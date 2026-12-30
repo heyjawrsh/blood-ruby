@@ -1,3 +1,34 @@
 /// Tests for `vm/core/symbol.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "symbols preserve names, encodings, matching and Unicode conversions" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [:alpha.to_s.encoding.name, :alpha.to_s.frozen?, :alpha.to_s.equal?(:alpha.name), :alpha.id2name.equal?(:alpha.to_s)].inspect", "[\"US-ASCII\", true, true, true]"),
+            ("print [:é.name.encoding.name, :é.length, :é.size, :''.empty?, :x.intern.equal?(:x), :x.to_sym.equal?(:x)].inspect", "[\"UTF-8\", 1, 1, true, true, true]"),
+            ("print [:abc.inspect.encoding.name, :'a b'.inspect.encoding.name, :''.inspect, :'@x'.inspect, :'a\\nb'.inspect].inspect", "[\"US-ASCII\", \"UTF-8\", \":\\\"\\\"\", \":@x\", \":\\\"a\\\\\\\\nb\\\"\"]"),
+            ("print [:hello[0], :hello[-1], :hello[1, 2], :hello[1..3], :hello[99], :hello.slice('ell'), :hello.slice('ell').encoding.name, :hello[0].encoding.name].inspect", "[\"h\", \"o\", \"el\", \"ell\", nil, \"ell\", \"UTF-8\", \"US-ASCII\"]"),
+            ("print [:hello[/l(.)/,1], $$1, :hello[/l(.)/,-1], :hello[/l/,-1], :hello[/z/], $$~].inspect", "[\"l\", \"l\", \"l\", nil, nil, nil]"),
+            ("print [:hello.match(/l(l)/) { |m| m[0] }, $$1, :hello.match('el')[0], :hello.match(/l/, -2)[0], :hello.match(/z/), $$~].inspect", "[\"ll\", \"l\", \"el\", \"l\", nil, nil]"),
+            ("'x' =~ /x/; print [:hello.match?(/l/), :hello.match?('el', 2), :hello.match?(/l/, -100), $$~[0], (:hello =~ /el/), $$~[0]].inspect", "[true, false, false, \"x\", 1, \"el\"]"),
+            ("print [:hello.start_with?(/h./), $$~[0], :hello.start_with?('z', 'he'), :hello.end_with?('x', 'lo'), :hello.start_with?, :hello.end_with?].inspect", "[true, \"he\", true, true, false, false]"),
+            ("print [:Abc.casecmp(:abc), :Ä.casecmp(:ä), :Ä.casecmp?(:ä), :straße.casecmp?(:STRASSE), :a.casecmp('a'), :a.casecmp?(nil), (:a <=> :b), (:a <=> 'a')].inspect", "[0, -1, true, true, nil, nil, -1, nil]"),
+            ("print [:straße.upcase, :İ.downcase, :İ.downcase(:turkic), :i.upcase(:turkic), :ÉCOLE.capitalize, :Ǆ.capitalize, :AbÄ.swapcase, :Straße.downcase(:fold), :é.upcase(:ascii)].inspect", "[:STRASSE, :i̇, :i, :I, :École, :ǅ, :aBä, :strasse, :é]"),
+            ("[:upcase, :downcase, :capitalize, :swapcase].each { |m| [[:bad], [:fold], [:ascii, :ascii], [:turkic, :turkic], [:a,:b,:c]].each { |a| begin; print :ABC.send(m, *a).inspect, '|'; rescue => e; print e.class, ':', e.message, '|'; end } }", "ArgumentError:invalid option|ArgumentError:option :fold only allowed for downcasing|ArgumentError:too many options|ArgumentError:invalid second option|ArgumentError:too many options|ArgumentError:invalid option|:abc|ArgumentError:too many options|ArgumentError:invalid second option|ArgumentError:too many options|ArgumentError:invalid option|ArgumentError:option :fold only allowed for downcasing|ArgumentError:too many options|ArgumentError:invalid second option|ArgumentError:too many options|ArgumentError:invalid option|ArgumentError:option :fold only allowed for downcasing|ArgumentError:too many options|ArgumentError:invalid second option|ArgumentError:too many options|"),
+            ("print [:z.succ, :az.next, :a9.succ, :été.succ, :éz.succ, :'９'.succ, :'😀'.succ, :''.next].inspect", "[:aa, :ba, :b0, :étê, :êa, :１０, :😁, :\"\"]"),
+            ("print [:upcase.to_proc.equal?(:upcase.to_proc), :upcase.to_proc.lambda?, :upcase.to_proc.arity, :upcase.to_proc.parameters, ['a','b'].map(&:upcase)].inspect", "[true, true, -2, [[:req], [:rest]], [\"A\", \"B\"]]"),
+            ("p = :fetch.to_proc; print p.call({a: 3}, :a); begin; p.call; rescue => e; print e.class, ':', e.message; end", "3ArgumentError:no receiver given"),
+            ("s = 'symbol_lane_dynamic_name'.to_sym; a = Symbol.all_symbols; print [a.class, a.include?(s), a.all? { |x| Symbol === x }, a.frozen?].inspect", "[Array, true, true, false]"),
+            ("print [Symbol.singleton_methods(false).include?(:all_symbols), Symbol.public_methods(false).include?(:all_symbols), Symbol.method(:all_symbols).arity].inspect; a = Symbol.all_symbols; a.clear; print Symbol.all_symbols.include?(:all_symbols); begin; Symbol.all_symbols(1); rescue => e; print e.class, ':', e.message; end", "[true, true, 0]trueArgumentError:wrong number of arguments (given 1, expected 0)"),
+            ("[-9223372036854775808, 9223372036854775807, 2**100].each { |i| begin; print :hello[i].inspect, '|'; rescue => e; print e.class, ':', e.message, '|'; end }; begin; :abc =~ 'b'; rescue => e; print e.class, ':', e.message; end", "nil|nil|RangeError:bignum too big to convert into 'long'|TypeError:type mismatch: String given"),
+            ("print [:hello.match(/$$/, 100)[0], :hello.match?(/$$/, 100), :hello.match(/$$/, -100), :hello.match?(/$$/, -100)].inspect", "[\"\", false, nil, false]"),
+            ("s = \"\\xff\".b.to_sym; [:[], :start_with?, :end_with?].each { |m| begin; s.send(m, 'é'); rescue => e; print e.class, ':', e.message, '|'; end }", "Encoding::CompatibilityError:incompatible character encodings: BINARY (ASCII-8BIT) and UTF-8|Encoding::CompatibilityError:incompatible character encodings: BINARY (ASCII-8BIT) and UTF-8|Encoding::CompatibilityError:incompatible character encodings: BINARY (ASCII-8BIT) and UTF-8|"),
+            ("class SymbolPattern; def to_str; 20.times { 'x' * 10 }; 'el'; end; end; class SymbolOffset; def to_int; 20.times { 'x' * 10 }; 0; end; end; print :hello.match(SymbolPattern.new, SymbolOffset.new)[0]", "el"),
+            ("class SymbolMatcher; def =~(s); 20.times { 'x' * 10 }; [s, s.encoding.name, s.frozen?]; end; end; print (:hello =~ SymbolMatcher.new).inspect", "[\"hello\", \"US-ASCII\", true]"),
+            ("print [:Ρ.succ, :Ö.succ, :ª.succ, \"\\u07ff\".to_sym.succ.to_s.bytes, \"\\x7f\".to_sym.succ.to_s.bytes].inspect", "[:Σ, :Ø, :«, [1, 194, 128], [1, 0]]"),
+            ("a = \"\\xffA\".b.to_sym; b = \"\\xffa\".b.to_sym; print [a.upcase, a.downcase, a.swapcase, a.casecmp(b), a.casecmp?(b), a.casecmp?(:é), a.casecmp(:é)].inspect", "[:\"\\xFFA\", :\"\\xFFa\", :\"\\xFFa\", 0, true, nil, nil]"),
+            ("print [:ß.upcase, :ﬃ.upcase, :ǆ.capitalize, :Σ.casecmp?(:ς), :İ.downcase(:fold)].inspect", "[:SS, :FFI, :ǅ, true, :i̇]"),
+        ])?
+    }
+}
