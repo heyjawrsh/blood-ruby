@@ -1,3 +1,50 @@
-/// Tests for `vm/core/string.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// String conformance cases, checked against CRuby 4.1.0.
 namespace ruby.cli
+
+test "string case search and character sets" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("['straße İΣ ﬃ', 'aZ9', \"\\xff\".b, 'é'].each do |s|\n  [:upcase,:downcase,:capitalize,:swapcase,:succ].each do |m|\n    t=s.dup; r=t.send(\"#{m}!\"); p [m,s.send(m),s.send(m).encoding,r,t]\n  end\nend\np ['09'.upto('11').to_a, 'a'.b.upto('c'.b).map {|s| [s,s.encoding]}, 'é'.casecmp('É'), 'ß'.casecmp?('SS')]\np ['éa2a'.index(/a/), 'éa2a'.rindex(/a/), 'éa2a'.byteindex(/a/), 'éa2a'.byterindex('a')]\np ['éa2a'[/a(2)/,1], 'a1b2'.scan(/([a-z])(\\d)/), 'a.b'.scan('.'), 'abc'.partition(/b/), 'aba'.rpartition(/a/)]\np ['abc'.match('b')[0], 'abc'.match?(/b/), 'abc'.byteslice(1,2), \"é\".byteslice(0), 'é'.codepoints]\n['hello','ééç',\"\\0 a \\0\"].each do |s|\n  p [s.delete('a-z'),s.count('^a-z'),s.squeeze,s.tr('a-z','A-Z'),s.strip,s.strip('^a-z')]\nend\np ['abc'.tr_s('a-c','x'), 'abac'.delete('^a-c','^b'), 'éç'.tr('é-ê','É-Ê')]\n['strip','delete','squeeze','tr'].each do |m|\n begin\n  p 'abc'.send(m, *({'strip'=>['z-a'],'delete'=>['z-a'],'squeeze'=>['z-a'],'tr'=>['z-a','x']}[m]))\n rescue => e\n  p [e.class,e.message]\n end\nend\n", "[:upcase, \"STRASSE İΣ FFI\", #<Encoding:UTF-8>, \"STRASSE İΣ FFI\", \"STRASSE İΣ FFI\"]\n[:downcase, \"straße i̇σ ﬃ\", #<Encoding:UTF-8>, \"straße i̇σ ﬃ\", \"straße i̇σ ﬃ\"]\n[:capitalize, \"Straße i̇σ ﬃ\", #<Encoding:UTF-8>, \"Straße i̇σ ﬃ\", \"Straße i̇σ ﬃ\"]\n[:swapcase, \"STRASSE i̇σ FFI\", #<Encoding:UTF-8>, \"STRASSE i̇σ FFI\", \"STRASSE i̇σ FFI\"]\n[:succ, \"straße İΣ ﬄ\", #<Encoding:UTF-8>, \"straße İΣ ﬄ\", \"straße İΣ ﬄ\"]\n[:upcase, \"AZ9\", #<Encoding:UTF-8>, \"AZ9\", \"AZ9\"]\n[:downcase, \"az9\", #<Encoding:UTF-8>, \"az9\", \"az9\"]\n[:capitalize, \"Az9\", #<Encoding:UTF-8>, \"Az9\", \"Az9\"]\n[:swapcase, \"Az9\", #<Encoding:UTF-8>, \"Az9\", \"Az9\"]\n[:succ, \"bA0\", #<Encoding:UTF-8>, \"bA0\", \"bA0\"]\n[:upcase, \"\\xFF\", #<Encoding:BINARY (ASCII-8BIT)>, nil, \"\\xFF\"]\n[:downcase, \"\\xFF\", #<Encoding:BINARY (ASCII-8BIT)>, nil, \"\\xFF\"]\n[:capitalize, \"\\xFF\", #<Encoding:BINARY (ASCII-8BIT)>, nil, \"\\xFF\"]\n[:swapcase, \"\\xFF\", #<Encoding:BINARY (ASCII-8BIT)>, nil, \"\\xFF\"]\n[:succ, \"\\x01\\x00\", #<Encoding:BINARY (ASCII-8BIT)>, \"\\x01\\x00\", \"\\x01\\x00\"]\n[:upcase, \"É\", #<Encoding:UTF-8>, \"É\", \"É\"]\n[:downcase, \"é\", #<Encoding:UTF-8>, nil, \"é\"]\n[:capitalize, \"É\", #<Encoding:UTF-8>, \"É\", \"É\"]\n[:swapcase, \"É\", #<Encoding:UTF-8>, \"É\", \"É\"]\n[:succ, \"ê\", #<Encoding:UTF-8>, \"ê\", \"ê\"]\n[[\"09\", \"10\", \"11\"], [[\"a\", #<Encoding:BINARY (ASCII-8BIT)>], [\"b\", #<Encoding:BINARY (ASCII-8BIT)>], [\"c\", #<Encoding:BINARY (ASCII-8BIT)>]], 1, true]\n[1, 3, 2, 4]\n[\"2\", [[\"a\", \"1\"], [\"b\", \"2\"]], [\".\"], [\"a\", \"b\", \"c\"], [\"ab\", \"a\", \"\"]]\n[\"b\", true, \"bc\", \"\\xC3\", [233]]\n[\"\", 0, \"helo\", \"HELLO\", \"hello\", \"hello\"]\n[\"ééç\", 3, \"éç\", \"ééç\", \"ééç\", \"\"]\n[\"\\u0000  \\u0000\", 4, \"\\u0000 a \\u0000\", \"\\u0000 A \\u0000\", \"a\", \"a\"]\n[\"x\", \"abac\", \"Éç\"]\n[ArgumentError, \"invalid range \\\"z-a\\\" in string transliteration\"]\n[ArgumentError, \"invalid range \\\"z-a\\\" in string transliteration\"]\n[ArgumentError, \"invalid range \\\"z-a\\\" in string transliteration\"]\n[ArgumentError, \"invalid range \\\"z-a\\\" in string transliteration\"]\n"),
+        ])?
+    }
+}
+
+test "string mutation frozen checks and conversion roots" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s = \"éabc\"; p [s.slice!(/(a)/, 1), s]; p [s[1, 1] = \"ZZ\", s]; p [s[1..2] = \"!\", s]\ns = \"abc\"; p [s.setbyte(-1, 257), s, s.reverse!, s.delete_suffix!(\"a\"), s]\np \"hello\".tr({\"h\"=>\"H\", \"e\"=>\"er\", \"l\"=>\"\", \"o\"=>\"o!\"})\n[:upcase!, :downcase!, :capitalize!, :swapcase!, :succ!, :delete!, :squeeze!, :strip!, :tr!].each do |m|\n  args = m == :tr! ? [\"a\", \"b\"] : m == :delete! ? [\"a\"] : []\n  begin; \"abc\".freeze.send(m, *args); rescue => e; p [m, e.class, e.message]; end\nend\nclass StringConversion\n  def to_str; 100.times { 'garbage'.dup }; \"a\"; end\nend\np [\"banana\".delete(StringConversion.new), \"banana\".index(StringConversion.new)]\n", "[\"a\", \"ébc\"]\n[\"ZZ\", \"éZZc\"]\n[\"!\", \"é!c\"]\n[257, \"\\u0001b\", \"\\u0001b\", \"\\u0001b\", \"\\u0001b\"]\n\"Hero!\"\n[:upcase!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:downcase!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:capitalize!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:swapcase!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:succ!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:delete!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:squeeze!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:strip!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[:tr!, FrozenError, \"can't modify frozen String: \\\"abc\\\"\"]\n[\"bnn\", 1]\n"),
+        ])?
+    }
+}
+
+test "string line separators chomp and constructors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[\"\", \"a\\r\\nb\\n\", \"\\n\\na\\n\\n\\nb\\n\", \"é:é::\"].each do |s|\n  [nil,\"\\n\",\"\",\":\"].each do |sep|\n    p [s, sep, s.lines(sep), s.lines(sep, chomp: true)]\n  end\nend\np [String.new.encoding, String.new('é', encoding: 'BINARY').encoding, String.try_convert(nil), String.try_convert('a')]\np [+'a', (+('a')).frozen?, 'a'.frozen?]\n", "[\"\", nil, [\"\"], [\"\"]]\n[\"\", \"\\n\", [], []]\n[\"\", \"\", [], []]\n[\"\", \":\", [], []]\n[\"a\\r\\nb\\n\", nil, [\"a\\r\\nb\\n\"], [\"a\\r\\nb\\n\"]]\n[\"a\\r\\nb\\n\", \"\\n\", [\"a\\r\\n\", \"b\\n\"], [\"a\", \"b\"]]\n[\"a\\r\\nb\\n\", \"\", [\"a\\r\\nb\\n\"], [\"a\\r\\nb\\n\"]]\n[\"a\\r\\nb\\n\", \":\", [\"a\\r\\nb\\n\"], [\"a\\r\\nb\\n\"]]\n[\"\\n\\na\\n\\n\\nb\\n\", nil, [\"\\n\\na\\n\\n\\nb\\n\"], [\"\\n\\na\\n\\n\\nb\\n\"]]\n[\"\\n\\na\\n\\n\\nb\\n\", \"\\n\", [\"\\n\", \"\\n\", \"a\\n\", \"\\n\", \"\\n\", \"b\\n\"], [\"\", \"\", \"a\", \"\", \"\", \"b\"]]\n[\"\\n\\na\\n\\n\\nb\\n\", \"\", [\"\\n\\n\", \"a\\n\\n\", \"b\\n\"], [\"\", \"a\", \"b\\n\"]]\n[\"\\n\\na\\n\\n\\nb\\n\", \":\", [\"\\n\\na\\n\\n\\nb\\n\"], [\"\\n\\na\\n\\n\\nb\\n\"]]\n[\"é:é::\", nil, [\"é:é::\"], [\"é:é::\"]]\n[\"é:é::\", \"\\n\", [\"é:é::\"], [\"é:é::\"]]\n[\"é:é::\", \"\", [\"é:é::\"], [\"é:é::\"]]\n[\"é:é::\", \":\", [\"é:\", \"é:\", \":\"], [\"é\", \"é\", \"\"]]\n[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>, nil, \"a\"]\n[\"a\", false, false]\n"),
+        ])?
+    }
+}
+
+test "string succession terminates and line endings mutate correctly" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p 'a'.upto('c'), 'a'.upto('c', false)\np [\"aa\".upto(\"ac\").to_a, \"a8\".upto(\"b0\").to_a, \"é\".upto(\"ê\").to_a]\n[\"a\\r\\n\", \"a\\n\\n\", \"\", \"é\"].each do |s|\n  [nil, \"\", \"\\n\", \"é\"].each do |sep|\n    t=s.dup; p [s.chomp(sep), t.chomp!(sep), t, s.chop]\n  end\nend\ns=\"a\\r\\n\"; p [s.chop!, s]; p [\"\".chop!, \"abc\".chomp!(nil)]\n", "#<Enumerator: \"a\":upto(\"c\")>\n#<Enumerator: \"a\":upto(\"c\", false)>\n[[\"aa\", \"ab\", \"ac\"], [\"a8\", \"a9\", \"b0\"], [\"é\", \"ê\"]]\n[\"a\\r\\n\", nil, \"a\\r\\n\", \"a\"]\n[\"a\", \"a\", \"a\", \"a\"]\n[\"a\", \"a\", \"a\", \"a\"]\n[\"a\\r\\n\", nil, \"a\\r\\n\", \"a\"]\n[\"a\\n\\n\", nil, \"a\\n\\n\", \"a\\n\"]\n[\"a\", \"a\", \"a\", \"a\\n\"]\n[\"a\\n\", \"a\\n\", \"a\\n\", \"a\\n\"]\n[\"a\\n\\n\", nil, \"a\\n\\n\", \"a\\n\"]\n[\"\", nil, \"\", \"\"]\n[\"\", nil, \"\", \"\"]\n[\"\", nil, \"\", \"\"]\n[\"\", nil, \"\", \"\"]\n[\"é\", nil, \"é\", \"\"]\n[\"é\", nil, \"é\", \"\"]\n[\"é\", nil, \"é\", \"\"]\n[\"\", \"\", \"\", \"\"]\n[\"a\", \"a\"]\n[nil, nil]\n"),
+        ])?
+    }
+}
+
+test "string substitution scrubbing and byte operations" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p 'a1b2'.gsub(/([a-z])(\\d)/, '\\\\2\\\\1')\np ['éabé'.sub('a', 'X'), 'aba'.gsub('a', {'a'=>'!'})]\ns='ab12';p [s.sub!(/(\\d+)/) {|x| x.to_i * 2},s]\np 'ab'.gsub('') {|x| '.'}\np 'a'.gsub(/z/, 'x');p $$~\np [\"a\\xffb\".scrub, \"\\xe3\\x81x\".scrub {|x| x.bytes.join(':')}]\ns=\"a\\xff\";p [s.scrub!('!'),s]\ns='éabc';p [s.insert(-1,'!'),s.bytesplice(2,1,'Z'),s]\np ['é'.ljust(4,'*'), 'abc'.sum, 'abc'.sum(4)]\np ['a'.bitwise_not.bytes, 'a'.bitwise_xor('b').bytes]\ns=\"\\0\\0\";p [s.bit_put(4,8,175).bytes,s.bit_get(4,8),s.bit_count,s.bit_index(1)]\ns=\"\\0\\0\";p [s.bit_put(4,8,175,lsb_first:false).bytes,s.bit_get(4,8,lsb_first:false)]\ns=\"\\xff\".b;p [s.bit_clear(0..3).bytes,s.bit_flip(4,4).bytes,s.bit_set(0).bytes,s.bit_set?(0)]\ns='x';p [s.append_as_bytes(257, \"\\xff\".b).bytes,s.encoding]\np [\"ab\\xff\".lstrip, \"\\xff\".b.hash == \"\\xff\".hash]\n", "\"1a2b\"\n[\"éXbé\", \"!b!\"]\n[\"ab24\", \"ab24\"]\n\".a.b.\"\n\"a\"\nnil\n[\"a�b\", \"227:129x\"]\n[\"a!\", \"a!\"]\n[\"éZbc!\", \"éZbc!\", \"éZbc!\"]\n[\"é***\", 294, 6]\n[[158], [3]]\n[[240, 10], 175, 6, 4]\n[[10, 240], 175]\n[[240], [0], [1], true]\n[[120, 1, 255], #<Encoding:UTF-8>]\n[\"ab\\xFF\", false]\n"),
+        ])?
+    }
+}
+
+test "string split regex captures limits and blocks" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p [' a  b '.split(nil,3), 'a1b2'.split(/(\\d)/), 'éab'.split('',2)]\np ['ab'.split(//,-1), ''.split(','), 'a,b,,'.split(',',-1)]\nx=[];p ['a,b'.split(',') {|s| x << s},x]\n", "[[\"a\", \"b\", \"\"], [\"a\", \"1\", \"b\", \"2\"], [\"é\", \"ab\"]]\n[[\"a\", \"b\", \"\"], [], [\"a\", \"b\", \"\", \"\"]]\n[\"a,b\", [\"a\", \"b\"]]\n"),
+        ])?
+    }
+}
