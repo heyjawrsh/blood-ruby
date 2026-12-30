@@ -7,6 +7,7 @@ priv const KEPT: u64 = 30
 priv const WINDOW: u64 = 80
 
 /// One mistake. The line counts from 0, columns are bytes.
+@derive(Copy)
 priv struct Mark { index: u64, start: u64, line: u64, from: u64, to: u64 }
 
 /// What `Exception#message` gives, and the class of the exception. `errors` must not be empty.

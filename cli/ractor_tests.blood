@@ -1,0 +1,54 @@
+/// Tests for `vm/core/ractor.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
+/// `docs/builtins.md`.
+namespace ruby.cli
+
+test "ractors get copies and give their value" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((r = Ractor.new { Ractor.receive }; r << [1, +\"x\"]; [r.value, r.alive?, r]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, \"x\"], false, #<Ractor:#2 -e:1 terminated>]"),
+            ("begin; print((Ractor.select(Ractor.new{3})[1]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "3"),
+            ("begin; print((c=[1]; Ractor.new{c}.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::IsolationError: cannot make a shareable Proc because it can refer to an unshareable instance of Array from variable 'c'"),
+            ("begin; print((a=1; Ractor.new{a}.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((a=1; Ractor.new{a = 2}.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::IsolationError: can not make a Proc shareable because it accesses outer variables (a)."),
+            ("begin; print((Object.new.instance_eval { def m; Ractor.new { yield }; end; m {} }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::IsolationError: can not make a Proc shareable because it uses 'yield'."),
+            ("begin; print((a = Ractor.make_shareable([+\"a\", {b: +\"c\"}]); [a.frozen?, a[1][:b].frozen?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true]"),
+            ("begin; print((r=Ractor.new{Ractor.receive}; r.close).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::Error: closing port by other ractors is not allowed"),
+            ("begin; print((r=Ractor.new{Thread.new{sleep}; 1}; r.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((Ractor[:a]=1; [Ractor[:a], Ractor.current[:a], Ractor.new{Ractor[:a]}.value]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 1, nil]"),
+            ("begin; print((Ractor.new(1,2){|*a| a}.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2]"),
+            ("begin; print((Ractor.count).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((Ractor.current.send(Thread.new{})).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::Error: can not copy Thread object."),
+            ("begin; print((Ractor.current.send(proc{})).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::Error: can not copy Proc object."),
+            ("begin; print((Ractor.current.send(STDIN)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::Error: can not copy IO object."),
+            ("begin; print((s = +\"abc\"; Ractor.current.send(s, move: true); begin; s.size; rescue => e; [e, Ractor.receive]; end).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[#<Ractor::MovedError: can not send any methods to a moved object>, \"abc\"]"),
+            ("begin; print((Ractor.receive(timeout: 0.01)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print(([Ractor.shareable?(\"a\".freeze), Ractor.shareable?([[]].freeze), Ractor.shareable?(Object.new.freeze), Ractor.shareable?(1..2)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, false, true, true]"),
+            ("begin; print((Ractor.new {1}.tap(&:value).send(1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::ClosedError: The port was already closed"),
+            ("begin; print((q = Ractor::Port.new; q.close; [q.closed?, (q.receive rescue $$!), (q << 1 rescue $$!)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, #<Ractor::ClosedError: The port was already closed>, #<Ractor::ClosedError: The port was already closed>]"),
+        ])?
+    }
+}
+
+test "ports, storage and what can be shared" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((Ractor.new).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: must be called with a block"),
+            ("begin; print((Ractor.new(name: 1){}).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of Integer into String"),
+            ("begin; print((Ractor.allocate).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: allocator undefined for Ractor"),
+            ("begin; print((r = Ractor.new { 1 }; r.value; r.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor::Error: The value was already taken"),
+            ("begin; print(([Ractor.current, Ractor.main, Ractor.main?, Ractor.new { [Ractor.main?, Ractor.current.equal?(Ractor.main)] }.value]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[#<Ractor:#1 running>, #<Ractor:#1 running>, true, [false, false]]"),
+            ("begin; print((Ractor.new(name: \"n\") { self.class }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Ractor"),
+            ("begin; print((x = [+\"a\", {k: [1]}]; y = Ractor.new(x) { |z| z[0] << \"b\"; z[1][:k] << 2; z }.value; [x, y]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[\"a\", {k: [1]}], [\"ab\", {k: [1, 2]}]]"),
+            ("begin; print((rs = 3.times.map { |i| Ractor.new(i) { |j| j * 2 } }; rs.map(&:value).sort).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, 2, 4]"),
+            ("begin; print((a, b = Ractor::Port.new, Ractor::Port.new; Ractor.new(b) { |q| q << 5 }; r, v = Ractor.select(a, b); [r.equal?(b), v]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, 5]"),
+            ("begin; print((Ractor.select(Ractor::Port.new, timeout: 0.01)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((Ractor.select).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: specify at least one Ractor::Port or Ractor"),
+            ("begin; print((Ractor.new { Thread.new { Ractor.current.equal?(Ractor.main) }.value }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "false"),
+            ("begin; print((Ractor.shareable_proc(self: nil) { [self, 1] }.call).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[nil, 1]"),
+            ("begin; print((a = []; a << a; b = Ractor.new(a) { |c| [c.size, c[0].equal?(c)] }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, true]"),
+            ("begin; print((Ractor.store_if_absent(:q) { 4 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "4"),
+            ("begin; print((Ractor::RemoteError.ancestors.take(3) + [Ractor::ClosedError.superclass]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[Ractor::RemoteError, Ractor::Error, RuntimeError, StopIteration]"),
+            ("begin; print((r = Ractor.new { Ractor.receive while true }; r.name).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+        ])?
+    }
+}

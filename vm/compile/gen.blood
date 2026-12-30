@@ -29,6 +29,7 @@ pub struct Gen {
 }
 
 /// `yield` where no method is around.
+@derive(Copy)
 pub struct BadYield { pub line: u32 }
 
 /// How the pattern being compiled is used.

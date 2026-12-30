@@ -1,3 +1,25 @@
 /// Tests for `vm/core/exception.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "messages come plain, detailed and in full" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def t; p yield; rescue Exception => e; p [e.class, e.message]; end; def ex(m, c = RuntimeError) = begin; raise c, m; rescue c => e; e; end; [\"a\", \"a\\nb\\n\\nc\", \"\", nil, \"a\\n\"].each { |m| e = ex(m); t { e.detailed_message }; t { e.detailed_message(highlight: true) } }", "\"a (RuntimeError)\"\n\"\\e[1ma (\\e[1;4mRuntimeError\\e[m\\e[1m)\\e[m\"\n\"a (RuntimeError)\\nb\\n\\nc\"\n\"\\e[1ma (\\e[1;4mRuntimeError\\e[m\\e[1m)\\e[m\\n\\e[1mb\\e[m\\n\\n\\e[1mc\\e[m\"\n\"unhandled exception\"\n\"\\e[1;4munhandled exception\\e[m\"\n\"RuntimeError (RuntimeError)\"\n\"\\e[1mRuntimeError (\\e[1;4mRuntimeError\\e[m\\e[1m)\\e[m\"\n\"a (RuntimeError)\"\n\"\\e[1ma (\\e[1;4mRuntimeError\\e[m\\e[1m)\\e[m\"\n"),
+            ("def t; p yield; rescue Exception => e; p [e.class, e.message]; end; def ex(m, c = RuntimeError) = begin; raise c, m; rescue c => e; e; end; e = ex(\"x\"); t { e.full_message(highlight: 3) }; t { e.full_message(order: 3) }; t { e.detailed_message(highlight: 3) }", "[ArgumentError, \"expected true or false as highlight: 3\"]\n[TypeError, \"3 is not a symbol nor a string\"]\n[ArgumentError, \"expected true or false as highlight: 3\"]\n"),
+            ("def t; p yield; rescue Exception => e; p [e.class, e.message]; end; def ex(m, c = RuntimeError) = begin; raise c, m; rescue c => e; e; end; t { RuntimeError.new(\"nobt\").full_message(highlight: false, order: :bottom) }; t { SyntaxError.new(\"a\").path }; t { LoadError.new(\"a\").path }", "\"Traceback (most recent call last):\\n-e:1:in 'full_message': nobt (RuntimeError)\\n\"\nnil\nnil\n"),
+            ("def t; p yield; rescue Exception => e; p [e.class, e.message]; end; def ex(m, c = RuntimeError) = begin; raise c, m; rescue c => e; e; end; class E1 < StandardError; def detailed_message(highlight:, **o) = \"D#{highlight}#{o}:#{super}\"; end; t { RuntimeError.new(\"a\").full_message(highlight: false) }; t { E1.new(\"m\").full_message(highlight: false, a: 1) }", "\"-e:1:in 'full_message': a (RuntimeError)\\n\"\n\"-e:1:in 'full_message': Dfalse{a: 1}:m (E1)\\n\"\n"),
+            ("def t; p yield; rescue Exception => e; p [e.class, e.message]; end; def ex(m, c = RuntimeError) = begin; raise c, m; rescue c => e; e; end; t { [NameError.new(\"a\", :b).name, NoMethodError.new(\"a\", :b, [1]).args, KeyError.new(\"a\", receiver: 1, key: 2).key, FrozenError.new(\"a\", receiver: 3).receiver, SystemExit.new(3, \"z\").status, SystemExit.new(true).success?, StopIteration.new(\"a\").result] }", "[:b, [1], 2, 3, 3, true, nil]\n"),
+            ("begin; raise; rescue => e; p e, e.message, e.detailed_message; end; begin; begin; 1/0; rescue; raise; end; rescue => e; p e; end; begin; raise(cause: nil); rescue => e; p e; end", "RuntimeError\n\"\"\n\"unhandled exception\"\n#<ZeroDivisionError: divided by 0>\n#<ArgumentError: only cause is given with no arguments>\n"),
+        ])?
+    }
+}
+
+test "warnings go through `Warning.warn`" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def Warning.warn(m, category: nil) = print(\"W:\", m, category.inspect, \"\\n\"); $$VERBOSE = false; warn \"zz\"; warn(\"q\", category: :experimental); warn(\"n\", category: :deprecated); Warning[:deprecated] = true; warn(\"n\", category: :deprecated)", "W:zz\nnil\nW:n\n:deprecated\n"),
+            ("def t; p yield; rescue Exception => e; p e; end; t { Warning.categories }; t { Warning[:x] }; t { Warning[\"x\"] }; t { Warning[:performance] = 3 }; t { Warning[:performance] }; t { Warning.warn(3) }; t { warn(\"c\", category: :zz) }; t { warn(\"d\", uplevel: -1) }", "[:deprecated, :experimental, :performance, :strict_unused_block]\n#<ArgumentError: unknown category: x>\n#<TypeError: wrong argument type String (expected Symbol)>\n3\ntrue\n#<TypeError: wrong argument type Integer (expected String)>\n#<ArgumentError: unknown category: zz>\nnil\n"),
+        ])?
+    }
+}

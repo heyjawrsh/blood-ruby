@@ -1,3 +1,13 @@
 /// Tests for `vm/core/object.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "text for `instance_eval` sees the constants of the class" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Integer; Const = 1; end; class C; Const = 7; end; print 1.instance_eval(\"Const\"), C.new.instance_eval(\"Const\"), 1.instance_eval(\"proc { Const }.call\"), 1.instance_eval(\"Module.nesting\"), defined?(Const).inspect", "171[Integer]nil"),
+            ("[\"Nope\", \"Zork = 3\", \"@@a = 1\"].each { |s| begin; 1.instance_eval(s); rescue Exception => e; puts e.message; end }; class C; end; begin; C.new.instance_eval(\"Nope\"); rescue NameError => e; puts e.message; end", "uninitialized constant Integer::Nope\ncan't define singleton\nclass variable access from toplevel\nuninitialized constant C::Nope\n"),
+            ("begin; Fiber.new(&method(:binding)).resume; rescue => e; print e.message; end; begin; Fiber.new(&method(:eval)).resume(\"1\"); rescue => e; print e.message; end", "Can't create Binding Object on top of Fiber.Can't eval on top of Fiber or Thread"),
+        ])?
+    }
+}

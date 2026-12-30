@@ -107,10 +107,10 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> 
     let file = vm.files.len().to_u32() - 1
     let code = vm.compile_eval(source, file, chain) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
-        BadYield { line } => {
-            let text = path.to_vec()
-            text.push_str(":$line: Invalid yield")
-            let u = vm.raise_bytes(Cls.SYNTAX_ERROR, text)
+        BadYield { line: at } => {
+            let message = path.to_vec()
+            message.push_str(":$at: Invalid yield")
+            let u = vm.raise_bytes(Cls.SYNTAX_ERROR, message)
             if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
             fail u
         },

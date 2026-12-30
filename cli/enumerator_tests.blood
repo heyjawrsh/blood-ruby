@@ -1,3 +1,98 @@
 /// Tests for `vm/core/enumerator.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "an enumerator gives one value after another" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((x = [1,2,3].each; [x.next, x.peek, x.next, x.next, (x.next rescue [$$!.class, $$!.message, $$!.result])]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 2, 3, [StopIteration, \"iteration reached an end\", [1, 2, 3]]]"),
+            ("begin; print((e = Enumerator.new { |y| r = y.yield(1, 2); p r; y << 3 << 4; 9 }; [e.next, e.next, e.next, (e.next rescue $$!.result), (e.peek rescue $$!.message)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil\n[[1, 2], 3, 4, 9, \"iteration reached an end\"]"),
+            ("begin; print((e = Enumerator.new { |y| y.yield; y.yield nil; y.yield 1; y.yield [1]; y.yield 1, 2 }; [e.next_values, e.next_values, e.peek_values, e.next_values, e.next_values, e.next_values]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[], [nil], [1], [1], [[1]], [1, 2]]"),
+            ("begin; print((e = Enumerator.new { |y| y.yield; y.yield 1, 2 }; [e.next, e.next]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[nil, [1, 2]]"),
+            ("begin; print((e = [1,2,3].map; [e.next, e.feed(:a), e.next, e.feed(:b), e.next, e.feed(:c), (e.next rescue $$!.result)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, nil, 2, nil, 3, nil, [:a, :b, :c]]"),
+            ("begin; print((e = [1].map; e.next; e.feed 1; e.feed 2).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: feed value already set"),
+            ("begin; print((n = 0; e = loop; e.size).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Infinity"),
+            ("begin; print((e = Enumerator.new { |y| n = 0; loop { y << (n += 1) } }; [e.next, e.next, e.take(3), e.lazy.map { |x| x * 2 }.select(&:even?).first(2), e.rewind.next]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, [1, 2, 3], [2, 4], 1]"),
+            ("begin; print((e = [1, 2].each; e.next; f = e.dup).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: can't copy execution context"),
+            ("begin; print((e = [1, 2].each; f = e.dup; f.next).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((loop { raise StopIteration, \"a\" }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((e = [1].each; e.next; loop { e.next }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1]"),
+            ("begin; print((def each_x; return to_enum(:each_x) { 3 } unless block_given?; yield 1; end; e = each_x; [e.size, e.next, e.inspect]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[3, 1, \"#<Enumerator: main:each_x>\"]"),
+        ])?
+    }
+}
+
+test "enumerators chain, multiply and count" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((e = Enumerator.new { |y| y << 1 << 2; y.yield(3, 4); :r }; [e.to_a, e.size, e.each { }, e.each.equal?(e)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2, [3, 4]], nil, :r, true]"),
+            ("begin; print((Enumerator.new).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: tried to create Proc object without a block"),
+            ("begin; print(([Enumerator.new(3) { }.size, Enumerator.new(-> { 42 }) { }.size, Enumerator.new(nil) { }.size, Enumerator.new(Float::INFINITY) { }.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[3, 42, nil, Infinity]"),
+            ("begin; print((Enumerator.new(\"a\") { }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of String into Integer"),
+            ("begin; print((e = [5, 6].each; [e.with_index.to_a, e.with_index(2).to_a, e.with_index(nil).to_a, e.with_index { |x, i| }, e.each_with_index.to_a, e.with_index(1.9).to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[[5, 0], [6, 1]], [[5, 2], [6, 3]], [[5, 0], [6, 1]], [5, 6], [[5, 0], [6, 1]], [[5, 1], [6, 2]]]"),
+            ("begin; print(([1].each.with_index(\"a\").to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of String into Integer"),
+            ("begin; print(([1, 2].each.with_object([]) { |x, m| m << x * 2 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[2, 4]"),
+            ("begin; print(([1, 2].each.with_object(:m).to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, :m], [2, :m]]"),
+            ("begin; print(([[1, 2], [3, 4]].each.with_index.map { |(a, b), i| [a, b, i] }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2, 0], [3, 4, 1]]"),
+            ("begin; print(([1, 2, 3].map.with_index { |x, i| x * i }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, 2, 6]"),
+            ("begin; print(([1, 2].each.inspect + [1].each_slice(2).inspect + \"ab\".each_char.inspect + [1].each.with_index(1).inspect).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"#<Enumerator: [1, 2]:each>#<Enumerator: [1]:each_slice(2)>#<Enumerator: \\\"ab\\\":each_char>#<Enumerator: #<Enumerator: [1]:each>:with_index(1)>\""),
+            ("begin; print((([1, 2].each + [3]).then { |c| [c.class, c.to_a, c.size, c.inspect, c.rewind.equal?(c)] }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[Enumerator::Chain, [1, 2, 3], 3, \"#<Enumerator::Chain: [#<Enumerator: [1, 2]:each>, [3]]>\", true]"),
+            ("begin; print(([1].chain([2], 3..4).then { |c| [c.to_a, c.size, c.inspect, (c + [9]).inspect, c.next, c.next] }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "NoMethodError: undefined method 'next' for an instance of Enumerator::Chain"),
+            ("begin; print((Enumerator.produce(1) { |x| x * 2 }.take(4)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 4, 8]"),
+            ("begin; print((Enumerator.produce { 5 }.first(2)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[5, 5]"),
+            ("begin; print((Enumerator.produce([0, 1]) { |a, b| [b, a + b] }.lazy.map(&:first).first(6)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, 1, 1, 2, 3, 5]"),
+            ("begin; print((Enumerator.produce(1, 2) { }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: wrong number of arguments (given 2, expected 0..1)"),
+            ("begin; print((Enumerator.produce(1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: no block given"),
+            ("begin; print((Enumerator.product([1, 2], 3..4).then { |x| [x.class, x.to_a, x.size, x.inspect] }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[Enumerator::Product, [[1, 3], [1, 4], [2, 3], [2, 4]], 4, \"#<Enumerator::Product: [[1, 2], 3..4]>\"]"),
+            ("begin; print(([Enumerator.product.to_a, Enumerator.product([1], []).to_a, Enumerator::Product.new([1, 2]).to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[[]], [], [[1], [2]]]"),
+            ("begin; print((a = []; [Enumerator.product([1, 2], [3]) { |x| a << x }.class, a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[NilClass, [[1, 3], [2, 3]]]"),
+        ])?
+    }
+}
+
+test "lazy enumerators work only as far as asked" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((l = (1..Float::INFINITY).lazy; [l.map { |x| x * 2 }.first(2), l.select(&:even?).first(2), l.reject(&:even?).first(2), l.take(3).to_a, l.take_while { |x| x < 3 }.to_a, l.drop(2).first(1), l.drop_while { |x| x < 5 }.first(1)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[2, 4], [2, 4], [1, 3], [1, 2, 3], [1, 2], [3], [5]]"),
+            ("begin; print((l = (1..3).lazy; [l.inspect, l.map { }.inspect, l.take(2).map { }.inspect, l.size, l.map { }.size, l.take(2).size, l.select { }.size, l.drop(1).size, l.zip([1]).size, l.with_index.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"#<Enumerator::Lazy: 1..3>\", \"#<Enumerator::Lazy: #<Enumerator::Lazy: 1..3>:map>\", \"#<Enumerator::Lazy: #<Enumerator::Lazy: #<Enumerator::Lazy: 1..3>:take(2)>:map>\", 3, 3, 2, nil, 2, 3, 3]"),
+            ("begin; print((l = (1..4).lazy; [l.flat_map { |x| [x, x] }.to_a, l.flat_map { |x| x }.to_a, l.zip(4..5, [6]).to_a, l.uniq { |x| x % 2 }.to_a, [nil, 1].lazy.compact.to_a, l.filter_map { |x| x * 2 if x.even? }.to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 1, 2, 2, 3, 3, 4, 4], [1, 2, 3, 4], [[1, 4, 6], [2, 5, nil], [3, nil, nil], [4, nil, nil]], [1, 2], [1], [4, 8]]"),
+            ("begin; print((l = (1..4).lazy; [l.with_index.to_a, l.with_index(1).map { |a, i| a * i }.to_a, l.each_with_index.to_a, l.with_index { |a, i| print a, i }.to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "10213243[[[1, 0], [2, 1], [3, 2], [4, 3]], [1, 4, 9, 16], [[1, 0], [2, 1], [3, 2], [4, 3]], [1, 2, 3, 4]]"),
+            ("begin; print((l = (1..4).lazy; [l.grep(2..3).to_a, l.grep(2..3) { |x| x * 2 }.to_a, l.grep_v(2..3).to_a, l.chunk_while { |a, b| b == a + 1 }.to_a, l.slice_when { |a, b| b.odd? }.to_a, l.chunk_while { true }.class]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[2, 3], [4, 6], [1, 4], [[1, 2, 3, 4]], [[1, 2], [3, 4]], Enumerator::Lazy]"),
+            ("begin; print((l = (1..3).lazy; [l.force, l.eager.class, l.eager.map { |x| x }.class, l.lazy.equal?(l), l.first, l.include?(2), l.tap_each { |x| print x }.to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "123[[1, 2, 3], Enumerator, Array, true, 1, true, [1, 2, 3]]"),
+            ("begin; print(((1..3).lazy.map).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: tried to call lazy map without a block"),
+            ("begin; print(((1..3).lazy.take(-1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: attempt to take negative size"),
+            ("begin; print((Enumerator::Lazy.new([1, 2, 3]) { |y, v| y << v * 10 if v.odd? }.to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[10, 30]"),
+            ("begin; print((Enumerator::Lazy.new([1])).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: tried to call lazy new without a block"),
+            ("begin; print((l = (1..3).lazy.map { |x| print \"m\", x; x }; l.take(1).to_a; l.first(1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "m1m1[1]"),
+            ("begin; print((l = [4, 5].lazy; [l.next, l.next, (l.next rescue \"stop\"), l.rewind.next]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[4, 5, \"stop\", 4]"),
+            ("begin; print((l = [4, 5].lazy.take(1); [l.to_a, l.to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[4], [4]]"),
+            ("begin; print(([[1, 2], [3, 4]].lazy.map { |a, b| b }.to_a + [[1, 2]].each_with_index.lazy.map { |a, b| [a, b] }.to_a + { a: 1 }.lazy.map { |k, v| [v, k] }.to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[2, 4, [[1, 2], 0], [1, :a]]"),
+        ])?
+    }
+}
+
+test "enumerators keep their place, and arithmetic sequences" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print(([[1, 2], [3, 4]].lazy.select { |a, b| b == 2 }.to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2]]"),
+            ("begin; print((e = [1, 2, 3].each; e.next; e.next; e.rewind; e.next).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((e = Enumerator.new { |y| y << 1; raise \"mid\" }; [e.next, (e.next rescue $$!.message), (e.next rescue $$!.message)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, \"mid\", 1]"),
+            ("begin; print((g = Enumerator::Yielder.instance_method(:to_proc); Enumerator.new { |y| [1, 2].each(&y) }.to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2]"),
+            ("begin; print((Enumerator.new { |y| p y.yield(1) }.each { |x| :ret }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", ":ret\n:ret"),
+            ("begin; print(([1, 2, 3].each_slice(2).size.inspect + [1, 2, 3].each_cons(2).size.inspect + 5.times.size.inspect + 3.upto(7).size.inspect + loop.size.inspect).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"2255Infinity\""),
+            ("begin; print((e = [1, 2].each_with_index; [e.next, e.next]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 0], [2, 1]]"),
+            ("begin; print(([1, 2].each.with_index(1).with_index(5).to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[[1, 1], 5], [[2, 2], 6]]"),
+            ("begin; print(([3, 1].each_entry.to_a + [1, 2].each.lazy.eager.to_a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[3, 1, 1, 2]"),
+            ("begin; print((e = Enumerator::Chain.new([1], [2]); [e.to_a, e.each.equal?(e), e.lazy.map { |x| x + 1 }.to_a, e.with_index.to_a]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2], false, [2, 3], [[1, 0], [2, 1]]]"),
+            ("begin; print((e = [1].each; e.next; [(e.next rescue $$!.class), (e.next rescue $$!.class), (e.peek rescue $$!.class)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[StopIteration, StopIteration, StopIteration]"),
+            ("begin; print(((1..3).lazy.zip(\"a\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: wrong argument type String (must respond to :each)"),
+            ("begin; print(((1..3).lazy.flat_map { |x| (1..x).lazy }.first(4)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 1, 2, 1]"),
+            ("begin; print(([Enumerator.allocate.inspect, (Enumerator.allocate.next rescue $$!.message), (Enumerator.allocate.size rescue $$!.message)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"#<Enumerator: uninitialized>\", \"uninitialized enumerator\", \"uninitialized enumerator\"]"),
+            ("begin; print(((1..20).lazy.select(&:even?).map { _1 * 3 }.reject { it % 4 == 0 }.first(3)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[6, 18, 30]"),
+            ("begin; print(((1..3).lazy.eager.inspect + (1..3).lazy.to_enum(:each_slice, 2).to_a.inspect + (1..3).lazy.to_enum(:each_slice, 2).class.inspect + (1..3).lazy.each_slice(2).class.inspect).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"#<Enumerator: #<Enumerator::Lazy: 1..3>:each>[[1, 2], [3]]Enumerator::LazyEnumerator::Lazy\""),
+            ("begin; print((ee = [1, 2, 3].each; r = []; loop { r << ee.next }; r).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 3]"),
+            ("begin; print((def fib = Enumerator.new { |y| a, b = 0, 1; loop { y << a; a, b = b, a + b } }; fib.lazy.select(&:odd?).first(5) + fib.each_with_index.first(2).flatten + fib.take_while { |x| x < 9 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 1, 3, 5, 13, 0, 0, 1, 1, 0, 1, 1, 2, 3, 5, 8]"),
+            ("begin; print((z = [1, 2].each.zip([3, 4].each); y = [1, 2].each; w = [7, 8].each; [z, [y.next, w.next, y.next, w.next]]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[[1, 3], [2, 4]], [1, 7, 2, 8]]"),
+        ])?
+    }
+}

@@ -41,3 +41,13 @@ test "ARGF goes through the files of ARGV" {
         ])?
     }
 }
+
+test "writing to a full pipe waits for the thread that reads" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("big = \"x\" * 300_000; r, w = IO.pipe; t = Thread.new { n = 0; while (s = r.read(1000)); n += s.size; end; n }; p w.write(big), w.puts(big), (w << big).equal?(w), w.print(big, \"a\"); w.close; p t.value", "300000\nnil\ntrue\nnil\n1200002\n"),
+            ("big = \"x\" * 300_000; io = IO.popen(\"cat\", \"r+\"); t = Thread.new { io.read.size }; io.write(big); io.close_write; p t.value; io.close; p $$?.exitstatus", "300000\n0\n"),
+            ("big = \"x\" * 300_000; r, w = IO.pipe; t = Thread.new { begin; w.write(big); rescue => e; e.class; end }; Thread.pass until t.stop?; t.raise(\"x\"); p t.value; r.close; p w.close", "RuntimeError\nnil\n"),
+        ])?
+    }
+}

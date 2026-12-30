@@ -41,7 +41,10 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     for name in ["fatal", "nowhere"] { let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(vm.symbols.intern(name)) }
     let on = vm.ivar_get(.Obj(Cls.WARNING), vm.symbols.intern("on"))
     let changed = if options.warnings == 0 { "experimental" } else if options.warnings > 1 { "deprecated" } else { "" }
-    if changed != "" { let _ = try vm.hash_set(on, vm.sym(changed), Val.bool(options.warnings > 1)) }
+    if changed != "" {
+        // A symbol as a key runs no code of anyone's.
+        if (try vm.hash_set(on, vm.sym(changed), Val.bool(options.warnings > 1))) is .Err(_) { vm.write_err(b"blood-ruby: cannot set up warnings\n") }
+    }
     // The program is a thread too, and its stack that of a fiber.
     if vm.const_of(Cls.OBJECT, "Fiber") is .Obj(class) { vm.fiber = vm.heap.new_object(class) }
     if vm.const_of(Cls.OBJECT, "Thread") is .Obj(class) { vm.thread = vm.heap.new_object(class) }

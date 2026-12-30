@@ -243,11 +243,8 @@ pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fa
             vm.start_library("autoload", [.Obj(owner), .Sym(name), path])?
             return .Undef
         }
-        // Not remembered, because every use counts.
-        if c.deprecated {
-            vm.warn_deprecated(vm.const_owner(scope, name), name)?
-            return c.val
-        }
+        // Remembered all the same, so each place gives the warning once.
+        if c.deprecated { vm.warn_deprecated(vm.const_owner(scope, name), name)? }
         vm.const_sites[site] = ConstSite { name, scope, epoch: vm.const_epoch, val: c.val }
         return c.val
     }
@@ -374,14 +371,17 @@ pub fn Vm.ivar_set_slow(mut vm: Vm, site: u32, me: Val, v: Val) fails { Unwind }
 }
 
 /// `defined?` for things that are looked up by name.
-pub fn Vm.defined(mut vm: Vm, what: DefinedKind, name: u32) -> bool {
+pub fn Vm.defined(mut vm: Vm, what: DefinedKind, name: u32) -> bool needs { Host } fails { Unwind } {
     let top = vm.ex.frames.len() - 1
     let scope = vm.ex.frames[top].scope
     match what {
         .Ivar => !(vm.ivar_get(vm.frame_self(), name) is .Undef),
         .Global => vm.is_global_defined(name),
         .Cvar => vm.cvar_owner(vm.cvar_base(scope), name) is .Some(_),
-        .Const => vm.find_scoped_const(scope, name) is .Some(_),
+        .Const => if vm.find_scoped_const(scope, name) is .Some(c) {
+            if c.deprecated { vm.warn_deprecated(vm.const_owner(scope, name), name)? }
+            true
+        } else { false },
         .Yield => !(vm.given_block() is .None),
         .Super => {
             let f = vm.ex.frames[top]

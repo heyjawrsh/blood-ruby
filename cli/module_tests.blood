@@ -1,3 +1,12 @@
 /// Tests for `vm/core/module.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "a deprecated constant gives a warning" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("$$VERBOSE = false; Warning[:deprecated] = true; def Warning.warn(m, category: nil) = print(m.split(\": \", 3).last, category, \" \"); module M; A = 1; B = 2; deprecate_constant :A, \"B\"; end; M::A; module M; 2.times { B }; p defined?(A); end; M.const_get(:A); M.send(:remove_const, :A); module M; A = 9; end; p M::A", "constant M::A is deprecated\ndeprecated constant M::B is deprecated\ndeprecated constant M::A is deprecated\ndeprecated \"constant\"\nconstant M::A is deprecated\ndeprecated constant M::A is deprecated\ndeprecated 9\n"),
+            ("module M; end; p M.deprecate_constant; begin; M.deprecate_constant(:Nope); rescue NameError => e; p e.message, e.name; end", "M\n\"constant M::Nope not defined\"\n:Nope\n"),
+        ])?
+    }
+}

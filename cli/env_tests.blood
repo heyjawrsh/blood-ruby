@@ -1,3 +1,44 @@
 /// Tests for `vm/core/env.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "the environment works like a hash" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.to_a, ENV.assoc(\"A\"), ENV.rassoc(\"2\"), ENV.assoc(\"Z\"), ENV.values_at(\"A\", \"Z\"), ENV.slice(\"A\", \"Q\"), ENV.except(\"A\"), ENV.key(\"3\"), ENV.key(\"9\"), ENV.value?(\"1\"), ENV.has_value?(\"7\"), ENV.invert]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[[\"A\", \"1\"], [\"B\", \"2\"], [\"C\", \"3\"]], [\"A\", \"1\"], [\"B\", \"2\"], nil, [\"1\", nil], {\"A\" => \"1\"}, {\"B\" => \"2\", \"C\" => \"3\"}, \"C\", nil, true, false, {\"1\" => \"A\", \"2\" => \"B\", \"3\" => \"C\"}]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.select { |k, v| v > \"1\" }, ENV.filter { |k, v| k == \"A\" }, ENV.reject { |k, v| k == \"A\" }, ENV.map { |k, v| k + v }, ENV.find { |k, v| v == \"2\" }, ENV.partition { |k, v| v == \"2\" }]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[{\"B\" => \"2\", \"C\" => \"3\"}, {\"A\" => \"1\"}, {\"B\" => \"2\", \"C\" => \"3\"}, [\"A1\", \"B2\", \"C3\"], [\"B\", \"2\"], [[[\"B\", \"2\"]], [[\"A\", \"1\"], [\"C\", \"3\"]]]]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.delete(\"A\"), ENV.delete(\"A\"), ENV.delete(\"A\") { |x| x * 2 }, ENV.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"1\", nil, \"AA\", 2]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"X\"] = \"9\"; ENV.store(\"Y\", \"8\"); ENV[\"X\"] = nil; ENV.to_h).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "{\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\", \"Y\" => \"8\"}"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"a\\0b\"] = \"1\").inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: bad environment variable name: contains null byte"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"a=b\"] = \"1\").inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Errno::EINVAL: Invalid argument - setenv(a=b)"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"\"] = \"1\").inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Errno::EINVAL: Invalid argument - setenv()"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"a\"] = 1).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of Integer into String"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[1]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of Integer into String"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.fetch(\"NO\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "KeyError: key not found: \"NO\""),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.fetch(\"NO\", 1) { 2 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "2"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.fetch(\"NO\") { |x| x + \"!\" }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"NO!\""),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.update(\"P\" => \"1\", \"B\" => \"5\") { |k, o, n| o + n }.equal?(ENV), ENV.to_h, ENV.merge!({ \"Q\" => \"z\" }, { \"R\" => \"y\" }).equal?(ENV), ENV.keys]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, {\"A\" => \"1\", \"B\" => \"25\", \"C\" => \"3\", \"P\" => \"1\"}, true, [\"A\", \"B\", \"C\", \"P\", \"Q\", \"R\"]]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.delete_if { |k, v| k == \"P\" }.equal?(ENV), ENV.keep_if { |k, v| k != \"Q\" }.equal?(ENV), ENV.select! { true }, ENV.reject! { false }, ENV.reject! { |k, v| k == \"R\" }.equal?(ENV), ENV.filter! { true }, ENV.to_h]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true, nil, nil, false, nil, {\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"}]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.each { }.equal?(ENV), ENV.each_pair.class, ENV.each.next, ENV.each_key { }.equal?(ENV), ENV.each_value { }.equal?(ENV), ENV.each_key.to_a, ENV.each_value.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, Enumerator, [\"A\", \"1\"], true, true, [\"A\", \"B\", \"C\"], 3]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.shift, ENV.to_h, ENV.empty?, ENV.clear.equal?(ENV), ENV.shift, ENV.empty?, ENV.any?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[\"A\", \"1\"], {\"B\" => \"2\", \"C\" => \"3\"}, false, true, nil, true, false]"),
+        ])?
+    }
+}
+
+test "what the environment refuses" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.dup).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: Cannot dup ENV, use ENV.to_h to get a copy of ENV as a hash"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.clone).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: Cannot clone ENV, use ENV.to_h to get a copy of ENV as a hash"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.freeze).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: cannot freeze ENV"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.clone(freeze: true)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: Cannot clone ENV, use ENV.to_h to get a copy of ENV as a hash"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.inspect + ENV.to_s).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"{\\\"A\\\" => \\\"1\\\", \\\"B\\\" => \\\"2\\\", \\\"C\\\" => \\\"3\\\"}ENV\""),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print(([ENV.to_h { |k, v| [k.to_sym, v] }, ENV.to_hash.class, ENV.rehash, ENV.class, ENV.include?(\"K\"), ENV.member?(\"K\"), ENV.has_key?(\"K\")]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[{A: \"1\", B: \"2\", C: \"3\"}, Hash, nil, Object, false, false, false]"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.replace(\"A\" => 1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of Integer into String"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.replace(1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: no implicit conversion of Integer into Hash"),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV[\"PATH\"] = \"/bin:/usr/bin\"; `echo $$K`).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"\\n\""),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.fetch_values(\"K\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "KeyError: key not found: \"K\""),
+            ("ENV.replace(\"A\" => \"1\", \"B\" => \"2\", \"C\" => \"3\"); begin; print((ENV.fetch_values(\"K\", \"J\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "KeyError: key not found: \"K\""),
+        ])?
+    }
+}

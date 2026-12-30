@@ -1,0 +1,69 @@
+/// Tests for `vm/core/fiber.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
+/// `docs/builtins.md`.
+namespace ruby.cli
+
+test "a fiber runs, stops and goes on" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((f = Fiber.new { |a, b| x = Fiber.yield(a, b); y = Fiber.yield(x); :done }; [f.resume(1, 2), f.resume(3), f.alive?, f.resume(4, 5), f.alive?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2], 3, true, :done, false]"),
+            ("begin; print((f = Fiber.new { }; f.resume; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to resume a terminated fiber"),
+            ("begin; print((f = Fiber.new { f.resume }; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to resume the current fiber"),
+            ("begin; print((Fiber.yield).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to yield on a not resumed fiber"),
+            ("begin; print((f = Fiber.new { raise \"x\" }; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: x"),
+            ("begin; print((f = Fiber.new { begin; Fiber.yield 1; rescue => e; e.message; end }; f.resume; f.raise(\"boo\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"boo\""),
+            ("begin; print((f = Fiber.new { 1 }; f.raise(\"a\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: cannot raise exception on unborn fiber"),
+            ("begin; print((f = Fiber.new { begin; Fiber.yield; ensure; puts \"ens\"; end }; f.resume; [f.kill.equal?(f), f.alive?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ens\n[true, false]"),
+            ("begin; print((f = Fiber.new { 1 }; f.kill; f.alive?).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "false"),
+            ("begin; print((Fiber.new).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: tried to create Proc object without a block"),
+            ("begin; print((catch(:a) { Fiber.new { throw :a }.resume }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "UncaughtThrowError: uncaught throw :a"),
+            ("begin; print((Fiber.new { break 3 }.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "LocalJumpError: break from proc-closure"),
+            ("begin; print((Object.new.instance_eval { def m; Fiber.new { return 3 }.resume; end; m }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "LocalJumpError: unexpected return"),
+            ("begin; print((Fiber.current.alive?).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "true"),
+            ("begin; print((a = Fiber.new { :a }; b = Fiber.new { a.transfer }; b.transfer).inspect); rescue Exception => e; print e.class, \": \", e.message; end", ":a"),
+            ("begin; print((a = Fiber.new { Fiber.yield 1 }; a.transfer).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to yield on a not resumed fiber"),
+        ])?
+    }
+}
+
+test "fibers have storage, take exceptions and transfer" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((a = Fiber.new { :x }; b = Fiber.new { a.resume }; b.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", ":x"),
+            ("begin; print((main = Fiber.current; a = Fiber.new { main.transfer(5); 6 }; [a.transfer, a.transfer]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[5, 6]"),
+            ("begin; print((a = Fiber.new { Fiber.yield }; a.resume; a.transfer).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to transfer to a yielding fiber"),
+            ("begin; print((main = Fiber.current; a = Fiber.new { main.transfer; 1 }; a.transfer; a.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FiberError: attempt to resume a transferring fiber"),
+            ("begin; print((Fiber[:x] = 1; f = Fiber.new { [Fiber[:x], (Fiber[:x] = 2), Fiber[:x]] }; [f.resume, Fiber[:x]]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[1, 2, 2], 1]"),
+            ("begin; print((Fiber[\"x\"]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((f = Fiber.new(storage: { a: 1 }) { Fiber[:a] }; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1"),
+            ("begin; print((f = Fiber.new(storage: { \"a\" => 1 }) { }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: wrong argument type String (expected Symbol)"),
+            ("begin; print((f = Fiber.new(storage: nil) { Fiber[:x] }; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((Fiber.current.storage).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((f = Fiber.new { }; f.storage).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Fiber storage can only be accessed from the Fiber it belongs to"),
+            ("begin; print((f = Fiber.new(blocking: true) { [Fiber.current.blocking?, Fiber.blocking?] }; [f.blocking?, f.resume, Fiber.new { Fiber.blocking? }.resume, Fiber.current.blocking?, Fiber.blocking?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, [true, 1], false, true, 1]"),
+            ("begin; print((Fiber.new { Fiber.blocking { |x| x.equal?(Fiber.current) } }.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "true"),
+            ("begin; print((f = Fiber.new { Fiber.yield }; f.resume; f.backtrace).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"-e:1:in 'Fiber.yield'\", \"-e:1:in 'block in <main>'\"]"),
+            ("begin; print((f = Fiber.new { }; [f.backtrace, f.backtrace_locations]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[], []]"),
+            ("begin; print((f = Fiber.new { }; f.resume; f.backtrace).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[]"),
+            ("begin; print((f = Fiber.new { begin; Fiber.yield; rescue ArgumentError => e; [e.message, e.backtrace]; end }; f.resume; f.raise(ArgumentError, \"z\", [\"q\"])).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"z\", [\"q\"]]"),
+            ("begin; print((f = Fiber.new { Fiber.yield }; f.resume; f.raise).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: "),
+        ])?
+    }
+}
+
+test "fibers nest and stop anywhere" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((e = Enumerator.new { raise \"in e\" }; e.next).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: in e"),
+            ("begin; print((Fiber.new(&:foo).resume(3)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "NoMethodError: undefined method 'foo' for an instance of Integer"),
+            ("begin; print((f = Fiber.new { |*a| Fiber.yield(*a) }; [f.resume, f.resume(1)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[nil, 1]"),
+            ("begin; print((f = Fiber.new { $$!.inspect }; begin; raise \"a\"; rescue; f.resume; end).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"nil\""),
+            ("begin; print((fs = 200.times.map { |i| f = Fiber.new { Fiber.yield i; i * 2 }; f.resume; f }; fs.sum(&:resume)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "39800"),
+            ("begin; print((def deep(n) = n == 0 ? Fiber.yield(:deep) : deep(n - 1); f = Fiber.new { deep(500); :end }; [f.resume, f.resume]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[:deep, :end]"),
+            ("begin; print((f = Fiber.new { def z = z(); z }; f.resume).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "SystemStackError: stack level too deep"),
+            ("begin; print((f = Fiber.new { [3, 1, 2].sort { |a, b| Fiber.yield(a); a <=> b } }; r = []; r << f.resume while f.alive?; r.last).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 3]"),
+            ("begin; print((g = (1..3).each_entry; [g.next, g.next, g.next, (g.next rescue 0)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 3, 0]"),
+            ("begin; print((z = Fiber.new { Fiber.new { Fiber.yield 1; 2 }.resume }; [z.resume, z.alive?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, false]"),
+            ("begin; print((o = Object.new; def o.each; yield 1; yield 2; end; e = o.to_enum; [e.next, e.next, (e.next rescue \"stop\")]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, \"stop\"]"),
+        ])?
+    }
+}

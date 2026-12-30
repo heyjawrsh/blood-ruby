@@ -1,0 +1,102 @@
+/// Tests for `vm/core/thread.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
+/// `docs/builtins.md`.
+namespace ruby.cli
+
+test "threads end with a value or an exception, and mutexes keep others out" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((Thread.new(1, 2) { |a, b| a + b }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "3"),
+            ("begin; print((Thread.new).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: must be called with a block"),
+            ("begin; print((th = Thread.new { Thread.current.report_on_exception = false; raise \"a\" }; begin; th.join; rescue => e; [e.message, th.status]; end).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"a\", nil]"),
+            ("begin; print((th = Thread.new { :x }; th.join; [th.status, th.value, th.join.equal?(th)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[false, :x, true]"),
+            ("begin; print((m = Mutex.new; [m.locked?, m.lock.equal?(m), m.locked?, m.owned?, m.try_lock, m.unlock.equal?(m), m.try_lock]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[false, true, true, true, false, true, true]"),
+            ("begin; print((m = Mutex.new; m.lock; m.lock).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: deadlock; recursive locking"),
+            ("begin; print((Mutex.new.unlock).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: Attempt to unlock a mutex which is not locked"),
+            ("begin; print((m = Mutex.new; Thread.new { m.lock }.join; m.locked?).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "false"),
+            ("begin; print((m = Mutex.new; m.lock; Thread.new { m.unlock rescue [$$!.class, $$!.message] }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[ThreadError, \"Attempt to unlock a mutex which is locked by another thread/fiber\"]"),
+            ("begin; print((m = Mutex.new; m.synchronize { 5 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "5"),
+            ("begin; print((m = Mutex.new; m.synchronize).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: must be called with a block"),
+        ])?
+    }
+}
+
+test "queues and condition variables wake those that wait" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((q = Queue.new; th = Thread.new { 3.times.map { q.pop } }; q << 1 << 2; q.push 3; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 3]"),
+            ("begin; print((q = Queue.new([1, 2]); [q.size, q.empty?, q.num_waiting, q.shift, q.deq, (q.pop(true) rescue [$$!.class, $$!.message]), q.pop(timeout: 0.01)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[2, false, 0, 1, 2, [ThreadError, \"queue empty\"], nil]"),
+            ("begin; print((q = Queue.new; q.close; [q.closed?, q.pop, (q << 1 rescue [$$!.class, $$!.message])]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, nil, [ClosedQueueError, \"queue closed\"]]"),
+            ("begin; print((Queue.new(3)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TypeError: can't convert Integer into Array"),
+            ("begin; print((q = Queue.new; q.pop(true, timeout: 1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: can't set a timeout if non_block is enabled"),
+            ("begin; print((q = SizedQueue.new(1); q << 1; [q.max, (q.push(2, true) rescue [$$!.class, $$!.message]), q.push(2, timeout: 0.01)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, [ThreadError, \"queue full\"], nil]"),
+            ("begin; print((SizedQueue.new(0)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: queue size must be positive"),
+            ("begin; print((q = SizedQueue.new(1); th = Thread.new { 5.times { |i| q << i }; q.close }; a = []; while (v = q.pop); a << v; end; a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, 1, 2, 3, 4]"),
+            ("begin; print((m = Mutex.new; c = ConditionVariable.new; ok = false; th = Thread.new { m.synchronize { c.wait(m) until ok; :go } }; Thread.pass until th.stop?; m.synchronize { ok = true; c.signal }; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", ":go"),
+            ("begin; print((m = Mutex.new; c = ConditionVariable.new; m.synchronize { c.wait(m, 0.01) }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+        ])?
+    }
+}
+
+test "threads stop, wake and end each other" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((th = Thread.new { begin; sleep; rescue => e; [e.class, e.message]; end }; Thread.pass until th.stop?; th.raise(\"hey\"); th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[RuntimeError, \"hey\"]"),
+            ("begin; print((th = Thread.new { begin; sleep; ensure; $$ens = 1; end }; Thread.pass until th.stop?; th.kill; th.join; [$$ens, th.value]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, nil]"),
+            ("begin; print((th = Thread.new { Thread.stop; 3 }; Thread.pass until th.stop?; th.run; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "3"),
+            ("begin; print((th = Thread.new { sleep; 3 }; Thread.pass until th.stop?; th.wakeup; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "3"),
+            ("begin; print((th = Thread.new { }; th.join; th.wakeup).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: killed thread"),
+            ("begin; print((Thread.current[:a] = 1; [Thread.current[:a], Thread.current[\"a\"], Thread.current.key?(:a), Thread.current.keys, Thread.current.fetch(:a), (Thread.current.fetch(:b) rescue [$$!.class, $$!.message]), Fiber.new { Thread.current[:a] }.resume]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 1, true, [:a], 1, [KeyError, \"key not found: :b\"], nil]"),
+            ("begin; print((Thread.current.thread_variable_set(:v, 2); [Thread.current.thread_variable_get(\"v\"), Thread.current.thread_variable?(:v), Thread.current.thread_variables]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[2, true, [:v]]"),
+            ("begin; print((th = Thread.new { sleep }; th.join(0.01)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((th = Thread.new { sleep }; [Thread.list.include?(th), Thread.list.size >= 2, th.kill.equal?(th)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true, true]"),
+            ("begin; print((th = Thread.new { Thread.exit; 1 }; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print(([Thread.new { Thread.current.priority }.value, Thread.current.group.class, ThreadGroup::Default.equal?(Thread.current.group), Thread.current.group.list.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, ThreadGroup, true, 1]"),
+            ("begin; print((g = ThreadGroup.new; th = Thread.new { sleep }; g.add(th); [g.list == [th], th.group == g, g.enclosed?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true, false]"),
+            ("begin; print((Thread.abort_on_exception).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "false"),
+            ("begin; print(([Thread.report_on_exception, Thread.current.report_on_exception, Thread.current.abort_on_exception]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true, false]"),
+            ("begin; print((Thread.new { Thread.current.report_on_exception = false; Thread.main.raise(\"into main\") }.join; sleep 1).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: into main"),
+            ("begin; print((x = 0; ts = 10.times.map { Thread.new { 100.times { x += 1; Thread.pass } } }; ts.each(&:join); x).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "1000"),
+        ])?
+    }
+}
+
+test "threads wait for time, pipes and monitors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((a = []; [3, 1, 2].map { |i| Thread.new { sleep i * 0.01; a << i } }.each(&:join); a).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[1, 2, 3]"),
+            ("begin; print((require \"monitor\"; m = Monitor.new; m.synchronize { m.synchronize { 7 } }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "7"),
+            ("require \"monitor\"; begin; print((m = Monitor.new; c = m.new_cond; ok = false; th = Thread.new { m.synchronize { c.wait_until { ok }; 8 } }; Thread.pass until th.stop?; m.synchronize { ok = true; c.broadcast }; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "8"),
+            ("require \"monitor\"; begin; print((Monitor.new.exit).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ThreadError: current fiber not owner"),
+            ("require \"monitor\"; begin; print((m = Monitor.new; m.enter; [m.mon_locked?, m.mon_owned?, m.try_enter, m.exit, m.exit, m.mon_locked?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, true, true, nil, nil, false]"),
+            ("begin; print((require \"timeout\"; Timeout.timeout(0.02) { sleep }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Timeout::Error: execution expired"),
+            ("require \"timeout\"; begin; print((Timeout.timeout(1) { 5 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "5"),
+            ("require \"monitor\"; begin; print((o = Object.new; o.extend(MonitorMixin); o.mon_synchronize { 9 }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "9"),
+            ("begin; print((r, w = IO.pipe; th = Thread.new { r.gets }; Thread.pass; w.puts \"line\"; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"line\\n\""),
+            ("begin; print((r, w = IO.pipe; th = Thread.new { r.read(3) + r.read }; w << \"ab\"; w.flush; Thread.pass; w << \"cdef\"; w.close; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"abcdef\""),
+            ("begin; print((th = Thread.new { begin; Thread.current.report_on_exception = false; exit 3; end }; th.join; :no).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "SystemExit: exit"),
+            ("begin; print((th = Thread.new { catch(:x) { throw :x, 4 } }; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "4"),
+            ("begin; print((Thread.new { Thread.current.report_on_exception = false; throw :zz }.join).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "UncaughtThrowError: uncaught throw :zz"),
+            ("begin; print(([Thread::Mutex, Thread::Queue, Thread::SizedQueue, Thread::ConditionVariable, Mutex.equal?(Thread::Mutex)]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[Thread::Mutex, Thread::Queue, Thread::SizedQueue, Thread::ConditionVariable, true]"),
+        ])?
+    }
+}
+
+test "locks and fibers belong to their thread" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((Thread.current.thread_variable_get(:none)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "nil"),
+            ("begin; print((m = Mutex.new; m.lock; e = Thread.new { m.sleep(0.01) rescue [$$!.class, $$!.message] }.value; [e, m.sleep(0.01).class, m.locked?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[[ThreadError, \"Attempt to unlock a mutex which is locked by another thread/fiber\"], NilClass, true]"),
+            ("begin; print((th = Thread.new { sleep 0.5; 1 }; t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC); th.join(0.05); (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) < 0.3).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "true"),
+            ("begin; print((th = Thread.new { Thread.stop }; th.join(0.01).inspect).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"nil\""),
+            ("begin; print(([Thread.new { `echo hi` }.value, Thread.new { system(\"exit 2\"); $$?.exitstatus }.value, $$?.class]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"hi\\n\", 2, NilClass]"),
+            ("begin; print((th = Thread.new { Thread.current.report_on_exception = false; Fiber.new { raise \"deep\" }.resume }; th.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: deep"),
+            ("begin; print((th = Thread.new { Fiber.new { Thread.current.equal?(th) || Thread.current.class }.resume }; th.value.class).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "TrueClass"),
+            ("begin; print((f = Fiber.new { 1 }; Thread.new { f.resume rescue [$$!.class, $$!.message] }.value).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[FiberError, \"fiber called across threads\"]"),
+            ("begin; print((Thread.instance_methods(false).sort).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[:[], :[]=, :abort_on_exception, :abort_on_exception=, :add_trace_func, :alive?, :backtrace, :backtrace_locations, :exit, :fetch, :group, :inspect, :join, :key?, :keys, :kill, :name, :name=, :native_thread_id, :pending_interrupt?, :priority, :priority=, :raise, :report_on_exception, :report_on_exception=, :run, :set_trace_func, :status, :stop?, :terminate, :thread_variable?, :thread_variable_get, :thread_variable_set, :thread_variables, :to_s, :value, :wakeup]"),
+            ("begin; print((Thread.methods(false).sort).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[:abort_on_exception, :abort_on_exception=, :current, :each_caller_location, :exit, :fork, :handle_interrupt, :ignore_deadlock, :ignore_deadlock=, :kill, :list, :main, :new, :pass, :pending_interrupt?, :report_on_exception, :report_on_exception=, :start, :stop]"),
+            ("begin; print((th = Thread.new { sleep }; Thread.pass until th.stop?; th.backtrace.size).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "2"),
+            ("begin; print((q = Queue.new([1,2,3]); q.clear; [q.length, q.empty?]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[0, true]"),
+            ("begin; print((m = Mutex.new; th = Thread.new { m.lock; sleep }; Thread.pass until th.stop?; m.try_lock).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "false"),
+        ])?
+    }
+}

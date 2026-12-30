@@ -163,13 +163,13 @@ pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         .Resume => {
             let at = checked(mut vm, me)?
             check_resume(mut vm, me, at)?
-            start(mut vm, args, me, first, true)?
+            start(mut vm, args, me, first, true)
         },
         .Transfer => {
             let at = checked(mut vm, me)?
             check_transfer(mut vm, me, at)?
             if me.same(vm.fiber) { return passed(mut vm, first) }
-            start(mut vm, args, me, first, false)?
+            start(mut vm, args, me, first, false)
         },
         .Yield => {
             let from = vm.fiber_at(vm.fiber)
@@ -324,7 +324,7 @@ priv fn leave(mut vm: Vm, to: Val, at: u64) {
 }
 
 /// Resumes a fiber or transfers to it, with the values in `list`.
-priv fn start(mut vm: Vm, args: Args, fiber: Val, list: Val, resumed: bool) -> Val needs { Host } fails { Unwind } {
+priv fn start(mut vm: Vm, args: Args, fiber: Val, list: Val, resumed: bool) -> Val {
     let at = vm.fiber_at(fiber)
     let fresh = vm.heap.fibers[at].state is .Created
     let from = vm.fiber_at(vm.fiber)

@@ -217,7 +217,7 @@ pub fn Vm.schedule(mut vm: Vm, at: u64) needs { Host } fails { Unwind } {
     if running != NONE { vm.heap.fibers[running].at = at.to_u32() }
     loop {
         if vm.signals >= 0 { for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) } }
-        let next = vm.next_thread()?
+        let next = vm.next_thread()
         let t = vm.thread_at(next)
         let w = vm.heap.threads[t].wait
         let was = vm.heap.threads[t].state
@@ -291,7 +291,7 @@ pub fn Vm.forget_native(mut vm: Vm, fiber: u32) {
 }
 
 /// The next thread that can go on, after the running one. Waits when there is none.
-priv fn Vm.next_thread(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
+priv fn Vm.next_thread(mut vm: Vm) -> Val needs { Host } {
     loop {
         let start: u64 = 0
         for i in 0..vm.threads.len() { if vm.threads[i].same(vm.thread) { start = i + 1 } }

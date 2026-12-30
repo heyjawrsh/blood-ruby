@@ -133,7 +133,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             }
         },
         .Defined { what, name } => {
-            let yes = vm.defined(what, name)
+            let yes = vm.defined(what, name)?
             vm.push(Val.bool(yes))
         },
         .DefinedCall { name, own } => {
