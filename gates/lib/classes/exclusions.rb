@@ -2,9 +2,11 @@
 module Exclusions
   LAZY = 'private alias that CRuby keeps for its own C code'
   STATE = 'private view of the generator state in C, used by its own Marshal hooks'
+  CRYPT = "deprecated in Ruby 4.1, and the result comes from the platform's crypt(3): it comes later, through the C library service"
 
   TABLE = {
-    'Random#left' => STATE, 'Random#state' => STATE, 'Random#marshal_dump' => STATE, 'Random#marshal_load' => STATE
+    'Random#left' => STATE, 'Random#state' => STATE, 'Random#marshal_dump' => STATE, 'Random#marshal_load' => STATE,
+    'String#crypt' => CRYPT
   }.freeze
 
   PATTERNS = {
