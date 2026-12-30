@@ -1,16 +1,656 @@
-/// `Set`, which is part of the core since 4.0. Still to be written.
+/// Ruby 4's ordered Set, backed by the VM's Ruby-aware hash table.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum SetFn { Todo }
+pub enum SetFn { Storage, Insert, DeleteAt, Walking, Join }
 
-pub fn SetFn.define(mut vm: Vm) {}
+pub fn SetFn.define(mut vm: Vm) {
+    vm.def_primitive("set_storage", .Set(.Storage))
+    vm.def_primitive("set_insert", .Set(.Insert))
+    vm.def_primitive("set_delete_at", .Set(.DeleteAt))
+    vm.def_primitive("set_walking", .Set(.Walking))
+    vm.def_primitive("set_join", .Set(.Join))
+}
 
-pub const SET_RUBY: str = ""
+pub const SET_RUBY: str = r##"
+class Set
+  def self.[](*items)
+    out = allocate
+    items.each { |item| Primitive.set_insert(out, item) }
+    out
+  end
+
+  def initialize(enum = nil)
+    __check_mutable
+    raise RuntimeError, 'cannot reinitialize set' if @initialized.equal?(self)
+    @initialized = self
+    return self if enum.nil?
+    __each_enum(enum) { |item| Primitive.set_insert(self, block_given? ? yield(item) : item) }
+    self
+  end
+
+  def initialize_copy(other)
+    __check_mutable
+    return self if equal?(other)
+    raise RuntimeError, 'cannot replace set during iteration' if Primitive.set_walking(self)
+    unless Set === other
+      type = Primitive.type_name(other)
+      type = 'enumerator' if Enumerator === other
+      type = 'proc' if Proc === other
+      type = 'time' if Time === other
+      type = 'random/MT' if Random === other
+      raise TypeError, "wrong argument type #{type} (expected set)"
+    end
+    @table = Primitive.set_storage(other).dup
+    self
+  end
+
+  def size
+    Primitive.set_storage(self).size
+  end
+  alias length size
+
+  def empty?
+    size == 0
+  end
+
+  def include?(item)
+    Primitive.set_storage(self).key?(item)
+  end
+  alias member? include?
+  alias === include?
+
+  def add(item)
+    __check_mutable
+    Primitive.set_insert(self, item)
+    self
+  end
+  alias << add
+
+  def add?(item)
+    __check_mutable
+    return nil if include?(item)
+    add(item)
+  end
+
+  def delete(item)
+    __check_mutable
+    Primitive.hash_delete(Primitive.set_storage(self), item)
+    self
+  end
+
+  def delete?(item)
+    __check_mutable
+    Primitive.hash_delete(Primitive.set_storage(self), item) ? self : nil
+  end
+
+  def clear
+    __check_mutable
+    Primitive.set_storage(self).clear
+    self
+  end
+
+  def each
+    return to_enum(:each) { size } unless block_given?
+    table = Primitive.set_storage(self)
+    Primitive.hash_walk(table, 1)
+    begin
+      at = 0
+      while at = Primitive.hash_next(table, at)
+        yield Primitive.hash_key_at(table, at)
+        at += 1
+      end
+    ensure
+      Primitive.hash_walk(table, -1)
+    end
+    self
+  end
+
+  def to_a
+    Primitive.set_storage(self).keys
+  end
+
+  def to_set
+    return self if instance_of?(Set) && !block_given?
+    Set.new(self) { |item| block_given? ? yield(item) : item }
+  end
+
+  def join(separator = nil)
+    Primitive.set_join(to_a, separator)
+  end
+
+  def inspect
+    return "#{self.class}[...]".force_encoding(Encoding::US_ASCII) unless Primitive.start_visit(self, self)
+    begin
+      text = +"#{self.class}["
+      first = true
+      each do |item|
+        text << ', ' unless first
+        first = false
+        text << item.inspect
+      end
+      text << ']'
+      text.force_encoding(Encoding::BINARY) if text.ascii_only?
+      text
+    ensure
+      Primitive.end_visit(nil)
+    end
+  end
+  alias to_s inspect
+
+  def ==(other)
+    return false unless Set === other
+    return true if equal?(other)
+    return false unless size == other.size
+    return true if empty?
+    return false unless compare_by_identity? == other.compare_by_identity?
+    return true unless Primitive.start_visit(self, other)
+    begin
+      each { |item| return false unless other.include?(item) }
+      true
+    ensure
+      Primitive.end_visit(nil)
+    end
+  end
+  alias eql? ==
+
+  def hash
+    return 0 unless Primitive.start_visit(self, self)
+    begin
+      result = 0x5e71a9 ^ size.hash
+      each { |item| result ^= item.hash }
+      result
+    ensure
+      Primitive.end_visit(nil)
+    end
+  end
+
+  def subset?(other)
+    raise ArgumentError, 'value must be a set' unless Set === other
+    return false if size > other.size
+    each { |item| return false unless other.include?(item) }
+    true
+  end
+  alias <= subset?
+
+  def proper_subset?(other)
+    raise ArgumentError, 'value must be a set' unless Set === other
+    size < other.size && subset?(other)
+  end
+  alias < proper_subset?
+
+  def superset?(other)
+    raise ArgumentError, 'value must be a set' unless Set === other
+    other.subset?(self)
+  end
+  alias >= superset?
+
+  def proper_superset?(other)
+    raise ArgumentError, 'value must be a set' unless Set === other
+    other.proper_subset?(self)
+  end
+  alias > proper_superset?
+
+  def <=>(other)
+    return nil unless Set === other
+    return -1 if size < other.size && subset?(other)
+    return 1 if size > other.size && superset?(other)
+    return 0 if size == other.size && subset?(other)
+    nil
+  end
+
+  def merge(*enums, **keywords)
+    raise ArgumentError, 'no keywords accepted' unless keywords.empty?
+    raise RuntimeError, 'cannot add to set during iteration' if Primitive.set_walking(self)
+    __check_mutable
+    enums.each do |enum|
+      if Set === enum
+        Primitive.set_storage(enum).each_key { |item| Primitive.set_insert(self, item) }
+      elsif Array === enum
+        at = 0
+        while at < Primitive.array_length(enum)
+          Primitive.set_insert(self, Primitive.array_at(enum, at))
+          at += 1
+        end
+      else
+        __each_enum(enum) { |item| Primitive.set_insert(self, item); item }
+      end
+    end
+    self
+  end
+
+  def subtract(enum)
+    __check_mutable
+    __each_enum(enum) { |item| delete(item) }
+    self
+  end
+
+  def replace(enum)
+    __check_mutable
+    return initialize_copy(enum) if Set === enum
+    raise RuntimeError, 'cannot replace set during iteration' if Primitive.set_walking(self)
+    __enum_method(enum)
+    clear
+    __each_enum(enum) { |item| add(item) }
+    self
+  end
+
+  def |(enum)
+    dup.merge(enum)
+  end
+  alias + |
+  alias union |
+
+  def -(enum)
+    dup.subtract(enum)
+  end
+  alias difference -
+
+  def &(enum)
+    out = __empty_copy
+    if Set === enum && size < enum.size
+      each { |item| out.add(item) if enum.include?(item) }
+    else
+      __each_enum(enum) { |item| out.add(item) if include?(item) }
+    end
+    out
+  end
+  alias intersection &
+
+  def ^(enum)
+    out = dup
+    unless Set === enum
+      temp = __empty_copy
+      temp.merge(enum)
+      enum = temp
+    end
+    enum.each { |item| out.add(item) unless out.delete?(item) }
+    out
+  end
+
+  def intersect?(enum)
+    if Set === enum
+      if size < enum.size
+        each { |item| return true if enum.include?(item) }
+      else
+        enum.each { |item| return true if include?(item) }
+      end
+      false
+    elsif Enumerable === enum
+      enum.any?(self)
+    else
+      raise ArgumentError, 'value must be enumerable'
+    end
+  end
+
+  def disjoint?(enum)
+    !intersect?(enum)
+  end
+
+  def collect!
+    return to_enum(:collect!) { size } unless block_given?
+    __check_mutable
+    out = __empty_copy
+    each { |item| out.add(yield(item)) }
+    initialize_copy(out)
+  end
+  alias map! collect!
+
+  def delete_if
+    return to_enum(:delete_if) { size } unless block_given?
+    __check_mutable
+    table = Primitive.set_storage(self)
+    Primitive.hash_walk(table, 1)
+    begin
+      at = 0
+      while at = Primitive.hash_next(table, at)
+        if yield Primitive.hash_key_at(table, at)
+          __check_mutable
+          Primitive.set_delete_at(self, at)
+        end
+        at += 1
+      end
+    ensure
+      Primitive.hash_walk(table, -1)
+    end
+    self
+  end
+
+  def keep_if
+    return to_enum(:keep_if) { size } unless block_given?
+    __check_mutable
+    each { |item| delete(item) unless yield(item) }
+    self
+  end
+
+  def reject!
+    return to_enum(:reject!) { size } unless block_given?
+    before = size
+    delete_if { |item| yield(item) }
+    before == size ? nil : self
+  end
+
+  def select!
+    return to_enum(:select!) { size } unless block_given?
+    before = size
+    keep_if { |item| yield(item) }
+    before == size ? nil : self
+  end
+  alias filter! select!
+
+  def classify
+    return to_enum(:classify) { size } unless block_given?
+    out = {}
+    each do |item|
+      key = yield(item)
+      out[key] = __empty_copy unless out.key?(key)
+      out[key].add(item)
+    end
+    out
+  end
+
+  def divide(&block)
+    return to_enum(:divide) { size } unless block
+    return Set.new(classify(&block).values) unless block.arity == 2
+    items = to_a
+    parents = Array.new(items.size) { |i| i }
+    i = 0
+    while i < items.size
+      j = i + 1
+      while j < items.size
+        if yield(items[i], items[j]) && yield(items[j], items[i])
+          a = i
+          a = parents[a] while parents[a] != a
+          b = j
+          b = parents[b] while parents[b] != b
+          parents[b] = a
+        end
+        j += 1
+      end
+      i += 1
+    end
+    groups = {}
+    items.each_with_index do |item, index|
+      root = index
+      root = parents[root] while parents[root] != root
+      groups[root] = __empty_copy unless groups.key?(root)
+      groups[root].add(item)
+    end
+    Set.new(groups.values)
+  end
+
+  def flatten
+    out = __empty_copy
+    seen = {}.compare_by_identity
+    stack = [[self, to_a, 0]]
+    seen[self] = true
+    until stack.empty?
+      frame = stack[-1]
+      if frame[2] >= frame[1].size
+        seen[frame[0]] = false
+        stack.pop
+        next
+      end
+      item = frame[1][frame[2]]
+      frame[2] += 1
+      if Set === item
+        raise ArgumentError, 'tried to flatten recursive Set' if seen[item]
+        next if seen.key?(item)
+        seen[item] = true
+        stack << [item, item.to_a, 0]
+      else
+        out.add(item)
+      end
+    end
+    out
+  end
+
+  def flatten!
+    nested = false
+    each { |item| nested = true if Set === item }
+    nested ? replace(flatten) : nil
+  end
+
+  def compare_by_identity?
+    Primitive.set_storage(self).compare_by_identity?
+  end
+
+  def compare_by_identity
+    return self if compare_by_identity?
+    raise RuntimeError, 'compare_by_identity during iteration' if Primitive.set_walking(self)
+    __check_mutable
+    Primitive.set_storage(self).compare_by_identity
+    self
+  end
+
+  def reset
+    raise RuntimeError, 'reset during iteration' if Primitive.set_walking(self)
+    __check_mutable
+    old = to_a
+    table = {}
+    table.compare_by_identity if compare_by_identity?
+    old.each { |item| table[item] = true }
+    @table = table
+    self
+  end
+
+  private
+
+  def __check_mutable
+    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+  end
+
+  def __empty_copy
+    out = self.class.allocate
+    out.compare_by_identity if compare_by_identity?
+    out
+  end
+
+  def __enum_method(enum)
+    return :each_entry if enum.respond_to?(:each_entry)
+    return :each if enum.respond_to?(:each)
+    raise ArgumentError, 'value must be enumerable'
+  end
+
+  def __each_enum(enum)
+    enum.send(__enum_method(enum)) { |item| yield item }
+  end
+end
+
+class Set::CoreSet < Set
+end
+
+class Set
+  module SubclassCompatible
+    module ClassMethods
+      def [](*items)
+        new(items)
+      end
+    end
+
+    def initialize(enum = nil)
+      return nil if enum.nil?
+      if block_given?
+        __each_enum(enum) { |item| add(yield(item)) }
+      else
+        merge(enum)
+      end
+    end
+
+    def delete_if
+      return to_enum(:delete_if) { size } unless block_given?
+      doomed = select { |item| yield(item) }
+      doomed.each { |item| delete(item) }
+      self
+    end
+
+    def keep_if
+      return to_enum(:keep_if) { size } unless block_given?
+      doomed = reject { |item| yield(item) }
+      doomed.each { |item| delete(item) }
+      self
+    end
+
+    def collect!
+      return to_enum(:collect!) { size } unless block_given?
+      out = self.class.new
+      each { |item| out.add(yield(item)) }
+      replace(out)
+    end
+    alias map! collect!
+
+    def add?(item)
+      add(item) unless include?(item)
+    end
+
+    def delete?(item)
+      delete(item) if include?(item)
+    end
+
+    def merge(*enums, **keywords)
+      raise ArgumentError, 'no keywords accepted' unless keywords.empty?
+      enums.each do |enum|
+        if enum.instance_of?(self.class)
+          super(enum)
+        else
+          __each_enum(enum) { |item| add(item) }
+        end
+      end
+      self
+    end
+
+    def inspect
+      return "#<#{self.class}: {...}>" unless Primitive.start_visit(self, self)
+      begin
+        "#<#{self.class}: {#{to_a.map { |item| item.inspect }.join(', ')}}>"
+      ensure
+        Primitive.end_visit(nil)
+      end
+    end
+    alias to_s inspect
+
+    def ^(enum)
+      out = self.class.new(enum)
+      each { |item| out.add(item) unless out.delete?(item) }
+      out
+    end
+  end
+  private_constant :SubclassCompatible
+
+  def self.inherited(subclass)
+    if equal?(Set)
+      subclass.include(SubclassCompatible)
+      subclass.extend(SubclassCompatible::ClassMethods)
+    end
+  end
+  private_class_method :inherited
+end
+
+module Enumerable
+  def to_set
+    Set.new(self) { |item| block_given? ? yield(item) : item }
+  end
+end
+"##
 
 pub fn SetFn.run(f: SetFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+    let me = vm.recv(args)
+    if f is .Join { return set_join(mut vm, me, vm.arg(args, 0))? }
+    let name = vm.symbols.intern("table")
+    let table = vm.ivar_get(me, name)
+    if !(vm.heap.body(table) is .Hash(_)) {
+        table = vm.new_hash()
+        vm.ivar_set(me, name, table)
     }
+    match f {
+        .Join => .Nil,
+        .Storage => table,
+        .DeleteAt => {
+            vm.check_frozen(me)?
+            let at = vm.to_i64(vm.arg(args, 0))?
+            if at >= 0 && vm.heap.body(table) is .Hash(h) {
+                let index = at.to_u64()
+                // The block may already have cleared the table or deleted this entry.
+                if index < vm.heap.hashes[h].keys.len() && !(vm.heap.hashes[h].keys[index] is .Undef) {
+                    let _ = vm.heap.hashes[h].remove_at(index)
+                }
+            }
+            me
+        },
+        .Walking => if vm.heap.body(table) is .Hash(h) { Val.bool(vm.heap.hashes[h].walkers > 0) } else { .False },
+        .Insert => {
+            if vm.heap.is_frozen(me) {
+                let class = vm.class_text(vm.class_of(me))
+                let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+                let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+                if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
+                fail u
+            }
+            vm.root(table)
+            let item = vm.arg(args, 0)
+            let .Hash(h) = vm.heap.body(table) else { return me }
+            if vm.heap.hashes[h].walkers > 0 {
+                if !(vm.hash_get(table, item)? is .Undef) { return me }
+                fail vm.raise(Cls.RUNTIME_ERROR, "can't add a new item into set during iteration")
+            }
+            let key = if vm.heap.hashes[h].by_identity { item } else { vm.literal_key(item) }
+            vm.root(key)
+            vm.hash_set(table, key, .True)?
+            me
+        },
+    }
+}
+
+/// Joining belongs here because Set#join also specifies the result encoding. The work list
+/// handles nested arrays without adding native stack frames.
+priv fn set_join(mut vm: Vm, list: Val, separator: Val) -> Val needs { Host } fails { Unwind } {
+    let sep = if separator is .Nil { separator } else { vm.to_str(separator)? }
+    let out = RString { bytes: [], encoding: .UsAscii }
+    let open: Vec<(Val, u64)> = [(list, 0)]
+    let first = true
+    if !vm.start_visit(list, list)? { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array join") }
+    let result: Result<(), Unwind> = try {
+        while !open.is_empty() {
+            let top = open.len() - 1
+            let (from, i) = open[top]
+            let .Array(a) = vm.heap.body(from) else { break }
+            if i >= vm.heap.arrays[a].len() {
+                vm.end_visit()
+                open.truncate(top)
+                continue
+            }
+            open[top] = (from, i + 1)
+            if i > 0 && !(sep is .Nil) { set_join_append(mut vm, mut out, sep)? }
+            let item = vm.heap.arrays[a].get(i)
+            vm.root(item)
+            let text = vm.string_or_undef(item)?
+            if !(text is .Undef) {
+                if first && vm.heap.body(text) is .String(s) { out.encoding = vm.heap.strings[s].encoding }
+                first = false
+                set_join_append(mut vm, mut out, text)?
+            } else {
+                let inner = vm.array_or_undef(item)?
+                if inner is .Undef {
+                    let text = vm.to_s(item)?
+                    if first && vm.heap.body(text) is .String(s) { out.encoding = vm.heap.strings[s].encoding }
+                    first = false
+                    set_join_append(mut vm, mut out, text)?
+                } else {
+                    first = false
+                    if !vm.start_visit(inner, inner)? { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array join") }
+                    open.push((inner, 0))
+                }
+            }
+        }
+    }
+    for _ in 0..open.len() { vm.end_visit() }
+    result?
+    vm.heap.new_string(Cls.STRING, out)
+}
+
+priv fn set_join_append(mut vm: Vm, mut out: RString, text: Val) fails { Unwind } {
+    if vm.heap.body(text) is .String(s) && vm.heap.strings[s].bytes.len() > RString.MAX_LEN - out.bytes.len() {
+        fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big")
+    }
+    vm.append(mut out, text)?
 }
