@@ -1,0 +1,642 @@
+/// The tokenizers, after `fetch_token` and `fetch_token_in_cc` in Onigmo's `regparse.c`, cut
+/// down to the operators Ruby's syntax turns on.
+namespace ruby.regex
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Eot
+    RawByte
+    Char
+    Str
+    CodePoint
+    AnyChar
+    CharType
+    Backref
+    Call
+    Anchor
+    Repeat
+    Interval
+    Alt
+    Open
+    Close
+    ClassOpen
+    Property
+    Linebreak
+    Grapheme
+    Keep
+    ClassClose
+    ClassRange
+    PosixOpen
+    ClassAnd
+    ClassNested
+}
+
+@derive(Copy)
+priv struct Tok {
+    pub kind: TokKind = .Eot
+    pub escaped: bool = false
+    /// 8 or 16 for a raw byte: sequences only join when the notation matches.
+    pub base: u8 = 0
+    /// Where the token's literal text starts.
+    pub back: u64 = 0
+    pub code: u32 = 0
+    /// Property number, or anchor kind.
+    pub ctype: u32 = 0
+    pub negate: bool = false
+    pub lower: i32 = 0
+    pub upper: i32 = 0
+    pub greedy: bool = true
+    pub possessive: bool = false
+    /// Group number of a back reference or call.
+    pub num: i32 = 0
+    /// Index of the name a back reference used.
+    pub name: Option<u64> = .None
+    pub level: Option<i32> = .None
+    pub relative: bool = false
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// Parser state (Onigmo's `ScanEnv` plus the read position).
+priv struct Scan {
+    pub t: Tree
+    pub pat: Vec<u8>
+    pub at: u64
+    pub opt: u32
+    pub depth: u64
+    /// Total bytes of class ranges so far; see `count_class`.
+    pub class_bytes: u64
+}
+
+/// Onigmo's `DEFAULT_PARSE_DEPTH_LIMIT`.
+priv const MAX_DEPTH: u64 = 4096
+priv const MAX_BACKREF: i32 = 1000
+priv const MAX_REPEAT: i32 = 100_000
+priv const INT_MAX: u32 = 0x7fff_ffff
+
+@inline
+priv fn done(s: Scan) -> bool { s.at >= s.pat.len() }
+
+@inline
+priv fn peek(s: Scan) -> u32 {
+    if s.at >= s.pat.len() { 0 } else { code_at(s.t.enc, s.pat, s.at, s.pat.len()) }
+}
+
+@inline
+priv fn skip(mut s: Scan) { s.at += char_len(s.t.enc, s.pat, s.at, s.pat.len()) }
+
+@inline
+priv fn fetch(mut s: Scan) -> u32 {
+    let c: u32 = peek(s)
+    skip(mut s)
+    c
+}
+
+/// Onigmo counts every Unicode digit as one here, and reads its value as if it were ASCII.
+@inline
+priv fn is_number(s: Scan, c: u32) -> bool { is_digit(c) || (c >= 0x80 && code_is(s.t.enc, c, CT_DIGIT)) }
+
+/// A decimal number, or -1 when it does not fit an `int`.
+priv fn scan_number(mut s: Scan, end: u64) -> i32 {
+    let v: u32 = 0
+    while s.at < end {
+        let c: u32 = peek(s)
+        if !is_number(s, c) { break }
+        let d: u32 = c - '0'
+        if (INT_MAX - d) / 10 < v { return -1 }
+        v = v * 10 + d
+        skip(mut s)
+    }
+    v.to_i32()
+}
+
+/// Read `{n,m}` after its brace. Answers false when the text is no interval, which Ruby then
+/// reads as plain characters.
+priv fn scan_interval(mut s: Scan, mut tok: Tok, mut fixed: bool) -> bool fails { Fault } {
+    let start: u64 = s.at
+    let end: u64 = s.pat.len()
+    fixed = false
+    if done(s) { return false }
+    let low: i32 = scan_number(mut s, end)
+    if low < 0 || low > MAX_REPEAT { fail fault(.TooBigNumberForRepeatRange) }
+    let no_low: bool = s.at == start
+    let up: i32 = low
+    if done(s) { return undo(mut s, start) }
+    if peek(s) == ',' {
+        s.at += 1
+        let from: u64 = s.at
+        up = scan_number(mut s, end)
+        if up < 0 || up > MAX_REPEAT { fail fault(.TooBigNumberForRepeatRange) }
+        if s.at == from {
+            if no_low { return undo(mut s, start) }
+            up = INFINITE
+        }
+    } else {
+        if no_low { return undo(mut s, start) }
+        fixed = true
+    }
+    if done(s) || peek(s) != '}' { return undo(mut s, start) }
+    s.at += 1
+    if up != INFINITE && low > up { fail fault(.UpperSmallerThanLowerInRepeatRange) }
+    tok.kind = .Interval
+    tok.lower = low
+    tok.upper = up
+    true
+}
+
+priv fn undo(mut s: Scan, at: u64) -> bool {
+    s.at = at
+    false
+}
+
+/// `\M-x`, `\C-x`, `\cx` or a one-letter escape, from just past the backslash.
+priv fn scan_escaped(mut s: Scan) -> u32 fails { Fault } {
+    // The nested forms apply inside out, so remember them and undo the stack afterwards.
+    let wraps: Vec<bool> = []
+    let c: u32 = 0
+    while true {
+        if done(s) { fail fault(.EndPatternAtEscape) }
+        c = fetch(mut s)
+        if c == 'M' {
+            if done(s) { fail fault(.EndPatternAtMeta) }
+            if fetch(mut s) != '-' { fail fault(.MetaCodeSyntax) }
+            if done(s) { fail fault(.EndPatternAtMeta) }
+            c = fetch(mut s)
+            wraps.push(true)
+            if c == '\\' { continue }
+            break
+        }
+        if c == 'C' || c == 'c' {
+            if c == 'C' {
+                if done(s) { fail fault(.EndPatternAtControl) }
+                if fetch(mut s) != '-' { fail fault(.ControlCodeSyntax) }
+            }
+            if done(s) { fail fault(.EndPatternAtControl) }
+            c = fetch(mut s)
+            if c == '?' {
+                c = 0x7f
+                break
+            }
+            wraps.push(false)
+            if c == '\\' { continue }
+            break
+        }
+        c = match c {
+            'n' => 10, 't' => 9, 'r' => 13, 'f' => 12, 'a' => 7, 'b' => 8, 'e' => 27, 'v' => 11,
+            _ => c,
+        }
+        break
+    }
+    while wraps.try_pop() is .Some(meta) { c = if meta { (c & 0xff) | 0x80 } else { c & 0x9f } }
+    c
+}
+
+/// Up to `max` hexadecimal digits.
+priv fn scan_hex_digits(mut s: Scan, max: u64) -> u32 {
+    let (v, n): (u32, u64) = scan_hex(s.pat, s.at, max)
+    s.at += n
+    v
+}
+
+/// Up to `max` octal digits; refuses a value above 0xff.
+priv fn scan_octal_byte(mut s: Scan, max: u64) -> u32 fails { Fault } {
+    let v: u32 = 0
+    let n: u64 = 0
+    while n < max && !done(s) && s.pat[s.at] >= '0' && s.pat[s.at] <= '7' {
+        v = v * 8 + (s.pat[s.at] - '0').to_u32()
+        s.at += 1
+        n += 1
+    }
+    if v > 0xff { fail fault(.TooBigNumber) }
+    v
+}
+
+/// Read `\xHH` after the `x`. `\x{H...}` is Onigmo's own notation; Ruby's escape pass refuses it
+/// first, so only the two-digit form can arrive here.
+priv fn hex_token(mut s: Scan, mut tok: Tok) {
+    tok.kind = .RawByte
+    tok.base = 16
+    tok.code = scan_hex_digits(mut s, 2)
+}
+
+/// Read `\p{` or `\P{` with its optional `^`, after the letter. Answers false without a brace.
+priv fn property_token(mut s: Scan, mut tok: Tok, letter: u32) -> bool {
+    if peek(s) != '{' { return false }
+    s.at += 1
+    tok.kind = .Property
+    tok.negate = letter == 'P'
+    if !done(s) && peek(s) == '^' {
+        s.at += 1
+        tok.negate = !tok.negate
+    }
+    true
+}
+
+/// The shorthand classes shared by both tokenizers.
+priv fn shorthand(mut tok: Tok, c: u32) -> bool {
+    let ctype: u32 = match c {
+        'w' | 'W' => CT_WORD,
+        'd' | 'D' => CT_DIGIT,
+        's' | 'S' => CT_SPACE,
+        'h' | 'H' => CT_XDIGIT,
+        _ => return false,
+    }
+    tok.kind = .CharType
+    tok.ctype = ctype
+    tok.negate = c < 'a'
+    true
+}
+
+/// Next token inside `[...]`.
+priv fn class_token(mut s: Scan) -> Tok fails { Fault } {
+    let tok: Tok = Tok {}
+    if done(s) { return tok }
+    let c: u32 = fetch(mut s)
+    tok.kind = .Char
+    tok.code = c
+    match c {
+        ']' => { tok.kind = .ClassClose },
+        '-' => { tok.kind = .ClassRange },
+        '[' => {
+            tok.kind = .ClassNested
+            if peek(s) == ':' {
+                tok.back = s.at
+                if posix_closes(s, s.at + 1) {
+                    s.at += 1
+                    tok.kind = .PosixOpen
+                }
+            }
+        },
+        '&' => {
+            if !done(s) && peek(s) == '&' {
+                s.at += 1
+                tok.kind = .ClassAnd
+            }
+        },
+        '\\' => {
+            if done(s) { fail fault(.EndPatternAtEscape) }
+            let before: u64 = s.at
+            c = fetch(mut s)
+            tok.escaped = true
+            tok.code = c
+            if shorthand(mut tok, c) { return tok }
+            match c {
+                'p' | 'P' => { let _ = property_token(mut s, mut tok, c) },
+                'x' => if !done(s) { hex_token(mut s, mut tok) },
+                'u' | 'o' => (),
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    s.at = before
+                    tok.kind = .RawByte
+                    tok.base = 8
+                    tok.code = scan_octal_byte(mut s, 3)?
+                },
+                _ => {
+                    s.at = before
+                    let v: u32 = scan_escaped(mut s)?
+                    if v != tok.code {
+                        tok.code = v
+                        tok.kind = .CodePoint
+                    }
+                },
+            }
+        },
+        _ => (),
+    }
+    tok
+}
+
+/// Whether `:]` comes before an unescaped `]` (Onigmo's `str_exist_check_with_esc`).
+priv fn posix_closes(s: Scan, from: u64) -> bool {
+    let p: u64 = from
+    let end: u64 = s.pat.len()
+    let escaped: bool = false
+    while p < end {
+        let b: u8 = s.pat[p]
+        if escaped {
+            escaped = false
+        } else if b == ':' {
+            if p + 1 < end && s.pat[p + 1] == ']' { return true }
+        } else if b == ']' {
+            return false
+        } else if b == '\\' {
+            escaped = true
+        }
+        p += char_len(s.t.enc, s.pat, p, end)
+    }
+    false
+}
+
+/// Next token outside a class.
+priv fn next_token(mut s: Scan) -> Tok fails { Fault } {
+    while true {
+        let tok: Tok = Tok {}
+        if done(s) { return tok }
+        tok.kind = .Str
+        tok.back = s.at
+        let c: u32 = fetch(mut s)
+        tok.code = c
+        match c {
+            '\\' => return escape_token(mut s, tok)?,
+            '.' => { tok.kind = .AnyChar },
+            '*' => repeat_token(mut s, mut tok, 0, INFINITE),
+            '+' => repeat_token(mut s, mut tok, 1, INFINITE),
+            '?' => repeat_token(mut s, mut tok, 0, 1),
+            '{' => {
+                let fixed: bool = false
+                if scan_interval(mut s, mut tok, mut fixed)? {
+                    // `{n}?` is `(?:x{n})?`, not a lazy interval, and `{n,m}+` is not possessive.
+                    if !fixed && peek(s) == '?' {
+                        s.at += 1
+                        tok.greedy = false
+                    }
+                }
+            },
+            '|' => { tok.kind = .Alt },
+            '(' => {
+                if peek(s) == '?' && s.at + 1 < s.pat.len() && s.pat[s.at + 1] == '#' {
+                    s.at += 2
+                    skip_comment(mut s)?
+                    continue
+                }
+                tok.kind = .Open
+            },
+            ')' => { tok.kind = .Close },
+            '^' => anchor_token(mut tok, AN_BEGIN_LINE),
+            '$' => anchor_token(mut tok, AN_END_LINE),
+            '[' => { tok.kind = .ClassOpen },
+            '#' => {
+                if (s.opt & OPT_EXTEND) != 0 {
+                    while !done(s) && fetch(mut s) != '\n' {}
+                    continue
+                }
+            },
+            ' ' | '\t' | '\n' | '\r' | 12 => if (s.opt & OPT_EXTEND) != 0 { continue },
+            _ => (),
+        }
+        return tok
+    }
+    Tok {}
+}
+
+priv fn skip_comment(mut s: Scan) fails { Fault } {
+    while true {
+        if done(s) { fail fault(.EndPatternInGroup) }
+        let c: u32 = fetch(mut s)
+        if c == ')' { return }
+        if c == '\\' && !done(s) { skip(mut s) }
+    }
+}
+
+priv fn anchor_token(mut tok: Tok, kind: u32) {
+    tok.kind = .Anchor
+    tok.ctype = kind
+}
+
+/// `*`, `+` or `?`, with a lazy `?` or a possessive `+` after it.
+priv fn repeat_token(mut s: Scan, mut tok: Tok, lower: i32, upper: i32) {
+    tok.kind = .Repeat
+    tok.lower = lower
+    tok.upper = upper
+    if peek(s) == '?' {
+        s.at += 1
+        tok.greedy = false
+    } else if peek(s) == '+' {
+        s.at += 1
+        tok.possessive = true
+    }
+}
+
+/// The token for a backslash; `s.at` is just past it.
+priv fn escape_token(mut s: Scan, first: Tok) -> Tok fails { Fault } {
+    let tok: Tok = first
+    if done(s) { fail fault(.EndPatternAtEscape) }
+    tok.back = s.at
+    let c: u32 = fetch(mut s)
+    tok.code = c
+    tok.escaped = true
+    if shorthand(mut tok, c) { return tok }
+    match c {
+        'b' | 'B' => {
+            anchor_token(mut tok, if c == 'b' { AN_WORD_BOUND } else { AN_NOT_WORD_BOUND })
+            tok.negate = (s.opt & OPT_ASCII_RANGE) != 0 && (s.opt & OPT_WORD_ALL) == 0
+        },
+        'A' => anchor_token(mut tok, AN_BEGIN_BUF),
+        'Z' => anchor_token(mut tok, AN_SEMI_END_BUF),
+        'z' => anchor_token(mut tok, AN_END_BUF),
+        'G' => anchor_token(mut tok, AN_BEGIN_POSITION),
+        'x' => if !done(s) { hex_token(mut s, mut tok) },
+        'u' | 'o' | 'Q' | '*' | '+' | '?' | '{' | '|' | '(' | ')' | '<' | '>' | '`' | '\'' => (),
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => number_token(mut s, mut tok)?,
+        '0' => {
+            tok.kind = .RawByte
+            tok.base = 8
+            tok.code = scan_octal_byte(mut s, 2)?
+        },
+        'k' => {
+            if peek(s) == '<' || peek(s) == '\'' {
+                let open: u32 = fetch(mut s)
+                backref_token(mut s, mut tok, open)?
+            }
+        },
+        'g' => {
+            if peek(s) == '<' || peek(s) == '\'' {
+                let open: u32 = fetch(mut s)
+                call_token(mut s, mut tok, open)?
+            }
+        },
+        'p' | 'P' => { let _ = property_token(mut s, mut tok, c) },
+        'R' => { tok.kind = .Linebreak },
+        'X' => { tok.kind = .Grapheme },
+        'K' => { tok.kind = .Keep },
+        _ => {
+            s.at = tok.back
+            let v: u32 = scan_escaped(mut s)?
+            if v != c {
+                tok.kind = .CodePoint
+                tok.code = v
+            } else {
+                s.at = tok.back + char_len(s.t.enc, s.pat, tok.back, s.pat.len())
+            }
+        },
+    }
+    tok
+}
+
+/// `\1` and up: a back reference when that many groups exist or it has one digit, else octal.
+priv fn number_token(mut s: Scan, mut tok: Tok) fails { Fault } {
+    s.at = tok.back
+    let v: i32 = scan_number(mut s, s.pat.len())
+    if v >= 0 && v <= MAX_BACKREF && (v <= s.t.num_mem || v <= 9) {
+        tok.kind = .Backref
+        tok.num = v
+        return
+    }
+    s.at = tok.back
+    if tok.code == '8' || tok.code == '9' {
+        s.at += 1
+        return
+    }
+    tok.kind = .RawByte
+    tok.base = 8
+    tok.code = scan_octal_byte(mut s, 3)?
+}
+
+/// The character that closes a name opened by `<`, `'` or `(`.
+priv fn name_close(open: u32) -> u32 {
+    if open == '<' { return '>' }
+    if open == '(' { return ')' }
+    open
+}
+
+priv fn name_fault(why: Refusal, from: u64, to: u64) -> Fault { Fault { why, from, to } }
+
+/// Read a group name or number up to its closing character, which is consumed. Answers the
+/// number, or 0 for a name, with the name's span in `from..to`.
+priv fn scan_name(mut s: Scan, open: u32, mut from: u64, mut to: u64, numbers: bool) -> i32 fails { Fault } {
+    let close: u32 = name_close(open)
+    let start: u64 = s.at
+    from = start
+    if done(s) { fail fault(.EmptyGroupName) }
+    let c: u32 = fetch(mut s)
+    if c == close { fail fault(.EmptyGroupName) }
+    let numeric: bool = false
+    let sign: i32 = 1
+    let bare: bool = false
+    let digits: u64 = start
+    if is_number(s, c) || c == '-' {
+        if !numbers { fail skip_bad_name(mut s, .InvalidGroupName, start, close) }
+        numeric = true
+        if c == '-' {
+            sign = -1
+            bare = true
+            digits = s.at
+        }
+    }
+    let stop: u64 = s.pat.len()
+    while !done(s) {
+        stop = s.at
+        c = fetch(mut s)
+        if c == close || c == ')' {
+            if bare { fail skip_bad_name(mut s, .InvalidGroupName, start, close) }
+            break
+        }
+        if numeric {
+            if !is_number(s, c) {
+                let why: Refusal = if is_word_code(s.t.enc, c) { .InvalidGroupName } else { .InvalidCharInGroupName }
+                fail skip_bad_name(mut s, why, start, close)
+            }
+            bare = false
+        }
+    }
+    if c != close { fail name_fault(.InvalidGroupName, start, s.pat.len()) }
+    to = stop
+    if !numeric { return 0 }
+    let after: u64 = s.at
+    s.at = digits
+    let v: i32 = scan_number(mut s, stop)
+    s.at = after
+    if v < 0 { fail fault(.TooBigNumber) }
+    if v == 0 { fail name_fault(.InvalidGroupName, start, stop) }
+    v * sign
+}
+
+/// Find the end of a bad name, for the message.
+priv fn skip_bad_name(mut s: Scan, why: Refusal, start: u64, close: u32) -> Fault {
+    let stop: u64 = s.pat.len()
+    while !done(s) {
+        stop = s.at
+        let c: u32 = fetch(mut s)
+        if c == close || c == ')' { break }
+    }
+    name_fault(why, start, if done(s) { s.pat.len() } else { stop })
+}
+
+/// Turn a relative group number into an absolute one, or refuse.
+priv fn absolute(s: Scan, rel: i32) -> i32 fails { Fault } {
+    let n: i32 = s.t.num_mem + 1 + rel
+    if n <= 0 { fail fault(.InvalidBackref) }
+    n
+}
+
+/// `\k<name>`, `\k<n>`, `\k<-n>`, each with an optional `+level` or `-level`.
+priv fn backref_token(mut s: Scan, mut tok: Tok, open: u32) fails { Fault } {
+    let close: u32 = name_close(open)
+    let start: u64 = s.at
+    let end: u64 = s.pat.len()
+    if done(s) { fail fault(.EmptyGroupName) }
+    let c: u32 = fetch(mut s)
+    if c == close { fail fault(.EmptyGroupName) }
+    let bad: Option<Refusal> = .None
+    let numeric: bool = is_number(s, c) || c == '-'
+    let bare: bool = c == '-'
+    let digits: u64 = if bare { s.at } else { start }
+    let stop: u64 = end
+    while !done(s) {
+        stop = s.at
+        c = fetch(mut s)
+        if c == close || c == ')' || c == '+' || c == '-' {
+            if bare { bad = .Some(.InvalidGroupName) }
+            break
+        }
+        if numeric {
+            if is_number(s, c) {
+                bare = false
+            } else {
+                bad = .Some(.InvalidGroupName)
+                numeric = false
+                bare = false
+            }
+        }
+    }
+    if bad is .None && c != close {
+        let ok: bool = false
+        if c == '+' || c == '-' {
+            let sign: i32 = if c == '-' { -1 } else { 1 }
+            if done(s) { fail name_fault(.InvalidCharInGroupName, start, stop) }
+            if is_number(s, peek(s)) {
+                let level: i32 = scan_number(mut s, end)
+                if level < 0 { fail fault(.TooBigNumber) }
+                tok.level = .Some(level * sign)
+                ok = !done(s) && fetch(mut s) == close
+            }
+        }
+        if !ok { fail name_fault(.InvalidGroupName, start, end) }
+    }
+    if bad is .Some(why) { fail name_fault(why, start, stop) }
+    tok.kind = .Backref
+    tok.from = start
+    tok.to = stop
+    if numeric {
+        let after: u64 = s.at
+        s.at = digits
+        let v: i32 = scan_number(mut s, stop)
+        s.at = after
+        if v < 0 { fail fault(.TooBigNumber) }
+        if v == 0 { fail name_fault(.InvalidGroupName, start, end) }
+        tok.num = if s.pat[start] == '-' { absolute(s, 0 - v)? } else { v }
+        return
+    }
+    let .Some(i) = find_name(s.t, s.pat.view_of()[start..stop]) else {
+        fail name_fault(.UndefinedNameReference, start, stop)
+    }
+    tok.name = .Some(i)
+}
+
+/// `\g<name>`, `\g<n>`, `\g<+n>`, `\g<-n>` and `\g<0>`.
+priv fn call_token(mut s: Scan, mut tok: Tok, open: u32) fails { Fault } {
+    let whole: bool = false
+    if peek(s) == '0' {
+        s.at += 1
+        if peek(s) == name_close(open) {
+            s.at += 1
+            whole = true
+            tok.from = s.at
+            tok.to = s.at
+        }
+    } else if peek(s) == '+' {
+        s.at += 1
+        tok.relative = true
+    }
+    if !whole { tok.num = scan_name(mut s, open, mut tok.from, mut tok.to, true)? }
+    tok.kind = .Call
+}

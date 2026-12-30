@@ -1,0 +1,212 @@
+/// Compile errors, with CRuby's message texts.
+namespace ruby.regex
+
+/// Why a pattern was refused. The names follow Onigmo's `ONIGERR_*` codes; the last group comes
+/// from the escape pass that Ruby runs first.
+@derive(Copy, Eq)
+pub enum Refusal {
+    InternalBug
+    ParseDepthLimitOver
+    EmptyCharClass
+    PrematureEndOfCharClass
+    EndPatternAtEscape
+    EndPatternAtMeta
+    EndPatternAtControl
+    MetaCodeSyntax
+    ControlCodeSyntax
+    CharClassValueAtEndOfRange
+    UnmatchedRangeSpecifierInCharClass
+    TargetOfRepeatOperatorNotSpecified
+    UnmatchedCloseParenthesis
+    EndPatternWithUnmatchedParenthesis
+    EndPatternInGroup
+    UndefinedGroupOption
+    InvalidPosixBracketType
+    InvalidLookBehindPattern
+    InvalidConditionPattern
+    TooBigNumber
+    TooBigNumberForRepeatRange
+    UpperSmallerThanLowerInRepeatRange
+    EmptyRangeInCharClass
+    TooManyMultiByteRanges
+    TooShortMultiByteString
+    InvalidBackref
+    NumberedBackrefOrCallNotAllowed
+    TooManyCaptureGroups
+    TooLongWideCharValue
+    TooBigWideCharValue
+    InvalidCodePointValue
+    EmptyGroupName
+    InvalidGroupName
+    InvalidCharInGroupName
+    UndefinedNameReference
+    UndefinedGroupReference
+    MultiplexDefinitionNameCall
+    NeverEndingRecursion
+    InvalidCharPropertyName
+    TooManyRangeRepeat
+    TooManyNullCheck
+    TooBigCompiledProgram
+    /// This engine's own limit: compiling took more work than any sensible pattern needs.
+    TooMuchWork
+    InvalidMultibyteCharacter
+    TooShortEscapeSequence
+    TooShortEscapedMultibyteCharacter
+    InvalidHexEscape
+    DuplicateMetaEscape
+    TooShortMetaEscape
+    TooShortControlEscape
+    DuplicateControlEscape
+    UnexpectedEscapeSequence
+    InvalidEscapeCode
+    InvalidMultibyteEscape
+    EscapedNonAsciiInUtf8
+    InvalidUnicodeRange
+    Utf8CharacterInNonUtf8
+    InvalidUnicodeList
+    InvalidUnicodeEscape
+    NonAsciiInUtf8
+    IncompatibleEncoding
+    NonAsciiInNoEncoding
+}
+
+/// A refusal on its way out of the compiler. `from..to` is the part of the escaped pattern that
+/// CRuby quotes in the message.
+@derive(Copy)
+priv struct Fault {
+    pub why: Refusal
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+priv fn fault(why: Refusal) -> Fault { Fault { why } }
+
+/// CRuby's text for a refusal. `%n` stands for the quoted part of the pattern.
+pub fn Refusal.template(why: Refusal) -> str {
+    match why {
+        .InternalBug => "internal parser error (bug)",
+        .ParseDepthLimitOver => "parse depth limit over",
+        .EmptyCharClass => "empty char-class",
+        .PrematureEndOfCharClass => "premature end of char-class",
+        .EndPatternAtEscape => "end pattern at escape",
+        .EndPatternAtMeta => "end pattern at meta",
+        .EndPatternAtControl => "end pattern at control",
+        .MetaCodeSyntax => "invalid meta-code syntax",
+        .ControlCodeSyntax => "invalid control-code syntax",
+        .CharClassValueAtEndOfRange => "char-class value at end of range",
+        .UnmatchedRangeSpecifierInCharClass => "unmatched range specifier in char-class",
+        .TargetOfRepeatOperatorNotSpecified => "target of repeat operator is not specified",
+        .UnmatchedCloseParenthesis => "unmatched close parenthesis",
+        .EndPatternWithUnmatchedParenthesis => "end pattern with unmatched parenthesis",
+        .EndPatternInGroup => "end pattern in group",
+        .UndefinedGroupOption => "undefined group option",
+        .InvalidPosixBracketType => "invalid POSIX bracket type",
+        .InvalidLookBehindPattern => "invalid pattern in look-behind",
+        .InvalidConditionPattern => "invalid conditional pattern",
+        .TooBigNumber => "too big number",
+        .TooBigNumberForRepeatRange => "too big number for repeat range",
+        .UpperSmallerThanLowerInRepeatRange => "upper is smaller than lower in repeat range",
+        .EmptyRangeInCharClass => "empty range in char class",
+        .TooManyMultiByteRanges => "too many multibyte code ranges are specified",
+        .TooShortMultiByteString => "too short multibyte code string",
+        .InvalidBackref => "invalid backref number/name",
+        .NumberedBackrefOrCallNotAllowed => "numbered backref/call is not allowed. (use name)",
+        .TooManyCaptureGroups => "too many capture groups are specified",
+        .TooLongWideCharValue => "too long wide-char value",
+        .TooBigWideCharValue => "too big wide-char value",
+        .InvalidCodePointValue => "invalid code point value",
+        .EmptyGroupName => "group name is empty",
+        .InvalidGroupName => "invalid group name <%n>",
+        .InvalidCharInGroupName => "invalid char in group name <%n>",
+        .UndefinedNameReference => "undefined name <%n> reference",
+        .UndefinedGroupReference => "undefined group <%n> reference",
+        .MultiplexDefinitionNameCall => "multiplex definition name <%n> call",
+        .NeverEndingRecursion => "never ending recursion",
+        .InvalidCharPropertyName => "invalid character property name {%n}",
+        .TooManyRangeRepeat => "too many range repeat",
+        .TooManyNullCheck => "too many null check",
+        .TooBigCompiledProgram => "too big compiled program",
+        .TooMuchWork => "pattern takes too much work to compile",
+        .InvalidMultibyteCharacter => "invalid multibyte character",
+        .TooShortEscapeSequence => "too short escape sequence",
+        .TooShortEscapedMultibyteCharacter => "too short escaped multibyte character",
+        .InvalidHexEscape => "invalid hex escape",
+        .DuplicateMetaEscape => "duplicate meta escape",
+        .TooShortMetaEscape => "too short meta escape",
+        .TooShortControlEscape => "too short control escape",
+        .DuplicateControlEscape => "duplicate control escape",
+        .UnexpectedEscapeSequence => "unexpected escape sequence",
+        .InvalidEscapeCode => "invalid escape code",
+        .InvalidMultibyteEscape => "invalid multibyte escape",
+        .EscapedNonAsciiInUtf8 => "escaped non ASCII character in UTF-8 regexp",
+        .InvalidUnicodeRange => "invalid Unicode range",
+        .Utf8CharacterInNonUtf8 => "UTF-8 character in non UTF-8 regexp",
+        .InvalidUnicodeList => "invalid Unicode list",
+        .InvalidUnicodeEscape => "invalid Unicode escape",
+        .NonAsciiInUtf8 => "non ASCII character in UTF-8 regexp",
+        .IncompatibleEncoding => "incompatible character encoding",
+        .NonAsciiInNoEncoding => "/.../n has a non escaped non ASCII character in non ASCII-8BIT script",
+    }
+}
+
+/// Longest part of a pattern that a message quotes.
+priv const MAX_QUOTED: u64 = 47
+
+/// CRuby's whole message for a refused pattern, such as `empty char-class: /[]/`.
+pub fn CompileError.message(e: CompileError, source: [u8], options: Options, enc: Encoding) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let text: Vec<u8> = std.bytes.of_str(Refusal.template(e.why))
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '%' && i + 1 < text.len() && text[i + 1] == 'n' {
+            out.push_bytes(e.quoted.view_of()[..std.num.min(e.quoted.len(), MAX_QUOTED)])
+            if e.quoted.len() > MAX_QUOTED { out.push_bytes(std.bytes.of_str("...")) }
+            i += 2
+            continue
+        }
+        out.push(text[i])
+        i += 1
+    }
+    out.push_bytes(std.bytes.of_str(": /"))
+    out.push_bytes(Regex.escape_source(source, enc))
+    out.push('/')
+    if options.multiline { out.push('m') }
+    if options.ignore_case { out.push('i') }
+    if options.extended { out.push('x') }
+    out
+}
+
+/// The source as `Regexp#inspect` writes it between its slashes.
+pub fn Regex.escape_source(source: [u8], enc: Encoding) -> Vec<u8> {
+    let plain: bool = Encoding.code_range(enc, source) != .Broken
+    for b in source {
+        if b == '/' || b < 0x20 || b == 0x7f || (b >= 0x80 && !(enc is .Utf8)) { plain = false }
+    }
+    if plain { return source.to_vec() }
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    while p < source.len() {
+        let b: u8 = source[p]
+        let n: i32 = precise_len(enc, source, p, source.len())
+        let len: u64 = if n < 1 { 1 } else { n.to_u64() }
+        if b == '\\' && p + 1 < source.len() {
+            len = 1 + std.num.max(precise_len(enc, source, p + 1, source.len()), 1).to_u64()
+            out.push_bytes(source[p..p + len])
+        } else if b >= 0x80 && n > 1 {
+            let code: u32 = code_at(enc, source, p, source.len())
+            out.push_bytes(std.bytes.of_str(if code < 0x1_0000 { "\\u" } else { "\\u{" }))
+            out.push_hex(code.to_u64(), if code < 0x1_0000 { 4 } else { 1 }, .Upper)
+            if code >= 0x1_0000 { out.push('}') }
+        } else if b == '/' {
+            out.push('\\')
+            out.push('/')
+        } else if (b >= 0x20 && b < 0x7f) || (b >= 9 && b <= 13) {
+            out.push(b)
+        } else {
+            out.push_bytes(std.bytes.of_str("\\x"))
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+        p += len
+    }
+    out
+}

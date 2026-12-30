@@ -1,0 +1,8 @@
+/// The probe program that `text/build-probe.sh` builds: one operation per input line, for diffs
+/// against `text/reference.rb`.
+Package {
+    name: "ruby.text_probe"
+    entry: "ruby.text_probe.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "ruby.num" }, Dep { name: "ruby.text" }]
+}

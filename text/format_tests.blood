@@ -1,0 +1,132 @@
+namespace ruby.text
+
+priv enum Sample {
+    Whole(ruby.num.Int)
+    Real(f64)
+    Text(str)
+}
+
+/// Formats with the same value for every directive, or shows the error.
+priv fn one(format: str, value: Sample) -> str {
+    let f = Format.new(format, .Utf8, 1)
+    try {
+        while !(f.next()? is .Done) {
+            match value {
+                .Whole(x) => f.put_int(x)?,
+                .Real(x) => f.put_float(x)?,
+                .Text(x) => f.put_str(x, .Utf8)?,
+            }
+        }
+    } catch { e => return error_text(e) }
+    let (bytes, _) = f.finish()
+    shown(bytes)
+}
+
+priv fn with_int(format: str, x: i64) -> str { one(format, .Whole(.Small(x))) }
+
+priv fn with_float(format: str, x: f64) -> str { one(format, .Real(x)) }
+
+priv fn with_str(format: str, x: str) -> str { one(format, .Text(x.clone())) }
+
+test "integers" {
+    assert with_int("%5d|", 42) == "   42|"
+    assert with_int("%-5d|", 42) == "42   |"
+    assert with_int("%+05d", 42) == "+0042"
+    assert with_int("%.4d", -7) == "-0007"
+    assert with_int("%x", -255) == "..f01"
+    assert with_int("%#X", 255) == "0XFF"
+    assert with_int("%08b", -5) == "..111011"
+    assert with_int("%o", -8) == "..70"
+    assert with_int("%+x", -255) == "-ff"
+    assert with_int("%#.0o", 0) == "0"
+    assert with_int("%.10x", -1) == "..ffffffff"
+}
+
+test "floats round as CRuby does" {
+    assert with_float("%.2f", 3.14159) == "3.14"
+    assert with_float("%.0f", 0.5) == "0"
+    assert with_float("%.0f", 1.5) == "2"
+    assert with_float("%.2f", 2.675) == "2.68"
+    assert with_float("%.3f", 0.0505) == "0.050"
+    assert with_float("%.2g", 805.0) == "8.0e+02"
+    assert with_float("%g", 1e-5) == "1e-05"
+    assert with_float("%#g", 1.0) == "1.00000"
+    assert with_float("%010.3e", -1234.5) == "-1.234e+03"
+    assert with_float("%a", 1.0) == "0x1p+0"
+    assert with_float("%.3a", 0.1) == "0x1.99ap-4"
+    // CRuby loses the lowest bit at 13 digits.
+    let odd = std.f64.from_bits(0xc43a_f0cf_3423_0dd9)
+    assert with_float("%.12a", odd) == "-0x1.af0cf34230dep+68"
+    assert with_float("%.13a", odd) == "-0x1.af0cf34230dd8p+68"
+    assert with_float("%.14a", odd) == "-0x1.af0cf34230dd90p+68"
+    assert with_float("%+5.1f|", std.f64.INFINITY) == " +Inf|"
+    assert with_float("%05f", std.f64.NAN) == "  NaN"
+    assert with_float("%d", 3.99) == "3"
+    assert with_float("%d", std.f64.NAN) == "FloatDomainError: NaN"
+    assert with_float("%.1100f", 1.0).len() == 1102
+}
+
+test "large and exact values" {
+    let big = ruby.num.mul_small(std.i64.MAX, 1000)
+    assert one("%f", .Whole(big)) == "9223372036854775807000.000000"
+}
+
+test "strings" {
+    assert with_str("%5s|", "日本") == "   日本|"
+    assert with_str("%-4s|", "é") == "é   |"
+    assert with_str("%.1s", "日本") == "日"
+    assert with_str("%c", "日本") == "日"
+    assert with_int("%c", 0x1f600) == "😀"
+    assert with_int("%c", -1) == "ArgumentError: invalid character"
+    assert with_str("%d", "0x1f") == "31"
+    assert with_str("%d", "x") == "ArgumentError: invalid value for Integer(): \"x\""
+}
+
+test "malformed and mixed directives" {
+    assert with_int("%", 1) == "ArgumentError: incomplete format specifier; use %% (double %) instead"
+    assert with_int("%z", 1) == "ArgumentError: malformed format string - %z"
+    assert with_int("%5", 1) == "ArgumentError: malformed format string - %*[0-9]"
+    assert with_int("%5+d", 1) == "ArgumentError: flag after width"
+    assert with_int("%5%", 1) == "ArgumentError: invalid format character - %"
+    assert with_int("%d %d", 1) == "ArgumentError: too few arguments"
+    assert with_int("%d %1$$d", 1) == "ArgumentError: numbered(1) after unnumbered(1)"
+    assert with_int("%1$$d %d", 1) == "ArgumentError: unnumbered(1) mixed with numbered"
+    assert with_int("%0$$d", 1) == "ArgumentError: malformed format string - %$$"
+    assert with_int("%99999999999d", 1) == "ArgumentError: width too big"
+    assert with_int("%<a", 1) == "ArgumentError: malformed name - unmatched parenthesis"
+    assert with_int("100%% %d", 1) == "100% 1"
+}
+
+test "names, stars and positions" {
+    let f = Format.new("%<a>d-%{b}", .Utf8, 1)
+    assert f.next()? is .Lookup && shown(f.lookup_name()?) == "a"
+    assert f.next()? == FormatStep.Value { arg: .Named, want: .Integer }
+    f.put_int(.Small(1))?
+    assert f.next()? is .Lookup && shown(f.missing_key().message) == "key{b} not found"
+    assert f.next()? == FormatStep.Value { arg: .Named, want: .Str }
+    f.put_str("two", .Utf8)?
+    assert f.next()? is .Done
+    let (named, _) = f.finish()
+    assert shown(named) == "1-two"
+
+    let g = Format.new("%2$$*1$$d|", .Utf8, 2)
+    assert g.next()? == FormatStep.Value { arg: .Index(0), want: .Count }
+    g.put_count(-4)?
+    assert g.next()? == FormatStep.Value { arg: .Index(1), want: .Integer }
+    g.put_int(.Small(7))?
+    assert g.next()? is .Done && !g.has_unused_arguments()
+    let (starred, _) = g.finish()
+    assert shown(starred) == "7   |"
+}
+
+test "arguments can change the encoding" {
+    let f = Format.new("%s", .UsAscii, 1)
+    let _ = f.next()?
+    f.put_str("é", .Utf8)?
+    let (_, encoding) = f.finish()
+    assert encoding is .Utf8
+    let g = Format.new("é%s", .Utf8, 1)
+    let _ = g.next()?
+    assert (try g.put_str(b"\xff", .Binary)) is .Err(e)
+        && error_text(e) == "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)"
+}

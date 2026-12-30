@@ -1,0 +1,6 @@
+/// `ruby.num`: Ruby's Integer over small and big values, and Integer/Float conversions,
+/// with the results and errors of CRuby 4.1.0. Pure Blood.
+Package {
+    name: "ruby.num"
+    caps: []
+}

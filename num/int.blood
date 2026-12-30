@@ -1,0 +1,388 @@
+/// Ruby's Integer: an `i64` when the value fits, a `std.bigint.BigInt` otherwise.
+namespace ruby.num
+
+/// The largest result, in bits, that a power, a left shift or a product may have: the limit of
+/// `std.bigint`. CRuby goes on to 2**34 bits, so results between the two raise `NoMemoryError` here.
+pub const MAX_BITS: u64 = 536_870_912
+
+/// A Ruby Integer. Always normalised: `Big` never holds a value that fits an `i64`, so build one
+/// with [[Int.from_big]] and not with the variant.
+pub enum Int {
+    Small(i64)
+    Big(std.bigint.BigInt)
+}
+
+/// `n` as an Integer. Does not allocate.
+@inline
+pub fn Int.from_i64(n: i64) -> Int { .Small(n) }
+
+/// `n` as an Integer.
+pub fn Int.from_u64(n: u64) -> Int {
+    if n <= 0x7fff_ffff_ffff_ffff { .Small(n.to_i64()) } else { .Big(std.bigint.BigInt.from_u64(n)) }
+}
+
+/// `x` as an Integer, small when it fits.
+pub fn Int.from_big(move x: std.bigint.BigInt) -> Int {
+    if x.bit_len() <= 64 {
+        let low = x.to_i64_wrapping()
+        if x.is_neg() == (low < 0) { return .Small(low) }
+    }
+    .Big(x)
+}
+
+/// The value as an `i64`, or `.None` when it does not fit.
+@inline
+pub fn Int.to_i64(x: Int) -> Option<i64> {
+    match x {
+        .Small(n) => .Some(n),
+        .Big(_) => .None,
+    }
+}
+
+/// An owned big integer with the same value.
+pub fn Int.to_big(x: Int) -> std.bigint.BigInt {
+    match x {
+        .Small(n) => std.bigint.BigInt.from_i64(n),
+        .Big(b) => b.clone(),
+    }
+}
+
+@inline
+pub fn Int.is_zero(x: Int) -> bool { x is .Small(0) }
+
+@inline
+pub fn Int.is_negative(x: Int) -> bool {
+    match x {
+        .Small(n) => n < 0,
+        .Big(b) => b.is_neg(),
+    }
+}
+
+pub fn Int.is_odd(x: Int) -> bool {
+    match x {
+        .Small(n) => (n & 1) != 0,
+        .Big(b) => (b.to_u64_wrapping() & 1) != 0,
+    }
+}
+
+/// Runs `f` on both values as big integers, without copying one that is already big.
+priv fn on_bigs<R>(a: Int, b: Int, f: (std.bigint.BigInt, std.bigint.BigInt) -> R fails E) -> R fails E {
+    match a {
+        .Small(x) => {
+            let left = std.bigint.BigInt.from_i64(x)
+            match b {
+                .Small(y) => f(left, std.bigint.BigInt.from_i64(y))?,
+                .Big(right) => f(left, right)?,
+            }
+        },
+        .Big(left) => match b {
+            .Small(y) => f(left, std.bigint.BigInt.from_i64(y))?,
+            .Big(right) => f(left, right)?,
+        },
+    }
+}
+
+/// `a + b` for two small values. Allocates only when the sum leaves `i64`.
+@inline
+pub fn add_small(a: i64, b: i64) -> Int {
+    let sum = a.wrapping_add(b)
+    if ((a ^ sum) & (b ^ sum)) >= 0 { .Small(sum) } else { add_wide(a, b) }
+}
+
+@cold
+priv fn add_wide(a: i64, b: i64) -> Int {
+    Int.from_big(std.bigint.BigInt.add(std.bigint.BigInt.from_i64(a), std.bigint.BigInt.from_i64(b)))
+}
+
+/// `a - b` for two small values. Allocates only when the difference leaves `i64`.
+@inline
+pub fn sub_small(a: i64, b: i64) -> Int {
+    let difference = a.wrapping_sub(b)
+    if ((a ^ b) & (a ^ difference)) >= 0 { .Small(difference) } else { sub_wide(a, b) }
+}
+
+@cold
+priv fn sub_wide(a: i64, b: i64) -> Int {
+    Int.from_big(std.bigint.BigInt.sub(std.bigint.BigInt.from_i64(a), std.bigint.BigInt.from_i64(b)))
+}
+
+/// `a * b` for two small values. Allocates only when the product leaves `i64`.
+@inline
+pub fn mul_small(a: i64, b: i64) -> Int {
+    try { .Small(std.i64.checked_mul(a, b)?) } catch { std.Overflow {} => mul_wide(a, b) }
+}
+
+@cold
+priv fn mul_wide(a: i64, b: i64) -> Int {
+    Int.from_big(std.bigint.BigInt.mul(std.bigint.BigInt.from_i64(a), std.bigint.BigInt.from_i64(b)))
+}
+
+/// `Integer#/` for two small values: the quotient rounded toward negative infinity.
+@inline
+pub fn div_small(a: i64, b: i64) -> Int fails { RubyError } {
+    if b == 0 { fail RubyError.zero_division() }
+    if b == -1 { return sub_small(0, a) }
+    let quotient = a / b
+    if (a ^ b) < 0 && quotient * b != a { quotient -= 1 }
+    .Small(quotient)
+}
+
+/// `Integer#%` for two small values: the result has the sign of `b`.
+@inline
+pub fn mod_small(a: i64, b: i64) -> Int fails { RubyError } {
+    if b == 0 { fail RubyError.zero_division() }
+    if b == -1 { return .Small(0) }
+    let rest = a % b
+    if rest != 0 && (rest ^ b) < 0 { rest += b }
+    .Small(rest)
+}
+
+/// `Integer#+`.
+@inline
+pub fn Int.add(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) { return add_small(x, y) }
+    on_bigs(a, b, { x, y => Int.from_big(std.bigint.BigInt.add(x, y)) })
+}
+
+/// `Integer#-`.
+@inline
+pub fn Int.sub(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) { return sub_small(x, y) }
+    on_bigs(a, b, { x, y => Int.from_big(std.bigint.BigInt.sub(x, y)) })
+}
+
+/// `Integer#*`. Fails only when the product would pass [[MAX_BITS]].
+@inline
+pub fn Int.mul(a: Int, b: Int) -> Int fails { RubyError } {
+    if a is .Small(x) && b is .Small(y) { return mul_small(x, y) }
+    if a.bit_length() + b.bit_length() > MAX_BITS { fail RubyError.no_memory() }
+    on_bigs(a, b, { x, y => Int.from_big(std.bigint.BigInt.mul(x, y)) })
+}
+
+/// Floor division and modulo of two big integers.
+priv fn big_divmod(x: std.bigint.BigInt, y: std.bigint.BigInt) -> (Int, Int) fails { RubyError } {
+    let (quotient, rest) = x.div_rem(y) catch { std.DivByZero {} => fail RubyError.zero_division() }
+    if !rest.is_zero() && rest.is_neg() != y.is_neg() {
+        quotient = std.bigint.BigInt.sub(quotient, std.bigint.BigInt.one())
+        rest = std.bigint.BigInt.add(rest, y)
+    }
+    (Int.from_big(quotient), Int.from_big(rest))
+}
+
+/// `Integer#divmod`: the floored quotient and the matching modulo.
+pub fn Int.divmod(a: Int, b: Int) -> (Int, Int) fails { RubyError } {
+    if a is .Small(x) && b is .Small(y) { return (div_small(x, y)?, mod_small(x, y)?) }
+    on_bigs(a, b, { x, y => big_divmod(x, y)? })?
+}
+
+/// `Integer#/` and `Integer#div`: rounds toward negative infinity.
+@inline
+pub fn Int.div(a: Int, b: Int) -> Int fails { RubyError } {
+    if a is .Small(x) && b is .Small(y) { return div_small(x, y)? }
+    let (quotient, _) = Int.divmod(a, b)?
+    quotient
+}
+
+/// `Integer#%` and `Integer#modulo`: the result has the sign of `b`.
+@inline
+pub fn Int.modulo(a: Int, b: Int) -> Int fails { RubyError } {
+    if a is .Small(x) && b is .Small(y) { return mod_small(x, y)? }
+    let (_, rest) = Int.divmod(a, b)?
+    rest
+}
+
+/// `Integer#remainder`: the result has the sign of `a`.
+pub fn Int.remainder(a: Int, b: Int) -> Int fails { RubyError } {
+    if a is .Small(x) && b is .Small(y) {
+        if y == 0 { fail RubyError.zero_division() }
+        return .Small(if y == -1 { 0 } else { x % y })
+    }
+    on_bigs(a, b, { x, y =>
+        Int.from_big(x.rem(y) catch { std.DivByZero {} => fail RubyError.zero_division() })
+    })?
+}
+
+/// `Integer#-@`.
+pub fn Int.neg(x: Int) -> Int {
+    match x {
+        .Small(n) => sub_small(0, n),
+        .Big(b) => Int.from_big(b.neg()),
+    }
+}
+
+/// `Integer#abs`.
+pub fn Int.abs(x: Int) -> Int {
+    if x.is_negative() { x.neg() } else { x.clone() }
+}
+
+impl std.Eq for Int {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Small(x) => b is .Small(y) && x == y,
+            .Big(x) => b is .Big(y) && x == y,
+        }
+    }
+}
+
+impl std.Ord for Int {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Small(x) => match b {
+                .Small(y) => x.cmp(y),
+                .Big(y) => if y.is_neg() { .Greater } else { .Less },
+            },
+            .Big(x) => match b {
+                .Small(_) => if x.is_neg() { .Less } else { .Greater },
+                .Big(y) => std.Ord.cmp(x, y),
+            },
+        }
+    }
+
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Hash for Int {
+    fn hash(x: Self) -> u64 {
+        match x {
+            .Small(n) => std.Hash.hash(n),
+            .Big(b) => std.Hash.hash(b),
+        }
+    }
+}
+
+impl std.Show for Int {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Small(n) => std.text.push_i64(mut s, n),
+            .Big(b) => s.push(b.to_str()),
+        }
+    }
+}
+
+/// `Integer#gcd`, never negative.
+pub fn Int.gcd(a: Int, b: Int) -> Int {
+    if a is .Small(x) && b is .Small(y) {
+        return Int.from_u64(gcd_u64(std.i64.unsigned_abs(x), std.i64.unsigned_abs(y)))
+    }
+    let x = a.to_big().abs()
+    let y = b.to_big().abs()
+    while y.bit_len() > 64 {
+        let rest = x.rem(y) ?? std.bigint.BigInt.zero()
+        x = move y
+        y = rest
+    }
+    if y.is_zero() { return Int.from_big(x) }
+    let rest = x.rem(y) ?? std.bigint.BigInt.zero()
+    Int.from_u64(gcd_u64(y.to_u64_wrapping(), rest.to_u64_wrapping()))
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// `Integer#lcm`, never negative.
+pub fn Int.lcm(a: Int, b: Int) -> Int fails { RubyError } {
+    if a.is_zero() || b.is_zero() { return .Small(0) }
+    Int.mul(Int.div(a, Int.gcd(a, b))?, b)?.abs()
+}
+
+/// `Integer.sqrt`: the floor of the square root.
+pub fn Int.isqrt(x: Int) -> Int fails { RubyError } {
+    if x.is_negative() {
+        fail RubyError.new(.MathDomain, "Numerical argument is out of domain - \"isqrt\"")
+    }
+    match x {
+        .Small(n) => Int.from_u64(std.u64.isqrt(n.to_u64())),
+        .Big(b) => {
+            // Newton's method from above, starting at a power of two over the root.
+            let half: u64 = (b.bit_len() + 1) / 2
+            let root = std.bigint.BigInt.one().shl(half)
+            loop {
+                let next = std.bigint.BigInt.add(root, b.div(root) ?? std.bigint.BigInt.zero()).shr(1)
+                if !(std.Ord.cmp(next, root) is .Less) { break }
+                root = next
+            }
+            Int.from_big(root)
+        },
+    }
+}
+
+/// `Integer#digits`: the digits of `x` in `base`, least significant first.
+pub fn Int.digits(x: Int, base: Int) -> Vec<Int> fails { RubyError } {
+    if x.is_negative() { fail RubyError.new(.MathDomain, "out of domain") }
+    if base.is_negative() { fail RubyError.new(.Argument, "negative radix") }
+    let out: Vec<Int> = []
+    match base {
+        .Small(radix) => {
+            if radix < 2 { fail RubyError.new(.Argument, "invalid radix $radix") }
+            match x {
+                .Small(n) => push_digits(mut out, n, radix, 1),
+                .Big(b) => {
+                    // Split off as many digits per big division as fit an i64.
+                    let chunk = radix
+                    let width: u64 = 1
+                    while chunk <= std.i64.MAX / radix {
+                        chunk *= radix
+                        width += 1
+                    }
+                    let divisor = std.bigint.BigInt.from_i64(chunk)
+                    let left = b.clone()
+                    while left.bit_len() > 63 {
+                        let (quotient, rest) = left.div_rem(divisor) catch {
+                            std.DivByZero {} => fail RubyError.zero_division(),
+                        }
+                        push_digits(mut out, rest.to_i64_wrapping(), radix, width)
+                        left = quotient
+                    }
+                    if !left.is_zero() { push_digits(mut out, left.to_i64_wrapping(), radix, 1) }
+                },
+            }
+        },
+        .Big(_) => {
+            let left = x.clone()
+            loop {
+                let (quotient, rest) = left.divmod(base)?
+                out.push(rest)
+                if quotient.is_zero() { break }
+                left = quotient
+            }
+        },
+    }
+    out
+}
+
+/// Pushes the digits of `n`, padded with zeros to `width`.
+priv fn push_digits(mut out: Vec<Int>, n: i64, radix: i64, width: u64) {
+    let left = n
+    let pushed: u64 = 0
+    while left > 0 || pushed < width {
+        out.push(Int.Small(left % radix))
+        left = left / radix
+        pushed += 1
+    }
+}
+
+/// The value as a C `long`, as CRuby's `NUM2LONG` converts it.
+pub fn Int.to_c_long(x: Int) -> i64 fails { RubyError } {
+    match x {
+        .Small(n) => n,
+        .Big(_) => fail RubyError.new(.Range, "bignum too big to convert into 'long'"),
+    }
+}
+
+/// The value as a C `int`, as CRuby's `NUM2INT` converts widths, radixes and digit counts.
+pub fn Int.to_c_int(x: Int) -> i32 fails { RubyError } {
+    let n = x.to_c_long()?
+    if n > std.i32.MAX.to_i64() { fail RubyError.new(.Range, "integer $n too big to convert to 'int'") }
+    if n < std.i32.MIN.to_i64() { fail RubyError.new(.Range, "integer $n too small to convert to 'int'") }
+    n.to_i32()
+}

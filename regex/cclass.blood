@@ -1,0 +1,227 @@
+/// Character classes: a 256-bit set for single-byte characters, and sorted ranges for the rest.
+/// The two halves and the `negated` flag follow Onigmo's `CClassNode`, because which half a
+/// character is looked up in is visible to patterns.
+namespace ruby.regex
+
+priv struct Class {
+    pub bits: [u64; 4]
+    /// Sorted, disjoint, non-adjacent `from, to` pairs. Empty stands for Onigmo's null `mbuf`.
+    pub pairs: Vec<u32>
+    pub negated: bool
+}
+
+/// Onigmo's `ONIG_MAX_MULTI_BYTE_RANGES_NUM`.
+priv const MAX_PAIRS: u64 = 10_000
+
+priv fn new_class() -> Class { Class { bits: [0, 0, 0, 0], pairs: [], negated: false } }
+
+@inline
+priv fn bit_at(bits: [u64; 4], b: u32) -> bool {
+    ((bits[((b >> 6) & 3).to_u64()] >> (b & 63)) & 1) != 0
+}
+
+@inline
+priv fn set_bit(mut bits: [u64; 4], b: u32) {
+    let i: u64 = ((b >> 6) & 3).to_u64()
+    bits[i] = bits[i] | (1u64 << (b & 63))
+}
+
+@inline
+priv fn clear_bit(mut bits: [u64; 4], b: u32) {
+    let i: u64 = ((b >> 6) & 3).to_u64()
+    bits[i] = bits[i] & ~(1u64 << (b & 63))
+}
+
+priv fn set_bits(mut bits: [u64; 4], from: u32, to: u32) {
+    let last: u32 = if to > 0xff { 0xff } else { to }
+    let b: u32 = from
+    while b <= last {
+        set_bit(mut bits, b)
+        b += 1
+    }
+}
+
+priv fn no_bits(bits: [u64; 4]) -> bool { (bits[0] | bits[1] | bits[2] | bits[3]) == 0 }
+
+/// Merge `from..=to` into sorted `pairs`, joining ranges it touches.
+priv fn add_pair(mut pairs: Vec<u32>, a: u32, b: u32) fails { Fault } {
+    let from: u32 = if a > b { b } else { a }
+    let to: u32 = if a > b { a } else { b }
+    let n: u64 = pairs.len() / 2
+    // Tables arrive in order, so most ranges go at the end.
+    if n == 0 || (from > 0 && from - 1 > pairs[n * 2 - 1]) {
+        if n + 1 > MAX_PAIRS { fail fault(.TooManyMultiByteRanges) }
+        pairs.push(from)
+        pairs.push(to)
+        return
+    }
+    let low: u64 = 0
+    let hi: u64 = if from == 0 { 0 } else { n }
+    while low < hi {
+        let mid: u64 = (low + hi) >> 1
+        if from - 1 > pairs[mid * 2 + 1] { low = mid + 1 } else { hi = mid }
+    }
+    let high: u64 = if to == LAST_CODE { n } else { low }
+    let top: u64 = n
+    while high < top {
+        let mid: u64 = (high + top) >> 1
+        if to + 1 >= pairs[mid * 2] { high = mid + 1 } else { top = mid }
+    }
+    // Pairs `low..high` touch the new one.
+    if high == low {
+        if n + 1 > MAX_PAIRS { fail fault(.TooManyMultiByteRanges) }
+        pairs.push(0)
+        pairs.push(0)
+        pairs.copy_within(low * 2 + 2, low * 2, (n - low) * 2)
+        pairs[low * 2] = from
+        pairs[low * 2 + 1] = to
+        return
+    }
+    let new_from: u32 = if pairs[low * 2] < from { pairs[low * 2] } else { from }
+    let new_to: u32 = if pairs[high * 2 - 1] > to { pairs[high * 2 - 1] } else { to }
+    if high > low + 1 {
+        pairs.copy_within(low * 2 + 2, high * 2, (n - high) * 2)
+        pairs.truncate((n - (high - low - 1)) * 2)
+    }
+    pairs[low * 2] = new_from
+    pairs[low * 2 + 1] = new_to
+}
+
+/// Everything from 0x80 up that `pairs` leaves out. Empty means no ranges at all, which is not
+/// what a class with only empty ranges would be: Onigmo then goes by the bits alone.
+priv fn not_pairs(pairs: Vec<u32>) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = []
+    if pairs.len() == 0 { return [0x80, LAST_CODE] }
+    let pre: u32 = 0x80
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        // `from` may be 0, and wraps as it does in C.
+        let before: u32 = pairs[i].wrapping_sub(1)
+        if pre <= before { add_pair(mut out, pre, before)? }
+        if pairs[i + 1] == LAST_CODE { return out }
+        pre = pairs[i + 1] + 1
+        i += 2
+    }
+    add_pair(mut out, pre, LAST_CODE)?
+    out
+}
+
+/// `dest = dest AND other` (Onigmo's `and_cclass`). Neither is negated while a class is parsed.
+priv fn and_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
+    for i in 0..4u64 { dest.bits[i] = dest.bits[i] & other.bits[i] }
+    if !(enc is .Utf8) { return }
+    let a: Vec<u32> = std.mem.take(mut dest.pairs)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < a.len() && j + 1 < other.pairs.len() {
+        let from: u32 = std.num.max(a[i], other.pairs[j])
+        let to: u32 = std.num.min(a[i + 1], other.pairs[j + 1])
+        if from <= to { add_pair(mut dest.pairs, from, to)? }
+        if a[i + 1] < other.pairs[j + 1] { i += 2 } else { j += 2 }
+    }
+}
+
+/// `dest = dest OR other` (Onigmo's `or_cclass`). Only `other` may be negated.
+priv fn or_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
+    for i in 0..4u64 { dest.bits[i] = dest.bits[i] | (if other.negated { ~other.bits[i] } else { other.bits[i] }) }
+    if !(enc is .Utf8) { return }
+    let a: Vec<u32> = std.mem.take(mut dest.pairs)
+    dest.pairs = if other.negated { not_pairs(other.pairs)? } else { other.pairs.clone() }
+    let i: u64 = 0
+    while i + 1 < a.len() {
+        add_pair(mut dest.pairs, a[i], a[i + 1])?
+        i += 2
+    }
+}
+
+/// Add a property to `c`, or its complement (Onigmo's `add_ctype_to_cc`).
+priv fn add_ctype(enc: Encoding, mut c: Class, ctype: u32, negate: bool, ascii_range: bool) fails { Fault } {
+    if !(enc is .Utf8) {
+        add_byte_ctype(mut c, ctype, negate, ascii_range)
+        return
+    }
+    if !ascii_range {
+        add_ctype_pairs(mut c, ctype, negate)?
+        return
+    }
+    let work: Class = new_class()
+    add_ctype_pairs(mut work, ctype, negate)?
+    if negate {
+        add_pair(mut work.pairs, 0x80, LAST_CODE)?
+    } else {
+        work.bits[2] = 0
+        work.bits[3] = 0
+        work.pairs = []
+    }
+    or_class(enc, mut c, work)?
+}
+
+/// The largest code point Onigmo writes for the open end of a negated property.
+priv const NEGATED_TOP: u32 = 0x7fff_ffff
+
+priv fn add_ctype_pairs(mut c: Class, ctype: u32, negate: bool) fails { Fault } {
+    let s: PairSpan = ctype_pairs(ctype)
+    if !negate {
+        for i in s.at..s.at + s.n {
+            let from: u32 = UCD_RANGES[i * 2]
+            let to: u32 = UCD_RANGES[i * 2 + 1]
+            if from < 0x80 { set_bits(mut c.bits, from, if to < 0x80 { to } else { 0x7f }) }
+            if to >= 0x80 { add_pair(mut c.pairs, if from < 0x80 { 0x80 } else { from }, to)? }
+        }
+        return
+    }
+    let prev: u32 = 0
+    for i in s.at..s.at + s.n {
+        let from: u32 = UCD_RANGES[i * 2]
+        if prev < 0x80 && prev < from { set_bits(mut c.bits, prev, if from <= 0x80 { from - 1 } else { 0x7f }) }
+        prev = UCD_RANGES[i * 2 + 1] + 1
+    }
+    if prev < 0x80 { set_bits(mut c.bits, prev, 0x7f) }
+    // Onigmo starts over at 0x80 with all the ranges, so gaps between ASCII ranges end up here
+    // too. They decide whether a negated class has any range left.
+    prev = 0x80
+    for i in s.at..s.at + s.n {
+        let from: u32 = UCD_RANGES[i * 2]
+        if prev < from { add_pair(mut c.pairs, prev, from - 1)? }
+        prev = UCD_RANGES[i * 2 + 1] + 1
+    }
+    if prev < NEGATED_TOP { add_pair(mut c.pairs, prev, NEGATED_TOP)? }
+}
+
+/// Properties in the single-byte encodings, where only ASCII has any.
+priv fn add_byte_ctype(mut c: Class, ctype: u32, negate: bool, ascii_range: bool) {
+    let top: u32 = if ascii_range { 0x80 } else { 0x100 }
+    let limited: bool = ctype == CT_GRAPH || ctype == CT_PRINT || ctype == CT_WORD
+    for i in 0..256u32 {
+        let on: bool = code_is(.Binary, i, ctype) && (!limited || i < top)
+        if on != negate { set_bit(mut c.bits, i) }
+    }
+}
+
+/// Whether `code` is in `c`, `negated` included (Onigmo's `onig_is_code_in_cc`).
+priv fn class_has(enc: Encoding, c: Class, code: u32) -> bool {
+    let found: bool = if code >= 0x100 || code_len(enc, code) > 1 {
+        in_pairs(c.pairs, 0, c.pairs.len() / 2, code)
+    } else {
+        bit_at(c.bits, code)
+    }
+    found != c.negated
+}
+
+/// The only character of a class that holds exactly one, or `.None`.
+priv fn only_code(c: Class) -> Option<u32> {
+    if c.negated { return .None }
+    let one: Option<u32> = .None
+    if c.pairs.len() > 0 {
+        if c.pairs.len() != 2 || c.pairs[0] != c.pairs[1] { return .None }
+        let v: u32 = c.pairs[0]
+        if v >= 0x100 || !bit_at(c.bits, v) { one = .Some(v) }
+    }
+    for i in 0..256u32 {
+        if bit_at(c.bits, i) {
+            if one is .Some(_) { return .None }
+            one = .Some(i)
+        }
+    }
+    one
+}

@@ -1,0 +1,352 @@
+/// The `[...]` parser. Nested classes use a stack of levels, not recursion.
+namespace ruby.regex
+
+@derive(Copy, Eq)
+priv enum ClassState { Start, Value, Range, Complete }
+
+/// What the pending value is: a single byte, a wider code point, or a whole class.
+@derive(Copy, Eq)
+priv enum ValueKind { Byte, Code, Class }
+
+priv struct ClassLevel {
+    pub now: Class
+    /// The part before the last `&&`.
+    pub left: Option<Class>
+    /// The same class without `\w`, kept only under `i`: it decides which case folds may cross
+    /// between ASCII and the rest.
+    pub asc: Class
+    pub asc_left: Option<Class>
+    pub negate: bool
+    pub state: ClassState
+    pub value: u32
+    pub kind: ValueKind
+}
+
+/// A parsed class and its `asc` twin.
+priv struct ClassPair {
+    pub main: Class
+    pub asc: Class
+}
+
+priv fn class_level(mut s: Scan, mut tok: Tok) -> ClassLevel fails { Fault } {
+    s.depth += 1
+    if s.depth > MAX_DEPTH { fail fault(.ParseDepthLimitOver) }
+    let negate: bool = false
+    tok = class_token(mut s)?
+    if tok.kind == .Char && tok.code == '^' && !tok.escaped {
+        negate = true
+        tok = class_token(mut s)?
+    }
+    if tok.kind == .ClassClose {
+        // `[]...]` is allowed when another `]` follows.
+        if !closes_later(s) { fail fault(.EmptyCharClass) }
+        tok.kind = .Char
+    }
+    ClassLevel {
+        now: new_class(), left: .None, asc: new_class(), asc_left: .None, negate, state: .Start, value: 0, kind: .Class,
+    }
+}
+
+/// Whether a `]` comes later in the whole pattern, escaped or not, as in Onigmo's
+/// `code_exist_check`.
+priv fn closes_later(s: Scan) -> bool {
+    for p in s.at..s.pat.len() {
+        if s.pat[p] == ']' { return true }
+    }
+    false
+}
+
+priv fn put_value(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
+    match lv.kind {
+        .Byte => {
+            set_bit(mut lv.now.bits, lv.value)
+            if icase { set_bit(mut lv.asc.bits, lv.value) }
+        },
+        .Code => {
+            add_pair(mut lv.now.pairs, lv.value, lv.value)?
+            if icase { add_pair(mut lv.asc.pairs, lv.value, lv.value)? }
+        },
+        .Class => (),
+    }
+}
+
+/// A class such as `\d` or `[:alpha:]` was just added.
+priv fn after_class(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
+    if lv.state == .Range { fail fault(.CharClassValueAtEndOfRange) }
+    if lv.state == .Value { put_value(enc, mut lv, icase)? }
+    lv.state = .Value
+    lv.kind = .Class
+}
+
+/// A single character was read: finish the pending value or range and hold this one.
+priv fn after_value(enc: Encoding, mut lv: ClassLevel, v: u32, kind: ValueKind, icase: bool) fails { Fault } {
+    match lv.state {
+        .Value => put_value(enc, mut lv, icase)?,
+        .Range => {
+            let from: u32 = lv.value
+            if from > v { fail fault(.EmptyRangeInCharClass) }
+            if kind == .Byte || lv.kind == .Byte {
+                set_bits(mut lv.now.bits, from, v)
+                if icase { set_bits(mut lv.asc.bits, from, v) }
+            }
+            if kind == .Code || lv.kind == .Code {
+                add_pair(mut lv.now.pairs, from, v)?
+                if icase { add_pair(mut lv.asc.pairs, from, v)? }
+            }
+            lv.state = .Complete
+        },
+        .Complete | .Start => { lv.state = .Value },
+    }
+    lv.value = v
+    lv.kind = kind
+}
+
+/// Hold the literal `v`, after checking that the encoding has it.
+priv fn after_code(enc: Encoding, mut lv: ClassLevel, v: u32, icase: bool) fails { Fault } {
+    let n: u64 = code_len(enc, v)
+    if n == 0 { fail fault(bad_code(enc)) }
+    after_value(enc, mut lv, v, if n == 1 { .Byte } else { .Code }, icase)?
+}
+
+/// `left AND now`, with `left` standing for everything before the `&&`.
+priv fn close_and(enc: Encoding, mut now: Class, mut left: Option<Class>) fails { Fault } {
+    let old: Option<Class> = std.mem.replace(mut left, .None)
+    if move old is .Some(l) {
+        let c: Class = move l
+        and_class(enc, mut c, now)?
+        now = move c
+    }
+}
+
+/// Parse from just past `[` to its `]`.
+priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
+    let enc: Encoding = s.t.enc
+    let icase: bool = (s.opt & OPT_ICASE) != 0
+    let ascii: bool = (s.opt & OPT_ASCII_RANGE) != 0
+    let tok: Tok = Tok {}
+    let lv: ClassLevel = class_level(mut s, mut tok)?
+    let outer: Vec<ClassLevel> = []
+    while true {
+        let fetched: bool = false
+        match tok.kind {
+            .Char => {
+                let wide: bool = tok.code >= 0x100 || code_len(enc, tok.code) > 1
+                after_value(enc, mut lv, tok.code, if wide { .Code } else { .Byte }, icase)?
+            },
+            .RawByte => {
+                let first: Tok = tok
+                let raw: Vec<u8> = [first.code.to_u8()]
+                let len: u64 = 1
+                if enc is .Utf8 {
+                    // Escapes in the same notation join into one character.
+                    let from: u64 = s.at
+                    while raw.len() < 4 && !fetched {
+                        tok = class_token(mut s)?
+                        if tok.kind == .RawByte && tok.base == first.base { raw.push(tok.code.to_u8()) } else { fetched = true }
+                    }
+                    let n: i32 = precise_len(enc, raw, 0, raw.len())
+                    if n < 0 { fail fault(.TooShortMultiByteString) }
+                    if n == 0 { fail fault(.InvalidCodePointValue) }
+                    len = n.to_u64()
+                    if raw.len() > len {
+                        s.at = from
+                        for _ in 1..len { let _ = class_token(mut s)? }
+                        fetched = false
+                    }
+                }
+                after_value(enc, mut lv, code_at(enc, raw, 0, len), if len == 1 { .Byte } else { .Code }, icase)?
+            },
+            .CodePoint => {
+                check_code(enc, tok.code)?
+                after_code(enc, mut lv, tok.code, icase)?
+            },
+            .PosixOpen => {
+                if posix_bracket(mut s, mut lv, icase)? {
+                    after_class(enc, mut lv, icase)?
+                } else {
+                    s.at = tok.back
+                    after_code(enc, mut lv, tok.code, icase)?
+                }
+            },
+            .CharType => {
+                add_ctype(enc, mut lv.now, tok.ctype, tok.negate, ascii)?
+                if icase && tok.ctype != CT_WORD { add_ctype(enc, mut lv.asc, tok.ctype, tok.negate, ascii)? }
+                after_class(enc, mut lv, icase)?
+            },
+            .Property => {
+                let ctype: u32 = scan_property(mut s)?
+                add_ctype(enc, mut lv.now, ctype, tok.negate, false)?
+                if icase && ctype != CT_ASCII { add_ctype(enc, mut lv.asc, ctype, tok.negate, false)? }
+                after_class(enc, mut lv, icase)?
+            },
+            .ClassRange => {
+                if lv.state == .Range {
+                    after_value(enc, mut lv, '-', .Byte, icase)?
+                } else {
+                    // A `-` is literal first, last, before `&&` and right after a range.
+                    let was: ClassState = lv.state
+                    tok = class_token(mut s)?
+                    fetched = true
+                    if was == .Value && tok.kind != .ClassClose && tok.kind != .ClassAnd {
+                        if lv.kind == .Class { fail fault(.UnmatchedRangeSpecifierInCharClass) }
+                        lv.state = .Range
+                    } else {
+                        after_code(enc, mut lv, '-', icase)?
+                    }
+                }
+            },
+            .ClassNested => {
+                outer.push(move lv)
+                lv = class_level(mut s, mut tok)?
+                fetched = true
+            },
+            .ClassAnd => {
+                if lv.state == .Value { put_value(enc, mut lv, icase)? }
+                lv.state = .Start
+                close_and(enc, mut lv.now, mut lv.left)?
+                lv.left = .Some(std.mem.replace(mut lv.now, new_class()))
+                if icase {
+                    close_and(enc, mut lv.asc, mut lv.asc_left)?
+                    lv.asc_left = .Some(std.mem.replace(mut lv.asc, new_class()))
+                }
+            },
+            .ClassClose => {
+                if lv.state == .Value { put_value(enc, mut lv, icase)? }
+                close_and(enc, mut lv.now, mut lv.left)?
+                close_and(enc, mut lv.asc, mut lv.asc_left)?
+                lv.now.negated = lv.negate
+                lv.asc.negated = lv.negate
+                s.depth -= 1
+                let up: Option<ClassLevel> = outer.try_pop()
+                if move up is .Some(p) {
+                    let parent: ClassLevel = move p
+                    or_class(enc, mut parent.now, lv.now)?
+                    if icase { or_class(enc, mut parent.asc, lv.asc)? }
+                    lv = move parent
+                } else {
+                    let ClassLevel { now, asc, .. } = move lv
+                    return ClassPair { main: move now, asc: move asc }
+                }
+            },
+            _ => fail fault(.PrematureEndOfCharClass),
+        }
+        if !fetched { tok = class_token(mut s)? }
+    }
+    fail fault(.InternalBug)
+}
+
+/// Read `[:name:]` from just past `[:`. Answers false when it is no POSIX bracket after all.
+priv fn posix_bracket(mut s: Scan, mut lv: ClassLevel, icase: bool) -> bool fails { Fault } {
+    let enc: Encoding = s.t.enc
+    let end: u64 = s.pat.len()
+    let negate: bool = peek(s) == '^'
+    if negate { s.at += 1 }
+    if char_count(enc, s.pat, s.at, end) >= 7 {
+        let ascii: bool = (s.opt & OPT_ASCII_RANGE) != 0 && (s.opt & OPT_POSIX_ALL) == 0
+        let stop: u64 = s.at
+        while stop < end && stop < s.at + 7 && s.pat[stop] >= 'a' && s.pat[stop] <= 'z' { stop += 1 }
+        // Onigmo compares prefixes, so `[:alphabet:]` is a bad `alpha`, not an unknown name.
+        for len in 4u64..=6 {
+            if s.at + len > stop { break }
+            let .Some(ctype) = posix_ctype(s.pat.view_of()[s.at..s.at + len]) else { continue }
+            let q: u64 = s.at + len
+            if q + 1 >= end || s.pat[q] != ':' || s.pat[q + 1] != ']' { fail fault(.InvalidPosixBracketType) }
+            add_ctype(enc, mut lv.now, ctype, negate, ascii)?
+            if icase && ctype != CT_WORD && ctype != CT_ASCII && !ascii {
+                add_ctype(enc, mut lv.asc, ctype, negate, ascii)?
+            }
+            s.at = q + 2
+            return true
+        }
+    }
+    let n: u64 = 0
+    // A longer name than this is taken as plain characters.
+    while n <= 20 && !done(s) && peek(s) != ':' && peek(s) != ']' {
+        skip(mut s)
+        n += 1
+    }
+    if n <= 20 && !done(s) && peek(s) == ':' {
+        s.at += 1
+        if !done(s) && peek(s) == ']' { fail fault(.InvalidPosixBracketType) }
+    }
+    false
+}
+
+/// Read a property name up to `}` and look it up.
+priv fn scan_property(mut s: Scan) -> u32 fails { Fault } {
+    let start: u64 = s.at
+    let stop: u64 = start
+    while !done(s) {
+        stop = s.at
+        let c: u32 = fetch(mut s)
+        if c == '}' {
+            if property_ctype(s.t.enc, s.pat.view_of()[start..stop]) is .Some(ctype) { return ctype }
+            break
+        }
+        if c == '(' || c == ')' || c == '{' || c == '|' { break }
+    }
+    fail name_fault(.InvalidCharPropertyName, start, stop)
+}
+
+/// Add the case variants of a class (Onigmo's `cclass_case_fold`). Characters that fold to more
+/// than one come back as folded strings for the caller to add as alternatives.
+priv fn fold_class(enc: Encoding, mut c: Class, asc: Option<view Class>) -> Vec<Vec<u8>> fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    if !(enc is .Utf8) {
+        for i in 0..26u32 {
+            fold_pair(enc, mut c, asc, 'A' + i, 'a' + i)?
+            fold_pair(enc, mut c, asc, 'a' + i, 'A' + i)?
+        }
+        return out
+    }
+    for row in 0..UCD_UNFOLD1_FROM.len() {
+        let from: u32 = UCD_UNFOLD1_FROM[row]
+        let a: u64 = UCD_UNFOLD1_AT[row].to_u64()
+        for j in a..UCD_UNFOLD1_AT[row + 1].to_u64() {
+            let x: u32 = UCD_UNFOLD1_TO[j]
+            fold_pair(enc, mut c, asc, x, from)?
+            fold_pair(enc, mut c, asc, from, x)?
+            for k in a..j {
+                fold_pair(enc, mut c, asc, x, UCD_UNFOLD1_TO[k])?
+                fold_pair(enc, mut c, asc, UCD_UNFOLD1_TO[k], x)?
+            }
+        }
+    }
+    for row in 0..UCD_UNFOLD2_AT.len() - 1 {
+        let a: u64 = UCD_UNFOLD2_AT[row].to_u64()
+        let b: u64 = UCD_UNFOLD2_AT[row + 1].to_u64()
+        for j in a..b {
+            if !c.negated && class_has(enc, c, UCD_UNFOLD2_TO[j]) {
+                let text: Vec<u8> = []
+                for k in 0..2u64 { push_code(enc, mut text, UCD_UNFOLD2_FROM[row * 2 + k]) }
+                out.push(move text)
+            }
+            for k in a..b { if k != j { fold_pair(enc, mut c, asc, UCD_UNFOLD2_TO[j], UCD_UNFOLD2_TO[k])? } }
+        }
+    }
+    for row in 0..UCD_UNFOLD3_AT.len() - 1 {
+        let a: u64 = UCD_UNFOLD3_AT[row].to_u64()
+        let b: u64 = UCD_UNFOLD3_AT[row + 1].to_u64()
+        for j in a..b {
+            if !c.negated && class_has(enc, c, UCD_UNFOLD3_TO[j]) {
+                let text: Vec<u8> = []
+                for k in 0..3u64 { push_code(enc, mut text, UCD_UNFOLD3_FROM[row * 3 + k]) }
+                out.push(move text)
+            }
+            for k in a..b { if k != j { fold_pair(enc, mut c, asc, UCD_UNFOLD3_TO[j], UCD_UNFOLD3_TO[k])? } }
+        }
+    }
+    out
+}
+
+/// If the class lists `from`, list `to` as well. A fold between ASCII and the rest also needs
+/// `from` in the `asc` twin; without one the class is its own twin.
+priv fn fold_pair(enc: Encoding, mut c: Class, asc: Option<view Class>, from: u32, to: u32) fails { Fault } {
+    if class_has(enc, c, from) == c.negated { return }
+    if (from < 0x80) != (to < 0x80) {
+        if asc is .Some(a) {
+            if class_has(enc, a, from) == a.negated { return }
+        }
+    }
+    if to < 0x80 || !(enc is .Utf8) { set_bit(mut c.bits, to) } else { add_pair(mut c.pairs, to, to)? }
+}

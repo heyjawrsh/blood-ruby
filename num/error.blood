@@ -1,0 +1,53 @@
+/// Error values that name the Ruby exception they stand for.
+namespace ruby.num
+
+/// The Ruby exception class of a [[RubyError]].
+@derive(Copy, Eq)
+pub enum ErrorClass {
+    ZeroDivision
+    Argument
+    Range
+    FloatDomain
+    MathDomain
+    NoMemory
+    Key
+    Encoding
+    Compatibility
+}
+
+/// The class name as Ruby spells it, such as `Math::DomainError`.
+pub fn ErrorClass.name(c: ErrorClass) -> str {
+    match c {
+        .ZeroDivision => "ZeroDivisionError",
+        .Argument => "ArgumentError",
+        .Range => "RangeError",
+        .FloatDomain => "FloatDomainError",
+        .MathDomain => "Math::DomainError",
+        .NoMemory => "NoMemoryError",
+        .Key => "KeyError",
+        .Encoding => "EncodingError",
+        .Compatibility => "Encoding::CompatibilityError",
+    }
+}
+
+/// A Ruby exception to raise: its class and the exact message bytes CRuby uses.
+/// The message is bytes because it can quote a string that is not valid UTF-8.
+pub struct RubyError {
+    pub class: ErrorClass
+    pub message: Vec<u8>
+}
+
+/// An error with a text message.
+pub fn RubyError.new(class: ErrorClass, message: str) -> RubyError {
+    RubyError { class, message: std.bytes.of_str(message) }
+}
+
+/// `ZeroDivisionError`, "divided by 0".
+pub fn RubyError.zero_division() -> RubyError {
+    RubyError.new(.ZeroDivision, "divided by 0")
+}
+
+/// `NoMemoryError`, raised when a result would pass [[MAX_BITS]].
+pub fn RubyError.no_memory() -> RubyError {
+    RubyError.new(.NoMemory, "failed to allocate memory")
+}

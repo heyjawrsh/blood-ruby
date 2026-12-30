@@ -1,0 +1,315 @@
+/// Conversions and mixed operations between Integer and Float, and the Float operations whose Ruby
+/// result differs from the plain C operator. Follows `numeric.c` and `bignum.c` of CRuby 4.1.0 step
+/// by step where a step rounds.
+namespace ruby.num
+
+/// `half:` of `Integer#round` and `Float#round`.
+@derive(Copy, Eq)
+pub enum RoundHalf {
+    Up
+    Down
+    Even
+}
+
+/// Which way `round`, `floor`, `ceil` and `truncate` go.
+@derive(Copy, Eq)
+pub enum Rounding {
+    Round(RoundHalf)
+    Floor
+    Ceil
+    Truncate
+}
+
+/// `x * 2**n`, rounded once, like C `ldexp`.
+pub fn ldexp(x: f64, n: i64) -> f64 {
+    let bits = x.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    if x == 0.0 || raw == 0x7ff { return x }
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let sign = bits & (1u64 << 63)
+    // |x| is `mantissa * 2**(exponent - 1075)` with bit 52 of the mantissa set.
+    let mantissa = fraction | (1u64 << 52)
+    let exponent = raw.to_i64()
+    if raw == 0 {
+        let shift = fraction.leading_zeros() - 11
+        mantissa = fraction << shift
+        exponent = 1 - shift.to_i64()
+    }
+    if n > 5000 { return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000) }
+    if n < -5000 { return std.f64.from_bits(sign) }
+    exponent += n
+    if exponent >= 2047 { return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000) }
+    if exponent > 0 {
+        return std.f64.from_bits(sign | (exponent.to_u64() << 52) | (mantissa & 0x000f_ffff_ffff_ffff))
+    }
+    let drop = (1 - exponent).to_u64()
+    if drop > 54 { return std.f64.from_bits(sign) }
+    let kept = mantissa >> drop
+    let rest = mantissa & ((1u64 << drop) - 1)
+    let half = 1u64 << (drop - 1)
+    if rest > half || (rest == half && (kept & 1) != 0) { kept += 1 }
+    std.f64.from_bits(sign | kept)
+}
+
+/// The exponent C `frexp` stores: `|x|` is in `2**(e - 1) .. 2**e`. Zero, infinity and NaN give `0`.
+priv fn frexp_exponent(x: f64) -> i64 {
+    let bits = x.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    if x == 0.0 || raw == 0x7ff { return 0 }
+    if raw != 0 { return raw.to_i64() - 1022 }
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    64 - fraction.leading_zeros().to_i64() - 1074
+}
+
+/// The whole number `x` as an Integer. Infinity and NaN raise `FloatDomainError`.
+priv fn whole_to_int(x: f64) -> Int fails { RubyError } {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { return .Small(x.to_i64()) }
+    if x.is_nan() { fail RubyError.new(.FloatDomain, "NaN") }
+    if x == std.f64.INFINITY { fail RubyError.new(.FloatDomain, "Infinity") }
+    if x == std.f64.NEG_INFINITY { fail RubyError.new(.FloatDomain, "-Infinity") }
+    let bits = x.to_bits()
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52)
+    let shift = ((bits >> 52) & 0x7ff) - 1075
+    let magnitude = std.bigint.BigInt.from_u64(mantissa).shl(shift)
+    Int.from_big(if x < 0.0 { magnitude.neg() } else { magnitude })
+}
+
+/// `Float#to_i`. Infinity and NaN raise `FloatDomainError`.
+pub fn float_to_int(x: f64) -> Int fails { RubyError } { whole_to_int(x.trunc())? }
+
+/// `Integer#to_f`: the nearest Float, ties to even, infinite past the Float range.
+@inline
+pub fn Int.to_f(x: Int) -> f64 {
+    match x {
+        .Small(n) => n.to_f64(),
+        .Big(b) => b.to_f64(),
+    }
+}
+
+/// `Integer <=> Float`, exact at any size. `.None` when `y` is NaN.
+pub fn Int.cmp_f(x: Int, y: f64) -> Option<Ordering> {
+    if y.is_nan() { return .None }
+    if y == std.f64.INFINITY { return .Some(.Less) }
+    if y == std.f64.NEG_INFINITY { return .Some(.Greater) }
+    let whole = y.trunc()
+    let other = whole_to_int(whole) ?? Int.Small(0)
+    let order = std.Ord.cmp(x, other)
+    if !(order is .Equal) || whole == y { return .Some(order) }
+    .Some(if y < 0.0 { .Greater } else { .Less })
+}
+
+/// `Integer == Float`, exact at any size.
+pub fn Int.eq_f(x: Int, y: f64) -> bool { x.cmp_f(y) is .Some(.Equal) }
+
+/// `Float#/`: C division, with NaN for `0 / 0`.
+pub fn float_div(x: f64, y: f64) -> f64 {
+    if y != 0.0 { return x / y }
+    if x == 0.0 { return std.f64.NAN }
+    (if (y.to_bits() >> 63) != 0 { -x } else { x }) * std.f64.INFINITY
+}
+
+/// Whether CRuby keeps `n` as a Fixnum. `Integer#fdiv` rounds differently on the two sides.
+priv fn is_fixnum(n: i64) -> bool { n >= -4_611_686_018_427_387_904 && n < 4_611_686_018_427_387_904 }
+
+/// Whether CRuby treats the value as exact in a Float without looking at its trailing zeros.
+priv fn is_exact_in_float(x: Int) -> bool {
+    x is .Small(n) && n > -9_007_199_254_740_992 && n < 9_007_199_254_740_992
+}
+
+/// `Integer#fdiv` with an Integer.
+pub fn Int.fdiv(x: Int, y: Int) -> f64 {
+    if is_exact_in_float(x) && is_exact_in_float(y) || y.is_zero() { return fdiv_reduced(x, y) }
+    let divisor = Int.gcd(x, y)
+    if divisor.is_zero() || divisor is .Small(1) { return fdiv_reduced(x, y) }
+    // The divisor is not zero, so neither division fails.
+    let top = Int.div(x, divisor) ?? Int.Small(0)
+    let bottom = Int.div(y, divisor) ?? Int.Small(1)
+    fdiv_reduced(top, bottom)
+}
+
+priv fn fdiv_reduced(x: Int, y: Int) -> f64 {
+    let top = x.to_f()
+    if x is .Small(n) && is_fixnum(n) {
+        if is_exact_in_float(y) { return float_div(top, y.to_f()) }
+        return big_fdiv_int(x, y)
+    }
+    if y is .Small(n) && is_fixnum(n) {
+        if n != 0 && top.is_infinite() { return big_fdiv_int(x, y) }
+        return float_div(top, y.to_f())
+    }
+    big_fdiv_int(x, y)
+}
+
+/// CRuby's `big_fdiv_int`: divides by the top 64 bits of `y`.
+priv fn big_fdiv_int(x: Int, y: Int) -> f64 {
+    if x.is_zero() { return float_div(0.0, y.to_f()) }
+    let bottom = y.to_big()
+    let shift = bottom.bit_len().to_i64() - 64
+    big_fdiv(x.to_big(), shift_big(bottom, shift), shift)
+}
+
+/// CRuby's `big_fdiv`: `x / (y * 2**shift)` from a truncated integer quotient. `x` and `y` are not
+/// zero. The quotient keeps as many bits as CRuby's 32-bit digits give it, because what it drops can
+/// decide a tie.
+priv fn big_fdiv(x: std.bigint.BigInt, y: std.bigint.BigInt, shift: i64) -> f64 {
+    let drop = x.bit_len().to_i64() - 128
+    if drop > 32 { drop -= 32 } else if drop > 0 { drop = 0 }
+    let quotient = shift_big(x, drop).div(y) ?? std.bigint.BigInt.zero()
+    ldexp(quotient.to_f64(), drop - shift)
+}
+
+/// `x >> count`, or a left shift when `count` is negative.
+priv fn shift_big(x: std.bigint.BigInt, count: i64) -> std.bigint.BigInt {
+    if count >= 0 { x.shr(count.to_u64()) } else { x.shl(std.i64.unsigned_abs(count)) }
+}
+
+/// `Integer#fdiv` with a Float.
+pub fn Int.fdiv_f(x: Int, y: f64) -> f64 {
+    let top = x.to_f()
+    if x is .Small(n) && is_fixnum(n) { return float_div(top, y) }
+    if y.is_nan() { return y }
+    if y.is_infinite() { return (if x.is_negative() { -1.0 } else { 1.0 }) / y }
+    if top.is_infinite() && y != 0.0 {
+        let exponent = frexp_exponent(y)
+        let bottom = whole_to_int(ldexp(y, 53 - exponent)) ?? Int.Small(1)
+        return big_fdiv(x.to_big(), bottom.to_big(), exponent - 53)
+    }
+    float_div(top, y)
+}
+
+/// Quotient and modulo as CRuby's `flodivmod` computes them. `y` is not zero.
+priv fn float_divmod_raw(x: f64, y: f64, round_quotient: bool) -> (f64, f64) {
+    if y.is_nan() { return (y, y) }
+    let rest = if x == 0.0 || (y.is_infinite() && !x.is_infinite()) { x } else { x % y }
+    let quotient = x
+    if !x.is_infinite() || y.is_infinite() {
+        quotient = (x - rest) / y
+        if round_quotient { quotient = quotient.round() }
+    }
+    if y * rest < 0.0 {
+        rest += y
+        quotient -= 1.0
+    }
+    (quotient, rest)
+}
+
+/// `Float#divmod`: a floored Integer quotient and a modulo with the sign of `y`.
+pub fn float_divmod(x: f64, y: f64) -> (Int, f64) fails { RubyError } {
+    if y == 0.0 { fail RubyError.zero_division() }
+    let (quotient, rest) = float_divmod_raw(x, y, true);
+    (whole_to_int(quotient)?, rest)
+}
+
+/// `Float#%`: the result has the sign of `y`.
+pub fn float_mod(x: f64, y: f64) -> f64 fails { RubyError } {
+    if y == 0.0 { fail RubyError.zero_division() }
+    let (_, rest) = float_divmod_raw(x, y, false)
+    rest
+}
+
+/// C `pow`. CRuby calls the platform's C library, whose last bit differs from this one in about 0.2% of
+/// cases. Every Float power goes through here, so this is the one place to swap.
+pub fn libm_pow(x: f64, y: f64) -> f64 { x.pow(y) }
+
+/// `Float#**`, also `Integer ** Float` after [[Int.to_f]]. A negative base with a fractional
+/// exponent gives a Complex.
+pub fn float_pow(x: f64, y: f64) -> Num {
+    if y == 2.0 { return .Float(x * x) }
+    if x < 0.0 && y != y.round() { return polar_pi(libm_pow(-x, y), y) }
+    .Float(libm_pow(x, y))
+}
+
+/// `radius * e**(i * pi * angle)`, exact on the axes. CRuby's `rb_dbl_complex_new_polar_pi`.
+priv fn polar_pi(radius: f64, angle: f64) -> Num {
+    let whole = angle.trunc()
+    let part = angle - whole
+    if part == 0.5 || part == -0.5 {
+        let half = whole / 2.0
+        let odd = half - half.trunc()
+        let flip = (odd != part) != (part == 0.5)
+        return .Complex { re: 0.0, im: if flip { -radius } else { radius } }
+    }
+    .Complex { re: radius * cos_pi(angle), im: radius * sin_pi(angle) }
+}
+
+/// `sin(pi * x)`, reduced exactly before it is multiplied by pi.
+priv fn sin_pi(x: f64) -> f64 {
+    let rest = x % 2.0
+    if rest.is_nan() { return std.f64.NAN }
+    let sign: f64 = 1.0
+    if rest < 0.0 {
+        rest = -rest
+        sign = -1.0
+    }
+    if rest >= 1.0 {
+        rest -= 1.0
+        sign = -sign
+    }
+    if rest > 0.5 { rest = 1.0 - rest }
+    sign * (if rest <= 0.25 { sin_of_pi(rest) } else { cos_of_pi(0.5 - rest) })
+}
+
+/// `cos(pi * x)`, reduced exactly before it is multiplied by pi.
+priv fn cos_pi(x: f64) -> f64 {
+    let rest = (x % 2.0).abs()
+    if rest.is_nan() { return std.f64.NAN }
+    if rest > 1.0 { rest = 2.0 - rest }
+    let sign: f64 = 1.0
+    if rest > 0.5 {
+        rest = 1.0 - rest
+        sign = -1.0
+    }
+    sign * (if rest < 0.25 { cos_of_pi(rest) } else { sin_of_pi(0.5 - rest) })
+}
+
+/// `sin(pi * x)` for `x` in `0 .. 0.25`, as `x` times a series that starts at pi. CRuby gets this from
+/// the C library; this order of steps gives the same Float for most values.
+priv fn sin_of_pi(x: f64) -> f64 {
+    let z = x * x
+    x * (std.f64.PI + z * series(SIN_PI, z))
+}
+
+/// `cos(pi * x)` for `x` in `0 ..< 0.25`.
+priv fn cos_of_pi(x: f64) -> f64 {
+    let z = x * x
+    let (drop, error) = two_product(z, series(COS_PI, z))
+    let sum = 1.0 + drop
+    sum + ((1.0 - sum) + drop + error)
+}
+
+/// `(-1)**k * pi**(2k + 1) / (2k + 1)!` from `k = 1`.
+priv const SIN_PI: [f64; 9] = [
+    -5.16771278004997, 2.5501640398773455, -0.5992645293207921, 0.08214588661112823, -0.0073704309457143504,
+    0.00046630280576761255, -2.1915353447830217e-05, 7.952054001475513e-07, -2.2948428997269873e-08
+]
+
+/// `(-1)**k * pi**(2k) / (2k)!` from `k = 1`.
+priv const COS_PI: [f64; 9] = [
+    -4.934802200544679, 4.0587121264167685, -1.3352627688545895, 0.2353306303588932, -0.02580689139001406,
+    0.0019295743094039231, -0.0001046381049248457, 4.303069587032947e-06, -1.3878952462213771e-07
+]
+
+/// `factors[0] + factors[1] * z + ...`.
+priv fn series(factors: [f64], z: f64) -> f64 {
+    let sum: f64 = 0.0
+    let left = factors.len()
+    while left > 0 {
+        left -= 1
+        sum = sum * z + factors[left]
+    }
+    sum
+}
+
+/// `a * b` as a Float and the exact rounding error (Dekker).
+priv fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b
+    let (a_high, a_low) = split(a)
+    let (b_high, b_low) = split(b);
+    (product, ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low)
+}
+
+priv fn split(a: f64) -> (f64, f64) {
+    let scaled = a * 134217729.0
+    let high = scaled - (scaled - a);
+    (high, a - high)
+}

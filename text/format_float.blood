@@ -1,0 +1,392 @@
+/// The `%f`, `%e`, `%g` and `%a` conversions. The layout follows `BSD_vfprintf`, `cvt` and `exponent`
+/// in CRuby's `vsnprintf.c` and `hdtoa` in `missing/dtoa.c` (see NOTICE.md); the digits come from
+/// exact integer arithmetic.
+namespace ruby.text
+
+/// How a conversion pads and signs its result.
+@derive(Copy)
+priv struct Spec {
+    space: bool = false
+    sharp: bool = false
+    plus: bool = false
+    minus: bool = false
+    zero: bool = false
+    /// `-1` when not given.
+    width: i64 = -1
+    precision: i64 = -1
+}
+
+/// CRuby asks for at most this many digits and fills the rest with zeros.
+priv const MAX_FRACTION: i64 = 1026
+
+/// The significant digits of a value: `0.DIGITS * 10**point`, or base 16 digits for `%a`.
+priv struct Digits {
+    text: Vec<u8>
+    point: i64
+}
+
+/// `x * 10**shift` for a finite `x > 0` as a whole number, and how the rest compares to a half.
+priv fn scale_decimal(x: f64, shift: i64) -> (std.bigint.BigInt, Ordering) {
+    let bits = x.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let mantissa = if raw == 0 { fraction } else { fraction | (1u64 << 52) }
+    let binary = (if raw == 0 { 1 } else { raw.to_i64() }) - 1075 + shift
+    let top = std.bigint.BigInt.from_u64(mantissa)
+    let bottom = std.bigint.BigInt.one()
+    // Every caller keeps the shift far below the limits of `pow` and `shl`.
+    let power = std.bigint.BigInt.from_u64(5).pow(std.i64.unsigned_abs(shift).to_u32())
+    if shift >= 0 { top = std.bigint.BigInt.mul(top, power) } else { bottom = power }
+    if binary >= 0 { top = top.shl(binary.to_u64()) } else { bottom = bottom.shl((-binary).to_u64()) }
+    let (quotient, rest) = top.div_rem(bottom) catch {
+        std.DivByZero {} => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()),
+    }
+    let order = std.Ord.cmp(rest.shl(1), bottom);
+    (quotient, order)
+}
+
+/// What the Float shortcut in CRuby's `dtoa` makes of the part that rounding cuts off.
+@derive(Copy, Eq)
+priv enum Tie {
+    /// It is clearly more or less than a half, or the shortcut does not apply.
+    No
+    /// It looks like a half, and the value is a whole number below 10**15.
+    Whole
+    /// It looks like a half.
+    Near
+}
+
+/// The digits of `whole`, rounded by what `order` says was cut off, with ties to even.
+///
+/// When CRuby sees a tie it rounds an odd last digit up, even when the value is just below the half,
+/// and leaves an even one alone, even when the value is just above. It can also keep zeros at the end
+/// then, which `%g` shows: `'%.2g' % 0.0205` is `0.020` and `'%.2g' % 805.0` is `8.0e+02`.
+priv fn rounded_digits(whole: std.bigint.BigInt, order: Ordering, tie: Tie) -> Vec<u8> {
+    let odd = (whole.to_u64_wrapping() & 1) != 0
+    let up = if tie is .No { order is .Greater || (order is .Equal && odd) } else { odd }
+    let value = if up { std.bigint.BigInt.add(whole, std.bigint.BigInt.one()) } else { whole.clone() }
+    if value.is_zero() { return [] }
+    let text = std.bytes.of_str(value.to_str())
+    let keep = !up && (tie is .Whole || (tie is .Near && order is .Greater))
+    if !keep { strip_zeros(mut text) }
+    text
+}
+
+/// The digits of `x` rounded at `decimals` places. Empty when it rounds to 0.
+priv fn fixed_digits(x: f64, decimals: i64) -> Digits {
+    let (whole, order) = scale_decimal(x, decimals)
+    let size: i64 = if whole.is_zero() { 0 } else { whole.to_str().len().to_i64() }
+    let text = rounded_digits(whole, order, looks_like_tie(x, decimals, true))
+    if text.len() == 0 { return Digits { text, point: -decimals } }
+    // Rounding up to a power of ten leaves a single 1.
+    let grown = (text.len() == 1 && text[0] == '1') && !starts_with_one(whole);
+    Digits { text, point: size - decimals + (if grown { 1 } else { 0 }) }
+}
+
+/// The first `count` digits of `x`, rounded.
+priv fn leading_digits(x: f64, count: i64) -> Digits {
+    let buffer: [u8; 24] = [0; 24]
+    // The shortest digits may round up to a power of ten the value itself does not reach.
+    let (_, point) = shortest_digits(x, mut buffer)
+    let (whole, order) = scale_decimal(x, count - point)
+    if whole.is_zero() || whole.to_str().len().to_i64() < count {
+        point -= 1
+        let (finer, finer_order) = scale_decimal(x, count - point)
+        whole = finer
+        order = finer_order
+    }
+    let text = rounded_digits(whole, order, looks_like_tie(x, count, false))
+    let grown = (text.len() == 1 && text[0] == '1') && !starts_with_one(whole);
+    Digits { text, point: point + (if grown { 1 } else { 0 }) }
+}
+
+priv fn starts_with_one(whole: std.bigint.BigInt) -> bool {
+    let text = whole.to_str()
+    text.len() > 0 && text.byte(0) == '1'
+}
+
+/// Powers of ten a Float holds exactly.
+priv const TENS: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+    1e18, 1e19, 1e20, 1e21, 1e22
+]
+
+/// `10 ** (16 * 2 ** i)`.
+priv const BIG_TENS: [f64; 5] = [1e16, 1e32, 1e64, 1e128, 1e256]
+
+/// Whether the Float shortcut in CRuby's `dtoa` sees a tie. `count` is the number of decimals when `fixed`, of digits otherwise. The steps are
+/// those of `dtoa`, because its rounding errors are what this asks about.
+priv fn looks_like_tie(x: f64, count: i64, fixed: bool) -> Tie {
+    let bits = x.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let binary = raw.to_i64() - 1023
+    if raw == 0 {
+        let shift = fraction.leading_zeros() - 11
+        fraction = (fraction << shift) & 0x000f_ffff_ffff_ffff
+        binary = -1022 - shift.to_i64()
+    }
+    let unit = std.f64.from_bits(fraction | (1023u64 << 52))
+    // The decimal exponent, at most one too high unless it is known to be right.
+    let estimate = (unit - 1.5) * 0.289529654602168 + 0.1760912590558 + binary.to_f64() * 0.301029995663981
+    let exponent = estimate.floor().to_i64()
+    let certain = exponent >= 0 && exponent <= 22
+    if certain && x < TENS[exponent.to_u64()] { exponent -= 1 }
+    let limit = if fixed { count + exponent + 1 } else { count }
+    if limit <= 0 || limit > 14 { return .No }
+    let d = x
+    let errors: f64 = 2.0
+    let size = std.i64.unsigned_abs(exponent)
+    let steps = size >> 4
+    if exponent > 0 {
+        let scale = TENS[size & 15]
+        if (steps & 16) != 0 {
+            steps = steps & 15
+            d = d / BIG_TENS[4]
+            errors += 1.0
+        }
+        for i in 0..4 {
+            if ((steps >> i) & 1) != 0 {
+                errors += 1.0
+                scale = scale * BIG_TENS[i]
+            }
+        }
+        d = d / scale
+    } else if exponent < 0 {
+        d = d * TENS[size & 15]
+        for i in 0..5 {
+            if ((steps >> i) & 1) != 0 {
+                errors += 1.0
+                d = d * BIG_TENS[i]
+            }
+        }
+    }
+    if !certain && d < 1.0 {
+        if fixed { limit -= 1 }
+        if limit <= 0 { return .No }
+        exponent -= 1
+        d = d * 10.0
+        errors += 1.0
+    }
+    let slack = ruby.num.ldexp(errors * d + 7.0, -52) * TENS[(limit - 1).to_u64()]
+    for i in 0..limit.to_u64() {
+        if i > 0 { d = d * 10.0 }
+        d -= d.trunc()
+        if d == 0.0 { return .No }
+    }
+    if d > 0.5 + slack || d < 0.5 - slack { return .No }
+    if exponent <= 14 && x == x.floor() { .Whole } else { .Near }
+}
+
+priv fn strip_zeros(mut text: Vec<u8>) {
+    let count = text.len()
+    while count > 1 && text[count - 1] == '0' { count -= 1 }
+    text.truncate(count)
+}
+
+/// The base 16 digits of `x >= 0`, the first always `1`. `count` below zero asks for as many as needed.
+priv fn hex_digits(x: f64, count: i64, upper: bool) -> Digits {
+    if x == 0.0 { return Digits { text: [48], point: 1 } }
+    let bits = x.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let mantissa = fraction | (1u64 << 52)
+    let point = raw.to_i64() - 1022
+    if raw == 0 {
+        let shift = fraction.leading_zeros() - 11
+        mantissa = fraction << shift
+        point = -1021 - shift.to_i64()
+    }
+    let wanted = if count == 0 { 1 } else { count }
+    if wanted > 0 && wanted < 15 {
+        // CRuby's `hdtoa` rounds by adding and subtracting 1.0 at a scale that suits the count. For 14
+        // digits, which would need no rounding, the sum passes 2.0 and loses the lowest bit too.
+        let drop: u64 = if wanted == 14 { 1 } else { (52 - 4 * (wanted - 1)).to_u64() }
+        let rest = mantissa & ((1u64 << drop) - 1)
+        let half = 1u64 << (drop - 1)
+        mantissa = mantissa - rest
+        if rest > half || (rest == half && ((mantissa >> drop) & 1) != 0) { mantissa += 1u64 << drop }
+        if (mantissa >> 53) != 0 {
+            mantissa = mantissa >> 1
+            point += 1
+        }
+    }
+    let text: Vec<u8> = [49]
+    let size: i64 = if wanted < 0 { 15 } else { wanted }
+    let left = mantissa << 12
+    for _ in 1..size.to_u64() {
+        push_hex_digit(mut text, (left >> 60).to_u8(), upper)
+        left = left << 4
+    }
+    if wanted < 0 { strip_zeros(mut text) }
+    Digits { text, point }
+}
+
+priv fn push_hex_digit(mut out: Vec<u8>, value: u8, upper: bool) {
+    let letter: u8 = if upper { 'A' } else { 'a' }
+    out.push_byte(if value < 10 { '0' + value } else { letter + (value - 10) })
+}
+
+/// The exponent part, such as `e+05` or `p-3`.
+priv fn exponent_text(exponent: i64, letter: u8) -> Vec<u8> {
+    let out: Vec<u8> = [letter]
+    out.push_byte(if exponent < 0 { '-' } else { '+' })
+    let size = std.i64.unsigned_abs(exponent)
+    if size < 10 && (letter | 32) == 'e' { out.push_byte('0') }
+    out.push_u64(size)
+    out
+}
+
+/// Appends a finite or infinite Float or NaN converted by `letter`, one of `f e E g G a A`.
+priv fn push_formatted_float(mut out: Vec<u8>, x: f64, letter: u8, spec: Spec) {
+    let sign: u8 = if spec.plus { '+' } else if spec.space { ' ' } else { 0 }
+    if x.is_nan() || x.is_infinite() {
+        if x < 0.0 { sign = '-' }
+        let blanks = spec.width - (if sign != 0 { 4 } else { 3 })
+        if !spec.minus { push_fill(mut out, ' ', blanks) }
+        if sign != 0 { out.push_byte(sign) }
+        out.push_str(if x.is_nan() { "NaN" } else { "Inf" })
+        if spec.minus { push_fill(mut out, ' ', blanks) }
+        return
+    }
+    if (x.to_bits() >> 63) != 0 { sign = '-' }
+    let size = x.abs()
+    let hex = letter == 'a' || letter == 'A'
+    let given = spec.precision
+    let keep_zeros = spec.sharp
+    // The precision passed on, and the one that later zeros are counted from.
+    let precision = given
+    let filled: i64 = 0
+    if hex {
+        if given > 0 {
+            keep_zeros = true
+            precision = given + 1
+            filled = precision
+        }
+    } else {
+        if letter != 'g' && letter != 'G' && given != 0 { keep_zeros = true }
+        let extra: i64 = if letter == 'e' || letter == 'E' { 1 } else { 0 }
+        precision = (if given < 0 { 6 } else { given }) + extra
+        if given >= 0 { filled = precision }
+    }
+    let asked = if precision < MAX_FRACTION { precision } else { MAX_FRACTION }
+    let digits = if hex {
+        hex_digits(size, asked, letter == 'A')
+    } else if size == 0.0 {
+        Digits { text: [48], point: 1 }
+    } else if letter == 'f' {
+        fixed_digits(size, asked)
+    } else {
+        leading_digits(size, if asked < 1 { 1 } else { asked })
+    }
+    let point = digits.point
+    if keep_zeros {
+        let end = asked + (if letter == 'f' { point } else { 0 })
+        push_fill(mut digits.text, '0', end - digits.text.len().to_i64())
+    }
+    let count = digits.text.len().to_i64()
+    let body: Vec<u8> = []
+    // The width CRuby counts; past MAX_FRACTION it can be less than what it prints.
+    let counted: i64 = 0
+    let scientific = letter == 'e' || letter == 'E'
+    let exponent_letter = letter
+    if (letter == 'g' || letter == 'G') && (point <= -4 || (point > precision && point > 1)) {
+        scientific = true
+        exponent_letter = letter - 2
+    }
+    if hex || scientific {
+        body.push_bytes(digits.text[0..1])
+        let dotted = count > 1 || keep_zeros
+        if dotted {
+            body.push_byte('.')
+            body.push_bytes(digits.text[1..])
+        }
+        if scientific {
+            if keep_zeros { push_fill(mut body, '0', filled - count) }
+        } else {
+            push_fill(mut body, '0', filled - count)
+            exponent_letter = letter + 15
+        }
+        let exponent = exponent_text(point - 1, exponent_letter)
+        body.push_bytes(exponent)
+        counted = count + exponent.len().to_i64() + (if dotted { 1 } else { 0 })
+    } else {
+        let fixed = letter == 'f'
+        counted = if fixed {
+            (if point > 0 { point } else { 1 }) + (if precision != 0 || keep_zeros { precision + 1 } else { 0 })
+        } else if point >= count {
+            point + (if keep_zeros { 1 } else { 0 })
+        } else {
+            count + (if point > 0 { 1 } else { 2 - point })
+        }
+        let missing = filled - count + (if fixed { point } else { 0 })
+        if size == 0.0 {
+            if count <= 1 && !keep_zeros {
+                body.push_byte('0')
+            } else {
+                body.push_str("0.")
+                push_fill(mut body, '0', if count >= filled { count - 1 } else { filled - (if fixed { 0 } else { 1 }) })
+            }
+        } else if point == 0 && count == 0 && !keep_zeros {
+            body.push_byte('0')
+        } else if point <= 0 {
+            body.push_str("0.")
+            push_fill(mut body, '0', -point)
+            body.push_bytes(digits.text)
+            if keep_zeros { push_fill(mut body, '0', missing) }
+        } else if point >= count {
+            body.push_bytes(digits.text)
+            push_fill(mut body, '0', point - count)
+            if keep_zeros { body.push_byte('.') }
+        } else {
+            body.push_bytes(digits.text[0..point.to_u64()])
+            body.push_byte('.')
+            body.push_bytes(digits.text[point.to_u64()..])
+            if keep_zeros { push_fill(mut body, '0', missing) }
+        }
+    }
+    let padding = spec.width - counted - (if sign != 0 { 1 } else { 0 }) - (if hex { 2 } else { 0 })
+    if !spec.minus && !spec.zero { push_fill(mut out, ' ', padding) }
+    if sign != 0 { out.push_byte(sign) }
+    if hex { out.push_str(if letter == 'A' { "0X" } else { "0x" }) }
+    if !spec.minus && spec.zero { push_fill(mut out, '0', padding) }
+    out.push_bytes(body)
+    if spec.minus { push_fill(mut out, ' ', padding) }
+}
+
+/// Appends `num / den` converted by `%f`, exact at any size. A Rational rounds its half away from zero.
+priv fn push_formatted_ratio(mut out: Vec<u8>, num: ruby.num.Int, den: ruby.num.Int, spec: Spec)
+    fails { ruby.num.RubyError }
+{
+    let precision = if spec.precision < 0 { 6 } else { spec.precision }
+    let whole = num.abs()
+    // Zeros to print after the digits of an Integer.
+    let zeros = precision
+    if !(den is .Small(1)) {
+        let .Int(power) = ruby.num.Int.pow(.Small(10), .Small(precision))? else { return }
+        let half = den.div(.Small(2))?
+        whole = whole.mul(power)?.add(half).div(den)?
+        zeros = 0
+    }
+    let digits = int_to_s(whole, 10)?
+    let sign: u8 = if num.is_negative() { '-' } else if spec.plus { '+' } else if spec.space { ' ' } else { 0 }
+    let count = digits.len().to_i64() + zeros
+    let total = (if precision >= count { precision + 1 } else { count }) + (if sign != 0 { 1 } else { 0 })
+        + (if precision > 0 { 1 } else { 0 })
+    let padding = spec.width - total
+    if !spec.minus && !spec.zero { push_fill(mut out, ' ', padding) }
+    if sign != 0 { out.push_byte(sign) }
+    if !spec.minus && spec.zero { push_fill(mut out, '0', padding) }
+    let before = count - precision
+    if before > 0 { out.push_bytes(digits[0..before.to_u64()]) } else { out.push_byte('0') }
+    if precision > 0 { out.push_byte('.') }
+    if zeros > 0 {
+        push_fill(mut out, '0', zeros)
+    } else if before > 0 {
+        out.push_bytes(digits[before.to_u64()..])
+    } else {
+        push_fill(mut out, '0', -before)
+        out.push_bytes(digits)
+    }
+    if spec.minus { push_fill(mut out, ' ', padding) }
+}

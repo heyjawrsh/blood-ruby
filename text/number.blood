@@ -1,0 +1,137 @@
+/// `Integer#to_s` and `Float#to_s`.
+namespace ruby.text
+
+/// Appends `Float#to_s` (also `inspect`): the shortest digits that read back as `x`, in CRuby's layout.
+pub fn push_float(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if (x.to_bits() >> 63) != 0 { out.push_byte('-') }
+    if x.is_infinite() {
+        out.push_str("Infinity")
+        return
+    }
+    let digits: [u8; 24] = [0; 24]
+    let (count, point) = shortest_digits(x.abs(), mut digits)
+    let all: [u8] = digits[0..count]
+    let width = count.to_i64()
+    if point > 0 && point < width {
+        out.push_bytes(all[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(all[point.to_u64()..])
+    } else if point > 0 && point <= 15 {
+        out.push_bytes(all)
+        push_fill(mut out, '0', point - width)
+        out.push_str(".0")
+    } else if point > -4 && point <= 0 {
+        out.push_str("0.")
+        push_fill(mut out, '0', -point)
+        out.push_bytes(all)
+    } else {
+        out.push_bytes(all[0..1])
+        out.push_byte('.')
+        if count > 1 { out.push_bytes(all[1..]) } else { out.push_byte('0') }
+        out.push_str(if point > 0 { "e+" } else { "e-" })
+        let exponent = (if point > 0 { point - 1 } else { 1 - point }).to_u64()
+        if exponent < 10 { out.push_byte('0') }
+        out.push_u64(exponent)
+    }
+}
+
+/// `Float#to_s` as text.
+pub fn float_to_s(x: f64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_float(mut out, x)
+    out
+}
+
+/// The shortest digits of a finite `x >= 0`, without leading or trailing zeros, and how many of them
+/// stand before the decimal point. Zero is one `0` with the point after it.
+priv fn shortest_digits(x: f64, mut digits: [u8]) -> (u64, i64) {
+    let text: str = ""
+    text.push_f64_shortest(x)
+    let source: [u8] = text
+    let count: u64 = 0
+    // Digits seen before the point, minus zeros dropped after it.
+    let point: i64 = 0
+    let after_point = false
+    let at: u64 = 0
+    while at < source.len() && source[at] != 'e' {
+        let c = source[at]
+        at += 1
+        if c == '.' {
+            after_point = true
+            continue
+        }
+        if count == 0 && c == '0' {
+            if after_point { point -= 1 }
+            continue
+        }
+        if count < digits.len() {
+            digits[count] = c
+            count += 1
+        }
+        if !after_point { point += 1 }
+    }
+    if at < source.len() {
+        let exponent: i64 = 0
+        let negative = false
+        for c in source[at + 1..] {
+            if c == '-' { negative = true } else if c >= '0' && c <= '9' { exponent = exponent * 10 + (c - '0').to_i64() }
+        }
+        point += if negative { -exponent } else { exponent }
+    }
+    while count > 0 && digits[count - 1] == '0' { count -= 1 }
+    if count == 0 {
+        digits[0] = '0'
+        return (1, 1)
+    }
+    (count, point)
+}
+
+/// Appends `count` copies of `byte`; nothing when `count` is negative.
+priv fn push_fill(mut out: Vec<u8>, byte: u8, count: i64) {
+    if count > 0 { out.resize_u8(out.len() + count.to_u64(), byte) }
+}
+
+/// Appends `Integer#to_s(radix)`. A radix outside `2..=36` raises `ArgumentError`.
+pub fn push_int(mut out: Vec<u8>, x: ruby.num.Int, radix: i32) fails { ruby.num.RubyError } {
+    if radix < 2 || radix > 36 { fail invalid_radix(radix) }
+    match x {
+        .Small(n) => {
+            if radix == 10 {
+                out.push_i64(n)
+                return
+            }
+            if n < 0 { out.push_byte('-') }
+            push_u64_radix(mut out, std.i64.unsigned_abs(n), radix.to_u64())
+        },
+        .Big(b) => out.push_str(b.to_str_radix(radix.to_u32())),
+    }
+}
+
+/// `Integer#to_s(radix)` as text.
+pub fn int_to_s(x: ruby.num.Int, radix: i32) -> Vec<u8> fails { ruby.num.RubyError } {
+    let out: Vec<u8> = []
+    push_int(mut out, x, radix)?
+    out
+}
+
+priv fn invalid_radix(radix: i32) -> ruby.num.RubyError {
+    ruby.num.RubyError.new(.Argument, "invalid radix $radix")
+}
+
+priv fn push_u64_radix(mut out: Vec<u8>, n: u64, radix: u64) {
+    let digits: [u8; 64] = [0; 64]
+    let at: u64 = 64
+    let left = n
+    loop {
+        let digit = (left % radix).to_u8()
+        at -= 1
+        digits[at] = if digit < 10 { '0' + digit } else { 'a' + (digit - 10) }
+        left = left / radix
+        if left == 0 || at == 0 { break }
+    }
+    out.push_bytes(digits[at..])
+}
