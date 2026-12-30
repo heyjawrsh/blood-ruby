@@ -258,3 +258,52 @@ test "broken bytes" {
         }
     }
 }
+
+/// Cluster ends as text, or the name of the failure.
+priv fn ends_of(mut g: Graphemes, text: [u8], enc: Encoding) -> str {
+    let ends: Vec<u64> = g.ends(text, enc) catch {
+        MatchError.OutOfSteps => return "steps",
+        MatchError.StackFull => return "stack",
+        MatchError.SubjectTooLong | MatchError.Internal | MatchError.BrokenSubject => return "bug",
+        MatchError.IncompatibleEncoding | MatchError.BadPattern(_) => return "bug",
+    }
+    "$ends"
+}
+
+test "grapheme clusters" {
+    let g: Graphemes = Graphemes.new()
+    assert ends_of(mut g, [], .Utf8) == "[]"
+    assert ends_of(mut g, std.bytes.of_str("a\r\n\n"), .Utf8) == "[1, 3, 4]"
+    assert ends_of(mut g, std.bytes.of_str("ae\u{301}b"), .Utf8) == "[1, 4, 5]"
+    assert ends_of(mut g, std.bytes.of_str("\u{1f1ef}\u{1f1f5}\u{1f1fa}"), .Utf8) == "[8, 12]"
+    assert ends_of(mut g, std.bytes.of_str("\u{915}\u{94d}\u{937}"), .Utf8) == "[9]"
+    // US-ASCII and binary go byte by byte, CR LF included.
+    assert ends_of(mut g, std.bytes.of_str("\r\n\u{e9}"), .Binary) == "[1, 2, 3, 4]"
+    assert ends_of(mut g, std.bytes.of_str("\r\n\u{e9}"), .UsAscii) == "[1, 2, 3, 4]"
+}
+
+test "grapheme clusters of broken text" {
+    let g: Graphemes = Graphemes.new()
+    assert ends_of(mut g, ['a', 0xe3, 'b'], .Utf8) == "[1, 2, 3]"
+    assert ends_of(mut g, [0xff, 0xcc, 0x81], .Utf8) == "[1, 3]"
+    // CRuby drops a character that the end of the text cuts off.
+    assert ends_of(mut g, ['a', 0xe3, 0x81], .Utf8) == "[1]"
+    assert ends_of(mut g, [0xe3], .Utf8) == "[]"
+}
+
+test "grapheme limits are errors" {
+    let g: Graphemes = Graphemes.new()
+    let marks: Vec<u8> = std.bytes.of_str("a")
+    marks.push_bytes(repeated("\u{301}", 5000))
+    g.scratch.budget = 100
+    assert ends_of(mut g, marks, .Utf8) == "steps"
+    g.scratch.budget = DEFAULT_BUDGET
+    g.scratch.stack_limit = 100
+    assert ends_of(mut g, marks, .Utf8) == "stack"
+    // The budget is for the whole string, so many small clusters use it up as well.
+    g.scratch.stack_limit = MAX_STACK
+    g.scratch.budget = 2000
+    assert ends_of(mut g, repeated("\u{e9}", 5000), .Utf8) == "steps"
+    g.scratch.budget = DEFAULT_BUDGET
+    assert ends_of(mut g, marks, .Utf8) == "[10001]"
+}

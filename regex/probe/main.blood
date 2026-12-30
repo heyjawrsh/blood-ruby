@@ -5,6 +5,9 @@
 /// With `--messages`, `E` is followed by the message in hex. With `--modes`, lines go on with the
 /// two encodings (`u`, `a` or `b`), `s`, `m` or `r` for a search, a match in place or a search
 /// backwards, and a byte offset.
+///
+/// With `--graphemes`, lines are `utf8`, `ascii` or `binary` and a string, and the answer is its
+/// grapheme clusters in hex, `-` for none, or `B`.
 namespace ruby.regex.probe
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
@@ -14,12 +17,18 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args: Vec<str> = std.os.args()
     let messages: bool = args.len() > 0 && args[0] == "--messages"
     let modes: bool = args.len() > 0 && args[0] == "--modes"
+    let graphemes: bool = args.len() > 0 && args[0] == "--graphemes"
+    let splitter: ruby.regex.Graphemes = ruby.regex.Graphemes.new()
     let sc: ruby.regex.Scratch = ruby.regex.Scratch.new()
     let at: u64 = 0
     while at < text.len() {
         let end: u64 = at
         while end < text.len() && text[end] != '\n' { end += 1 }
-        answer(text[at..end], messages, modes, mut out, mut sc)
+        if graphemes {
+            clusters(text[at..end], mut out, mut splitter)
+        } else {
+            answer(text[at..end], messages, modes, mut out, mut sc)
+        }
         at = end + 1
         if out.len() > 1u64 << 16 {
             std.sys.Stdio.write_out(out)?
@@ -53,6 +62,27 @@ priv fn unhex(s: [u8]) -> Vec<u8> {
 
 priv fn encoding(line: [u8], w: (u64, u64)) -> ruby.regex.Encoding {
     if w.0 == w.1 || line[w.0] == 'u' { .Utf8 } else if line[w.0] == 'a' { .UsAscii } else { .Binary }
+}
+
+priv fn clusters(line: [u8], mut out: std.bytes.Bytes, mut splitter: ruby.regex.Graphemes) {
+    let at: u64 = 0
+    let enc: ruby.regex.Encoding = encoding(line, word(line, mut at))
+    let s: (u64, u64) = word(line, mut at)
+    let text: Vec<u8> = unhex(line[s.0..s.1])
+    let ends: Vec<u64> = splitter.ends(text, enc) catch {
+        e => {
+            out.push_str(if e is .OutOfSteps || e is .StackFull { "B\n" } else { "BUG\n" })
+            return
+        },
+    }
+    if ends.len() == 0 { out.push_byte('-') }
+    let from: u64 = 0
+    for end in ends {
+        if from > 0 { out.push_byte(' ') }
+        for b in text.view_of()[from..end] { out.push_hex(b.to_u64(), 2, .Lower) }
+        from = end
+    }
+    out.push_byte('\n')
 }
 
 priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
