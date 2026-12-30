@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     for entry in std.os.environ_bytes() { command.environment.push(entry.view_of().to_vec()) }
     // The main thread's stack is too small for deep programs, and its size is not ours to set.
     let options = std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }
-    provide { ruby.prism.Native } {
+    provide { ruby.libc.Native, ruby.prism.Native } {
         let thread = match move std.sys.Thread.spawn(command, options, { move command => execute(command) }) {
             .Ok(thread) => thread,
             .Err(_) => {
@@ -34,11 +34,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     }
 }
 
-priv fn execute(command: Command) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.prism.Native } {
+priv fn execute(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.prism.Native } {
     provide { ruby.prism.Live } { run(command) }
 }
 
-priv fn run(command: Command) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
+priv fn run(command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     if command.version {
         let status = print("$VERSION\n")
         if command.action is .Run && command.program is .Stdin { return status }

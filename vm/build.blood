@@ -68,12 +68,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .Concat(count) => {
             let from = vm.ex.stack.len() - count.to_u64()
             let out = RString.new([])
-            for i in from..vm.ex.stack.len() {
-                if vm.heap.body(vm.ex.stack[i]) is .String(s) {
-                    if vm.heap.strings[s].encoding != out.encoding && !is_ascii(vm.heap.strings[s].bytes) { out.encoding = vm.heap.strings[s].encoding }
-                    out.bytes.push_bytes(vm.heap.strings[s].bytes)
-                }
-            }
+            for i in from..vm.ex.stack.len() { vm.append(mut out, vm.ex.stack[i])? }
             vm.ex.stack.truncate(from)
             let v = vm.heap.new_string(Cls.STRING, out)
             vm.push(v)
@@ -146,11 +141,6 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         _ => {},
     }
-}
-
-pub fn is_ascii(bytes: [u8]) -> bool {
-    for b in bytes { if b >= 128 { return false } }
-    true
 }
 
 /// A new string with the contents of a literal.

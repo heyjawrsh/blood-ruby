@@ -196,8 +196,8 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for v in vm.args_from(args, 0) { vm.undef_method(class, vm.to_name(v)?)? }
             me
         },
-        .InstanceMethods | .PublicInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), false),
-        .PrivateInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), true),
+        .InstanceMethods | .PublicInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), .Callable),
+        .PrivateInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), .Private),
         .InstanceMethod => {
             let name = vm.to_name(first)?
             let entry = vm.find_method(class, name)
@@ -515,8 +515,11 @@ pub fn Vm.eval_scope(mut vm: Vm, block: Blk, class: u32) -> u32 {
     vm.scopes.len().to_u32() - 1
 }
 
-/// The names of the methods of `class`, as symbols: private ones, or all others.
-pub fn Vm.method_names(mut vm: Vm, class: u32, inherit: bool, private: bool) -> Val {
+@derive(Copy)
+pub enum MethodKind { Private, Callable }
+
+/// The names of the methods of `class`, as symbols: private ones, or all that can be called from outside.
+pub fn Vm.method_names(mut vm: Vm, class: u32, inherit: bool, kind: MethodKind) -> Val {
     let names: Vec<Val> = []
     let seen: Set<u32> = Set.new()
     for owner in vm.heap.classes[vm.class_at(class)].mro.clone() {
@@ -526,7 +529,7 @@ pub fn Vm.method_names(mut vm: Vm, class: u32, inherit: bool, private: bool) -> 
             let name = vm.heap.classes[at].methods.keys_view()[i]
             if !seen.insert(name) { continue }
             let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
-            if !(m.body is .Undefined) && (m.visibility is .Private) == private { names.push(.Sym(name)) }
+            if !(m.body is .Undefined) && (m.visibility is .Private) == (kind is .Private) { names.push(.Sym(name)) }
         }
     }
     vm.new_array(names)

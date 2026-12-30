@@ -2,7 +2,7 @@
 namespace ruby.cli
 
 test "a seed gives the numbers CRuby gives" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("r = Random.new(42); print r.rand, ' ', r.rand(10), ' ', r.rand(1..6), ' ', r.rand(1.0..2.0), ' ', r.rand(2 ** 70)", "0.3745401188473625 7 5 1.5968501614769965 1054342003258985805014"),
             ("print Random.new(2 ** 100 + 5).rand(100), ' ', Random.new(2 ** 32).rand(2 ** 64), ' ', Random.new(-7).seed", "82 15576833789872009150 -7"),

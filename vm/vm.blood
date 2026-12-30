@@ -16,6 +16,19 @@ pub service Host {
     fn sleep(nanoseconds: i64);
     /// Seconds east of UTC in the local time zone, at a time in nanoseconds since 1970.
     fn zone_offset(at: i64) -> i64;
+    /// A function of the C library. `y` is only for those that take two arguments.
+    fn math(f: MathOp, x: f64, y: f64) -> f64;
+    /// The number of this process, and of the one that started it.
+    fn pid() -> i64;
+    fn parent_pid() -> i64;
+}
+
+/// Functions whose last bit depends on the C library, under their C names. `Gamma` is `tgamma`, and
+/// `Lgamma` gives the logarithm without the sign. `sqrt` is not here: `x.sqrt()` is exact.
+@derive(Copy, Eq)
+pub enum MathOp {
+    Pow, Cbrt, Exp, Expm1, Log, Log1p, Log2, Log10, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Hypot, Erf, Erfc
+    Gamma, Lgamma
 }
 
 pub struct Vm {

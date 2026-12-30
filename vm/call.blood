@@ -181,7 +181,7 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
             if vm.codes[code].simple && !keywords {
                 if argc != vm.codes[code].params.required { fail vm.arity_error(code, entry.method, argc) }
             } else {
-                given = vm.bind(code, entry.method, at + 1, argc, keywords, block, true)?
+                given = vm.bind(code, entry.method, at + 1, argc, keywords, block, .Exact)?
             }
             vm.fill_locals(code, at + 1)
             vm.push_frame(Frame { method: entry.method, pos: entry.pos, scope, block: given, ..plain_frame(vm.codes[code], code, at, at, FrameFlag.METHOD) })?
@@ -370,13 +370,13 @@ pub fn Vm.enter_block(
     }
     let strict = frame.flags & FrameFlag.LAMBDA != 0
     let required = vm.codes[code].params.required
-    if vm.codes[code].simple && !keywords && (argc == required && (argc != 1 || strict || true)) {
+    if vm.codes[code].simple && !keywords && (argc == required) {
         // The arguments are ready where they are.
     } else if vm.codes[code].simple && !keywords && !strict && (required < 2 || argc != 1) {
         // A block takes what it has parameters for, and gets `nil` for the rest.
         vm.ex.stack.truncate(std.num.min(vm.ex.stack.len(), at + 1 + required.to_u64()))
     } else {
-        frame.block = vm.bind(code, how.method, at + 1, argc, keywords, block_arg, strict)?
+        frame.block = vm.bind(code, how.method, at + 1, argc, keywords, block_arg, if strict { .Exact } else { .Loose })?
     }
     vm.fill_locals(code, at + 1)
     frame.pc = vm.codes[code].start
@@ -444,12 +444,17 @@ pub fn Vm.super_entry(vm: Vm, me: Val, method: u32, pos: u32) -> Entry {
 
 // Parameters.
 
+/// How a list of arguments has to match the parameters.
+@derive(Copy)
+pub enum Fit { Exact, Loose }
+
 /// Turns the `argc` arguments from `first` on into the parameters of `code`, in the order of their
-/// slots. With `strict`, the number has to be right, as for methods and lambdas; blocks make do.
+/// slots. The number has to be right for methods and lambdas, blocks make do.
 /// Gives the block as the frame should hold it.
 pub fn Vm.bind(
-    mut vm: Vm, code: u32, method: u32, first: u64, argc: u32, keywords: bool, block: Blk, strict: bool,
+    mut vm: Vm, code: u32, method: u32, first: u64, argc: u32, keywords: bool, block: Blk, fit: Fit,
 ) -> Blk needs { Host } fails { Unwind } {
+    let strict = fit is .Exact
     let required = vm.codes[code].params.required.to_u64()
     let optional = vm.codes[code].params.optional.to_u64()
     let post = vm.codes[code].params.post.to_u64()

@@ -1,22 +1,59 @@
-/// Arithmetic beyond small integers: a stand-in until `ruby.num` is merged. Everything of that kind
-/// goes through here, so that this is the only file to change.
+/// Numbers between `Val` and `ruby.num`, which does the arithmetic. Results come back as values, and
+/// its errors as exceptions.
 namespace ruby.vm
 
-/// An integer value from a big one: `Int` when it fits.
-pub fn Vm.big(mut vm: Vm, move n: std.bigint.BigInt) -> Val {
-    if (try n.to_i64_checked()).ok() is .Some(i) { return .Int(i) }
-    vm.heap.new_big(n)
+/// The integer `v` for `ruby.num`. 0 for anything else.
+pub fn Vm.int_of(vm: Vm, v: Val) -> ruby.num.Int {
+    if v is .Int(i) { return .Small(i) }
+    if vm.heap.body(v) is .Big(b) { return .Big(vm.heap.bigs[b].clone()) }
+    .Small(0)
+}
+
+/// An integer from `ruby.num` as a value.
+pub fn Vm.int_val(mut vm: Vm, move n: ruby.num.Int) -> Val {
+    match move n {
+        .Small(i) => .Int(i),
+        .Big(b) => vm.heap.new_big(b),
+    }
+}
+
+/// The same for results that can be of any class: `2 ** -1`, `(-8) ** 0.5`, `1e30.round`.
+pub fn Vm.num_val(mut vm: Vm, move n: ruby.num.Num) -> Val {
+    match move n {
+        .Int(i) => vm.int_val(i),
+        .Float(f) => .Flo(f),
+        .Rational { num, den } => {
+            // Nothing can collect the first while the second is made.
+            let top = vm.int_val(num)
+            let bottom = vm.int_val(den)
+            vm.heap.new_rational(top, bottom)
+        },
+        .Complex { re, im } => vm.heap.new_complex(.Flo(re), .Flo(im)),
+    }
+}
+
+/// The exception for an error from `ruby.num` or `ruby.text`:
+/// `ruby.num.Int.div(a, b) catch { e => fail vm.ruby_error(e) }`.
+pub fn Vm.ruby_error(mut vm: Vm, e: ruby.num.RubyError) -> Unwind {
+    let class = match e.class {
+        .ZeroDivision => Cls.ZERO_DIVISION_ERROR,
+        .Argument => Cls.ARGUMENT_ERROR,
+        .Range => Cls.RANGE_ERROR,
+        .FloatDomain => Cls.FLOAT_DOMAIN_ERROR,
+        .MathDomain => Cls.MATH_DOMAIN_ERROR,
+        .NoMemory => Cls.NO_MEMORY_ERROR,
+        .Key => Cls.KEY_ERROR,
+        .Encoding => Cls.ENCODING_ERROR,
+        .Compatibility => Cls.COMPATIBILITY_ERROR,
+    }
+    vm.raise_bytes(class, e.message)
 }
 
 /// Whether `v` is an `Integer`.
 pub fn Vm.is_integer(vm: Vm, v: Val) -> bool { v is .Int(_) || vm.heap.body(v) is .Big(_) }
 
-/// The integer `v` as a big one. 0 for anything else.
-pub fn Vm.to_big(vm: Vm, v: Val) -> std.bigint.BigInt {
-    if v is .Int(i) { return std.bigint.BigInt.from_i64(i) }
-    if vm.heap.body(v) is .Big(b) { return vm.heap.bigs[b].clone() }
-    std.bigint.BigInt.zero()
-}
+/// Whether `v` is an `Integer`, `Float` or `Rational`.
+pub fn Vm.is_real(vm: Vm, v: Val) -> bool { v is .Int(_) | .Flo(_) || vm.heap.body(v) is .Big(_) | .Rational(_) }
 
 /// From base 2**32 digits, lowest first.
 pub fn Vm.int_from_words(mut vm: Vm, words: [u32], negative: bool) -> Val {
@@ -26,23 +63,13 @@ pub fn Vm.int_from_words(mut vm: Vm, words: [u32], negative: bool) -> Val {
         i -= 1
         n = n.shl(32).add(std.bigint.BigInt.from_u64(words[i].to_u64()))
     }
-    vm.big(if negative { n.neg() } else { n })
+    vm.int_val(ruby.num.Int.from_big(if negative { n.neg() } else { n }))
 }
 
-/// The integer part of a finite float.
-pub fn Vm.int_from_float(mut vm: Vm, f: f64) -> Val {
-    let whole = f.trunc()
-    if whole >= -9.2e18 && whole <= 9.2e18 { return .Int(whole.to_i64()) }
-    let bits = whole.to_bits()
-    let exponent = ((bits >> 52) & 0x7ff) - 1075
-    let n = std.bigint.BigInt.from_u64((bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000).shl(exponent)
-    vm.big(if whole < 0.0 { n.neg() } else { n })
-}
-
-/// The digits of an integer.
-pub fn Vm.int_text(vm: Vm, v: Val, base: u32) -> str {
-    if v is .Int(i) && base == 10 { return "$i" }
-    vm.to_big(v).to_str_radix(base)
+/// The digits of an integer. The radix is from 2 to 36.
+pub fn Vm.int_text(vm: Vm, v: Val, radix: i32) -> str {
+    if v is .Int(i) && radix == 10 { return "$i" }
+    std.text.from_utf8_lossy(ruby.text.int_to_s(vm.int_of(v), radix) ?? [])
 }
 
 pub fn Vm.int_to_float(vm: Vm, v: Val) -> f64 {
@@ -53,141 +80,94 @@ pub fn Vm.int_to_float(vm: Vm, v: Val) -> f64 {
     }
 }
 
+pub fn Vm.real_to_float(vm: Vm, v: Val) -> f64 {
+    if vm.heap.body(v) is .Rational(p) { vm.int_of(vm.heap.pairs[p].first).fdiv(vm.int_of(vm.heap.pairs[p].second)) } else { vm.int_to_float(v) }
+}
+
 @derive(Copy, Eq)
 pub enum Arith { Add, Sub, Mul, Div, Mod }
 
 /// `a op b` for two integers. Division rounds down.
 pub fn Vm.int_arith(mut vm: Vm, op: Arith, a: Val, b: Val) -> Val fails { Unwind } {
-    if (op is .Div | .Mod) && b is .Int(0) { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
-    if a is .Int(x) && b is .Int(y) {
-        let small: Option<i64> = match op {
-            .Add => (try std.i64.checked_add(x, y)).ok(),
-            .Sub => (try std.i64.checked_sub(x, y)).ok(),
-            .Mul => (try std.i64.checked_mul(x, y)).ok(),
-            .Div => if y == -1 { (try std.i64.checked_neg(x)).ok() } else { .Some(x.div_floor(y)) },
-            .Mod => if y == -1 { .Some(0) } else { .Some(x.rem_floor(y)) },
+    let result: Result<ruby.num.Int, ruby.num.RubyError> = if a is .Int(x) && b is .Int(y) {
+        match op {
+            .Add => .Ok(ruby.num.add_small(x, y)),
+            .Sub => .Ok(ruby.num.sub_small(x, y)),
+            .Mul => .Ok(ruby.num.mul_small(x, y)),
+            .Div => try ruby.num.div_small(x, y),
+            .Mod => try ruby.num.mod_small(x, y),
         }
-        if small is .Some(i) { return .Int(i) }
+    } else {
+        let x = vm.int_of(a)
+        let y = vm.int_of(b)
+        match op {
+            .Add => .Ok(x.add(y)),
+            .Sub => .Ok(x.sub(y)),
+            .Mul => try x.mul(y),
+            .Div => try x.div(y),
+            .Mod => try x.modulo(y),
+        }
     }
-    let x = vm.to_big(a)
-    let y = vm.to_big(b)
-    match op {
-        .Add => vm.big(x.add(y)),
-        .Sub => vm.big(x.sub(y)),
-        .Mul => vm.big(x.mul(y)),
-        .Div | .Mod => {
-            let (q, r) = x.div_rem(y) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
-            let down = !r.is_zero() && r.is_neg() != y.is_neg()
-            if op is .Div { vm.big(if down { q.sub(std.bigint.BigInt.one()) } else { q }) } else { vm.big(if down { r.add(y) } else { r }) }
-        },
+    match move result {
+        .Ok(n) => vm.int_val(n),
+        .Err(e) => fail vm.ruby_error(e),
     }
 }
 
-pub fn float_arith(op: Arith, x: f64, y: f64) -> f64 {
+pub fn Vm.float_arith(mut vm: Vm, op: Arith, x: f64, y: f64) -> f64 fails { Unwind } {
     match op {
         .Add => x + y,
         .Sub => x - y,
         .Mul => x * y,
-        .Div => x / y,
-        .Mod => float_mod(x, y),
+        .Div => ruby.num.float_div(x, y),
+        .Mod => ruby.num.float_mod(x, y) catch { e => fail vm.ruby_error(e) },
     }
-}
-
-/// `x % y`, with the sign of `y`.
-pub fn float_mod(x: f64, y: f64) -> f64 {
-    if y.is_infinite() && x.is_finite() { return if x == 0.0 || (x < 0.0) == (y < 0.0) { x } else { y } }
-    let r = x % y
-    if r != 0.0 && (r < 0.0) != (y < 0.0) { r + y } else { r }
 }
 
 /// Three-way comparison of two integers.
 pub fn Vm.int_compare(vm: Vm, a: Val, b: Val) -> Ordering {
     if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
-    vm.to_big(a).cmp(vm.to_big(b))
+    std.Ord.cmp(vm.int_of(a), vm.int_of(b))
+}
+
+/// Whether an integer is below 0.
+pub fn Vm.is_negative(vm: Vm, v: Val) -> bool {
+    match v {
+        .Int(i) => i < 0,
+        _ => if vm.heap.body(v) is .Big(b) { vm.heap.bigs[b].is_neg() } else { false },
+    }
 }
 
 /// Compares two real numbers. `.None` when one is NaN.
-pub fn Vm.number_compare(vm: Vm, a: Val, b: Val) -> Option<Ordering> {
-    if vm.is_integer(a) && vm.is_integer(b) { return .Some(vm.int_compare(a, b)) }
-    let x = vm.int_to_float(a)
-    let y = vm.int_to_float(b)
-    if x.is_nan() || y.is_nan() { return .None }
-    if x.is_finite() && y.is_finite() {
-        // A float compares by its exact value, not after rounding the integer.
-        if vm.is_integer(a) && x.abs() >= 9.0e15 { return .Some(vm.compare_exact(a, y)) }
-        if vm.is_integer(b) && y.abs() >= 9.0e15 { return .Some(vm.compare_exact(b, x).reverse()) }
+pub fn Vm.real_compare(mut vm: Vm, a: Val, b: Val) -> Option<Ordering> fails { Unwind } {
+    if vm.heap.body(a) is .Rational(_) || vm.heap.body(b) is .Rational(_) {
+        if a is .Flo(_) || b is .Flo(_) { return compare_floats(vm.real_to_float(a), vm.real_to_float(b)) }
+        let (an, ad) = vm.ratio(a)
+        let (bn, bd) = vm.ratio(b)
+        return .Some(vm.int_compare(vm.int_arith(.Mul, an, bd)?, vm.int_arith(.Mul, bn, ad)?))
     }
-    .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+    if a is .Flo(x) {
+        if b is .Flo(y) { return compare_floats(x, y) }
+        let .Some(order) = vm.int_of(b).cmp_f(x) else { return .None }
+        return .Some(order.reverse())
+    }
+    if b is .Flo(y) { return vm.int_of(a).cmp_f(y) }
+    .Some(vm.int_compare(a, b))
 }
 
-/// Compares an integer with a finite float.
-priv fn Vm.compare_exact(vm: Vm, a: Val, f: f64) -> Ordering {
-    let whole = f.trunc()
-    if whole.abs() < 9.2e18 {
-        let order = vm.int_compare(a, .Int(whole.to_i64()))
-        if !(order is .Equal) { return order }
-        return if f > whole { .Less } else if f < whole { .Greater } else { .Equal }
-    }
-    let bits = whole.to_bits()
-    let n = std.bigint.BigInt.from_u64((bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000).shl(((bits >> 52) & 0x7ff) - 1075)
-    vm.to_big(a).cmp(if whole < 0.0 { n.neg() } else { n })
+priv fn compare_floats(x: f64, y: f64) -> Option<Ordering> {
+    if x.is_nan() || y.is_nan() { .None } else { .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }) }
 }
 
-/// The longest result of `**` and `<<`, in bits. CRuby gives up on longer ones too.
-priv const MAX_BITS: u64 = 32 * 1024 * 1024 * 8
-
-/// `a ** b` for a `b` that is not negative.
-pub fn Vm.int_pow(mut vm: Vm, a: Val, b: Val) -> Val fails { Unwind } {
-    if a is .Int(1) || b is .Int(0) { return .Int(1) }
-    if a is .Int(0) { return a }
-    let .Int(e) = b else {
-        if a is .Int(-1) { return if vm.to_big(b).trailing_zeros() is .Some(0) { .Int(-1) } else { .Int(1) } }
-        fail vm.raise(Cls.ARGUMENT_ERROR, "exponent is too large")
-    }
-    let x = vm.to_big(a)
-    if a is .Int(-1) { return .Int(if e % 2 == 0 { 1 } else { -1 }) }
-    if e > MAX_BITS.to_i64() || x.bit_len().saturating_mul(e.to_u64()) > MAX_BITS { fail vm.raise(Cls.ARGUMENT_ERROR, "exponent is too large") }
-    vm.big(x.pow(e.to_u32()))
-}
-
-/// `a << by`, or `a >> -by` when `by` is negative.
-pub fn Vm.int_shift(mut vm: Vm, a: Val, by: i64) -> Val fails { Unwind } {
-    if by >= 0 {
-        if a is .Int(0) { return a }
-        let x = vm.to_big(a)
-        if by.to_u64() > MAX_BITS || x.bit_len() + by.to_u64() > MAX_BITS { fail vm.raise(Cls.RANGE_ERROR, "shift width too big") }
-        return vm.big(x.shl(by.to_u64()))
-    }
-    let down = by.unsigned_abs()
-    if a is .Int(i) { return .Int(if down > 63 { if i < 0 { -1 } else { 0 } } else { i >> down.to_i64() }) }
-    let x = vm.to_big(a)
-    // Rounds down, for negative numbers too.
-    let shifted = x.shr(down)
-    vm.big(shifted)
-}
-
-/// `numerator / denominator` in lowest terms.
+/// `numerator / denominator` in lowest terms. The denominator is not 0.
 pub fn Vm.reduced_rational(mut vm: Vm, numerator: Val, denominator: Val) -> Val {
-    let a = vm.to_big(numerator)
-    let b = vm.to_big(denominator)
-    if b.is_neg() {
-        a = a.neg()
-        b = b.neg()
-    }
-    let x = a.abs()
-    let y = b.clone()
-    while !y.is_zero() {
-        let r = x.rem(y) ?? std.bigint.BigInt.zero()
-        x = y
-        y = r
-    }
-    if !x.is_zero() {
-        a = a.div(x) ?? a.clone()
-        b = b.div(x) ?? b.clone()
-    }
-    let n = vm.big(a)
-    let d = vm.big(b)
-    vm.heap.new_rational(n, d)
+    let a = vm.int_of(numerator)
+    let b = vm.int_of(denominator)
+    let shared = ruby.num.Int.gcd(a, b)
+    if b.is_negative() { shared = shared.neg() }
+    let top = vm.int_val(a.div(shared) ?? ruby.num.Int.Small(0))
+    let bottom = vm.int_val(b.div(shared) ?? ruby.num.Int.Small(1))
+    vm.heap.new_rational(top, bottom)
 }
 
 /// Numerator and denominator of a rational or integer.
@@ -199,22 +179,124 @@ pub fn Vm.ratio(vm: Vm, v: Val) -> (Val, Val) {
 pub fn Vm.ratio_arith(mut vm: Vm, op: Arith, a: Val, b: Val) -> Val fails { Unwind } {
     let (an, ad) = vm.ratio(a)
     let (bn, bd) = vm.ratio(b)
-    match op {
-        .Mul => vm.reduced_rational(vm.int_arith(.Mul, an, bn)?, vm.int_arith(.Mul, ad, bd)?),
-        .Div => {
-            if bn is .Int(0) { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
-            vm.reduced_rational(vm.int_arith(.Mul, an, bd)?, vm.int_arith(.Mul, ad, bn)?)
-        },
-        .Add | .Sub => {
-            let left = vm.int_arith(.Mul, an, bd)?
-            let right = vm.int_arith(.Mul, bn, ad)?
-            vm.reduced_rational(vm.int_arith(op, left, right)?, vm.int_arith(.Mul, ad, bd)?)
-        },
-        .Mod => {
-            // a - b * (a / b).floor
-            let left = vm.int_arith(.Mul, an, bd)?
-            let right = vm.int_arith(.Mul, bn, ad)?
-            vm.reduced_rational(vm.int_arith(.Mod, left, right)?, vm.int_arith(.Mul, ad, bd)?)
+    let bottom = vm.int_arith(.Mul, ad, if op is .Div { bn } else { bd })?
+    if op is .Mul { return vm.reduced_rational(vm.int_arith(.Mul, an, bn)?, bottom) }
+    let left = vm.int_arith(.Mul, an, bd)?
+    if op is .Div {
+        if bn is .Int(0) { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
+        return vm.reduced_rational(left, bottom)
+    }
+    // For `%`: a - b * (a / b).floor
+    let right = vm.int_arith(.Mul, bn, ad)?
+    vm.reduced_rational(vm.int_arith(op, left, right)?, bottom)
+}
+
+/// `a op b` for real numbers. Anything else is asked to `coerce`.
+pub fn Vm.number_arith(mut vm: Vm, op: Arith, a: Val, b: Val, name: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.is_integer(a) && vm.is_integer(b) { return vm.int_arith(op, a, b)? }
+    if !vm.is_real(b) { return vm.coerced(a, b, name, true)? }
+    if a is .Flo(_) || b is .Flo(_) { return .Flo(vm.float_arith(op, vm.real_to_float(a), vm.real_to_float(b))?) }
+    vm.ratio_arith(op, a, b)?
+}
+
+/// `a ** b` for real numbers.
+pub fn Vm.number_pow(mut vm: Vm, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
+    if !vm.is_real(b) { return vm.coerced(a, b, Id.POW, true)? }
+    if vm.is_integer(a) && vm.is_integer(b) {
+        let result = vm.int_of(a).pow(vm.int_of(b)) catch { e => fail vm.ruby_error(e) }
+        return vm.num_val(result)
+    }
+    if vm.heap.body(a) is .Rational(_) && vm.is_integer(b) {
+        let (n, d) = vm.ratio(a)
+        let e = vm.int_arith(.Sub, .Int(0), b)?
+        if !vm.is_negative(b) { e = b }
+        let top = vm.number_pow(n, e)?
+        let bottom = vm.number_pow(d, e)?
+        if !vm.is_negative(b) { return vm.reduced_rational(top, bottom) }
+        if top is .Int(0) { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
+        return vm.reduced_rational(bottom, top)
+    }
+    vm.float_pow(vm.real_to_float(a), vm.real_to_float(b))
+}
+
+/// `Float#**`, with the C library's `pow` as in CRuby.
+pub fn Vm.float_pow(mut vm: Vm, x: f64, y: f64) -> Val needs { Host } {
+    if y == 2.0 { return .Flo(x * x) }
+    if x < 0.0 && y != y.round() {
+        // `ruby.num` gives the direction, exact on the axes. The size is up to the C library.
+        let size = Host.math(.Pow, -x, y)
+        if ruby.num.float_pow(-1.0, y) is .Complex { re, im } { return vm.heap.new_complex(.Flo(size * re), .Flo(size * im)) }
+    }
+    .Flo(Host.math(.Pow, x, y))
+}
+
+/// `[a.div(b), a % b]`
+pub fn Vm.number_divmod(mut vm: Vm, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
+    if !vm.is_real(b) { return vm.coerced(a, b, vm.symbols.intern("divmod"), true)? }
+    if a is .Flo(_) || b is .Flo(_) {
+        let (q, r) = ruby.num.float_divmod(vm.real_to_float(a), vm.real_to_float(b)) catch { e => fail vm.ruby_error(e) }
+        let whole = vm.int_val(q)
+        return vm.new_array([whole, .Flo(r)])
+    }
+    if vm.is_integer(a) && vm.is_integer(b) { return vm.new_array([vm.int_arith(.Div, a, b)?, vm.int_arith(.Mod, a, b)?]) }
+    let q = vm.ratio_arith(.Div, a, b)?
+    let (n, d) = vm.ratio(q)
+    vm.new_array([vm.int_arith(.Div, n, d)?, vm.ratio_arith(.Mod, a, b)?])
+}
+
+/// `a < b` and so on.
+pub fn Vm.number_order(mut vm: Vm, f: IntegerFn, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
+    if !vm.is_real(b) {
+        if !(b is .Obj(_)) || !vm.responds(b, Id.COERCE)? { fail vm.not_comparable(a, b, "coercion was not possible") }
+        return vm.coerced(a, b, match f { .Lt => Id.LT, .Le => Id.LE, .Gt => Id.GT, _ => Id.GE }, true)?
+    }
+    let .Some(order) = vm.real_compare(a, b)? else { return .False }
+    Val.bool(match f {
+        .Lt => order is .Less,
+        .Le => !(order is .Greater),
+        .Gt => order is .Greater,
+        _ => !(order is .Less),
+    })
+}
+
+/// What `<=>` gives.
+pub fn order_value(o: Option<Ordering>) -> Val {
+    match o { .Some(.Less) => .Int(-1), .Some(.Equal) => .Int(0), .Some(.Greater) => .Int(1), .None => .Nil }
+}
+
+/// Lets `b.coerce(a)` give two numbers that go together, and calls `name` on them. When `b` cannot,
+/// raises `TypeError` if `strict`, or gives `nil`.
+pub fn Vm.coerced(mut vm: Vm, a: Val, b: Val, name: u32, strict: bool) -> Val needs { Host } fails { Unwind } {
+    if b is .Obj(_) && !(vm.heap.body(b) is .String(_)) && vm.responds(b, Id.COERCE)? {
+        let pair = vm.call(b, Id.COERCE, [a])?
+        if vm.heap.body(pair) is .Array(p) && vm.heap.arrays[p].len() == 2 {
+            vm.root(pair)
+            return vm.call(vm.heap.arrays[p].get(0), name, [vm.heap.arrays[p].get(1)])?
+        }
+        if strict { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
+    }
+    if !strict { return .Nil }
+    let class = vm.short_text(b)
+    let mine = vm.class_text(vm.class_of(a))
+    fail vm.raise(Cls.TYPE_ERROR, "$class can't be coerced into $mine")
+}
+
+/// `digits` and `half:` of `round`, and the digits of `floor`, `ceil` and `truncate`.
+pub fn Vm.rounding(mut vm: Vm, args: Args, how: ruby.num.Rounding) -> (i32, ruby.num.Rounding) needs { Host } fails { Unwind } {
+    let digits = if args.count > 0 { vm.to_i32(vm.arg(args, 0))?.to_i32() } else { 0 }
+    if !(how is .Round(_)) { return (digits, how) }
+    let half = vm.named(args, ["half"])?[0]
+    if half is .Undef | .Nil { return (digits, how) }
+    let name: Vec<u8> = if half is .Sym(s) { vm.symbols.name(s).to_vec() } else { vm.bytes_of(vm.string_or_undef(half)?) }
+    let text = std.text.from_utf8_lossy(name)
+    let way: ruby.num.RoundHalf = match text {
+        "up" => .Up,
+        "down" => .Down,
+        "even" => .Even,
+        _ => {
+            let shown = std.text.from_utf8_lossy(vm.bytes_of(vm.to_s(half)?))
+            fail vm.raise(Cls.ARGUMENT_ERROR, "invalid rounding mode: $shown")
         },
     }
+    (digits, .Round(way))
 }

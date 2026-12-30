@@ -32,8 +32,19 @@ class Range
         yield i
         i += 1
       end
-    elsif String === first && String === last
-      first.upto(last, exclude_end?) { |item| yield item }
+    elsif Symbol === first && (last.nil? || Symbol === last)
+      if last
+        first.name.upto(last.name, exclude_end?) { |item| yield item.to_sym }
+      else
+        first.name.__send__(:__upto_forever) { |item| yield item.to_sym }
+      end
+    elsif String === first || first.respond_to?(:to_str)
+      first = Primitive.to_string(first)
+      if last.nil?
+        first.__send__(:__upto_forever) { |item| yield item }
+      else
+        first.upto(last, exclude_end?) { |item| yield item }
+      end
     else
       raise TypeError, "can't iterate from #{first.class}" unless first.respond_to?(:succ)
       i = first
@@ -129,6 +140,15 @@ class Range
   def step(by = 1)
     return to_enum(:step, by) unless block_given?
     raise ArgumentError, "step can't be 0" if by == 0
+    if Integer === by && (String === self.begin || Symbol === self.begin)
+      # Every `by`th of them.
+      n = 0
+      each do |item|
+        yield item if n % by == 0
+        n += 1
+      end
+      return self
+    end
     i = self.begin
     n = 0
     while self.end.nil? || (by < 0 ? i >= self.end : i <= self.end)
@@ -152,17 +172,57 @@ end
 class String
   def upto(last, exclusive = false)
     return to_enum(:upto, last, exclusive) unless block_given?
-    return self if size > last.size
-    i = self
-    while true
-      break if exclusive && i == last
-      yield i
-      break if i == last || i.size > last.size
-      i = i.succ
-      break if i.size > last.size
+    last = Primitive.to_string(last)
+    if bytesize == 1 && last.bytesize == 1 && ascii_only? && last.ascii_only?
+      code = getbyte(0)
+      stop = last.getbyte(0)
+      stop -= 1 if exclusive
+      while code <= stop
+        yield code.chr
+        code += 1
+      end
+    elsif Primitive.string_all_digits(self) && Primitive.string_all_digits(last)
+      # Numbers count up as numbers, with the zeros in front kept.
+      number = to_i
+      stop = last.to_i
+      stop -= 1 if exclusive
+      while number <= stop
+        yield number.to_s.rjust(bytesize, "0")
+        number += 1
+      end
+    else
+      order = self <=> last
+      return self if order > 0 || (exclusive && order == 0)
+      past = last.succ
+      item = String.new(self)
+      while item != past
+        following = exclusive || item != last ? item.succ : nil
+        yield item
+        break if following.nil?
+        item = Primitive.to_string(following)
+        break if (exclusive && item == last) || item.bytesize > last.bytesize || item.empty?
+      end
     end
     self
   end
+
+  # Without an end, for `"a"..`.
+  def __upto_forever
+    if Primitive.string_all_digits(self)
+      number = to_i
+      while true
+        yield number.to_s.rjust(bytesize, "0")
+        number += 1
+      end
+    end
+    item = String.new(self)
+    until item.empty?
+      following = item.succ
+      yield item
+      item = Primitive.to_string(following)
+    end
+  end
+  private :__upto_forever
 
   def each_char(&block)
     return to_enum(:each_char) { size } unless block

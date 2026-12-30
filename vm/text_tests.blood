@@ -1,40 +1,11 @@
 namespace ruby.vm
 
-test "floats look the way Ruby writes them" {
-    let cases: Vec<(f64, str)> = [
-        (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (100.0, "100.0"), (1.5, "1.5"), (0.1, "0.1"), (0.0001, "0.0001"), (0.00001, "1.0e-05"),
-        (1e15, "1000000000000000.0"), (1e16, "1.0e+16"), (123456789.125, "123456789.125"), (1e100, "1.0e+100"), (5e-324, "5.0e-324"),
-        (1.7976931348623157e308, "1.7976931348623157e+308"), (-2.5e-7, "-2.5e-07"), (std.f64.INFINITY, "Infinity"),
-    ]
-    for (value, text) in cases { assert float_text(value) == text }
-}
-
-test "strings and symbols are quoted" {
-    assert inspect_string(RString.new(b"a\"\\\n\x01\x7f")) == b"\"a\\\"\\\\\\n\\u0001\\u007F\""
-    assert inspect_string(RString.new(b"#{ #a #$")) == b"\"\\#{ #a \\#$\""
-    assert inspect_string(RString.new(b"\xc3\xa9\xff")) == b"\"\xc3\xa9\\xFF\""
-    assert inspect_symbol(b"foo?") == b":foo?"
-    assert inspect_symbol(b"[]=") == b":[]="
-    assert inspect_symbol(b"a b") == b":\"a b\""
-    assert inspect_symbol(b"@@x") == b":@@x"
-    assert inspect_symbol(b"") == b":\"\""
-    assert inspect_symbol(b"9a") == b":\"9a\""
-}
-
-/// The number read from `text`, or -99.
-priv fn small(text: str, base: i64, strict: bool) -> i64 {
-    let n = parse_integer(text, base, strict) ?? std.bigint.BigInt.from_i64(-99)
-    n.to_i64_checked() ?? 0
-}
-
-test "numbers are read from text" {
-    assert small("  42abc", 10, false) == 42
-    assert small("42abc", 0, true) == -99
-    assert small("0x1f", 0, true) == 31
-    assert small("-0b11", 0, true) == -3
-    assert small("1__0", 0, true) == -99
-    assert small("1_0", 0, true) == 10
-    assert parse_float("1.5e3") is .Some(x) && x == 1500.0
-    assert parse_float("1.") is .None
-    assert float_prefix("3.25xyz") == 3.25
+test "symbol keys are quoted when they have to be" {
+    assert inspect_key(b"a") == b"a: "
+    assert inspect_key(b"a?") == b"a?: "
+    assert inspect_key(b"a=") == b"\"a=\": "
+    assert inspect_key(b"+") == b"\"+\": "
+    assert inspect_key(b"@a") == b"\"@a\": "
+    assert inspect_key(b"a b") == b"\"a b\": "
+    assert inspect_key(b"\xc3\xa9") == b"\xc3\xa9: "
 }

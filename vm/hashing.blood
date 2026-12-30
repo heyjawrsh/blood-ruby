@@ -117,7 +117,7 @@ pub fn Vm.equal(mut vm: Vm, a: Val, b: Val) -> bool needs { Host } fails { Unwin
 
 /// The same bytes in encodings that can be compared.
 pub fn same_text(a: RString, b: RString) -> bool {
-    std.bytes.eq(a.bytes, b.bytes) && (a.encoding == b.encoding || is_ascii(a.bytes))
+    std.bytes.eq(a.bytes, b.bytes) && (a.encoding == b.encoding || ruby.text.is_ascii(a.bytes))
 }
 
 /// `a.eql?(b)`

@@ -3,5 +3,10 @@
 Package {
     name: "ruby.vm"
     caps: []
-    deps: [Dep { name: "ruby.syntax" }]
+    deps: [
+        Dep { name: "ruby.num" }
+        Dep { name: "ruby.regex" }
+        Dep { name: "ruby.syntax" }
+        Dep { name: "ruby.text" }
+    ]
 }

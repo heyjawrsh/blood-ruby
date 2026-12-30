@@ -1,0 +1,14 @@
+/// `ruby.libc`: the few functions of the C library that the program calls itself, mostly math. CRuby
+/// calls the same ones, and their last bit differs from Blood's own, so Ruby programs can tell. No C
+/// code here, only declarations.
+Package {
+    name: "ruby.libc"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "pow", "cbrt", "exp", "log", "log1p", "log2", "log10", "expm1", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh"
+            "tanh", "asinh", "acosh", "atanh", "hypot", "erf", "erfc", "tgamma", "lgamma"
+            "getpid", "getppid"
+        ]
+    }
+}

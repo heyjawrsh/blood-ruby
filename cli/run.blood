@@ -2,7 +2,7 @@
 namespace ruby.cli
 
 /// `ruby.vm`'s view of the outside, with real output and the real parser.
-priv layer Live: ruby.vm.Host needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
+priv layer Live: ruby.vm.Host needs { ruby.libc.Native, std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     fn write(to: u8, bytes: [u8]) -> bool {
         if to == 2 { (try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)) is .Ok(_) } else { (try std.sys.Stdio.write_out_no_sigpipe(bytes)) is .Ok(_) }
     }
@@ -19,11 +19,46 @@ priv layer Live: ruby.vm.Host needs { std.sys.Clock, std.sys.Random, std.sys.Std
 
     fn sleep(nanoseconds: i64) { std.sys.Clock.sleep(std.time.nanos(std.num.max(nanoseconds, 0).to_u64())) }
 
+    fn math(f: ruby.vm.MathOp, x: f64, y: f64) -> f64 {
+        match f {
+            .Pow => ruby.libc.Native.pow(x, y),
+            .Cbrt => ruby.libc.Native.cbrt(x),
+            .Exp => ruby.libc.Native.exp(x),
+            .Expm1 => ruby.libc.Native.expm1(x),
+            .Log => ruby.libc.Native.log(x),
+            .Log1p => ruby.libc.Native.log1p(x),
+            .Log2 => ruby.libc.Native.log2(x),
+            .Log10 => ruby.libc.Native.log10(x),
+            .Sin => ruby.libc.Native.sin(x),
+            .Cos => ruby.libc.Native.cos(x),
+            .Tan => ruby.libc.Native.tan(x),
+            .Asin => ruby.libc.Native.asin(x),
+            .Acos => ruby.libc.Native.acos(x),
+            .Atan => ruby.libc.Native.atan(x),
+            .Atan2 => ruby.libc.Native.atan2(x, y),
+            .Sinh => ruby.libc.Native.sinh(x),
+            .Cosh => ruby.libc.Native.cosh(x),
+            .Tanh => ruby.libc.Native.tanh(x),
+            .Asinh => ruby.libc.Native.asinh(x),
+            .Acosh => ruby.libc.Native.acosh(x),
+            .Atanh => ruby.libc.Native.atanh(x),
+            .Hypot => ruby.libc.Native.hypot(x, y),
+            .Erf => ruby.libc.Native.erf(x),
+            .Erfc => ruby.libc.Native.erfc(x),
+            .Gamma => ruby.libc.Native.tgamma(x),
+            .Lgamma => ruby.libc.Native.lgamma(x),
+        }
+    }
+
+    fn pid() -> i64 { ruby.libc.Native.getpid().to_i64() }
+
+    fn parent_pid() -> i64 { ruby.libc.Native.getppid().to_i64() }
+
     fn zone_offset(at: i64) -> i64 { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at }) catch { std.sys.IoError { .. } => 0 } }
 }
 
 /// Runs a parsed program and gives the exit status.
-priv fn interpret(source: ruby.syntax.ParseResult, path: [u8], options: ruby.vm.Options) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
+priv fn interpret(source: ruby.syntax.ParseResult, path: [u8], options: ruby.vm.Options) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     provide { Live } {
         let vm = ruby.vm.Vm.new(options)
         vm.run_program(source, path)

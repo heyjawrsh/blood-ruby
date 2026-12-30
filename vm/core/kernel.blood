@@ -233,7 +233,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Format => {
             let format = vm.to_str(first)?
-            vm.format(vm.bytes_of(format), vm.args_from(args, 1))?
+            vm.format(format, vm.args_from(args, 1))?
         },
         .Caller => {
             let lines: Vec<Val> = []
@@ -378,9 +378,9 @@ pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Un
 
 priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let v = vm.arg(args, 0)
-    let base: i64 = 0
+    let base: i32 = 0
     if args.count > 1 && !(vm.arg(args, 1) is .Nil) {
-        base = vm.to_i32(vm.arg(args, 1))?
+        base = vm.to_i32(vm.arg(args, 1))?.to_i32()
         v = vm.string_or_undef(v)?
         if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value") }
     }
@@ -402,20 +402,15 @@ priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         v = text
     }
     let .String(s) = vm.heap.body(v) else { return .Nil }
-    let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
-    if parse_integer(text, base, true) is .Some(n) { return vm.big(n) }
-    let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
-    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Integer(): $shown")
+    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => fail vm.ruby_error(e) }
+    vm.int_val(n)
 }
 
 priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let v = vm.arg(args, 0)
     if vm.is_real(v) { return .Flo(vm.real_to_float(v)) }
     if vm.heap.body(v) is .String(s) {
-        let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
-        if parse_float(text) is .Some(x) { return .Flo(x) }
-        let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
-        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Float(): $shown")
+        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
     }
     if v is .Obj(_) && vm.is_a(v, Cls.NUMERIC) && vm.check_call(v, Id.TO_F)? is .Some(x) && x is .Flo(_) { return x }
     let class = vm.type_text(v)

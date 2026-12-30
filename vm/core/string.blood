@@ -6,8 +6,8 @@ namespace ruby.vm
 pub enum StringFn {
     Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
-    Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Encoding, Tr
-    IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf
+    Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Oct, Encoding, Tr
+    IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
 }
 
 pub fn StringFn.define(mut vm: Vm) {
@@ -39,6 +39,7 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def(c, "to_i", .String(.ToI), 0, 1)
     vm.def(c, "to_f", .String(.ToF), 0, 0)
     vm.def(c, "hex", .String(.Hex), 0, 0)
+    vm.def(c, "oct", .String(.Oct), 0, 0)
     vm.def(c, "hash", .String(.Hash), 0, 0)
     vm.def(c, "succ", .String(.Succ), 0, 0)
     vm.def(c, "next", .String(.Succ), 0, 0)
@@ -76,6 +77,7 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def(c, "getbyte", .String(.Getbyte), 1, 1)
     vm.def(c, "prepend", .String(.Prepend), 0, NONE)
     vm.def(c, "clear", .String(.Clear), 0, 0)
+    vm.def_primitive("string_all_digits", .String(.AllDigits))
 }
 
 pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
@@ -95,7 +97,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Plus => {
             let from = vm.to_str(other)?
             let out = RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }
-            vm.append_text(mut out, from)
+            vm.append(mut out, from)?
             vm.heap.new_string(Cls.STRING, out)
         },
         .DeletePrefix | .DeletePrefixSelf => {
@@ -127,14 +129,21 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     if code < 0 || code > most { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
                     if added.encoding is .Utf8 { let _ = added.bytes.push_scalar(code.to_u32()) } else { added.bytes.push(code.to_u8()) }
                 } else {
-                    vm.append_text(mut added, vm.to_str(v)?)
+                    vm.append(mut added, vm.to_str(v)?)?
+                }
+            }
+            if added.encoding != vm.heap.strings[s].encoding {
+                let joined: Result<ruby.text.Encoding, ruby.num.RubyError> =
+                    try ruby.text.join_encoding(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, added.bytes, added.encoding)
+                match joined {
+                    .Ok(e) => vm.heap.strings[s].encoding = e,
+                    .Err(e) => fail vm.ruby_error(e),
                 }
             }
             if f is .Prepend {
                 added.bytes.push_bytes(vm.heap.strings[s].bytes)
                 vm.heap.strings[s].bytes = added.bytes
             } else {
-                if !is_ascii(added.bytes) && is_ascii(vm.heap.strings[s].bytes) { vm.heap.strings[s].encoding = added.encoding }
                 vm.heap.strings[s].bytes.push_bytes(added.bytes)
             }
             me
@@ -160,13 +169,14 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .ToS => if vm.class_of(me) == Cls.STRING { me } else { vm.copy_literal(me) },
         .Inspect => vm.new_bytes(inspect_string(vm.heap.strings[s])),
         .ToSym => .Sym(vm.symbols.intern(vm.heap.strings[s].bytes)),
-        .ToI | .Hex => {
-            let base = if f is .Hex { 16 } else if args.count > 0 { vm.to_i64(other)? } else { 10 }
-            if base < 0 || base == 1 || base > 36 { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid radix $base") }
-            let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
-            vm.big(parse_integer(text, base, false) ?? std.bigint.BigInt.zero())
+        .ToI => {
+            let radix = if args.count > 0 { vm.to_i32(other)?.to_i32() } else { 10 }
+            let n = ruby.text.string_to_i(vm.heap.strings[s].bytes, radix) catch { e => fail vm.ruby_error(e) }
+            vm.int_val(n)
         },
-        .ToF => .Flo(float_prefix(std.text.from_utf8_lossy(vm.heap.strings[s].bytes))),
+        .Hex => vm.int_val(ruby.text.string_hex(vm.heap.strings[s].bytes)),
+        .Oct => vm.int_val(ruby.text.string_oct(vm.heap.strings[s].bytes)),
+        .ToF => .Flo(ruby.text.string_to_f(vm.heap.strings[s].bytes)),
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
         .Succ => vm.new_bytes(string_succ(vm.heap.strings[s].bytes)),
         .Upcase | .Downcase | .Capitalize | .Swapcase => {
@@ -281,7 +291,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Format => {
             let list: Vec<Val> = if vm.heap.body(other) is .Array(a) { vm.heap.arrays[a].view().to_vec() } else { [other] }
-            vm.format(vm.heap.strings[s].bytes.clone(), list)?
+            vm.format(me, list)?
         },
         .Ord => {
             let chars = vm.heap.strings[s].chars()
@@ -303,13 +313,17 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for i in 0..room - left { out.push_bytes(chars[i % chars.len()]) }
             vm.new_bytes(out)
         },
-        .IsValidEncoding => Val.bool(!(vm.heap.strings[s].encoding is .Utf8) || std.bytes.is_valid_utf8(vm.heap.strings[s].bytes)),
-        .IsAscii => Val.bool(is_ascii(vm.heap.strings[s].bytes)),
+        .IsValidEncoding => Val.bool(ruby.text.is_valid(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)),
+        .IsAscii => Val.bool(ruby.text.is_ascii(vm.heap.strings[s].bytes)),
         .Getbyte => {
             let i = vm.to_i64(other)?
             let n = vm.heap.strings[s].bytes.len().to_i64()
             if i < 0 { i += n }
             if i < 0 || i >= n { .Nil } else { .Int(vm.heap.strings[s].bytes[i.to_u64()].to_i64()) }
+        },
+        .AllDigits => {
+            for c in vm.heap.strings[s].bytes { if c < '0' || c > '9' { return .False } }
+            Val.bool(!vm.heap.strings[s].bytes.is_empty())
         },
         .Clear => {
             vm.check_frozen(me)?
@@ -325,14 +339,6 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
 
 pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
-/// Appends a string object's bytes, taking over its encoding when the text so far is plain ASCII.
-pub fn Vm.append_text(vm: Vm, mut out: RString, v: Val) {
-    if vm.heap.body(v) is .String(s) {
-        if out.encoding != vm.heap.strings[s].encoding && !is_ascii(vm.heap.strings[s].bytes) { out.encoding = vm.heap.strings[s].encoding }
-        out.bytes.push_bytes(vm.heap.strings[s].bytes)
-    }
-}
-
 /// Length of the character at byte `at`: 1 for a byte that starts none.
 priv fn RString.char_len(s: RString, at: u64) -> u64 {
     if !(s.encoding is .Utf8) || s.bytes[at] < 128 { return 1 }
@@ -340,7 +346,7 @@ priv fn RString.char_len(s: RString, at: u64) -> u64 {
 }
 
 pub fn RString.char_count(s: RString) -> u64 {
-    if !(s.encoding is .Utf8) || is_ascii(s.bytes) { return s.bytes.len() }
+    if !(s.encoding is .Utf8) || ruby.text.is_ascii(s.bytes) { return s.bytes.len() }
     s.chars_before(s.bytes.len())
 }
 

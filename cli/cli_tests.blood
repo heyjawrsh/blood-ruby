@@ -1,7 +1,7 @@
 namespace ruby.cli
 
 /// Runs the program on the words of `args` with `code` in `t.rb`. Gives the status and both outputs.
-priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.syntax.Parser } fails { std.Malformed, std.sys.IoError, UsageError } {
+priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.libc.Native, ruby.syntax.Parser } fails { std.Malformed, std.sys.IoError, UsageError } {
     let words: Vec<Vec<u8>> = []
     for arg in args { words.push(std.bytes.of_str(arg)) }
     let command = read_command(words)?
@@ -13,7 +13,7 @@ priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.syntax.P
 }
 
 test "-c accepts valid code and reports errors" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         assert outcome(["-W0", "-c", "t.rb"], "a = 1")? == (0, "Syntax OK\n", "")
         let (status, out, err) = outcome(["-c", "t.rb"], "x\nfoo(")?
         assert status == 1 && out == "" && err.starts_with("t.rb:2: ") && err.contains("(SyntaxError)")
@@ -21,7 +21,7 @@ test "-c accepts valid code and reports errors" {
 }
 
 test "--ast-stats counts nodes in byte order of their types" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let want = "call_node 2\nprogram_node 1\nstatements_node 1\n"
         assert outcome(["--ast-stats", "t.rb"], "a; b")? == (0, want, "")
         let (status, out, _) = outcome(["--ast-stats", "t.rb"], "a (")?
@@ -30,7 +30,7 @@ test "--ast-stats counts nodes in byte order of their types" {
 }
 
 test "string literals are frozen when asked, by option or comment" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let code = "print 'a'.frozen?"
         assert outcome(["t.rb"], code)? == (0, "false", "")
         assert outcome(["--enable=frozen-string-literal", "t.rb"], code)? == (0, "true", "")
@@ -40,7 +40,7 @@ test "string literals are frozen when asked, by option or comment" {
 }
 
 test "the environment is in ENV" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let command = read_command([b"-e", b"print ENV['A'], ENV['B'].inspect, ENV.fetch('C', 1), ENV.to_h"])?
         command.environment = [b"A=x=y", b"B="]
         provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
@@ -51,7 +51,7 @@ test "the environment is in ENV" {
 }
 
 test "a program runs, and its syntax errors are reported" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         assert outcome(["t.rb", "-c"], "print ARGV, $$0")? == (0, "[\"-c\"]t.rb", "")
         assert outcome(["-e", "a = 1", "-w", "-e", "print a"], "")? == (0, "1", "")
         let (status, _, err) = outcome(["-e", "a", "-e", ")"], "")?
@@ -60,7 +60,7 @@ test "a program runs, and its syntax errors are reported" {
 }
 
 test "an uncaught exception is printed and gives status 1" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let code = "def f = 1 / 0\nputs 1\n[1].each { f }"
         let trace = "t.rb:1:in 'Integer#/': divided by 0 (ZeroDivisionError)\n\tfrom t.rb:1:in 'Object#f'\n\tfrom t.rb:3:in 'block in <main>'\n\tfrom t.rb:3:in 'Array#each'\n\tfrom t.rb:3:in '<main>'\n"
         assert outcome(["t.rb"], code)? == (1, "1\n", trace)
@@ -68,7 +68,7 @@ test "an uncaught exception is printed and gives status 1" {
 }
 
 test "exit, abort and at_exit" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         assert outcome(["t.rb"], "at_exit { print 2 }; print 1; exit 3; print 4")? == (3, "12", "")
         assert outcome(["t.rb"], "at_exit { print 2 }; exit!(4)")? == (4, "", "")
         assert outcome(["t.rb"], "abort 'no'")? == (1, "", "no\n")
@@ -79,7 +79,7 @@ test "exit, abort and at_exit" {
 }
 
 test "frozen string literals follow the options and the magic comment" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let code = "print 'a'.frozen?"
         assert outcome(["t.rb"], code)?.1 == "false"
         assert outcome(["--enable-frozen-string-literal", "t.rb"], code)?.1 == "true"
@@ -89,14 +89,14 @@ test "frozen string literals follow the options and the magic comment" {
 }
 
 test "a missing file is a load error" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let (status, out, err) = outcome(["-c", "gone.rb"], "")?
         assert status == 1 && out == "" && err == "blood-ruby: No such file or directory -- gone.rb (LoadError)\n"
     }
 }
 
 test "-v names the program and the Ruby version" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let line = "blood-ruby 0.0.2 (ruby 4.1.0)\n"
         assert outcome(["-v"], "")? == (0, line.clone(), "")
         assert outcome(["-v", "-c", "t.rb"], "1")? == (0, "${line}Syntax OK\n", "")

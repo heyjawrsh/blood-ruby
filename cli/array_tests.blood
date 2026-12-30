@@ -2,7 +2,7 @@
 namespace ruby.cli
 
 test "array elements are read and written by index, start and range" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("a = [1, 2, 3, 4]; print a[1], a[-1], a[1, 2], a[2..], a[..1], a[9].inspect, a[4, 1], a[5, 1].inspect", "24[2, 3][3, 4][1, 2]nil[]nil"),
             ("a = [1]; a[3] = 4; a[1, 2] = [5, 6, 7]; print a", "[1, 5, 6, 7, 4]"),
@@ -15,7 +15,7 @@ test "array elements are read and written by index, start and range" {
 }
 
 test "blocks can change the array they run over, and stop halfway" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("a = [1, 2]; a.each { |x| a << x + 2 if a.size < 6 }; print a", "[1, 2, 3, 4, 5, 6]"),
             ("a = [1, 2, 3, 4]; a.map { |x| a.pop; x }.then { |b| print b }", "[1, 2]"),
@@ -27,7 +27,7 @@ test "blocks can change the array they run over, and stop halfway" {
 }
 
 test "sorting, combining and counting" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("print [3, 1, 2].sort, [3, 1, 2].sort { |a, b| b <=> a }, %w[bb a].sort_by(&:size), [2, 1.5, 3].max(2)", "[1, 2, 3][3, 2, 1][\"a\", \"bb\"][3, 2]"),
             ("begin; [3, nil].sort; rescue ArgumentError => e; print e.message; end", "comparison of Integer with nil failed: comparator returned nil"),
@@ -40,7 +40,7 @@ test "sorting, combining and counting" {
 }
 
 test "an array that contains itself" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("a = [1]; a << a; print a.inspect, a == a, a.hash == a.hash, a <=> a", "[1, [...]]truetrue0"),
             ("a = [1]; a << a; begin; a.flatten; rescue ArgumentError => e; print e.message; end", "tried to flatten recursive array"),
@@ -50,7 +50,7 @@ test "an array that contains itself" {
 }
 
 test "frozen arrays do not change" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("begin; [1].freeze << 2; rescue FrozenError => e; print e.message, e.receiver; end", "can't modify frozen Array: [1][1]"),
             ("a = [2, 1].freeze; %i[sort! clear pop uniq! compact! shuffle!].each do |m| a.send(m); rescue FrozenError; print 1; end; print a", "111111[2, 1]"),
@@ -59,7 +59,7 @@ test "frozen arrays do not change" {
 }
 
 test "values that natives hold survive a collection" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             // What `to_ary`, `to_str` and `to_a` give is reachable from nowhere else.
             ("class L; def to_ary = [Object.new, 'x' * 9]; end; class T; def to_s = 'y' * 9; end; print ([1] + L.new).size, [L.new, T.new].join('-')[-9..]", "3yyyyyyyyy"),

@@ -195,7 +195,7 @@ priv fn new_seed(mut vm: Vm) -> Val needs { Host } {
 }
 
 priv fn seed_with(mut vm: Vm, on: Val, seed: Val) {
-    let rest = vm.to_big(seed).abs()
+    let rest = vm.int_of(seed).to_big().abs()
     let words: Vec<u32> = []
     while words.is_empty() || !rest.is_zero() {
         words.push((rest.to_u64_wrapping() & 0xffff_ffff).to_u32())
@@ -231,7 +231,7 @@ priv fn random_integer(mut vm: Vm, from: Val, most: Val) -> Val {
     }
     // Word by word from the top, and again when it comes out too big.
     let limit: Vec<u32> = []
-    let rest = vm.to_big(most)
+    let rest = vm.int_of(most).to_big()
     while !rest.is_zero() {
         limit.push((rest.to_u64_wrapping() & 0xffff_ffff).to_u32())
         rest = rest.shr(32)

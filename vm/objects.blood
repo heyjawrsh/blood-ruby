@@ -5,21 +5,13 @@ namespace ruby.vm
 
 // Strings.
 
-@derive(Copy, Eq)
-pub enum Encoding { Utf8, UsAscii, Binary }
-
-/// The name `Encoding#to_s` gives.
-pub fn Encoding.name(e: Encoding) -> str {
-    match e { .Utf8 => "UTF-8", .UsAscii => "US-ASCII", .Binary => "BINARY" }
-}
-
 /// Bytes with an encoding. They need not be valid in it.
-pub struct RString { pub bytes: Vec<u8>, pub encoding: Encoding }
+pub struct RString { pub bytes: Vec<u8>, pub encoding: ruby.text.Encoding }
 
-/// A UTF-8 string.
 /// More bytes than a string can have. A native that makes a long one checks this before it does.
 pub const RString.MAX_LEN: u64 = 0x7fff_ffff
 
+/// A UTF-8 string.
 pub fn RString.new(move bytes: Vec<u8>) -> RString { RString { bytes, encoding: .Utf8 } }
 
 // Arrays.

@@ -4,6 +4,7 @@ Package {
     entry: "ruby.cli.main"
     caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "ruby.libc", allow_ffi: true }
         Dep { name: "ruby.prism", allow_ffi: true }
         Dep { name: "ruby.syntax" }
         Dep { name: "ruby.vm" }

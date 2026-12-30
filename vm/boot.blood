@@ -6,7 +6,8 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     // links come after.
     for k in KNOWN_CLASSES {
         let kind: ClassKind = if k.module { .Module } else { .Class }
-        let _ = vm.heap.new_class_slot(if k.module { Cls.MODULE } else { Cls.CLASS }, ClassData { kind, name: std.bytes.of_str(k.name) })
+        let path = if k.within == Cls.OBJECT { k.name } else { "${KNOWN_CLASSES[k.within].name}::${k.name}" }
+        let _ = vm.heap.new_class_slot(if k.module { Cls.MODULE } else { Cls.CLASS }, ClassData { kind, name: std.bytes.of_str(path) })
     }
     for i in 0..KNOWN_CLASSES.len() {
         let id = i.to_u32()
@@ -23,12 +24,11 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
         if !KNOWN_CLASSES[i].module { let _ = vm.singleton_class(.Obj(i.to_u32())) }
         let name = vm.symbols.intern(KNOWN_CLASSES[i].name)
         // `Primitive` is for the prelude only, and the compiler finds it without a constant.
-        if i.to_u32() != Cls.PRIMITIVE && i.to_u32() != Cls.ERRNO { vm.set_const(Cls.OBJECT, name, .Obj(i.to_u32())) }
+        if i.to_u32() != Cls.PRIMITIVE { vm.set_const(KNOWN_CLASSES[i].within, name, .Obj(i.to_u32())) }
     }
-    vm.set_const(Cls.OBJECT, vm.symbols.intern("Errno"), .Obj(Cls.ERRNO))
     let _ = vm.include_module(Cls.OBJECT, Cls.KERNEL)
     for class in [Cls.STRING, Cls.NUMERIC] { let _ = vm.include_module(class, Cls.COMPARABLE) }
-    for class in [Cls.ARRAY, Cls.HASH, Cls.RANGE, Cls.STRUCT, Cls.ENUMERATOR] { let _ = vm.include_module(class, Cls.ENUMERABLE) }
+    for class in [Cls.ARRAY, Cls.HASH, Cls.RANGE, Cls.STRUCT, Cls.ENUMERATOR, Cls.SET] { let _ = vm.include_module(class, Cls.ENUMERABLE) }
 
     vm.main = vm.heap.new_object(Cls.OBJECT)
     vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: .Public, module_function: false })
@@ -49,7 +49,7 @@ priv fn known_alloc(id: u32, classes: [ClassData], above: u32) -> Alloc {
         Cls.CLASS => .Class,
         Cls.MODULE => .Module,
         Cls.INTEGER | Cls.FLOAT | Cls.RATIONAL | Cls.COMPLEX | Cls.SYMBOL | Cls.NIL_CLASS | Cls.TRUE_CLASS | Cls.FALSE_CLASS | Cls.PROC
-            | Cls.METHOD | Cls.UNBOUND_METHOD | Cls.BINDING | Cls.RANGE => .None,
+            | Cls.METHOD | Cls.UNBOUND_METHOD | Cls.BINDING | Cls.RANGE | Cls.ENCODING | Cls.MATCH_DATA | Cls.PROCESS_STATUS => .None,
         _ => if above == NONE { .Object } else { classes[above].alloc },
     }
 }

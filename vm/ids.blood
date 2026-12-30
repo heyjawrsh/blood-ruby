@@ -344,10 +344,32 @@ pub const Cls.FROZEN_ERROR: u32 = 70
 pub const Cls.NO_MATCHING_PATTERN_ERROR: u32 = 71
 pub const Cls.NO_MATCHING_PATTERN_KEY_ERROR: u32 = 72
 pub const Cls.ABSTRACT_METHOD_ERROR: u32 = 73
+pub const Cls.MATH_DOMAIN_ERROR: u32 = 74
+pub const Cls.ENCODING: u32 = 75
+pub const Cls.COMPATIBILITY_ERROR: u32 = 76
+pub const Cls.UNDEFINED_CONVERSION_ERROR: u32 = 77
+pub const Cls.INVALID_BYTE_SEQUENCE_ERROR: u32 = 78
+pub const Cls.CONVERTER_NOT_FOUND_ERROR: u32 = 79
+pub const Cls.REGEXP: u32 = 80
+pub const Cls.REGEXP_TIMEOUT_ERROR: u32 = 81
+pub const Cls.MATCH_DATA: u32 = 82
+pub const Cls.SET: u32 = 83
+pub const Cls.DATA: u32 = 84
+pub const Cls.SYSTEM_CALL_ERROR: u32 = 85
+pub const Cls.PROCESS_STATUS: u32 = 86
+pub const Cls.LAZY: u32 = 87
+pub const Cls.CHAIN: u32 = 88
+pub const Cls.ARITHMETIC_SEQUENCE: u32 = 89
+pub const Cls.PRODUCT: u32 = 90
+pub const Cls.YIELDER: u32 = 91
+pub const Cls.GENERATOR: u32 = 92
+pub const Cls.WEAK_MAP: u32 = 93
+pub const Cls.WEAK_KEY_MAP: u32 = 94
 
-pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false }
+/// `within` is the class or module that has the constant.
+pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false, within: u32 = Cls.OBJECT }
 
-priv const KNOWN_CLASSES: [KnownClass; 74] = [
+priv const KNOWN_CLASSES: [KnownClass; 95] = [
     KnownClass { name: "BasicObject" },
     KnownClass { name: "Object", superclass: Cls.BASIC_OBJECT },
     KnownClass { name: "Module", superclass: Cls.OBJECT },
@@ -422,4 +444,25 @@ priv const KNOWN_CLASSES: [KnownClass; 74] = [
     KnownClass { name: "NoMatchingPatternError", superclass: Cls.STANDARD_ERROR },
     KnownClass { name: "NoMatchingPatternKeyError", superclass: Cls.NO_MATCHING_PATTERN_ERROR },
     KnownClass { name: "AbstractMethodError", superclass: Cls.SCRIPT_ERROR },
+    KnownClass { name: "DomainError", superclass: Cls.ARGUMENT_ERROR, within: Cls.MATH },
+    KnownClass { name: "Encoding", superclass: Cls.OBJECT },
+    KnownClass { name: "CompatibilityError", superclass: Cls.ENCODING_ERROR, within: Cls.ENCODING },
+    KnownClass { name: "UndefinedConversionError", superclass: Cls.ENCODING_ERROR, within: Cls.ENCODING },
+    KnownClass { name: "InvalidByteSequenceError", superclass: Cls.ENCODING_ERROR, within: Cls.ENCODING },
+    KnownClass { name: "ConverterNotFoundError", superclass: Cls.ENCODING_ERROR, within: Cls.ENCODING },
+    KnownClass { name: "Regexp", superclass: Cls.OBJECT },
+    KnownClass { name: "TimeoutError", superclass: Cls.REGEXP_ERROR, within: Cls.REGEXP },
+    KnownClass { name: "MatchData", superclass: Cls.OBJECT },
+    KnownClass { name: "Set", superclass: Cls.OBJECT },
+    KnownClass { name: "Data", superclass: Cls.OBJECT },
+    KnownClass { name: "SystemCallError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "Status", superclass: Cls.OBJECT, within: Cls.PROCESS },
+    KnownClass { name: "Lazy", superclass: Cls.ENUMERATOR, within: Cls.ENUMERATOR },
+    KnownClass { name: "Chain", superclass: Cls.ENUMERATOR, within: Cls.ENUMERATOR },
+    KnownClass { name: "ArithmeticSequence", superclass: Cls.ENUMERATOR, within: Cls.ENUMERATOR },
+    KnownClass { name: "Product", superclass: Cls.ENUMERATOR, within: Cls.ENUMERATOR },
+    KnownClass { name: "Yielder", superclass: Cls.OBJECT, within: Cls.ENUMERATOR },
+    KnownClass { name: "Generator", superclass: Cls.OBJECT, within: Cls.ENUMERATOR },
+    KnownClass { name: "WeakMap", superclass: Cls.OBJECT, within: Cls.OBJECT_SPACE },
+    KnownClass { name: "WeakKeyMap", superclass: Cls.OBJECT, within: Cls.OBJECT_SPACE },
 ]

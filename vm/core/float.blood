@@ -4,7 +4,7 @@ namespace ruby.vm
 @derive(Copy)
 pub enum FloatFn {
     Add, Sub, Mul, Div, Mod, Pow, Negate, Equal, Order(IntegerFn), Compare, Eql, Hash, ToS, ToI, ToF, ToR, IsNan, IsInfinite, IsFinite
-    NextFloat, PrevFloat, Floor, Ceil, Round, Abs, DivMod, Coerce, IsZero
+    NextFloat, PrevFloat, Round(ruby.num.Rounding), Abs, DivMod, Coerce, IsZero
 }
 
 pub fn FloatFn.define(mut vm: Vm) {
@@ -39,10 +39,10 @@ pub fn FloatFn.define(mut vm: Vm) {
     vm.def(c, "finite?", .Float(.IsFinite), 0, 0)
     vm.def(c, "next_float", .Float(.NextFloat), 0, 0)
     vm.def(c, "prev_float", .Float(.PrevFloat), 0, 0)
-    vm.def(c, "floor", .Float(.Floor), 0, 1)
-    vm.def(c, "ceil", .Float(.Ceil), 0, 1)
-    vm.def(c, "round", .Float(.Round), 0, 1)
-    vm.def(c, "truncate", .Float(.ToI), 0, 0)
+    vm.def(c, "floor", .Float(.Round(.Floor)), 0, 1)
+    vm.def(c, "ceil", .Float(.Round(.Ceil)), 0, 1)
+    vm.def_keywords(c, "round", .Float(.Round(.Round(.Up))), 0, 1)
+    vm.def(c, "truncate", .Float(.Round(.Truncate)), 0, 1)
     vm.def(c, "abs", .Float(.Abs), 0, 0)
     vm.def(c, "magnitude", .Float(.Abs), 0, 0)
     vm.def(c, "divmod", .Float(.DivMod), 1, 1)
@@ -81,7 +81,7 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         },
         .Eql => Val.bool(other is .Flo(y) && x == y),
         .Hash => .Int((vm.default_hash(if x == 0.0 { .Flo(0.0) } else { me })? >> 2).to_i64()),
-        .ToS => vm.new_str(float_text(x)),
+        .ToS => vm.heap.new_string(Cls.STRING, RString { bytes: ruby.text.float_to_s(x), encoding: .UsAscii }),
         .ToI => vm.to_integer(me)?,
         .ToF => me,
         .ToR => float_ratio(mut vm, x)?,
@@ -90,19 +90,10 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         .IsFinite => Val.bool(x.is_finite()),
         .NextFloat => .Flo(next_float(x)),
         .PrevFloat => .Flo(-next_float(-x)),
-        .Floor | .Ceil | .Round => {
-            let digits = if args.count > 0 { vm.to_i64(other)? } else { 0 }
-            if digits > 0 {
-                if digits >= 15 || !x.is_finite() { return me }
-                let scale = std.f64.pow(10.0, digits.to_f64())
-                return .Flo(round_as(f, x * scale) / scale)
-            }
-            let whole = vm.to_integer(.Flo(round_as(f, x)))?
-            if digits == 0 { return whole }
-            // No float has that many digits before the point.
-            let unit = vm.int_pow(.Int(10), .Int(-std.num.max(digits, -400)))?
-            let moved = match f { .Floor => whole, .Ceil => vm.int_arith(.Sub, vm.int_arith(.Add, whole, unit)?, .Int(1))?, _ => vm.int_arith(.Add, whole, vm.int_arith(.Div, unit, .Int(2))?)? }
-            vm.int_arith(.Mul, vm.int_arith(.Div, moved, unit)?, unit)?
+        .Round(how) => {
+            let (digits, way) = vm.rounding(args, how)?
+            let result = ruby.num.float_round_to(x, digits, way) catch { e => fail vm.ruby_error(e) }
+            vm.num_val(result)
         },
         .Abs => .Flo(x.abs()),
         .DivMod => vm.number_divmod(me, other)?,
@@ -113,8 +104,6 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         .IsZero => Val.bool(x == 0.0),
     }
 }
-
-priv fn round_as(f: FloatFn, x: f64) -> f64 { match f { .Floor => x.floor(), .Ceil => x.ceil(), _ => x.round() } }
 
 /// The next float up.
 priv fn next_float(x: f64) -> f64 {
@@ -133,7 +122,9 @@ priv fn float_ratio(mut vm: Vm, x: f64) -> Val needs { Host } fails { Unwind } {
         y = y * 2.0
         scale += 1
     }
-    let numerator = vm.int_from_float(y)
-    let denominator = vm.int_shift(.Int(1), scale)?
+    let whole = ruby.num.float_to_int(y) catch { e => fail vm.ruby_error(e) }
+    let numerator = vm.int_val(whole)
+    let unit = ruby.num.Int.shl(.Small(1), .Small(scale)) catch { e => fail vm.ruby_error(e) }
+    let denominator = vm.int_val(unit)
     vm.reduced_rational(numerator, denominator)
 }

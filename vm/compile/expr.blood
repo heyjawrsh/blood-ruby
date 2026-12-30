@@ -141,8 +141,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .UnlessNode(n) => g.conditional(mut vm, t, n.predicate, n.statements, n.else_clause, false, want)?,
         .ElseNode(n) => g.maybe(mut vm, t, n.statements, want)?,
-        .WhileNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, true, want)?,
-        .UntilNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, false, want)?,
+        .WhileNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, .While, want)?,
+        .UntilNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, .Until, want)?,
         .ForNode(n) => g.for_node(mut vm, t, id, n, want)?,
         .BreakNode(n) => g.break_node(mut vm, t, n.arguments, want)?,
         .NextNode(n) => g.next_node(mut vm, t, n.arguments, want)?,
@@ -156,8 +156,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         .LocalVariableReadNode(n) => if want { g.load_place(g.local(g.name(n.name), n.depth)) },
         .ItLocalVariableReadNode => if want { g.load(g.it_level(), 0) },
         .LocalVariableWriteNode(n) => g.write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, want)?,
-        .LocalVariableAndWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, false, want)?,
-        .LocalVariableOrWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, true, want)?,
+        .LocalVariableAndWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, .And, want)?,
+        .LocalVariableOrWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, .Or, want)?,
         .LocalVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, g.local(g.name(n.name), n.depth), n.binary_operator, n.value, want)?,
 
         .InstanceVariableReadNode(n) => if want {
@@ -170,11 +170,11 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .InstanceVariableAndWriteNode(n) => {
             let p = g.ivar_place(mut vm, n.name)
-            g.logic_write(mut vm, t, p, n.value, false, want)?
+            g.logic_write(mut vm, t, p, n.value, .And, want)?
         },
         .InstanceVariableOrWriteNode(n) => {
             let p = g.ivar_place(mut vm, n.name)
-            g.logic_write(mut vm, t, p, n.value, true, want)?
+            g.logic_write(mut vm, t, p, n.value, .Or, want)?
         },
         .InstanceVariableOperatorWriteNode(n) => {
             let p = g.ivar_place(mut vm, n.name)
@@ -183,8 +183,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
 
         .GlobalVariableReadNode(n) => if want { g.load_place(.Global(g.name(n.name))) },
         .GlobalVariableWriteNode(n) => g.write(mut vm, t, .Global(g.name(n.name)), n.value, want)?,
-        .GlobalVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, false, want)?,
-        .GlobalVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, true, want)?,
+        .GlobalVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .And, want)?,
+        .GlobalVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .Or, want)?,
         .GlobalVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, .Global(g.name(n.name)), n.binary_operator, n.value, want)?,
 
         .ClassVariableReadNode(n) => {
@@ -193,8 +193,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.drop_unless(want)
         },
         .ClassVariableWriteNode(n) => g.write(mut vm, t, .Cvar(g.name(n.name)), n.value, want)?,
-        .ClassVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, false, want)?,
-        .ClassVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, true, want)?,
+        .ClassVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, .And, want)?,
+        .ClassVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, .Or, want)?,
         .ClassVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, .Cvar(g.name(n.name)), n.binary_operator, n.value, want)?,
 
         .ConstantReadNode(n) => {
@@ -209,11 +209,11 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .ConstantAndWriteNode(n) => {
             let p = const_place(mut vm, g.name(n.name))
-            g.logic_write(mut vm, t, p, n.value, false, want)?
+            g.logic_write(mut vm, t, p, n.value, .And, want)?
         },
         .ConstantOrWriteNode(n) => {
             let p = const_place(mut vm, g.name(n.name))
-            g.logic_write(mut vm, t, p, n.value, true, want)?
+            g.logic_write(mut vm, t, p, n.value, .Or, want)?
         },
         .ConstantOperatorWriteNode(n) => {
             let p = const_place(mut vm, g.name(n.name))
@@ -376,7 +376,7 @@ priv fn Vm.rational_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.synt
     vm.reduced_rational(numerator, denominator)
 }
 
-priv fn string_encoding(flags: ruby.syntax.Flags) -> Encoding {
+priv fn string_encoding(flags: ruby.syntax.Flags) -> ruby.text.Encoding {
     if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { .Binary } else { .Utf8 }
 }
 

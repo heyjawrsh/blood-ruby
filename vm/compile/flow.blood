@@ -5,9 +5,12 @@
 /// a `Pending` object that holds an unwind. `EnsureEnd` reads the second one.
 namespace ruby.vm
 
+@derive(Copy)
+pub enum LoopKind { While, Until }
+
 pub fn Gen.loop_node(
     mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, predicate: ruby.syntax.NodeId,
-    body: Option<ruby.syntax.NodeId>, on: bool, want: bool,
+    body: Option<ruby.syntax.NodeId>, kind: LoopKind, want: bool,
 ) fails { TooDeep } {
     let depth = g.unit.depth
     let next = g.label()
@@ -21,7 +24,7 @@ pub fn Gen.loop_node(
     g.maybe(mut vm, t, body, false)?
     g.bind(next)
     g.at_node(t, predicate)
-    g.branch(mut vm, t, predicate, again, on)?
+    g.branch(mut vm, t, predicate, again, kind is .While)?
     g.pop_control()
     g.constant(.Nil, want)
     g.bind(stop)

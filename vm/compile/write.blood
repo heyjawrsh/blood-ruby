@@ -88,8 +88,12 @@ pub fn Gen.write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Place, v
     g.store_keep(p, want)
 }
 
-/// `p ||= value` when `on`, `p &&= value` otherwise.
-pub fn Gen.logic_write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Place, value: ruby.syntax.NodeId, on: bool, want: bool) fails { TooDeep } {
+@derive(Copy)
+pub enum LogicOp { And, Or }
+
+/// `p ||= value` and `p &&= value`.
+pub fn Gen.logic_write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Place, value: ruby.syntax.NodeId, op: LogicOp, want: bool) fails { TooDeep } {
+    let on = op is .Or
     let done = g.label()
     let set = g.label()
     // Reading one of these raises or warns when it is not set, so ask first.

@@ -66,6 +66,28 @@ pub fn Vm.new_str(mut vm: Vm, text: str) -> Val { vm.heap.new_string(Cls.STRING,
 /// A new string of these bytes, in UTF-8.
 pub fn Vm.new_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString.new(bytes)) }
 
+/// A new string in US-ASCII if the bytes allow it, as CRuby has for the `to_s` of numbers and the
+/// `inspect` of collections, and in UTF-8 otherwise.
+pub fn Vm.new_ascii(mut vm: Vm, move bytes: Vec<u8>) -> Val {
+    let encoding = symbol_encoding(bytes)
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+
+/// Adds the string `v` to `out`, whose encoding can change with it. Raises
+/// `Encoding::CompatibilityError` when the two do not go together.
+pub fn Vm.append(mut vm: Vm, mut out: RString, v: Val) fails { Unwind } {
+    let .String(s) = vm.heap.body(v) else { return }
+    if out.encoding != vm.heap.strings[s].encoding {
+        let joined: Result<ruby.text.Encoding, ruby.num.RubyError> =
+            try ruby.text.join_encoding(out.bytes, out.encoding, vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)
+        match joined {
+            .Ok(e) => out.encoding = e,
+            .Err(e) => fail vm.ruby_error(e),
+        }
+    }
+    out.bytes.push_bytes(vm.heap.strings[s].bytes)
+}
+
 pub fn Vm.new_array(mut vm: Vm, move items: Vec<Val>) -> Val { vm.heap.new_array(Cls.ARRAY, RArray.from_vec(items)) }
 
 pub fn Vm.new_hash(mut vm: Vm) -> Val { vm.heap.new_hash(Cls.HASH, RHash.new()) }
@@ -262,13 +284,10 @@ pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
     match v {
         .Int(_) => return v,
         .Flo(f) => {
-            if f.is_nan() || f.is_infinite() {
-                let text = float_text(f)
-                fail vm.raise(Cls.FLOAT_DOMAIN_ERROR, text)
-            }
-            let whole = vm.int_from_float(f)
-            vm.root(whole)
-            return whole
+            let whole = ruby.num.float_to_int(f) catch { e => fail vm.ruby_error(e) }
+            let n = vm.int_val(whole)
+            vm.root(n)
+            return n
         },
         _ => {},
     }
@@ -280,11 +299,7 @@ pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
 /// The same, for a number that has to fit 64 bits, such as an index or a count.
 pub fn Vm.to_i64(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
     if v is .Int(i) { return i }
-    if v is .Flo(f) {
-        if f < 9223372036854775808.0 && f >= -9223372036854775808.0 { return f.to_i64() }
-        let text = short_float_text(f)
-        fail vm.raise(Cls.RANGE_ERROR, "float $text out of range of integer")
-    }
+    if v is .Flo(f) { return ruby.text.float_to_c_long(f) catch { e => fail vm.ruby_error(e) } }
     if vm.heap.body(v) is .Big(_) { fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'") }
     let r = vm.convert(v, Id.TO_INT, "Integer")?
     if r is .Some(.Int(i)) { return i }
@@ -311,6 +326,12 @@ pub fn Vm.to_str(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
 pub fn Vm.string_or_undef(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .String(_) { return v }
     if vm.convert(v, Id.TO_STR, "String")? is .Some(r) { r } else { .Undef }
+}
+
+/// `v` as a hash if it is one or has `to_hash`, otherwise `Undef`.
+pub fn Vm.hash_or_undef(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .Hash(_) { return v }
+    if vm.convert(v, Id.TO_HASH, "Hash")? is .Some(r) { r } else { .Undef }
 }
 
 /// An array argument: takes arrays and anything with `to_ary`.
@@ -405,7 +426,7 @@ pub fn Vm.bytes_of(vm: Vm, v: Val) -> Vec<u8> { if vm.heap.body(v) is .String(s)
 /// `#<Class>`.
 pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .String(_) { return v }
-    if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_bytes(text) }
+    if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_ascii(text) }
     let s = vm.call(v, Id.TO_S, [])?
     if vm.heap.body(s) is .String(_) { return s }
     vm.new_bytes(vm.any_to_s(v))
@@ -446,7 +467,7 @@ pub fn Vm.quick_to_s(mut vm: Vm, v: Val) -> Option<Vec<u8>> {
             out.push_i64(i)
             return .Some(out)
         },
-        .Flo(f) => return .Some(std.bytes.of_str(float_text(f))),
+        .Flo(f) => return .Some(ruby.text.float_to_s(f)),
         .Sym(s) => return .Some(vm.symbols.name(s).to_vec()),
         .Obj(id) => match vm.heap.slots[id].body {
             .Big(_) => return .Some(std.bytes.of_str(vm.int_text(v, 10))),

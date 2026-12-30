@@ -194,7 +194,7 @@ priv fn complex_text(vm: Vm, p: RPair) -> str {
 }
 
 priv fn real_text(vm: Vm, v: Val) -> str {
-    if v is .Flo(f) { return float_text(f) }
+    if v is .Flo(f) { return std.text.from_utf8_lossy(ruby.text.float_to_s(f)) }
     if vm.heap.body(v) is .Rational(p) { return "${vm.int_text(vm.heap.pairs[p].first, 10)}/${vm.int_text(vm.heap.pairs[p].second, 10)}" }
     vm.int_text(v, 10)
 }

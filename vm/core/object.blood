@@ -209,7 +209,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Methods => {
             if args.count > 0 && !first.truthy() { return singleton_methods(mut vm, me) }
-            vm.method_names(vm.dispatch_class(me), true, false)
+            vm.method_names(vm.dispatch_class(me), true, .Callable)
         },
         .SingletonMethods => singleton_methods(mut vm, me),
         .IvarGet => vm.ivar_get(me, ivar_name(mut vm, first)?).or_nil(),

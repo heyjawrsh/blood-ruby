@@ -3,13 +3,13 @@
 namespace ruby.cli
 
 /// What a program prints. A failure shows up as the status and standard error.
-priv fn printed(code: str) -> str needs { ruby.syntax.Parser } fails { std.Malformed } {
+priv fn printed(code: str) -> str needs { ruby.libc.Native, ruby.syntax.Parser } fails { std.Malformed } {
     let plain = run_once(code, false)?
     let stressed = run_once(code, true)?
     if plain == stressed { plain } else { "without stress: $plain\nwith stress: $stressed" }
 }
 
-priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.syntax.Parser } fails { std.Malformed } {
+priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.libc.Native, ruby.syntax.Parser } fails { std.Malformed } {
     let command = Command { program: .Inline(std.bytes.of_str(code)), warnings: 0, gc_stress }
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
         let status = run(command)
@@ -19,12 +19,12 @@ priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.syntax.Parser }
 }
 
 /// Checks programs that come in pairs with their output.
-pub fn check_programs(cases: [(str, str)]) needs { ruby.syntax.Parser } fails { std.Malformed } {
+pub fn check_programs(cases: [(str, str)]) needs { ruby.libc.Native, ruby.syntax.Parser } fails { std.Malformed } {
     for (code, want) in cases { assert printed(code)? == want }
 }
 
 test "arithmetic moves between small and big integers" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("print 9223372036854775807 + 1", "9223372036854775808"),
             ("print -9223372036854775808 - 1", "-9223372036854775809"),
@@ -38,7 +38,7 @@ test "arithmetic moves between small and big integers" {
 }
 
 test "blocks see, change and outlive the variables around them" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("x = 1; 3.times { |i| x += i }; print x", "4"),
             ("def counter; n = 0; [-> { n += 1 }, -> { n }]; end; a, b = counter; a.(); a.(); print b.()", "2"),
@@ -53,7 +53,7 @@ test "blocks see, change and outlive the variables around them" {
 }
 
 test "break, next, redo and return leave the right thing" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("print [1, 2, 3].each { |x| break x * 10 if x == 2 }", "20"),
             ("def f; [1, 2].each { |x| return x }; 9; end; print f", "1"),
@@ -70,7 +70,7 @@ test "break, next, redo and return leave the right thing" {
 }
 
 test "ensure runs once on every way out" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("def f; return 1; ensure; print 'e'; end; print f", "e1"),
             ("def f; begin; begin; return 1; ensure; print 'a'; end; ensure; print 'b'; end; end; print f", "ab1"),
@@ -85,7 +85,7 @@ test "ensure runs once on every way out" {
 }
 
 test "rescue finds the clause, and restores the error around it" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("begin; Integer('x'); rescue TypeError, ArgumentError => e; print e.class; else; print 1; ensure; print 2; end", "ArgumentError2"),
             ("n = 0; begin; n += 1; raise if n < 3; print n; rescue; retry; end", "3"),
@@ -100,7 +100,7 @@ test "rescue finds the clause, and restores the error around it" {
 }
 
 test "methods take their arguments in every form" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("def f(a, b = 2, *c, d, e:, f: 6, **g, &h) = [a, b, c, d, e, f, g, h&.call]; print f(1, 4, e: 5, z: 7) { 8 }", "[1, 2, [], 4, 5, 6, {z: 7}, 8]"),
             ("def f(*) = g(*); def g(*a) = a; print f(1, 2)", "[1, 2]"),
@@ -117,7 +117,7 @@ test "methods take their arguments in every form" {
 }
 
 test "classes, modules and super" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("class A; def f(x) = [x]; end; class B < A; def f(x) = super + [2]; end; print B.new.f(1)", "[1, 2]"),
             ("module M; def f = 'M' + super; end; class A; def f = 'A'; end; class B < A; include M; def f = 'B' + super; end; print B.new.f, B.ancestors.first(3)", "BMA[B, M, A]"),
@@ -132,7 +132,7 @@ test "classes, modules and super" {
 }
 
 test "a pattern that does not match says why, and asks an object once" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("begin; [1, 2] => [a]; rescue NoMatchingPatternError => e; print e.message; end", "[1, 2]: [1, 2] length mismatch (given 2, expected 1)"),
             ("begin; {a: 1} => {b:}; rescue NoMatchingPatternKeyError => e; print e.message, e.key.inspect; end", "{a: 1}: key not found: :b:b"),
@@ -144,7 +144,7 @@ test "a pattern that does not match says why, and asks an object once" {
 }
 
 test "conversions try method_missing, and name what was wrong" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("class A; def method_missing(n, *) = n == :to_ary ? [1, 2] : super; end; a, b = A.new; print a, b", "12"),
             ("class A; def to_str = 3; end; begin; 'a' + A.new; rescue TypeError => e; print e.message; end", "can't convert A into String (A#to_str gives Integer)"),
@@ -155,7 +155,7 @@ test "conversions try method_missing, and name what was wrong" {
 }
 
 test "BEGIN runs first, and constants know where they were set" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("print 1; BEGIN { print 2 }; BEGIN { print 3 }", "231"),
             ("X = 1\nbegin; class X; end; rescue TypeError => e; print e.message; end", "X is not a class\n-e:1: previous definition of X was here"),
@@ -163,8 +163,17 @@ test "BEGIN runs first, and constants know where they were set" {
     }
 }
 
+test "ranges of strings go from the first to the last, or nowhere" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print ('z'..'g').to_a, ('b'..'a').map { 1 }, ('a'...'a').to_a, ('az'..'bb').to_a, ('9'..'11').to_a", "[][][][\"az\", \"ba\", \"bb\"][\"9\", \"10\", \"11\"]"),
+            ("print ('08'..'10').to_a, ('1.9'..'2.1').to_a, (:a..:c).to_a, ('y'..).first(3)", "[\"08\", \"09\", \"10\"][\"1.9\", \"2.0\", \"2.1\"][:a, :b, :c][\"y\", \"z\", \"aa\"]"),
+        ])?
+    }
+}
+
 test "deep recursion raises, through natives too" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         // Once each: a collection at every call of a hundred thousand would take minutes.
         let cases: Vec<str> = [
             "def f = f; begin; f; rescue SystemStackError => e; print e.message; end",
@@ -175,7 +184,7 @@ test "deep recursion raises, through natives too" {
 }
 
 test "long chains and deep nesting compile" {
-    provide { ruby.prism.Native, ruby.prism.Live } {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         let chain = "print 0"
         for _ in 0..20_000 { chain.push(".succ") }
         assert run_once(chain, false)? == "20000"
