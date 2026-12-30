@@ -6,7 +6,7 @@ namespace ruby.vm
 pub enum IntegerFn {
     Add, Sub, Mul, Div, Mod, Pow, Negate, Equal, Lt, Le, Gt, Ge, Compare, And, Or, Xor, Invert, Shl, Shr, Aref, ToS, ToI, ToF, ToR
     Hash, Succ, Pred, Abs, Size, IntDiv, DivMod, Remainder, FDiv, IsZero, IsEven, IsOdd, Chr, Coerce, BitLength, Gcd, Lcm, Sqrt, IsInteger, Digits
-    Eql, Round(ruby.num.Rounding)
+    Eql, Round(ruby.num.Rounding), BitCount, AllBits, AnyBits, NoBits, GcdLcm, Rationalize, TryConvert, IterSize
 }
 
 pub fn IntegerFn.define(mut vm: Vm) {
@@ -55,7 +55,7 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "zero?", .Integer(.IsZero), 0, 0)
     vm.def(c, "even?", .Integer(.IsEven), 0, 0)
     vm.def(c, "odd?", .Integer(.IsOdd), 0, 0)
-    vm.def(c, "chr", .Integer(.Chr), 0, 1)
+    vm.def(c, "chr", .Integer(.Chr), 0, NONE)
     vm.def(c, "ord", .Integer(.ToI), 0, 0)
     vm.def(c, "coerce", .Integer(.Coerce), 1, 1)
     vm.def(c, "bit_length", .Integer(.BitLength), 0, 0)
@@ -67,7 +67,15 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "truncate", .Integer(.Round(.Truncate)), 0, 1)
     vm.def_keywords(c, "round", .Integer(.Round(.Round(.Up))), 0, 1)
     vm.def(c, "integer?", .Integer(.IsInteger), 0, 0)
-    vm.def(c, "digits", .Integer(.Digits), 0, 1)
+    vm.def(c, "digits", .Integer(.Digits), 0, NONE)
+    vm.def(c, "bit_count", .Integer(.BitCount), 0, 0)
+    vm.def(c, "allbits?", .Integer(.AllBits), 1, 1)
+    vm.def(c, "anybits?", .Integer(.AnyBits), 1, 1)
+    vm.def(c, "nobits?", .Integer(.NoBits), 1, 1)
+    vm.def(c, "gcdlcm", .Integer(.GcdLcm), 1, 1)
+    vm.def(c, "rationalize", .Integer(.Rationalize), 0, 1)
+    vm.def_single(c, "try_convert", .Integer(.TryConvert), 1, 1)
+    vm.def_primitive("integer_iteration_size", .Integer(.IterSize))
 }
 
 /// The methods that run a block are Ruby: see the rule in `docs/builtins.md`.
@@ -78,7 +86,7 @@ class Integer
   end
 
   def times
-    return to_enum(:times) { self } unless block_given?
+    return to_enum(:times) { self < 0 ? 0 : self } unless block_given?
     i = 0
     while i < self
       yield i
@@ -88,9 +96,17 @@ class Integer
   end
 
   def upto(limit)
-    return to_enum(:upto, limit) { [limit - self + 1, 0].max } unless block_given?
+    unless block_given?
+      return to_enum(:upto, limit) do
+        if Float === limit || Integer === limit || Rational === limit
+          Primitive.integer_iteration_size(self, limit, 1)
+        else
+          self > limit ? 0 : (limit - self).div(1) + 1
+        end
+      end
+    end
     i = self
-    while i <= limit
+    while !(i > limit)
       yield i
       i += 1
     end
@@ -98,9 +114,17 @@ class Integer
   end
 
   def downto(limit)
-    return to_enum(:downto, limit) { [self - limit + 1, 0].max } unless block_given?
+    unless block_given?
+      return to_enum(:downto, limit) do
+        if Float === limit || Integer === limit || Rational === limit
+          Primitive.integer_iteration_size(self, limit, -1)
+        else
+          self < limit ? 0 : (limit - self).div(-1) + 1
+        end
+      end
+    end
     i = self
-    while i >= limit
+    while !(i < limit)
       yield i
       i -= 1
     end
@@ -112,6 +136,7 @@ end
 pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let other = vm.arg(args, 0)
+    let big_receiver = if me is .Int(n) { n < -(1 << 62) || n >= 1 << 62 } else { vm.heap.body(me) is .Big(_) }
     match f {
         .Add => vm.number_arith(.Add, me, other, Id.ADD)?,
         .Sub => vm.number_arith(.Sub, me, other, Id.SUB)?,
@@ -119,9 +144,18 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .Div => vm.number_arith(.Div, me, other, Id.DIV)?,
         .Mod => vm.number_arith(.Mod, me, other, Id.MOD)?,
         .Pow => {
-            if args.count == 1 { return vm.number_pow(me, other)? }
+            if args.count == 1 {
+                if vm.heap.body(other) is .Rational(_) { return vm.coerced(me, other, Id.POW, true)? }
+                return vm.number_pow(me, other)?
+            }
             let modulus = vm.arg(args, 1)
-            if !vm.is_integer(other) || !vm.is_integer(modulus) {
+            if !vm.is_integer(other) {
+                fail vm.raise(Cls.TYPE_ERROR, "Integer#pow() 2nd argument not allowed unless a 1st argument is integer")
+            }
+            if vm.is_negative(other) {
+                fail vm.raise(Cls.RANGE_ERROR, "Integer#pow() 1st argument cannot be negative when 2nd argument specified")
+            }
+            if !vm.is_integer(modulus) {
                 fail vm.raise(Cls.TYPE_ERROR, "Integer#pow() 2nd argument not allowed unless all arguments are integers")
             }
             let result = vm.int_of(me).pow_mod(vm.int_of(other), vm.int_of(modulus)) catch { e => fail vm.ruby_error(e) }
@@ -139,7 +173,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         },
         .And | .Or | .Xor => {
             if !vm.is_integer(other) {
-                if other is .Flo(_) || !vm.responds(other, Id.COERCE)? {
+                if other is .Flo(_) || vm.heap.body(other) is .Complex(_) | .Rational(_) || !vm.responds(other, Id.COERCE)? {
                     let class = vm.short_text(other)
                     fail vm.raise(Cls.TYPE_ERROR, "$class can't be coerced into Integer")
                 }
@@ -156,14 +190,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             let result = try { if f is .Shl { x.shl(by)? } else { x.shr(by)? } } catch { e => fail vm.ruby_error(e) }
             vm.int_val(result)
         },
-        .Aref => {
-            let i = vm.int_of(vm.to_integer(other)?)
-            if i.is_negative() { return .Int(0) }
-            let x = vm.int_of(me)
-            // Past the end there are only copies of the sign.
-            let shifted = x.shr(i) ?? (if x.is_negative() { ruby.num.Int.Small(-1) } else { ruby.num.Int.Small(0) })
-            .Int(if shifted.is_odd() { 1 } else { 0 })
-        },
+        .Aref => integer_aref(mut vm, me, other, args)?,
         .ToS => {
             let radix = if args.count > 0 { vm.to_i32(other)?.to_i32() } else { 10 }
             let text = ruby.text.int_to_s(vm.int_of(me), radix) catch { e => fail vm.ruby_error(e) }
@@ -171,7 +198,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         },
         .ToI => me,
         .ToF => .Flo(vm.int_to_float(me)),
-        .ToR => vm.heap.new_rational(me, .Int(1)),
+        .ToR | .Rationalize => vm.heap.new_rational(me, .Int(1)),
         .Eql => Val.bool(me.same(other) || vm.builtin_eql(me, other)?),
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
         .Succ => vm.int_arith(.Add, me, .Int(1))?,
@@ -179,13 +206,21 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .Abs => vm.int_val(vm.int_of(me).abs()),
         .Size => .Int(if me is .Int(_) { 8 } else { ((vm.int_of(me).abs().bit_length() + 7) / 8).to_i64() }),
         .IntDiv => {
+            if !vm.is_real(other) { return vm.coerced(me, other, vm.symbols.intern("div"), true)? }
             if other is .Flo(y) && y == 0.0 { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
             let q = vm.number_arith(.Div, me, other, Id.DIV)?
-            if q is .Flo(x) { return vm.to_integer(.Flo(x.floor()))? }
+            if q is .Flo(x) { return vm.to_integer(.Flo(if big_receiver { x.trunc() } else { x.floor() }))? }
             if vm.is_integer(q) { q } else { vm.call(q, vm.symbols.intern("floor"), [])? }
         },
         .DivMod => vm.number_divmod(me, other)?,
         .Remainder => {
+            if big_receiver && !vm.is_real(other) { return vm.coerced(me, other, vm.symbols.intern("remainder"), true)? }
+            if other is .Flo(y) {
+                if y == 0.0 { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
+                if y.is_infinite() && (vm.is_negative(me) != (y < 0.0)) && !(me is .Int(0)) {
+                    return if big_receiver { .Flo(vm.int_to_float(me)) } else { me }
+                }
+            }
             let r = vm.number_arith(.Mod, me, other, Id.MOD)?
             // `%` has the sign of the divisor, this the sign of the receiver.
             if vm.real_compare(r, .Int(0))? is .Some(.Equal) { return r }
@@ -196,21 +231,47 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .FDiv => {
             if vm.is_integer(other) { return .Flo(vm.int_of(me).fdiv(vm.int_of(other))) }
             if other is .Flo(y) { return .Flo(vm.int_of(me).fdiv_f(y)) }
-            if !vm.is_real(other) { return vm.coerced(me, other, vm.symbols.intern("fdiv"), true)? }
-            .Flo(ruby.num.float_div(vm.real_to_float(me), vm.real_to_float(other)))
+            if !vm.is_real(other) {
+                let result = vm.coerced(me, other, vm.symbols.intern("fdiv"), true)?
+                if vm.is_real(result) { return .Flo(vm.real_to_float(result)) }
+                vm.root(result)
+                if result is .Nil | .True | .False | .Sym(_) || vm.heap.body(result) is .String(_) {
+                    let kind = vm.type_text(result)
+                    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $kind into Float")
+                }
+                if vm.check_call(result, Id.TO_F)? is .Some(converted) {
+                    if converted is .Flo(_) { return converted }
+                    fail vm.wrong_conversion(result, Id.TO_F, "Float", converted)
+                }
+                let kind = vm.type_text(result)
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $kind into Float")
+            }
+            let (n, d) = vm.ratio(other)
+            let top = vm.int_of(me).mul(vm.int_of(d)) catch { e => fail vm.ruby_error(e) }
+            .Flo(top.fdiv(vm.int_of(n)))
         },
         .IsZero => Val.bool(me is .Int(0)),
         .IsEven | .IsOdd => Val.bool(vm.int_of(me).is_odd() == (f is .IsOdd)),
         .Chr => {
-            let code = vm.to_i64(me)?
-            if code < 0 || code > 0x10ffff || (code > 255 && args.count == 0) { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
-            if code < 128 || args.count == 0 {
-                let encoding: ruby.text.Encoding = if code < 128 { .UsAscii } else { .Binary }
-                return vm.heap.new_string(Cls.STRING, RString { bytes: [code.to_u8()], encoding })
+            let number = vm.int_of(me)
+            let code = number.to_i64() ?? -1
+            if code < 0 || code > 0xffffffff {
+                let shown = if vm.int_compare(me, .Int(-(1 << 62))) is .Less || !(vm.int_compare(me, .Int(1 << 62)) is .Less) { "bignum" } else { vm.int_text(me, 10) }
+                fail vm.raise(Cls.RANGE_ERROR, "$shown out of char range")
+            }
+            if args.count > 1 { fail vm.wrong_arguments(args.count, 0, 1) }
+            let encoding: ruby.text.Encoding = if args.count > 0 { vm.to_encoding(other)? } else if code < 128 { .UsAscii } else { .Binary }
+            let max: i64 = match encoding { .Utf8 => 0x10ffff, .UsAscii => 127, .Binary => 255 }
+            if (encoding is .Utf8 && code > max) || (args.count == 0 && code > 255) { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
+            if code > max || (encoding is .Utf8 && code >= 0xd800 && code <= 0xdfff) {
+                let hex: Vec<u8> = []
+                hex.push_hex(code.to_u64(), 0, .Upper)
+                let text = std.text.from_utf8_lossy(hex)
+                fail vm.raise(Cls.RANGE_ERROR, "invalid codepoint 0x$text in ${encoding_name(encoding)}")
             }
             let bytes: Vec<u8> = []
-            let _ = bytes.push_scalar(code.to_u32())
-            vm.new_bytes(bytes)
+            if encoding is .Utf8 { let _ = bytes.push_scalar(code.to_u32()) } else { bytes.push(code.to_u8()) }
+            vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
         },
         .Coerce => {
             if vm.is_integer(other) { return vm.new_array([other, me]) }
@@ -218,13 +279,14 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             vm.new_array([x, .Flo(vm.int_to_float(me))])
         },
         .BitLength => .Int(vm.int_of(me).bit_length().to_i64()),
-        .Gcd | .Lcm => {
+        .Gcd | .Lcm | .GcdLcm => {
             if !vm.is_integer(other) { fail vm.raise(Cls.TYPE_ERROR, "not an integer") }
             let x = vm.int_of(me)
             let y = vm.int_of(other)
             if f is .Gcd { return vm.int_val(x.gcd(y)) }
             let result = x.lcm(y) catch { e => fail vm.ruby_error(e) }
-            vm.int_val(result)
+            let lcm = vm.int_val(result)
+            if f is .GcdLcm { vm.new_array([vm.int_val(x.gcd(y)), lcm]) } else { lcm }
         },
         .Sqrt => {
             let x = vm.int_of(vm.to_integer(other)?)
@@ -232,12 +294,54 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             vm.int_val(result)
         },
         .Round(how) => {
+            if how is .Round(_) && args.count == 0 { return me }
             let (digits, way) = vm.rounding(args, how)?
             let result = vm.int_of(me).round_to(digits, way) catch { e => fail vm.ruby_error(e) }
             vm.int_val(result)
         },
+        .IterSize => {
+            if !(other is .Flo(_)) {
+                let (top, bottom) = vm.ratio(other)
+                let product = vm.int_of(me).mul(vm.int_of(bottom)) catch { e => fail vm.ruby_error(e) }
+                let distance = vm.int_of(top).sub(product)
+                if vm.arg(args, 1) is .Int(-1) { distance = distance.neg() }
+                if distance.is_negative() { return .Int(0) }
+                let count = distance.div(vm.int_of(bottom)) catch { e => fail vm.ruby_error(e) }
+                return vm.int_val(count.add(.Small(1)))
+            }
+            let beg = vm.int_to_float(me)
+            let end = vm.real_to_float(other)
+            let unit = if vm.arg(args, 1) is .Int(-1) { -1.0 } else { 1.0 }
+            let count = (end - beg) / unit
+            if count < 0.0 { return .Int(0) }
+            let error = std.num.min((beg.abs() + end.abs() + (end - beg).abs()) * 2.220446049250313e-16, 0.5)
+            let n = (count + error).floor()
+            let next = ((n + 1.0) * unit) + beg
+            if (beg < end && next <= end) || (beg > end && next >= end) { n += 1.0 }
+            if n.is_infinite() { return .Flo(n) }
+            let result = ruby.num.float_to_int(n + 1.0) catch { e => fail vm.ruby_error(e) }
+            vm.int_val(result)
+        },
+        .TryConvert => {
+            if vm.is_integer(other) { return other }
+            if other is .Flo(_) { return vm.to_integer(other)? }
+            let .Some(result) = vm.check_call(other, Id.TO_INT)? else { return .Nil }
+            if result is .Nil || vm.is_integer(result) { return result }
+            fail vm.wrong_conversion(other, Id.TO_INT, "Integer", result)
+        },
+        .BitCount => {
+            let n = vm.int_of(me).bit_count() catch { e => fail vm.ruby_error(e) }
+            .Int(n.to_i64())
+        },
+        .AllBits | .AnyBits | .NoBits => {
+            let mask = vm.int_of(vm.to_integer(other)?)
+            let bits = vm.int_of(me).bit_and(mask)
+            Val.bool(match f { .AllBits => bits == mask, .AnyBits => !bits.is_zero(), _ => bits.is_zero() })
+        },
         .IsInteger => .True,
         .Digits => {
+            if vm.is_negative(me) { fail vm.raise(Cls.MATH_DOMAIN_ERROR, "out of domain") }
+            if args.count > 1 { fail vm.wrong_arguments(args.count, 0, 1) }
             let base = if args.count > 0 { vm.to_integer(other)? } else { Val.Int(10) }
             let list = vm.int_of(me).digits(vm.int_of(base)) catch { e => fail vm.ruby_error(e) }
             let out: Vec<Val> = []
@@ -246,4 +350,56 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             vm.new_array(out)
         },
     }
+}
+
+/// Slice the infinite two's complement representation, using exact counts throughout.
+priv fn integer_aref(mut vm: Vm, me: Val, other: Val, args: Args) -> Val needs { Host } fails { Unwind } {
+    let start = other
+    let length: Option<ruby.num.Int> = .None
+    if args.count == 2 {
+        start = vm.to_integer(start)?
+        length = .Some(vm.int_of(vm.to_integer(vm.arg(args, 1))?))
+    } else if vm.heap.body(other) is .Range(r) {
+        let range = vm.heap.ranges[r]
+        if range.first is .Nil {
+            let end = vm.int_of(vm.to_integer(range.last)?)
+            if end.is_negative() { return .Int(0) }
+            let len = if range.exclusive { end } else { end.add(.Small(1)) }
+            let mask = ruby.num.Int.Small(1).shl(len) catch { e => fail vm.ruby_error(e) }
+            if vm.int_of(me).bit_and(mask.sub(.Small(1))).is_zero() { return .Int(0) }
+            fail vm.raise(Cls.ARGUMENT_ERROR, "The beginless range for Integer#[] results in infinity")
+        }
+        start = vm.to_integer(range.first)?
+        if !(range.last is .Nil) {
+            let end = vm.int_of(vm.to_integer(range.last)?)
+            let beg = vm.int_of(start)
+            match std.Ord.cmp(beg, end) {
+                .Less => length = .Some(end.sub(beg).add(.Small(if range.exclusive { 0 } else { 1 }))),
+                .Equal => {
+                    if range.exclusive { return .Int(0) }
+                    length = .Some(.Small(1))
+                },
+                .Greater => {},
+            }
+        }
+        if length.is_none() {
+            let out = vm.int_of(me).shr(vm.int_of(start)) catch { e => fail vm.ruby_error(e) }
+            return vm.int_val(out)
+        }
+    } else {
+        start = vm.to_integer(start)?
+        if vm.is_negative(start) { return .Int(0) }
+        length = .Some(.Small(1))
+    }
+    let len = length ?? ruby.num.Int.Small(1)
+    // CRuby's Bignum slice uses signed pointer-sized offsets, even for an empty slice.
+    if (args.count == 2 || vm.heap.body(other) is .Range(_)) && (vm.int_compare(me, .Int(-(1 << 62))) is .Less || !(vm.int_compare(me, .Int(1 << 62)) is .Less)) {
+        let beg = vm.int_of(start)
+        if beg.to_i64().is_none() || len.to_i64().is_none() || beg.add(len).to_i64().is_none() {
+            fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long long'")
+        }
+    }
+    let shifted = vm.int_of(me).shr(vm.int_of(start)) catch { e => fail vm.ruby_error(e) }
+    let mask = ruby.num.Int.Small(1).shl(len) catch { e => fail vm.ruby_error(e) }
+    vm.int_val(shifted.bit_and(mask.sub(.Small(1))))
 }
