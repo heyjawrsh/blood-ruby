@@ -4,8 +4,10 @@ Rec = Struct.new(:kind, :klass, :text, :extra, :after, :frozen, :yields, :ms) do
   def done? = !kind.nil?
   def text? = raised? ? "#{klass}: #{text}" : "#{klass} #{text}#{" (#{extra})" unless extra.to_s.empty?}"
 
-  def to_text
-    [text?, ("receiver now #{after}" unless after == '='), ('receiver frozen' if frozen == 'true'), ("yielded #{yields}" unless yields == '[]')].compact.join(' | ')
+  # `other` is what this is shown next to: whether the receiver is frozen only matters when they disagree
+  def to_text(other)
+    odd = other.is_a?(Rec) && other.frozen != frozen
+    [text?, ("receiver now #{after}" unless after == '='), ("receiver #{'not ' unless frozen == 'true'}frozen" if odd), ("yielded #{yields}" unless yields == '[]')].compact.join(' | ')
   end
 
   # everything but the message of an exception, which is counted by itself
@@ -76,7 +78,7 @@ module Program
         b = "nil"
         print "\\n@#{token}<#{call.id}>"
         $stdout.flush
-        #{'t = Process.clock_gettime(Process::CLOCK_MONOTONIC)' if timed}
+        #{'t = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)' if timed}
         begin
           #{"r = #{call.recv}\n    b = r.inspect" if call.recv}
           #{'print "s"' if timed}
@@ -92,7 +94,7 @@ module Program
           print "\\x1f"
         end
         gate_state(b, r, y)
-        #{'print ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round' if timed}
+        #{'print ((Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) - t) * 1000).round' if timed}
       end
       call_#{call.id}
     RUBY

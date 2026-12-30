@@ -46,7 +46,21 @@ ClassSpec.define 'Math' do
     Math.log
     Math.log(1, 2, 3)
   C
-  hand '.cbrt', "Math.cbrt(27)\nMath.cbrt(-27)\nMath.cbrt(2**90)"
-  hand '.gamma', "Math.gamma(171)\nMath.gamma(172)\nMath.gamma(-1)\nMath.gamma(-Float::INFINITY)"
-  hand '.lgamma', "Math.lgamma(-1)\nMath.lgamma(0.0)\nMath.lgamma(-0.0)\nMath.lgamma(-Float::INFINITY)"
+  hand '.cbrt', <<~'C'
+    Math.cbrt(27)
+    Math.cbrt(-27)
+    Math.cbrt(2**90)
+  C
+  hand '.gamma', <<~'C'
+    Math.gamma(171)
+    Math.gamma(172)
+    Math.gamma(-1)
+    Math.gamma(-Float::INFINITY)
+  C
+  hand '.lgamma', <<~'C'
+    Math.lgamma(-1)
+    Math.lgamma(0.0)
+    Math.lgamma(-0.0)
+    Math.lgamma(-Float::INFINITY)
+  C
 end

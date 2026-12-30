@@ -47,7 +47,7 @@ class Generator
     @rng = Variant.rng(@seed, m.id)
     out = by_hand(m)
     return out if spec.hand_only.include?(m.key)
-    want = spec.few.include?(m.key) || twin?(m) ? (@count / 4r).ceil : @count
+    want = spec.few.include?(m.key) || twin?(m) ? (@count / 4r).ceil : spec.many.include?(m.key) ? @count * 3 : @count
     seen = out.to_h { [[it.recv, it.expr], true] }
     made = 0
     (want * 5).times do
@@ -70,9 +70,11 @@ class Generator
 
   private
 
-  # `sqrt` where a module is included, next to `Math.sqrt`
-  def twin?(m) = m.type == :private && !spec.sig.key?(m.key) && spec.sig.key?(".#{m.name}")
-  def sigs_of(m) = spec.sig[m.key] || (spec.sig[".#{m.name}"] if m.type == :private)
+  # A module function exists twice, as `Math.sqrt` and as `sqrt` where Math is included. One of them has
+  # the signature, the other one gets fewer calls.
+  def other_key(m) = m.type == :singleton ? m.name.to_s : ".#{m.name}"
+  def twin?(m) = m.type != :public && !spec.sig.key?(m.key) && spec.sig.key?(other_key(m))
+  def sigs_of(m) = spec.sig[m.key] || (spec.sig[other_key(m)] if twin?(m))
 
   def by_hand(m)
     spec.by_hand[m.key].each_with_index.map do |line, i|
@@ -89,16 +91,20 @@ class Generator
   def one(m)
     sigs = sigs_of(m) || generic(m)
     sig = sigs.flat_map { [it] * it.weight }.then { pick(it) }
+    return call(m, nil, value(sig.tokens[0].kind).sub('NAME', head(m)), 'generated') if sig.tokens[0]&.type == :whole
     recv = receiver(m)
-    args, keys, block, after = arguments(m, sig, recv)
+    args, keys, block, after = arguments(m, sig)
     text = write(m, args, keys, block)
     call(m, recv, text + after, 'generated')
   end
 
+  # how a whole call in a pool names the method it is for
+  def head(m) = spec.functions && m.type == :private ? m.name.to_s : "#{m.owner}.#{m.name}"
+
   def receiver(m)
-    return if m.type == :singleton
+    return if m.type == :singleton || spec.functions
     return spec.host if spec.host && m.type == :private
-    from = spec.owner_recv[m.owner] || spec.recv
+    from = spec.receivers(m)
     text = from.is_a?(Proc) ? instance_exec(&from) : pick(from)
     chance(FROZEN) && spec.kinds['mutation'] ? "#{text}.freeze" : text
   end
@@ -119,7 +125,7 @@ class Generator
     (own.is_a?(Proc) ? instance_exec(&own) : pick(own)).to_s
   end
 
-  def arguments(_m, sig, _recv)
+  def arguments(m, sig)
     args, keys, block, after = [], [], nil, +''
     sig.tokens.each do |t|
       case t.type
@@ -142,7 +148,7 @@ class Generator
       end
     end
     args[rng.rand(args.size)] = k_any if !args.empty? && chance(ODD_ARGUMENT)
-    if chance(ODD_COUNT)
+    if chance(ODD_COUNT) && !spec.kept.include?(m.key)
       args.empty? || chance(0.5) ? args << k_any : args.pop
     elsif chance(0.012)
       keys << 'zork: 1'
@@ -153,8 +159,9 @@ class Generator
   def write(m, args, keys, block)
     name = m.name.to_s
     list = (args + keys).join(', ')
+    return "#{name}(#{[*args, *keys].join(', ')})" if spec.functions && m.type == :private
     if m.type == :private
-      return "#{m.owner}.new(#{list})#{" #{block}" if block && !block.start_with?('&')}" if name == 'initialize' && chance(0.7) && !block&.start_with?('&')
+      return "#{spec.makes || m.owner}.new(#{list})#{" #{block}" if block && !block.start_with?('&')}" if name == 'initialize' && chance(0.7) && !block&.start_with?('&')
       return "r.send(#{[":#{name}", *args, *keys, *(block if block&.start_with?('&'))].join(', ')})#{" #{block}" if block && !block.start_with?('&')}"
     end
     on = m.type == :singleton ? m.owner : 'r'

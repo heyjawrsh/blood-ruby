@@ -1,33 +1,47 @@
 # Runs one class: presence, then every call on the reference, on BIN, and on BIN under GC stress.
 class ClassGate < Gate
-  CALLS = 60  # generated per method, on top of the hand-picked ones
+  CALLS = 60  # generated per method unless the class says otherwise, on top of the hand-picked ones
   BATCH = 40  # calls in one program
   NEED = 98/100r
   NEED_METHOD = 90/100r
   NEED_MESSAGES = 95/100r
   STRESS = 'BLOOD_RUBY_GC_STRESS'
-  SLOW = 100       # ms the reference may take for one call
+  SLOW = 300       # ms of processor time the reference may take for one call
   LONG = 3000      # bytes one call may print
-  REF_LIMIT = 8.0  # seconds for one program on the reference
+  REF_LIMIT = 10.0  # seconds of processor time for one program on the reference
   UNFIT = %w[NoMemoryError SystemStackError Interrupt SignalException].freeze
   # Not the machine's zone, with daylight saving, and with a history that a fixed rule does not give.
   ENVIRONMENT = { 'TZ' => 'America/New_York' }.freeze
   FILE = 'program.rb'
 
   # got and stress are Recs, or a word for why there is none
-  Outcome = Struct.new(:call, :want, :got, :stress, :observed) do
+  Outcome = Struct.new(:call, :want, :got, :stress, :observed, :restless) do
     def shape? = call.shape || observed
     def crash? = crashed?(got) || crashed?(stress)
     def crashed?(r) = r.is_a?(String) && r.start_with?('crash')
     def ok? = got.is_a?(Rec) && (shape? ? got.shape == want.shape : got.behaviour == want.behaviour)
     def message? = got.is_a?(Rec) && got.raised? && got.klass == want.klass && (shape? || got.text == want.text)
-    def steady? = stress == got || (stress.is_a?(Rec) && got.is_a?(Rec) && (shape? ? stress.shape == got.shape : [stress.behaviour, stress.text] == [got.behaviour, got.text]))
+    def steady? = restless || stress == got || (stress.is_a?(Rec) && got.is_a?(Rec) && (shape? ? stress.shape == got.shape : [stress.behaviour, stress.text] == [got.behaviour, got.text]))
   end
 
   def spec = @spec ||= ClassSpec.find(opt.name)
 
+  # Like the rungs' own, but the limit is processor time, so that a busy machine does not look like a hang.
+  # The clock gets six times that, for a program that waits instead of working.
+  def side(who, args, timeout:)
+    dir = Dir.mktmpdir('c', "#{root}/#{who}")
+    env = yield(dir)
+    cmd = who == :ref ? [REF_RUBY, *args] : [*([Sandbox::EXEC, '-f', @profile] unless opt.mode == :none), opt.bin, *args]
+    env = env.merge(opt.bin_env) if who == :bin
+    ran = Runner.run(['/bin/sh', '-c', 'ulimit -t "$1"; shift; exec "$@"', 'sh', timeout.ceil.to_s, *cmd], dir:, env:, timeout: timeout * 6)
+    ran.status = 'timeout' if ran.status == 'XCPU'
+    ran
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+
   def call
-    @generator = Generator.new(spec, opt.seed, opt.calls || CALLS)
+    @generator = Generator.new(spec, opt.seed, opt.calls || spec.calls || CALLS)
     methods = select_methods(listed = reference_methods)
     return list(methods) if opt.list
     header
@@ -48,19 +62,33 @@ class ClassGate < Gate
 
   # --- what there is
 
+  # Asked from a fresh process: this one has loaded libraries that add methods to core classes.
   def reference_methods
     @excluded = {}
-    out = spec.owners.flat_map do |owner|
-      mod = Object.const_get(owner)
-      found = { public: mod.public_instance_methods(false) + mod.protected_instance_methods(false), private: mod.private_instance_methods(false),
-                singleton: mod.singleton_methods(false) }
-      found.flat_map { |type, names| names.sort.map { Method_.new(owner, type, it) } }
-    end
+    @there = ask(:ref, spec.owners.map { [it, nil] }).tap { |have, ran| abort "the reference cannot list its methods: #{ran.err}" unless ran.status == 0 }.first
+    out = @there.keys.filter_map { |l| Method_.new($2, $1.to_sym, $3.to_sym) if l =~ /\A(public|private|singleton) (\S+) (.+)/ }
+    out = out.sort_by { [spec.owners.index(it.owner), %i[public private singleton].index(it.type), it.name] }
     out.select! { spec.kernel_names.include?(it.name.to_s) } if spec.kernel_names
     out.reject { |m| (why = Exclusions.reason(m.id)) && @excluded[m.id] = why }
   end
 
-  def constants = spec.kernel_names ? [] : spec.owners.flat_map { |o| Object.const_get(o).constants(false).sort.map { [o, it] } }
+  # Lines like "public String center" and "const Math PI", from a program that asks for them.
+  def ask(who, wanted_constants)
+    text = +''
+    spec.owners.each do |o|
+      { public: 'public_instance_methods', private: 'private_instance_methods', singleton: 'singleton_methods' }.each do |type, ask|
+        text << "begin; #{o}.#{ask}(false).each { |m| print \"#{type} #{o} \", m, \"\\n\" }; rescue Exception => e; print \"failed #{o} #{ask} \", e.class, \"\\n\"; end\n"
+      end
+      text << "#{o}.protected_instance_methods(false).each { |m| print \"public #{o} \", m, \"\\n\" }\n" if who == :ref
+    end
+    wanted_constants.each do |o, c|
+      text << (c ? "begin; print \"const #{o} #{c}\\n\" if #{o}.const_defined?(:#{c}, false); rescue Exception => e; end\n" : "#{o}.constants(false).sort.each { |c| print \"const #{o} \", c, \"\\n\" }\n")
+    end
+    ran = execute(who, text, who == :ref ? REF_LIMIT : opt.timeout)
+    [ran.out.dup.force_encoding('UTF-8').scrub.lines(chomp: true).to_h { [it, true] }, ran]
+  end
+
+  def constants = spec.kernel_names ? [] : @there.keys.filter_map { |l| [$1, $2] if l =~ /\Aconst (\S+) (\S+)/ }
 
   def select_methods(all)
     @constants = constants
@@ -92,16 +120,7 @@ class ClassGate < Gate
 
   # ids that BIN does not define directly on the class, with the same visibility
   def presence(methods)
-    owners = methods.map(&:owner).uniq | @constants.map(&:first)
-    text = +''
-    owners.each do |o|
-      { public: 'public_instance_methods', private: 'private_instance_methods', singleton: 'singleton_methods' }.each do |type, ask|
-        text << "begin; #{o}.#{ask}(false).each { |m| print \"#{type} #{o} \", m, \"\\n\" }; rescue Exception => e; print \"failed #{o} #{ask} \", e.class, \"\\n\"; end\n"
-      end
-    end
-    @constants.each { |o, c| text << "begin; print \"const #{o} #{c}\\n\" if #{o}.const_defined?(:#{c}, false); rescue Exception => e; end\n" }
-    got = execute(:bin, text, opt.timeout)
-    have = got.out.dup.force_encoding('UTF-8').scrub.lines(chomp: true).to_h { [it, true] }
+    have, got = ask(:bin, @constants)
     @presence_note = "the presence program ended with status #{got.status}" unless got.status == 0
     missing = methods.reject { have["#{it.type} #{it.owner} #{it.name}"] }.map do |m|
       other = (%w[public private singleton] - [m.type.to_s]).find { have["#{it} #{m.owner} #{m.name}"] } unless m.type == :singleton
@@ -135,11 +154,19 @@ class ClassGate < Gate
     got = run(:bin, calls, opt.timeout)
     alive = calls.select { got[it.id].is_a?(Rec) }
     stress = run(:bin, alive, opt.timeout * 6, { STRESS => '1' })
-    calls.filter_map do |c|
+    outcomes = calls.filter_map do |c|
       next @lock.synchronize { @dropped[[@names[c.id], 'the reference ended here']] << written(c); nil } unless want[c.id].is_a?(Rec)
       a, b = first[c.id], want[c.id]
       Outcome.new(c, b, got[c.id], stress.fetch(c.id, got[c.id]), [a.behaviour, a.text] != [b.behaviour, b.text])
     end
+    outcomes.reject(&:steady?).each { it.restless = restless?(it) }
+    outcomes
+  end
+
+  # A result that is random on BIN, where CRuby raises for example, says nothing about garbage collection.
+  def restless?(o)
+    return false unless [o.got, o.stress].all?(Rec)
+    Array.new(4) { run(:bin, [o.call], opt.timeout)[o.call.id] }.any? { it.is_a?(Rec) && [it.behaviour, it.text] != [o.got.behaviour, o.got.text] }
   end
 
   def fit?(r) = unfit(r).nil?
@@ -281,16 +308,16 @@ class ClassGate < Gate
       kind = o.crash? ? 'CRASH' : !o.ok? ? 'FAIL' : !o.steady? ? 'STRESS' : 'MESSAGE'
       puts "#{kind} #{@names[o.call.id]}#{' (compared by shape)' if o.shape?}"
       o.call.snippet(@generator.sources).lines(chomp: true).each { puts "    #{it}" }
-      puts "  CRuby: #{line(o.want)}"
-      puts "  BIN:   #{line(o.got)}"
-      puts "  under stress: #{line(o.stress)}" unless o.steady?
+      puts "  CRuby: #{line(o.want, o.got)}"
+      puts "  BIN:   #{line(o.got, o.want)}"
+      puts "  under stress: #{line(o.stress, o.got)}" unless o.steady?
     end
     puts "#{all.size - shown.size} more, use --verbose, --method or --out" if shown.size < all.size
     puts unless all.empty?
   end
 
-  def line(r)
-    text = clean(r.is_a?(Rec) ? r.to_text : r.to_s).gsub("\n", '\n')
+  def line(r, other)
+    text = clean(r.is_a?(Rec) ? r.to_text(other) : r.to_s).gsub("\n", '\n')
     !opt.verbose && text.size > 400 ? "#{text[0, 400]}..." : text
   end
 
@@ -307,6 +334,8 @@ class ClassGate < Gate
     puts "failures from a missing method that is not the one under test: #{waits.first(12).map { |what, n| "#{what} (#{n})" }.join(', ')}" unless waits.empty?
     shaped = outcomes.select(&:shape?).group_by { @names[it.call.id] }.map { |id, l| "#{id} (#{l.size})" }
     puts "compared by class and size only: #{shaped.join(', ')}" unless shaped.empty?
+    restless = outcomes.select(&:restless).map { @names[it.call.id] }.uniq
+    puts "different in every run of BIN, with or without stress: #{restless.join(', ')}" unless restless.empty?
     @excluded.group_by(&:last).each { |why, l| puts "excluded: #{l.map(&:first).join(', ')}: #{why}" }
     return if @dropped.to_h.empty?
     puts "dropped #{@dropped.values.sum(&:size)} calls: #{@dropped.group_by { it[0][1] }.map { |why, l| "#{l.sum { it[1].size }} #{why}" }.join(', ')}"
@@ -320,8 +349,8 @@ class ClassGate < Gate
       elsewhere: elsewhere(outcomes).to_h, dropped: @dropped.to_h.map { |(id, reason), l| { method: id, reason:, count: l.size, calls: l } },
       methods: table.map { |r| { id: r.id, calls: r.calls, ok: r.ok, raised: r.raised, messages: r.messages, crashes: r.crashes, by_shape: r.shaped, stress_differs: r.unsteady, good: r.ok? } },
       failures: failures(outcomes).map do |o|
-        { method: @names[o.call.id], kind: o.call.kind, call: clean(o.call.snippet(@generator.sources)), cruby: clean(line(o.want)), bin: clean(line(o.got)),
-          stress: o.steady? ? 'same' : clean(line(o.stress)), behaviour: o.ok?, message: o.want.raised? ? o.message? : nil, crash: o.crash? }
+        { method: @names[o.call.id], kind: o.call.kind, call: clean(o.call.snippet(@generator.sources)), cruby: line(o.want, o.got), bin: line(o.got, o.want),
+          stress: o.steady? ? 'same' : line(o.stress, o.got), behaviour: o.ok?, message: o.want.raised? ? o.message? : nil, crash: o.crash? }
       end
     ))
   end

@@ -68,7 +68,7 @@ Decides whether one core class is done. The list of methods and every expected r
     $R gates/classes.rb --classes               # the classes and groups it knows
     $R gates/classes.rb CLASS --list            # methods and calls per method, --verbose prints the calls
     $R gates/classes.rb CLASS BIN --method NAME # repeatable: center, #center, .new, String#center
-    $R gates/classes.rb CLASS BIN --calls N     # generated calls per method, normally 60
+    $R gates/classes.rb CLASS BIN --calls N     # generated calls per method, normally 60, more for some
     $R gates/classes.rb CLASS BIN --seed N      # replay an earlier run
     $R gates/classes.rb CLASS BIN --out r.json  # also --verbose, --jobs N, --timeout SECS, --bin-env KEY=VAL
     $R gates/selftest_classes.rb [CLASS ...]    # prove it still discriminates, and score dist/blood-ruby
@@ -83,7 +83,7 @@ A class passes when all of this holds:
 - **Crashes**: none, with or without stress. Exit status 101 and death by signal count.
 - **GC stress**: with `BLOOD_RUBY_GC_STRESS=1` every call gives what it gave without.
 
-Both sides run the same generated program, 40 calls each, with `TZ=America/New_York`. When BIN dies, the crash belongs to the call that was running and the rest is run again. CRuby runs everything twice. Results that differ between the two, and `hash` and unseeded random numbers, are compared by class and size only. The report names them.
+Both sides run the same generated program, 40 calls each, with `TZ=America/New_York`. The time limits are processor time, so a busy machine does no harm. When BIN dies, the crash belongs to the call that was running and the rest is run again. CRuby runs everything twice. Results that differ between the two, and `hash` and unseeded random numbers, are compared by class and size only. The report names them.
 
 | File in `lib/classes/` | |
 |---|---|

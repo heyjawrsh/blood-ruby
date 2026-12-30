@@ -57,7 +57,7 @@ module Pools
   def k_num = chance(0.86) ? k_real : k_cpx
   # the other side of an arithmetic operator
   def k_operand = chance(0.82) ? k_num : pick(%w[Coerce.new(2) Coerce.new(1.5) BadCoerce.new nil "1" :a Cmp.new(1) ToInt.new(2) [] ToF.new(2.0) Plain.new])
-  def k_digits = chance(0.88) ? rng.rand(-22..22).to_s : pick(%w[ToInt.new(1) 1.9 400 -400 2**31 2**64 nil "1"])
+  def k_digits = chance(0.88) ? rng.rand(-22..22).to_s : pick(%w[ToInt.new(1) 1.9 400 -400 2**64 nil "1"])
   def k_half = chance(0.85) ? pick(%w[:up :down :even nil "up" "even"]) : pick(%w[:odd "x" 1 ToStr.new("down")])
   def k_bool = pick(%w[true false true false nil])
   def k_any = pick(ODD)
@@ -122,6 +122,38 @@ module Pools
   def b_pair = log('a, b', '[a, b]', pick(['b', 'a', '[a, b]', '[b, a]', 'b == 1', 'a.to_s > "b"', 'nil', '!b', '(k += 1).even?', 'a.to_s + b.to_s']))
   def b_topair = log('x', 'x', pick(['[x, 1]', '[x.to_s, x]', '[k += 1, x]', 'x', '[x]', '[x, 1, 2]', 'nil', 'ToAry.new([x, 0])']))
   def b_none = pick(['{ y << 1; 4 }', '{ |*a| y << a; nil }', '{ k += 1 }', '{ |x| y << x; [x] }', '{ "s" }'])
+  def b_conflict = log('a, b, c', '[a, b, c]', pick(%w[b c a nil [b,c]]))
+  # binary search: a test that turns once, or a comparison
+  def b_bs = log('x', 'x', pick(["x >= #{rng.rand(-2..12)}", "#{rng.rand(-2..12)} <=> x", 'true', 'false', 'nil', "(#{rng.rand(-2..12)} - x).to_f", '"x"', '0']))
   # for methods that would go on for ever
   def b_until = "{ |x| y << x; break #{pick(%w[7 x nil])} if (k += 1) > #{rng.rand(1..5)}; #{pick(%w[x nil false])} }"
+end
+
+module Pools
+  # A format string and arguments that suit it, as source text: ['"%05d"', ['42']]
+  def format_call
+    return pick([['"%d"', ['nil']], ['"%d"', ['"x"']], ['"%d"', []], ['"%z"', ['1']], ['"%"', ['1']], ['"%5"', ['1']], ['"%<a>d"', ['{b: 1}']], ['"%<a>d %d"', ['{a: 1}']], ['"%1$s %s"', ['1', '2']], ['"%2$s"', ['1']], ['"%.0f"', ['"y"']], ['"%f"', ['nil']],
+                 ['"%c"', ['""']], ['"%c"', ['-1']], ['"%x"', ['1.5']], ['"%d"', ['Float::NAN']], ['"%s"', []], ['"%-+ 05d"', ['3']], ['"%{a}"', ['{}']], ['"%{a}%%"', ['{a: nil}']], ['"%d"', ['[1]']], ['"%d %d"', ['1']], ['"%"', []], ['"%\n"', []], ['"%s"', ['Plain.new']], ['"%.99999999999d"', ['1']]]) if chance(0.17)
+    if chance(0.12)
+      type = pick(%w[d s x f])
+      return ["\"%<a>#{pick(['', '5', '-6', '05'])}#{type} %{b}\"", ["{a: #{type == 's' ? k_elem : pick(%w[1 2.5 300])}, b: #{k_elem}}"]]
+    end
+    args = []
+    text = Array.new(rng.rand(1..3)) do
+      type = pick(%w[d d i u s s p x X o b B f f e E g G a c])
+      star = chance(0.08)
+      args << rng.rand(-8..9).to_s if star
+      args << case type
+              when 'd', 'i', 'u', 'x', 'X', 'o', 'b', 'B' then chance(0.85) ? k_int : pick(%w[2.9 "12" 7r -3.5 "0x1f" 1e20])
+              when 's' then pick([k_word, k_text, k_elem, ':sym', 'nil'])
+              when 'p' then k_elem
+              when 'c' then pick(%w[65 "z" 233 "hello" 128512])
+              else chance(0.8) ? k_float : pick(%w[1 "2.5" 1/3r 2**70 0]).then { it == '1/3r' ? '(1/3r)' : it } end
+      flags = chance(0.5) ? Array.new(rng.rand(1..2)) { pick(['-', '+', ' ', '0', '#']) }.uniq.join : ''
+      width = star ? '*' : pick(['', '', '', rng.rand(1..14)])
+      precision = chance(0.35) && type != 'c' ? ".#{rng.rand(0..8)}" : ''
+      "%#{flags}#{width}#{precision}#{type}"
+    end.join(pick(['|', ' ', ', ', '%%']))
+    ["\"#{text}\"", args]
+  end
 end
