@@ -1,16 +1,332 @@
-/// `Data`. Still to be written. (Blood data in objects is in `vm/data.blood`.)
+/// Immutable Ruby value classes, with hidden metadata and member slots.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum DataFn { Todo }
+pub enum DataFn { Create, New, Construct, Initialize, Copy, ClassMembers, ClassInspect, Members, Accessor(u64), At, Class, ToA, ToH, Keys, Equal, Eql, Hash, Inspect }
 
-pub fn DataFn.define(mut vm: Vm) {}
+pub fn DataFn.define(mut vm: Vm) {
+    let c = Cls.DATA
+    vm.heap.classes[vm.class_at(c)].alloc = .None
+    let single = vm.singleton_class(.Obj(c))
+    let _ = vm.add_method(single, Id.NEW, Method { name: Id.NEW, owner: single, visibility: .Public, body: .Undefined })
+    vm.def_primitive("data_create", .Data(.Create))
+    vm.def_primitive("data_at", .Data(.At))
+    vm.def_primitive("data_class", .Data(.Class))
+    vm.def_primitive("data_construct", .Data(.Construct))
+    vm.def_primitive("data_members", .Data(.Members))
+    vm.def_primitive("data_to_h", .Data(.ToH))
+    vm.def(c, "members", .Data(.Members), 0, 0)
+    vm.def(c, "deconstruct", .Data(.ToA), 0, 0)
+    vm.def(c, "deconstruct_keys", .Data(.Keys), 1, 1)
+    vm.def(c, "==", .Data(.Equal), 1, 1)
+    vm.def(c, "eql?", .Data(.Eql), 1, 1)
+    vm.def(c, "hash", .Data(.Hash), 0, 0)
+    for name in ["inspect", "to_s"] { vm.def(c, name, .Data(.Inspect), 0, 0) }
+    vm.def_private(c, "initialize", .Data(.Initialize), 0, NONE)
+    vm.def_private(c, "initialize_copy", .Data(.Copy), 1, 1)
+}
 
-pub const DATA_RUBY: str = ""
+pub const DATA_RUBY: str = r##"
+class Data
+  def self.define(*members, &block)
+    klass = Primitive.data_create(self, members)
+    send(:inherited, klass)
+    klass.class_eval(&block) if block
+    klass
+  end
+
+  def to_h
+    return Primitive.data_to_h(self) unless block_given?
+    out = {}
+    names = Primitive.data_members(self)
+    i = 0
+    while i < names.size
+      pair = Primitive.struct_pair(yield(names[i], Primitive.data_at(self, i)))
+      out[pair[0]] = pair[1]
+      i += 1
+    end
+    out
+  end
+
+  def with(*args, **kwargs)
+    unless args.empty?
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)"
+    end
+    return self if kwargs.empty?
+    values = Primitive.data_to_h(self)
+    kwargs.each_pair { |k, v| values[k] = v }
+    Primitive.data_construct(Primitive.data_class(self), values)
+  end
+end
+"##
+
+// Only syntactically valid setter identifiers are rejected; arbitrary names ending in '=' are legal.
+priv fn data_setter(name: str) -> bool {
+    if !name.ends_with("=") || name.len() < 2 { return false }
+    let stem = name[0..name.len() - 1]
+    if stem.starts_with("@") {
+        let skip: u64 = if stem.starts_with("@@") { 2 } else { 1 }
+        return is_attribute_name(stem[skip..])
+    }
+    if stem.byte(0) == '$' {
+        let rest = stem[1..]
+        if is_attribute_name(rest) { return true }
+        if rest.is_empty() { return false }
+        let digits = true
+        for c in std.bytes.of_str(rest) { if c < '0' || c > '9' { digits = false } }
+        if digits { return true }
+        if rest.len() == 1 {
+            for c in b"~*$$?!@/\\;,.=:<>\"&`'+" { if c == rest.byte(0) { return true } }
+            return false
+        }
+        if !rest.starts_with("-") { return false }
+        let option = rest[1..]
+        let count: u64 = 0
+        for _ in option.chars() { count += 1 }
+        return count == 1 && is_attribute_name("x$option")
+    }
+    if stem.starts_with("!") { stem = stem[1..] }
+    if stem.ends_with("?") || stem.ends_with("!") { stem = stem[0..stem.len() - 1] }
+    is_attribute_name(stem)
+}
+
+priv fn data_metadata(mut vm: Vm, class: u32) -> Val {
+    let c = class
+    let key = vm.symbols.intern("data_members")
+    while c != NONE {
+        let found = vm.ivar_get(.Obj(c), key)
+        if !(found is .Undef) { return found }
+        c = vm.heap.classes[vm.class_at(c)].superclass
+    }
+    .Nil
+}
+
+priv fn data_slot(mut vm: Vm, me: Val, i: u64) -> Val { vm.ivar_get(me, vm.symbols.intern("data_slot_$i")).or_nil() }
+priv fn data_store(mut vm: Vm, me: Val, i: u64, value: Val) { vm.ivar_set(me, vm.symbols.intern("data_slot_$i"), value) }
+
+// rb_check_symbol retains the string returned by to_str as the key in deconstruction.
+priv fn data_key(mut vm: Vm, key: Val) -> Val needs { Host } fails { Unwind } {
+    if key is .Sym(_) || vm.heap.body(key) is .String(_) { return key }
+    let converted = vm.string_or_undef(key)?
+    if !(converted is .Undef) { return converted }
+    let text = std.text.from_utf8_lossy(vm.inspect(key)?)
+    fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
+}
+
+priv fn data_position(mut vm: Vm, names: [Val], key: Val) -> Option<u64> needs { Host } fails { Unwind } {
+    let id = vm.to_name(key)?
+    for i in 0..names.len() { if names[i].same(.Sym(id)) { return .Some(i) } }
+    .None
+}
+
+priv fn data_keyword_error(mut vm: Vm, kind: str, keys: [Val]) -> Unwind needs { Host } fails { Unwind } {
+    let texts: Vec<str> = []
+    for key in keys { texts.push(std.text.from_utf8_lossy(vm.inspect(key)?)) }
+    vm.raise(Cls.ARGUMENT_ERROR, "$kind keyword${if keys.len() == 1 { "" } else { "s" }}: ${std.text.join(texts, ", ")}")
+}
 
 pub fn DataFn.run(f: DataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .Create {
+        let inputs = vm.list_items(first)
+        for input in inputs { vm.root(input) }
+        let names: Vec<Val> = []
+        for input in inputs {
+            let id = vm.to_name(input)?
+            let text = vm.symbols.text(id)
+            if data_setter(text) { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid data member: $text") }
+            if (names.any { v => v.same(.Sym(id)) }) { fail vm.raise(Cls.ARGUMENT_ERROR, "duplicate member: $text") }
+            names.push(.Sym(id))
+        }
+        let .Obj(parent) = me else { return .Nil }
+        let c = vm.new_class(parent)
+        let made = Val.Obj(c)
+        vm.root(made)
+        vm.heap.classes[vm.class_at(c)].alloc = .Object
+        let metadata = vm.new_array(names.clone())
+        if metadata is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }
+        vm.ivar_set(made, vm.symbols.intern("data_members"), metadata)
+        let single = vm.singleton_class(made)
+        let name = vm.symbols.intern("define")
+        let _ = vm.add_method(single, name, Method { name, owner: single, visibility: .Public, body: .Undefined })
+        vm.def_keywords(single, "new", .Data(.New), 0, NONE)
+        vm.def_keywords(single, "[]", .Data(.New), 0, NONE)
+        vm.def_single(c, "members", .Data(.ClassMembers), 0, 0)
+        vm.def_single(c, "inspect", .Data(.ClassInspect), 0, 0)
+        for i in 0..names.len() { if names[i] is .Sym(id) { vm.def(c, vm.symbols.text(id), .Data(.Accessor(i)), 0, 0) } }
+        return made
     }
+    if f is .New | .Construct {
+        let .Obj(c) = me else { return .Nil }
+        let names = vm.list_items(data_metadata(mut vm, c))
+        let keywords = if f is .Construct { first } else if args.keywords {
+            if args.count != 0 { fail vm.wrong_arguments(args.count + 1, 0, 0) }
+            vm.keywords(args)
+        } else {
+            if args.count.to_u64() > names.len() { fail vm.wrong_arguments(args.count, 0, names.len().to_u32()) }
+            let h = vm.new_hash()
+            vm.root(h)
+            for i in 0..args.count.to_u64() { vm.hash_set(h, names[i], vm.arg(args, i.to_u32()))? }
+            h
+        }
+        vm.ex.stack.truncate(args.at + 1)
+        vm.ex.stack.push(keywords)
+        return ClassFn.run(.New, mut vm, Args { at: args.at, count: 0, keywords: true, block: args.block })?
+    }
+    if f is .Class { return .Obj(vm.class_of(me)) }
+    if f is .ClassInspect {
+        let .Obj(c) = me else { return .Nil }
+        let out = vm.class_name(c)
+        let named = !vm.heap.classes[vm.class_at(c)].name.is_empty()
+        return vm.heap.new_string(Cls.STRING, RString { encoding: if named { symbol_encoding(out) } else { .Binary }, bytes: out })
+    }
+    if f is .ClassMembers { return vm.new_array(vm.list_items(data_metadata(mut vm, if me is .Obj(c) { c } else { Cls.DATA }))) }
+    if f is .Accessor(i) { return data_slot(mut vm, me, i) }
+    let names = vm.list_items(data_metadata(mut vm, vm.class_of(me)))
+    match f {
+        .Members => vm.new_array(names),
+        .At => { let i = vm.to_i64(first)?; if i < 0 || i >= names.len().to_i64() { .Nil } else { data_slot(mut vm, me, i.to_u64()) } },
+        .Initialize => {
+            data_frozen(mut vm, me)?
+            let count = args.count + (if args.keywords { 1u32 } else { 0 })
+            if count == 0 {
+                if !names.is_empty() { fail data_keyword_error(mut vm, "missing", names)? }
+                if me is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }
+                return .Nil
+            }
+            if count != 1 || !(vm.heap.body(first) is .Hash(_)) { fail vm.wrong_arguments(count, 0, 0) }
+            let .Hash(h) = vm.heap.body(first) else { return .Nil }
+            for i in 0..names.len() { data_store(mut vm, me, i, .Nil) }
+            let found = Vec.filled(names.len(), false)
+            let unknown: Vec<Val> = []
+            let entries: Vec<(Val, Val)> = []
+            let at = vm.heap.hashes[h].next_entry(0)
+            while at < vm.heap.hashes[h].keys.len() {
+                let key = vm.heap.hashes[h].keys[at]
+                let value = vm.heap.hashes[h].vals[at]
+                vm.root(key)
+                vm.root(value)
+                entries.push((key, value))
+                at = vm.heap.hashes[h].next_entry(at + 1)
+            }
+            for (key, value) in entries {
+                let key = data_key(mut vm, key)?
+                vm.root(key)
+                if data_position(mut vm, names, key)? is .Some(i) {
+                    data_frozen(mut vm, me)?
+                    data_store(mut vm, me, i, value)
+                    found[i] = true
+                } else { unknown.push(key) }
+            }
+            if me is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }
+            let missing: Vec<Val> = []
+            for i in 0..names.len() { if !found[i] { missing.push(names[i]) } }
+            if !missing.is_empty() { fail data_keyword_error(mut vm, "missing", missing)? }
+            if !unknown.is_empty() { fail data_keyword_error(mut vm, "unknown", unknown)? }
+            .Nil
+        },
+        .Copy => {
+            if me.same(first) { if me is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }; return me }
+            data_frozen(mut vm, me)?
+            if vm.class_of(me) != vm.class_of(first) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            for i in 0..names.len() { data_store(mut vm, me, i, data_slot(mut vm, first, i)) }
+            if me is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }
+            me
+        },
+        .ToA => {
+            let values: Vec<Val> = []
+            for i in 0..names.len() { values.push(data_slot(mut vm, me, i)) }
+            vm.new_array(values)
+        },
+        .Keys | .ToH => {
+            let keys = if f is .ToH || first is .Nil { names.clone() } else {
+                if !(vm.heap.body(first) is .Array(_)) { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.class_text(vm.class_of(first))} (expected Array or nil)") }
+                vm.list_items(first)
+            }
+            let out = vm.new_hash()
+            vm.root(out)
+            if keys.len() > names.len() { return out }
+            for key in keys { vm.root(key) }
+            for key in keys {
+                let key = data_key(mut vm, key)?
+                vm.root(key)
+                let .Some(i) = data_position(mut vm, names, key)? else { break }
+                vm.hash_set(out, key, data_slot(mut vm, me, i))?
+            }
+            out
+        },
+        .Equal | .Eql => {
+            if me.same(first) { return .True }
+            if vm.class_of(me) != vm.class_of(first) { return .False }
+            if !vm.start_visit(me, first)? { return .True }
+            let same = true
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() {
+                    let a = data_slot(mut vm, me, i)
+                    let b = data_slot(mut vm, first, i)
+                    if !(if f is .Equal { vm.equal(a, b)? } else { vm.eql(a, b)? }) { same = false; break }
+                }
+            }
+            vm.end_visit()
+            result?
+            Val.bool(same)
+        },
+        .Hash => {
+            if !vm.start_visit(me, me)? { return .Int(0) }
+            let code = vm.class_of(me).to_u64()
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() { code = code.wrapping_mul(31).wrapping_add(vm.hash_code(data_slot(mut vm, me, i))?) }
+            }
+            vm.end_visit()
+            result?
+            .Int((code & 0x7fff_ffff_ffff_ffff).to_i64())
+        },
+        .Inspect => {
+            let class = vm.class_text(vm.class_of(me))
+            let out: Vec<u8> = b"#<data"
+            let encoding: ruby.text.Encoding = .Binary
+            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding }) }
+            if !class.starts_with("#") { out.push_str(" $class") }
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() {
+                    out.push_str(if i == 0 { " " } else { ", " })
+                    if names[i] is .Sym(id) {
+                        let text = vm.symbols.text(id)
+                        let key = inspect_key(std.bytes.of_str(text))
+                        let simple = !text.ends_with("?") && !text.ends_with("!") && key.len() == text.len() + 2 && key.view_of()[0..text.len()] == std.bytes.of_str(text).view_of()
+                        out.push_bytes(if simple { std.bytes.of_str(text) } else { inspect_symbol(std.bytes.of_str(text)) })
+                    }
+                    out.push('=')
+                    let value = data_slot(mut vm, me, i)
+                    let rendered = vm.call(value, Id.INSPECT, [])?
+                    vm.root(rendered)
+                    let rendered = vm.to_s(rendered)?
+                    vm.root(rendered)
+                    if vm.heap.body(rendered) is .String(at) {
+                        encoding = ruby.text.join_encoding(out, encoding, vm.heap.strings[at].bytes, vm.heap.strings[at].encoding) catch { e => fail vm.ruby_error(e) }
+                        out.push_bytes(vm.heap.strings[at].bytes)
+                    }
+                }
+            }
+            vm.end_visit()
+            result?
+            out.push('>')
+            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding })
+        },
+        _ => .Nil,
+    }
+}
+
+priv fn data_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } {
+    if !vm.heap.is_frozen(me) { return }
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(me)
+    let result: Result<Val, Unwind> = try DataFn.run(.Inspect, mut vm, Args { at, count: 0, keywords: false, block: .None })
+    vm.ex.stack.truncate(at)
+    let text = std.text.from_utf8_lossy(vm.bytes_of(result?))
+    let class = vm.class_text(vm.class_of(me))
+    let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
+    fail u
 }
