@@ -293,7 +293,7 @@ priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind
 }
 
 /// `dup` and `clone`: a new object with the same contents, then `initialize_copy`.
-priv fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails { Unwind } {
+pub fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails { Unwind } {
     let .Obj(id) = me else { return me }
     let class = vm.class_of(me)
     let copy: Val = match vm.heap.slots[id].body {

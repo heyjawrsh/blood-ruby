@@ -524,6 +524,7 @@ module Library__
     Primitive.hidden_set(thread, :made, true)
     Primitive.hidden_set(thread, :group, group)
     Primitive.hidden_set(thread, :priority, current.priority)
+    Primitive.hidden_set(thread, :ractor, Primitive.hidden_get(current, :ractor))
     Primitive.hidden_set(thread, :report, Thread.report_on_exception)
     Primitive.hidden_set(thread, :place, Primitive.proc_place(block))
     fiber = Fiber.allocate

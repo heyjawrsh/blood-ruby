@@ -43,6 +43,7 @@ pub enum Native {
     Primitive(PrimitiveFn)
     Proc(ProcFn)
     Process(ProcessFn)
+    Ractor(RactorFn)
     Random(RandomFn)
     Range(RangeFn)
     Rational(RationalFn)
@@ -97,6 +98,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Primitive(f) => f.run(mut vm, args)?,
         .Proc(f) => f.run(mut vm, args)?,
         .Process(f) => f.run(mut vm, args)?,
+        .Ractor(f) => f.run(mut vm, args)?,
         .Random(f) => f.run(mut vm, args)?,
         .Range(f) => f.run(mut vm, args)?,
         .Rational(f) => f.run(mut vm, args)?,
@@ -155,6 +157,7 @@ priv fn define_natives(mut vm: Vm) {
     PrimitiveFn.define(mut vm)
     ProcFn.define(mut vm)
     ProcessFn.define(mut vm)
+    RactorFn.define(mut vm)
     RandomFn.define(mut vm)
     RangeFn.define(mut vm)
     RegexpFn.define(mut vm)
@@ -165,7 +168,7 @@ priv fn define_natives(mut vm: Vm) {
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
-priv const PRELUDE: [(str, str); 48] = [
+priv const PRELUDE: [(str, str); 49] = [
     ("<internal:kernel>", KERNEL_RUBY),
     ("<internal:kernel_convert>", KERNEL_CONVERT_RUBY),
     ("<internal:kernel_output>", KERNEL_OUTPUT_RUBY),
@@ -204,6 +207,7 @@ priv const PRELUDE: [(str, str); 48] = [
     ("<internal:primitive>", PRIMITIVE_RUBY),
     ("<internal:proc>", PROC_RUBY),
     ("<internal:process>", PROCESS_RUBY),
+    ("<internal:ractor>", RACTOR_RUBY),
     ("<internal:random>", RANDOM_RUBY),
     ("<internal:range>", RANGE_RUBY),
     ("<internal:rational>", RATIONAL_RUBY),

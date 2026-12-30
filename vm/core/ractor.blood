@@ -1,0 +1,465 @@
+/// `Ractor`: a thread with a mailbox that shares only what cannot change. Its threads take turns with all
+/// others. What a ractor must not reach through constants and globals is not checked.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum RactorFn { OuterUse, WithSelf, Copy, Move }
+
+pub fn RactorFn.define(mut vm: Vm) {
+    // `[[name, value, whether it is assigned], ...]` for the variables that a block uses from around it, and
+    // `true` first when it has a `yield`.
+    vm.def_primitive("outer_use", .Ractor(.OuterUse))
+    vm.def_primitive("proc_with_self", .Ractor(.WithSelf))
+    vm.def_primitive("copy_object", .Ractor(.Copy))
+    // A shallow copy. The object itself becomes a `Ractor::MovedObject`.
+    vm.def_primitive("move_object", .Ractor(.Move))
+}
+
+pub const RACTOR_RUBY: str = r##"
+class Ractor
+  class Error < RuntimeError; end
+  class IsolationError < Error; end
+  class MovedError < Error; end
+  class UnsafeError < Error; end
+  class ClosedError < StopIteration; end
+
+  class RemoteError < Error
+    def initialize(message = nil, ractor: nil)
+      super(message)
+      @ractor = ractor
+    end
+
+    def ractor = @ractor
+  end
+
+  class MovedObject < BasicObject
+    def method_missing(*) = ::Kernel.raise(MovedError, "can not send any methods to a moved object")
+    alias __send__ method_missing
+    alias ! method_missing
+    alias == method_missing
+    alias != method_missing
+    alias __id__ method_missing
+    alias equal? method_missing
+    alias instance_eval method_missing
+    alias instance_exec method_missing
+  end
+
+  class Port
+    def initialize
+      @owner = Ractor.current
+      @items = []
+      @waiting = []
+      @closed = false
+      @id = Library__.next_port(@owner)
+    end
+
+    def receive(timeout: nil)
+      raise Error, "only allowed from the creator Ractor of this port" unless @owner.equal?(Ractor.current)
+      Library__.receive_from([self], timeout)&.last
+    end
+
+    def send(object, move: false)
+      raise ClosedError, "The port was already closed" if @closed
+      @items << (move ? Library__.ractor_move(object) : Library__.ractor_copy(object))
+      @waiting.each { |thread| Primitive.thread_wake(thread) }
+      self
+    end
+    alias << send
+
+    def close
+      raise Error, "closing port by other ractors is not allowed" unless @owner.equal?(Ractor.current)
+      was = @closed
+      Library__.close_port(self)
+      was
+    end
+
+    def closed? = @closed
+    def inspect = "#<Ractor::Port to:##{Primitive.hidden_get(@owner, :id)} id:#{@id}>"
+  end
+
+  class << self
+    def allocate = raise(TypeError, "allocator undefined for #{self}")
+
+    def new(*args, name: nil, &block)
+      raise ArgumentError, "must be called with a block" unless block
+      Library__.start_ractor(Primitive.proc_place(block), name, args, block)
+    end
+
+    def current = Primitive.hidden_get(Thread.current, :ractor) || Library__.main_ractor
+    def main = Library__.main_ractor
+    def main? = Ractor.current.equal?(main)
+    def count = Library__.ractor_count
+    def receive(timeout: nil) = current.default_port.receive(timeout: timeout)
+    alias recv receive
+    def shareable?(object) = Library__.shareable?(object, {}.compare_by_identity)
+
+    def make_shareable(object, copy: false)
+      object = Library__.ractor_copy(object) if copy
+      Library__.make_shareable(object, {}.compare_by_identity)
+      object
+    end
+
+    def shareable_proc(**options, &block) = Library__.shareable_proc(block, options)
+    def shareable_lambda(**options, &block) = Library__.shareable_proc(block && lambda(&block), options)
+
+    def [](name) = current[name]
+    def []=(name, value)
+      current[name] = value
+    end
+
+    def store_if_absent(name)
+      values = Primitive.hidden_get(current, :values)
+      values.fetch(name.to_sym) { values[name.to_sym] = yield(nil) }
+    end
+
+    def select(*ports, timeout: nil)
+      raise ArgumentError, "specify at least one Ractor::Port or Ractor" if ports.empty?
+      raise ArgumentError, "should be Ractor::Port or Ractor" unless ports.all? { |port| Ractor === port || Port === port }
+      ractors, others = ports.partition { |port| Ractor === port }
+      told = Port.new
+      begin
+        ractors.each { |ractor| ractor.monitor(told) }
+        port, value = Library__.receive_from([told, *others], timeout)
+        return nil unless port
+        return [port, value] unless port.equal?(told)
+        [value[0], value[0].value]
+      ensure
+        ractors.each { |ractor| ractor.unmonitor(told) }
+        told.close
+      end
+    end
+  end
+
+  def default_port = @port
+  def name = @name
+  def alive? = !@over
+
+  def send(...)
+    @port.send(...)
+    self
+  end
+  alias << send
+
+  def receive(timeout: nil) = @port.receive(timeout: timeout)
+  alias recv receive
+  private :receive, :recv
+
+  def close = @port.close
+
+  def join
+    until @over
+      @joiners << Thread.current
+      begin
+        Primitive.thread_block(nil, true)
+      ensure
+        @joiners.delete(Thread.current)
+      end
+    end
+    raise RemoteError.new("thrown by remote Ractor.", ractor: self), cause: @error if @error
+    self
+  end
+
+  def value
+    raise Error, "The value was already taken" if @taken
+    join
+    @taken = true
+    @value
+  end
+
+  def monitor(port)
+    if @over
+      port << [self, @error ? :aborted : :exited]
+      return false
+    end
+    @monitors << port
+    true
+  end
+
+  def unmonitor(port)
+    @monitors.delete_if { |other| other.equal?(port) }
+    self
+  end
+
+  def [](name)
+    raise "Cannot get ractor local storage for non-current ractor" unless equal?(Ractor.current)
+    @values[name.to_sym]
+  end
+
+  def []=(name, value)
+    raise "Cannot set ractor local storage for non-current ractor" unless equal?(Ractor.current)
+    @values[name.to_sym] = value
+  end
+
+  def inspect = "#<Ractor:##{@id}#{" #{@name}" if @name}#{" #{@place}" if @place} #{@over ? "terminated" : "running"}>"
+  alias to_s inspect
+end
+
+module Library__
+  @ractor_ids = 0
+  @ractor_count = 1
+
+  def self.ractor_count = @ractor_count
+  def self.main_ractor = @main_ractor ||= make_ractor(nil, nil)
+
+  def self.make_ractor(place, name)
+    ractor = Primitive.allocate_plain(Ractor)
+    Primitive.hidden_set(ractor, :id, @ractor_ids += 1)
+    Primitive.hidden_set(ractor, :place, place)
+    Primitive.hidden_set(ractor, :name, name)
+    Primitive.hidden_set(ractor, :joiners, [])
+    Primitive.hidden_set(ractor, :monitors, [])
+    Primitive.hidden_set(ractor, :values, {})
+    Primitive.hidden_set(ractor, :ports, [])
+    port = Primitive.allocate_plain(Ractor::Port)
+    { owner: ractor, items: [], waiting: [], closed: false, id: 1 }.each { |key, value| Primitive.hidden_set(port, key, value) }
+    Primitive.hidden_get(ractor, :ports) << port
+    Primitive.hidden_set(ractor, :port, port)
+    ractor
+  end
+
+  def self.next_port(owner)
+    ports = Primitive.hidden_get(owner, :next_port) || 1
+    Primitive.hidden_set(owner, :next_port, ports + 1)
+  end
+
+  def self.close_port(port)
+    Primitive.hidden_set(port, :closed, true)
+    Primitive.hidden_get(port, :waiting).each { |thread| Primitive.thread_wake(thread) }
+  end
+
+  # `[port, value]` for the first of these that has something, `nil` when the time is up.
+  def self.receive_from(ports, timeout)
+    finish = timeout && Primitive.process_clock(6) + (timeout * 1_000_000_000).to_i
+    while true
+      ports.each do |port|
+        items = Primitive.hidden_get(port, :items)
+        return [port, items.shift] unless items.empty?
+        raise Ractor::ClosedError, "The port was already closed" if port.closed?
+      end
+      left = finish && finish - Primitive.process_clock(6)
+      return nil if left && left <= 0
+      ports.each { |port| Primitive.hidden_get(port, :waiting) << Thread.current }
+      begin
+        Primitive.thread_block(left, true)
+      ensure
+        ports.each { |port| Primitive.hidden_get(port, :waiting).delete(Thread.current) }
+      end
+    end
+  end
+
+  def self.start_ractor(place, name, args, block)
+    unless name.nil?
+      name = Primitive.to_string(name)
+    end
+    isolate(block)
+    args = args.map { |arg| ractor_copy(arg) }
+    main_ractor
+    unless @ractor_warned
+      @ractor_warned = true
+      if Warning[:experimental]
+        Warning.warn("#{place}: warning: Ractor API is experimental and the behavior may change in future versions of Ruby! Also there are many implementation issues.\n", category: :experimental)
+      end
+    end
+    ractor = make_ractor(place, name)
+    @ractor_count += 1
+    thread = Thread.allocate
+    setup_thread(thread, [ractor, args, block], {}, method(:run_ractor).to_proc)
+    Primitive.hidden_set(thread, :ractor, ractor)
+    Primitive.hidden_set(thread, :place, nil)
+    ractor
+  end
+
+  def self.run_ractor(ractor, args, block)
+    begin
+      value = ractor.instance_exec(*args, &block)
+      Primitive.hidden_set(ractor, :value, value)
+    rescue Exception => e
+      Primitive.hidden_set(ractor, :error, e)
+      if Thread.current.report_on_exception
+        $stderr.write("#{Thread.current.inspect} terminated with exception (report_on_exception is true):\n#{e.full_message(highlight: false)}")
+      end
+    end
+  ensure
+    others = Thread.list.select { |thread| !thread.equal?(Thread.current) && ractor.equal?(Primitive.hidden_get(thread, :ractor)) }
+    others.each(&:kill)
+    others.each { |thread| thread.join rescue nil }
+    Primitive.hidden_set(ractor, :over, true)
+    @ractor_count -= 1
+    close_port(ractor.default_port)
+    Primitive.hidden_get(ractor, :joiners).each { |thread| Primitive.thread_wake(thread) }
+    Primitive.hidden_get(ractor, :monitors).each do |port|
+      port << [ractor, Primitive.hidden_get(ractor, :error) ? :aborted : :exited] unless port.closed?
+    end
+  end
+
+  def self.shareable_proc(block, options)
+    options.each_key { |key| raise ArgumentError, "unknown keyword: #{key.inspect}" unless key == :self }
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    receiver = options[:self]
+    raise Ractor::IsolationError, "self should be shareable: #{receiver.inspect}" unless Ractor.shareable?(receiver)
+    isolate(block)
+    made = Primitive.proc_with_self(block, receiver)
+    Primitive.hidden_set(made, :shareable, true)
+    made
+  end
+
+  # What a ractor's block uses from around it has to be the same for ever.
+  def self.isolate(block)
+    outer = Primitive.outer_use(block)
+    raise Ractor::IsolationError, "can not make a Proc shareable because it uses 'yield'." if outer[0] == true
+    written = outer.select { |_, _, set| set }
+    unless written.empty?
+      raise Ractor::IsolationError, "can not make a Proc shareable because it accesses outer variables (#{written.map(&:first).join(", ")})."
+    end
+    outer.each do |name, value, _|
+      next if Ractor.shareable?(value)
+      raise Ractor::IsolationError, "cannot make a shareable Proc because it can refer to an unshareable instance of #{value.class} from variable '#{name}'"
+    end
+  end
+
+  # The objects that one refers to.
+  def self.parts(object)
+    parts = object.instance_variables.map { |name| object.instance_variable_get(name) }
+    case object
+    when Array then parts.concat(object)
+    when Hash
+      object.each { |key, value| parts << key << value }
+      parts << object.default << object.default_proc
+    when Range then parts << object.begin << object.end
+    when Struct then parts.concat(object.to_a)
+    end
+    parts
+  end
+
+  def self.shareable?(object, seen)
+    case object
+    when Integer, Float, Symbol, nil, true, false, Module, Ractor, Ractor::Port then return true
+    when Proc then return Primitive.hidden_get(object, :shareable) || false
+    end
+    return true if seen[object]
+    return false unless object.frozen?
+    seen[object] = true
+    parts(object).all? { |part| shareable?(part, seen) }
+  end
+
+  def self.make_shareable(object, seen)
+    return if seen[object] || Ractor.shareable?(object)
+    seen[object] = true
+    case object
+    when Proc
+      raise Ractor::IsolationError, "Proc's self is not shareable: #{object.inspect}" unless Ractor.shareable?(object.binding.receiver)
+      isolate(object)
+      Primitive.hidden_set(object, :shareable, true)
+    when Thread, IO, Method, UnboundMethod, Binding, Enumerator
+      raise Ractor::Error, "can not make shareable object for #{object.inspect}"
+    end
+    object.freeze
+    parts(object).each { |part| make_shareable(part, seen) }
+  end
+
+  def self.ractor_copy(object, seen = {}.compare_by_identity)
+    return object if Ractor.shareable?(object)
+    return seen[object] if seen.key?(object)
+    case object
+    when Thread, Proc, IO, Method, UnboundMethod, Binding, Enumerator, Fiber, Thread::Mutex, Thread::Queue, Thread::ConditionVariable
+      raise Ractor::Error, "can not copy #{object.class} object."
+    end
+    renew(object, seen[object] = Primitive.copy_object(object)) { |part| ractor_copy(part, seen) }
+    seen[object].freeze if object.frozen?
+    seen[object]
+  end
+
+  def self.ractor_move(object, seen = {}.compare_by_identity)
+    return object if Ractor.shareable?(object)
+    return seen[object] if seen.key?(object)
+    case object
+    when Thread, Proc, Method, UnboundMethod, Binding, Enumerator, Fiber, Thread::Mutex, Thread::Queue, Thread::ConditionVariable
+      raise Ractor::Error, "can not move a #{object.class} object."
+    end
+    frozen = object.frozen?
+    made = seen[object] = Primitive.move_object(object, Ractor::MovedObject)
+    renew(made, made) { |part| ractor_move(part, seen) }
+    made.freeze if frozen
+    made
+  end
+
+  # Gives `copy` new versions of everything that `object` refers to.
+  def self.renew(object, copy)
+    object.instance_variables.each { |name| copy.instance_variable_set(name, yield(object.instance_variable_get(name))) }
+    case object
+    when Array then object.each_with_index { |part, i| copy[i] = yield(part) }
+    when Hash
+      pairs = object.to_a
+      copy.clear
+      pairs.each { |key, value| copy[yield(key)] = yield(value) }
+    when Struct then object.each_pair { |name, value| copy[name] = yield(value) }
+    end
+  end
+end
+"##
+
+pub fn RactorFn.run(f: RactorFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    match f {
+        .OuterUse => {
+            let .Proc(p) = vm.heap.body(me) else { return vm.new_array([]) }
+            let .Block { code, env } = vm.heap.procs[p].kind else { return vm.new_array([]) }
+            let used: Vec<(u32, Val, bool)> = []
+            let yields = false
+            // The block itself and every block in it, with how deep that is.
+            let blocks: Vec<(u32, u32)> = [(code, 0)]
+            let next: u64 = 0
+            while next < blocks.len() {
+                let (block, depth) = blocks[next]
+                next += 1
+                for i in block + 1..vm.codes.len().to_u32() {
+                    if vm.codes[i].parent == block && vm.codes[i].kind is .Block { blocks.push((i, depth + 1)) }
+                }
+                for i in vm.codes[block].start..vm.codes[block].end {
+                    let (up, slot, set) = match vm.ops[i] {
+                        .GetUp { up, slot } => (up, slot, false),
+                        .SetUp { up, slot } => (up, slot, true),
+                        .Yield(_) => {
+                            yields = true
+                            continue
+                        },
+                        _ => continue,
+                    }
+                    if up <= depth { continue }
+                    let at = env
+                    for _ in depth + 1..up { at = vm.heap.envs[vm.env_index(at)].parent }
+                    let place = vm.env_index(at)
+                    let name = vm.codes[vm.heap.envs[place].code].locals[slot]
+                    if name == NONE { continue }
+                    let known = false
+                    for j in 0..used.len() {
+                        if used[j].0 == name {
+                            known = true
+                            if set { used[j] = (name, used[j].1, true) }
+                        }
+                    }
+                    if !known { used.push((name, vm.heap.envs[place].vals[slot].or_nil(), set)) }
+                }
+            }
+            let list: Vec<Val> = if yields { [.True] } else { [] }
+            for (name, value, set) in used {
+                let part = vm.new_array([.Sym(name), value, Val.bool(set)])
+                vm.root(part)
+                list.push(part)
+            }
+            vm.new_array(list)
+        },
+        .WithSelf => {
+            let .Proc(p) = vm.heap.body(me) else { return me }
+            let made = vm.heap.new_proc(Cls.PROC, vm.heap.procs[p])
+            if vm.heap.body(made) is .Proc(to) { vm.heap.procs[to].self_val = vm.arg(args, 0) }
+            made
+        },
+        .Copy => object_copy(mut vm, me, false)?,
+        .Move => {
+            let made = object_copy(mut vm, me, false)?
+            if vm.arg(args, 0) is .Obj(class) && me is .Obj(id) { vm.heap.slots[id].class = class }
+            made
+        },
+    }
+}
