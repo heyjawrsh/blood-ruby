@@ -167,6 +167,13 @@ priv fn next_case(mut f: Fields, any_option: bool)
     (method, encoding, options, bytes)
 }
 
+priv fn next_form(mut f: Fields, any: bool) -> ruby.text.NormalForm fails { Failure } {
+    let (start, end) = next_field(mut f)?
+    let form = ruby.text.NormalForm.named(f.line[start..end])
+    if form is .Unknown(_) && !any { fail .Malformed }
+    form
+}
+
 /// The next field as text; field names are ASCII.
 priv fn next_word(mut f: Fields) -> str fails { Failure } {
     let (start, end) = next_field(mut f)?
@@ -188,6 +195,12 @@ priv fn push_int(mut output: std.bytes.Bytes, x: ruby.num.Int) {
 }
 
 priv fn push_float(mut output: std.bytes.Bytes, x: f64) { output.push_hex(x.to_bits(), 16, .Lower) }
+
+priv fn push_ratio(mut output: std.bytes.Bytes, num: ruby.num.Int, den: ruby.num.Int) {
+    push_int(mut output, num)
+    output.push_byte('/')
+    push_int(mut output, den)
+}
 
 priv fn push_bool(mut output: std.bytes.Bytes, x: bool) { output.push_str(if x { "true" } else { "false" }) }
 
@@ -297,6 +310,91 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             let bytes = next_bytes(mut f)?
             finish(f)?
             push_hex(mut output, ruby.text.succ(bytes, encoding))
+        },
+        "snorm" => {
+            let form = next_form(mut f, extra)?
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.unicode_normalize(bytes, encoding, form)?)
+        },
+        "snormq" => {
+            let form = next_form(mut f, extra)?
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_bool(mut output, ruby.text.is_unicode_normalized(bytes, encoding, form)?)
+        },
+        "sgraph" => {
+            let encoding: ruby.regex.Encoding = match next_encoding(mut f)? {
+                .Utf8 => .Utf8,
+                .UsAscii => .UsAscii,
+                .Binary => .Binary,
+            }
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let splitter = ruby.regex.Graphemes.new()
+            // Only text past the limits of the matcher fails, which CRuby has none of here.
+            let ends = splitter.ends(bytes, encoding) catch { _ => fail .Malformed }
+            if ends.len() == 0 { output.push_byte('-') }
+            let from: u64 = 0
+            for end in ends {
+                if from > 0 { output.push_byte(' ') }
+                push_hex(mut output, bytes.view_of()[from..end])
+                from = end
+            }
+        },
+        "stor" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            match ruby.text.string_to_r(bytes)? {
+                .Rational { num, den } => push_ratio(mut output, num, den),
+                // Ruby's `0.0`, whose numerator and denominator are these.
+                .Float(x) => {
+                    output.push_str("0/1")
+                    if extra {
+                        output.push_byte(' ')
+                        push_float(mut output, x)
+                    }
+                },
+                _ => fail .Malformed,
+            }
+        },
+        "krat" | "kratf" if op == "krat" || extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            match ruby.text.string_to_rational(bytes, .Utf8, op == "krat")? {
+                .Some((num, den)) => push_ratio(mut output, num, den),
+                .None => output.push_str("nil"),
+            }
+        },
+        "stoc" => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.complex_inspect(ruby.text.string_to_c(bytes)?))
+        },
+        "kcomp" | "kcompf" if op == "kcomp" || extra => {
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            match ruby.text.string_to_complex(bytes, .Utf8, op == "kcomp")? {
+                .Some(x) => push_hex(mut output, ruby.text.complex_inspect(x)),
+                .None => output.push_str("nil"),
+            }
+        },
+        "sundump" => {
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let (plain, named) = ruby.text.undump(bytes, encoding) catch {
+                ruby.text.UndumpError { message } => fail Failure.Raised {
+                    class: "RuntimeError", message: std.bytes.of_str(message),
+                },
+            }
+            push_hex(mut output, plain)
+            if extra {
+                output.push_byte(' ')
+                push_hex(mut output, std.bytes.of_str(named.name()))
+            }
         },
         "stoi" => {
             let bytes = next_bytes(mut f)?

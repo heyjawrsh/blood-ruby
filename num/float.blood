@@ -211,6 +211,12 @@ pub fn float_mod(x: f64, y: f64) -> f64 fails { RubyError } {
 /// cases. Every Float power goes through here, so this is the one place to swap.
 pub fn libm_pow(x: f64, y: f64) -> f64 { x.pow(y) }
 
+/// C `sin`, with the caveat of [[libm_pow]].
+pub fn libm_sin(x: f64) -> f64 { x.sin() }
+
+/// C `cos`, with the caveat of [[libm_pow]].
+pub fn libm_cos(x: f64) -> f64 { x.cos() }
+
 /// `Float#**`, also `Integer ** Float` after [[Int.to_f]]. A negative base with a fractional
 /// exponent gives a Complex.
 pub fn float_pow(x: f64, y: f64) -> Num {
