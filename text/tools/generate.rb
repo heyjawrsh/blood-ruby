@@ -342,6 +342,52 @@ op("fop") do
     10_000.times { puts "fop #{name} #{bits(R.rand * 100)} #{bits(R.rand * 20 - 10)}" }
   end
 end
+CASE_METHODS = %w[upcase downcase capitalize swapcase].freeze
+CASE_OPTIONS = (["-"] + (names = %w[ascii turkic lithuanian fold]) + names.product(names).map { _1.join(",") } + %w[turkic,lithuanian,ascii fold,fold,fold]).freeze
+LETTERS = (0x41..0x1ffff).reject { (0xd800..0xdfff).cover?(_1) }.select { |c| c < 0x250 || (s = [c].pack("U")).swapcase != s }.freeze
+ENCODINGS = %w[utf8 ascii binary].freeze
+
+# Text in a mix of scripts, sometimes broken.
+def rand_text
+  text = case R.rand(6)
+  when 0 then rand_string
+  when 1 then Array.new(R.rand(1..12)) { R.rand(0x20..0x7e) }.pack("C*")
+  else Array.new(R.rand(1..8)) { [R.rand(4) == 0 ? R.rand(0x20..0x7e) : LETTERS.sample(random: R)].pack("U").b }.join
+  end
+  text = text.dup.tap { _1.insert(R.rand(0.._1.bytesize), ["\xff", "\x80", "\xc3", "\xe1\xbc"].sample(random: R).b) } if R.rand(8) == 0
+  text.b
+end
+
+op("scase") do
+  CASE_METHODS.each do |m|
+    CASE_OPTIONS.each { |o| ENCODINGS.each { |e| ["", "iI", "a\xff", "\xffA", "ßﬁǆΐİı", "ΑΣ ΣΑΣ", "hELLO wORLD"].each { |t| puts "scase #{m} #{e} #{o} #{hex(t.b)}" } } }
+    H_STRINGS.each { puts "scase #{m} utf8 - #{hex(_1)}" }
+    8_000.times { puts "scase #{m} #{ENCODINGS.sample(random: R)} #{CASE_OPTIONS.first(5).sample(random: R)} #{hex(rand_text)}" }
+  end
+end
+%w[scasecmp scasecmpq].each do |name|
+  op(name) do
+    emit = ->(a, b) { ENCODINGS.each { |x| ENCODINGS.each { |y| puts "#{name} #{x} #{hex(a)} #{y} #{hex(b)}" } } }
+    ["", "a", "A", "[", "`", "é".b, "É".b, "ß".b, "ss", "SS", "\xff".b, "ﬁ".b, "FI", "K".b, "k", "İ".b, "aé".b, "AÉ".b, "ab", "aéb".b].repeated_permutation(2) { |a, b| emit[a, b] }
+    (0..255).each { |a| (0..255).each { |b| puts "#{name} binary #{hex([a].pack("C"))} binary #{hex([b].pack("C"))}" } }
+    12_000.times do
+      a = rand_text
+      u = a.dup.force_encoding("UTF-8")
+      b = u.valid_encoding? ? u.public_send(CASE_METHODS.sample(random: R)).b : a.dup
+      b = b.byteslice(0, R.rand(0..b.bytesize)) + rand_text if R.rand(3) == 0
+      puts "#{name} #{x = ENCODINGS.sample(random: R)} #{hex(a)} #{R.rand(3) == 0 ? ENCODINGS.sample(random: R) : x} #{hex(b)}"
+    end
+  end
+end
+SUCC_PIECES = ["a", "z", "Z", "A", "y", "0", "9", "8", "-", ".", " ", "<", ">", "é", "ÿ", "Ω", "ω", "я", "Я", "あ", "ん", "ヶ", "龥", "\u{9ffc}", "٩", "९", "０", "９", "ａ", "ｚ", "\u{1d7ff}", "\u{10ffff}", "\u{ffff}", "\u07ff", "\u007f", "\u{d7ff}", "\xff", "\x80", "\xc3", "\0", "\x7f", "ß", "ª", "ƻ", "ǆ"].map(&:b).freeze
+op("ssucc") do
+  words = %w[a z zz az Zz zZ a9 z9 Az zZ9 1.9.9 <<koala>> 1999zzz ZZZ9999 *** a-9 9-a a-z 1.9 -9 9 99 a!9 Z-9 9-Z 1-z -z- .z9. a.9.z] + ["", "-", "***", "\xff", "\xff\xff", "a\xff", "z\xff", "\0", "\x7f", "é", "zé", "あん", "日本"]
+  ENCODINGS.each do |e|
+    (words.map(&:b) + H_STRINGS).each { puts "ssucc #{e} #{hex(_1)}" }
+    SUCC_PIECES.repeated_permutation(2) { |a, b| puts "ssucc #{e} #{hex(a + b)}" }
+    15_000.times { puts "ssucc #{e} #{hex(R.rand(3) == 0 ? rand_text : Array.new(R.rand(1..6)) { SUCC_PIECES.sample(random: R) }.join)}" }
+  end
+end
 op("fmt") do
   FORMATS.each do |f|
     FLAGS.product(WIDTHS.sample(4, random: R), PRECISIONS.sample(5, random: R)) do |flag, width, precision|
@@ -386,6 +432,17 @@ op("fmt") do
 end
 
 if EXTRA
+  op("scaseb") do
+    options = CASE_OPTIONS + %w[x ascii,x turkic,x x,ascii fold,ascii Ascii]
+    CASE_METHODS.each do |m|
+      options.each { |o| ENCODINGS.each { |e| ["", "a", "A", "1", "É", "é", "\xff", "ǅ"].each { |t| puts "scaseb #{m} #{e} #{o} #{hex(t.b)}" } } }
+      5_000.times { puts "scaseb #{m} #{ENCODINGS.sample(random: R)} #{CASE_OPTIONS.first(5).sample(random: R)} #{hex(rand_text)}" }
+    end
+  end
+  op("cclass") do
+    (0..0x10ffff).each { |c| puts "cclass utf8 #{hex([c].pack("U").b)}" unless (0xd800..0xdfff).cover?(c) }
+    %w[ascii binary].each { |e| (0..255).each { |c| puts "cclass #{e} #{hex([c].pack("C"))}" } }
+  end
   op("fround") do
     %w[round floor ceil truncate round:even round:down].each do |name|
       E_FLOATS.each { |x| [*-23..30, -400, 40, 330, 2**31].each { |d| puts "fround #{name} #{bits(x)} #{d}" } }
@@ -441,4 +498,18 @@ op("sweep") do
   [*0x20..0x7e].repeated_permutation(3) { |three| puts "syminspect #{hex(three.pack("C*"))}" }
 end
 
-(ONLY.empty? ? GENERATORS.keys - ["sweep"] : ONLY).each { GENERATORS.fetch(_1).call }
+# Every code point through every mapping, and `succ` of every code point, every pair of neighbours and
+# every pair of bytes: 11 million cases, so it only runs when named.
+op("casesweep") do
+  each = ->(&block) { (0..0x10ffff).each { |c| block[hex([c].pack("U").b)] unless (0xd800..0xdfff).cover?(c) } }
+  CASE_METHODS.each { |m| each.() { |x| puts "scase #{m} utf8 - #{x}" } }
+  each.() { |x| puts "scase downcase utf8 fold #{x}", "scase capitalize utf8 - 61#{x}" }
+  CASE_METHODS.each { |m| %w[turkic lithuanian].each { |o| (0..0x2fff).each { |c| puts "scase #{m} utf8 #{o} #{hex([c].pack("U").b)}" } } }
+  each.() { |x| puts "ssucc utf8 #{x}" }
+  (0..0x10fffe).each { |c| puts "ssucc utf8 #{hex([c, c + 1].pack("U*").b)}" unless (0xd7ff..0xdfff).cover?(c) }
+  (0..0x10fffe).each { |c| puts "ssucc utf8 #{hex([c + 1, c].pack("U*").b)}" unless (0xd7ff..0xdfff).cover?(c) }
+  ENCODINGS.each { |e| [*0..255].repeated_permutation(2) { |pair| puts "ssucc #{e} #{hex(pair.pack("C*"))}" } }
+  ENCODINGS.each { |e| [*0..255].repeated_permutation(2) { |pair| CASE_METHODS.each { |m| puts "scase #{m} #{e} - #{hex(pair.pack("C*"))}" } } }
+end
+
+(ONLY.empty? ? GENERATORS.keys - %w[sweep casesweep] : ONLY).each { GENERATORS.fetch(_1).call }

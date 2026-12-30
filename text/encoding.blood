@@ -24,9 +24,9 @@ pub fn is_ascii(bytes: [u8]) -> bool {
     true
 }
 
-/// The character at `at` and its length in bytes, or `.None` when the bytes there are not a
-/// character of `encoding`. `at` must be inside `bytes`.
-priv fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> {
+/// The character at `at` and its length in bytes, or `.None` past the end and when the bytes there are
+/// not a character of `encoding`.
+pub fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> {
     if at >= bytes.len() { return .None }
     let first = bytes[at]
     if first < 0x80 || encoding is .Binary { return .Some((first.to_u32(), 1)) }
@@ -39,7 +39,7 @@ priv fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> 
 }
 
 /// Where the character at `at` ends. A byte that is not part of a character counts as one.
-priv fn char_end(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
+pub fn char_end(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
     match char_at(bytes, at, encoding) {
         .Some((_, len)) => at + len,
         .None => at + 1,
@@ -80,18 +80,4 @@ pub fn join_encoding(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encodin
         .Compatibility,
         "incompatible character encodings: ${a_encoding.label()} and ${b_encoding.label()}",
     )
-}
-
-/// Whether CRuby prints the code point as it is. Unlike in `inspect`, U+0085 counts as printable.
-priv fn is_printable(c: u32) -> bool {
-    if c < 0x80 { return c >= 0x20 && c < 0x7f }
-    if c == 0x85 { return true }
-    // The last range that starts at or before `c`.
-    let low: u64 = 0
-    let high = PRINTABLE.len() / 2
-    while low < high {
-        let middle = (low + high) / 2
-        if PRINTABLE[middle * 2] <= c { low = middle + 1 } else { high = middle }
-    }
-    low > 0 && c <= PRINTABLE[low * 2 - 1]
 }
