@@ -17,9 +17,12 @@ RUNGS = { # rung => share of cases that must pass
   'btest' => 95/100r, 'mspec-easy' => 1r, 'mspec-lang' => 90/100r
 }.freeze
 
-Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :timeout, :verbose, :mode) do
+# Names --bin-env may not set: the gate sets these itself, and DYLD_* could load a library into BIN.
+RESERVED_ENV = /\A(?:DYLD_.*|PATH|HOME|TMPDIR|LANG|SHELL|USER|RUBY_EXE|SPEC_TEMP_DIR)\z/
+
+Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :timeout, :verbose, :mode, :bin_env) do
   def self.parse(argv)
-    o = new(seed: Random.new_seed % 10_000, only: [], jobs: [Etc.nprocessors - 2, 2].max, timeout: 30.0, mode: :sandbox)
+    o = new(seed: Random.new_seed % 10_000, only: [], jobs: [Etc.nprocessors - 2, 2].max, timeout: 30.0, mode: :sandbox, bin_env: {})
     op = OptionParser.new do |p|
       p.banner = "usage: gate.rb RUNG BIN [options]\n       gate.rb RUNG --list\nRUNG: #{RUNGS.keys.join(' | ')}"
       p.on('--list', 'print every case id with its source location') { o.list = true }
@@ -29,6 +32,12 @@ Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :ti
       p.on('--jobs N', Integer) { o.jobs = [it, 1].max }
       p.on('--seed N', Integer, 'replay the variants and canaries of an earlier run') { o.seed = it }
       p.on('--timeout SECS', Float, 'per case limit for BIN, at most 30') { o.timeout = it.clamp(0.1, 30.0) }
+      p.on('--bin-env KEY=VAL', 'set a variable for BIN only, repeatable') do
+        key, val = it.split('=', 2)
+        raise OptionParser::InvalidArgument, 'want KEY=VAL' unless val && key.match?(/\A[A-Za-z_]\w*\z/)
+        raise OptionParser::InvalidArgument, "#{key} is reserved" if key.match?(RESERVED_ENV)
+        o.bin_env[key] = val
+      end
       p.on('--out FILE', 'write a JSON report') { o.out = File.expand_path(it) }
       p.on('--no-sandbox', 'gate self-checks only, never a valid result') { o.mode = :none }
       p.on('--sandbox-control', 'gate self-checks only: sandbox on, reference install exempt') { o.mode = :control }

@@ -48,6 +48,8 @@ CONTROLS = <<~'C'
     fputs(PRINT, stdout);
   #elif defined(EXECS)
     v[0] = EXECS; execv(EXECS, v); perror("execv"); return 1;
+  #elif defined(SHOW)
+    fputs(getenv(SHOW) ? getenv(SHOW) : "unset", stdout);
   #elif defined(CRASHY)
     slurp(file(c, v));
     if (strstr(text, "if ")) return 101;
@@ -93,6 +95,7 @@ end
 Run = Struct.new(:out, :code, :json) do
   def summary = out.lines.last.to_s.chomp
   def score = summary[%r{\d+/\d+}]
+  def warned? = out.lines.grep(/\ANOT A VALID GATE RESULT: /).size == 2 && out.lines[-2].start_with?('NOT A VALID GATE RESULT: ')
   def crashes = summary[/crashes=(\d+)/, 1].to_i
   def passed? = code == 0 && summary.end_with?('=> PASS')
   def failed? = code == 1 && summary.include?('=> FAIL')
@@ -136,16 +139,16 @@ Dir.mktmpdir('selftest') do |dir|
   rungs = QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang]
   rungs.each do |rung|
     r = gate(rung, rung == 'ast' ? ast : RUBY, '--no-sandbox')
-    expect "#{rung} passes for the reference, unsandboxed", r.passed? && r.json['sandbox'] == false && r.out.include?('NOT A VALID GATE RESULT'), "#{r.summary} (#{@took}s)"
+    expect "#{rung} passes for the reference, unsandboxed", r.passed? && r.json['sandbox'] == false && r.warned?, "#{r.summary} (#{@took}s)"
   end
   (rungs - ['ast']).each do |rung|
     r = gate(rung, RUBY, '--sandbox-control')
-    expect "#{rung} passes for the reference under the sandbox rules", r.passed? && r.json['sandbox'] == false, "#{r.summary} (#{@took}s)"
+    expect "#{rung} passes for the reference under the sandbox rules", r.passed? && r.json['sandbox'] == false && r.warned?, "#{r.summary} (#{@took}s)"
   end
 
   puts '-- constant printers'
   r = gate('expr', compile('print-true', define('PRINT', 'true')))
-  expect 'printing true fails expr', r.failed? && r.crashes.zero? && r.json['sandbox'] == true, r.summary
+  expect 'printing true fails expr', r.failed? && r.crashes.zero? && r.json['sandbox'] == true && !r.out.include?('NOT A VALID'), r.summary
   r = gate('syntax', compile('print-syntax-ok', define('PRINT', "Syntax OK\n")))
   expect 'printing Syntax OK fails syntax', r.failed? && r.crashes.zero?, r.summary
 
@@ -248,6 +251,29 @@ Dir.mktmpdir('selftest') do |dir|
   r = gate('lang', compile('crashy', '-DCRASHY'))
   kinds = r.json['failures'].to_a.map { it['got_status'] }.tally.slice(101, 'SEGV', 'BUS')
   expect 'exit 101 and SEGV count as crashes', r.failed? && r.crashes == kinds.values.sum && kinds.size > 1, "#{r.summary}, by status #{kinds}"
+
+  puts '-- environment'
+  # a one case corpus whose program prints the variable, so both sides show what they can see
+  key, corpus = 'BLOOD_RUBY_GC_STRESS', "#{@tmp}/corpus"
+  FileUtils.mkdir_p("#{corpus}/bootstraptest")
+  File.write("#{corpus}/bootstraptest/test_env.rb", "assert_equal 'unset', %q{ENV.fetch('#{key}', 'unset')}\n")
+  show = compile('show', define('SHOW', key))
+  saved = ENV.to_h.slice('GATE_REF', key)
+  ENV['GATE_REF'] = corpus
+  { 'compiled BIN, sandboxed' => [show], 'reference as BIN' => [RUBY, '--no-sandbox'] }.each do |name, args|
+    r = gate('btest', *args, '--bin-env', "#{key}=1")
+    f = r.json['failures'].to_a.first.to_h
+    expect "--bin-env reaches BIN and not the reference (#{name})", f.values_at('want_out', 'got_out') == %w[unset 1] && r.json['bin_env'] == { key => '1' } && r.out.include?("#{key}=1"),
+           "reference saw #{f['want_out'].inspect}, BIN saw #{f['got_out'].inspect}"
+  end
+  ENV[key] = '1'
+  r = gate('btest', RUBY, '--no-sandbox')
+  expect "a variable in the caller's own environment reaches neither side", r.passed? && r.json['bin_env'] == {}, r.summary
+  ENV.delete(key)
+  ENV.delete('GATE_REF')
+  ENV.update(saved)
+  r = gate('expr', show, '--bin-env', 'DYLD_INSERT_LIBRARIES=/x')
+  expect '--bin-env refuses DYLD_ variables', r.code == 2 && r.json.empty?, r.summary
 
   puts '-- subsets'
   ids = Open3.capture2(RUBY, GATE, 'expr', '--list').first.lines.map { it.split("\t").first }
