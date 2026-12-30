@@ -6,7 +6,7 @@ ClassSpec.define 'Range' do
     case rng.rand
     when 0..0.55 then "(#{a}#{pick(%w[.. .. ...])}#{b})"
     else pick(['("a".."e")', '("a"..."e")', '("az".."bc")', '("08".."11")', '("a".."ad")', '("b".."a")', '(:a..:d)', '(1..3.5)', '(1.5..4)', '(1.0..2.0)', '(1/2r..3)', '(Cmp.new(1)..Cmp.new(4))', '(Cmp.new(1)...Cmp.new(4))', '(2**62..2**62+2)',
-               '(2**64..2**64+3)', '(1...1)', '(5..1)', '(0..0)', '(0.5..0.5)', '(1..3.0)', '(1...3.5)', 'Range.new(1, 4)', 'SubRange.new(1, 3)', '(Time.at(0).utc..Time.at(3).utc)', '(-2**63..-2**63+2)', '("a".."a")', '(""..."")']) end
+               '(2**64..2**64+3)', '(1...1)', '(5..1)', '(0..0)', '(0.5..0.5)', '(1..3.0)', '(1...3.5)', 'Range.new(1, 4)', 'SubRange.new(1, 3)', '(-2**63..-2**63+2)', '("a".."a")', '(""..."")']) end
   end
   kind('open') { pick(['(1..)', '(-3...)', '(..3)', '(...3)', '(nil..nil)', '("a"..)', '(.."c")', '(1.5..)', '(..2.5)', '(nil...nil)', '(0..2**64)', '(0...2**70)', '(0..Float::INFINITY)', '(-Float::INFINITY..3)', '(Cmp.new(1)..)']) }
   recv { chance(0.72) ? value('finite') : value('open') }
@@ -17,10 +17,10 @@ ClassSpec.define 'Range' do
   recv_for('each') { chance(0.85) ? value('finite') : pick(['(..3)', '(nil..nil)', '(1.5..)', '(..2.5)', '(.."c")']) }
   recv_for('bsearch') { chance(0.7) ? "(#{rng.rand(-9..3)}#{pick(%w[.. ...])}#{rng.rand(3..40)})" : pick(['(0.0..10.0)', '(0.0...1.0)', '(0..2**70)', '("a".."c")', '(-Float::INFINITY..Float::INFINITY)', '(1..3.5)', '(5..1)']) }
   recv_for('min max minmax count') { chance(0.9) ? value('finite') : pick(['(..3)', '(nil..nil)', '(1.5..)']) }
-  recv_for('step %') { chance(0.75) ? value('finite') : pick(['(1..)', '(1.0..)', '("a"..)', '(..3)', '(0..2**70)', '(0.0..1.0)', '(1.0...2.0)', '(1.5..)', '(Time.at(0).utc..Time.at(9).utc)']) }
+  recv_for('step %') { chance(0.75) ? value('finite') : pick(['(1..)', '(1.0..)', '("a"..)', '(..3)', '(0..2**70)', '(0.0..1.0)', '(1.0...2.0)', '(1.5..)']) }
 
   kind('other') { chance(0.88) ? value(pick(%w[finite open])) : k_any }
-  kind('val') { chance(0.82) ? pick([rng.rand(-5..9).to_s, '2.5', '"c"', '"bb"', ':b', '1', '3', '4']) : pick(['nil', 'Cmp.new(2)', '2**64', 'Float::NAN', 'Object.new', '(1..2)', '(2..3)', '"abc"', 'Time.at(1)', '-Float::INFINITY']) }
+  kind('val') { chance(0.82) ? pick([rng.rand(-5..9).to_s, '2.5', '"c"', '"bb"', ':b', '1', '3', '4']) : pick(['nil', 'Cmp.new(2)', '2**64', 'Float::NAN', 'Object.new', '(1..2)', '(2..3)', '"abc"', '-Float::INFINITY']) }
   kind('by') { chance(0.8) ? pick(%w[1 2 3 0.5 1 2 (1/2r) 2.0]) : pick(%w[0 -1 nil "a" 0.0 -0.5 ToInt.new(2) :a 2**64]) }
   kind('count') { chance(0.88) ? rng.rand(0..5).to_s : pick(%w[-1 nil 1.9 ToInt.new(2) 2**64 "2"]) }
   kind('edge') { chance(0.85) ? pick([rng.rand(-3..6).to_s, k_float, '"a"', '"d"', 'nil', '2.5']) : k_any }

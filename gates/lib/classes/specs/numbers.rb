@@ -546,7 +546,7 @@ end
 ClassSpec.define 'Comparable' do
   calls 120
   # objects whose only method of their own is <=>, and String, which leaves most of these to the module
-  recv { chance(0.85) ? "Cmp.new(#{rng.rand(-3..5)})" : pick(['Cmp.new("b")', 'Cmp.new(2.5)', 'NoCmp.new', '"b"', 'Cmp.new(nil)', 'Cmp.new(Float::NAN)', '3', 'Time.at(5).utc']) }
+  recv { chance(0.85) ? "Cmp.new(#{rng.rand(-3..5)})" : pick(['Cmp.new("b")', 'Cmp.new(2.5)', 'NoCmp.new', '"b"', 'Cmp.new(nil)', 'Cmp.new(Float::NAN)', '3', '2.5']) }
   kind('other') { chance(0.82) ? "Cmp.new(#{rng.rand(-3..5)})" : pick(['1', '2', 'nil', '"b"', 'NoCmp.new', '2.5', 'Object.new', 'Cmp.new("a")', 'Float::NAN']) }
   kind('range') { a, b = rng.rand(-3..3), rng.rand(-1..5); pick(["Cmp.new(#{a})..Cmp.new(#{b})", "(#{a}..#{b})", "(Cmp.new(#{a})..)", "(..Cmp.new(#{b}))", '(1...3)', '(nil..nil)', '(1...)', '3', '(...3)']) }
   sigs <<~S

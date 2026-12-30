@@ -47,7 +47,7 @@ ClassSpec.define 'Time' do
   end
   directives = %w[Y C y m B b h d e j H k I l P p M S L N z Z A a u w G g V U W s n t % c D F v x X r R T +].freeze
   kind('format') do
-    next pick(['""', '"plain"', '"%"', '"%Q"', '"%5"', '"%:"', '"%E"', '"%Ey %Od"', '"%-"', '"\u00e9%Y"', '"%Y\0%m"', '"%::::z"', '"%3"', 'nil', '3', 'ToStr.new("%Y")', ':a', '"%Y".encode("US-ASCII")', '"%1000d"', '"%:z %::z %:::z"']) if chance(0.16)
+    next pick(['""', '"plain"', '"%"', '"%Q"', '"%5"', '"%:"', '"%E"', '"%Ey %Od"', '"%-"', '"\u00e9%Y"', '"%Y\0%m"', '"%::::z"', '"%3"', 'nil', '3', 'ToStr.new("%Y")', ':a', '"%Y".dup.force_encoding("US-ASCII")', '"%1000d"', '"%:z %::z %:::z"']) if chance(0.16)
     quote(Array.new(rng.rand(1..4)) do
       dir = pick(directives)
       flags = chance(0.35) ? pick(%w[- 0 ^ # _ -^ 0^ :]) : ''

@@ -6,7 +6,7 @@ ClassOptions = Struct.new(:name, :bin, :seed, :out, :list, :methods, :calls, :jo
       p.on('--list', 'print every method with the number of calls it gets, and the calls with --verbose') { o.list = true }
       p.on('--classes', 'print the names of the supported classes and groups') { puts ClassSpec.names; exit }
       p.on('--method NAME', 'only this method: center, #center, .new or String#center. Repeatable') { o.methods << it }
-      p.on('--calls N', Integer, "generated calls per method, normally #{ClassGate::CALLS}") { o.calls = it.clamp(1, 2000) }
+      p.on('--calls N', Integer, "generated calls per method, normally #{ClassGate::CALLS}, more for some") { o.calls = it.clamp(1, 2000) }
       p.on('--verbose', 'show every failure, not the first per method') { o.verbose = true }
       p.on('--jobs N', Integer) { o.jobs = [it, 1].max }
       p.on('--seed N', Integer, 'replay the calls of an earlier run') { o.seed = it }
@@ -22,15 +22,21 @@ ClassOptions = Struct.new(:name, :bin, :seed, :out, :list, :methods, :calls, :jo
       p.on('--sandbox-control', 'gate self-checks only: sandbox on, reference install exempt') { o.mode = :control }
     end
     rest = op.parse(argv)
-    abort op.help unless ClassSpec.find(rest[0]) && (rest.size == 2 || (o.list && rest.size == 1))
+    refuse op.help unless ClassSpec.find(rest[0]) && (rest.size == 2 || (o.list && rest.size == 1))
     o.name = ClassSpec.find(rest[0]).name
     if (bin = rest[1])
-      abort "not an executable file: #{bin}" unless File.file?(bin) && File.executable?(bin)
+      refuse "not an executable file: #{bin}" unless File.file?(bin) && File.executable?(bin)
       o.bin = File.realpath(bin)
     end
     o
   rescue OptionParser::ParseError => e
     warn e.message
+    exit 2
+  end
+
+  # 2 is "could not run", as against 1 for "failed"
+  def self.refuse(why)
+    warn why
     exit 2
   end
 

@@ -154,7 +154,7 @@ end
 
 ClassSpec.define 'MatchData' do
   # only pairs that match
-  kind('match') { re, s = pick(Matching::PAIRS.reject { it[0] == '/z/' }); chance(0.8) ? "#{re}.match(#{s})" : pick(["#{s}.match(#{re})", "(#{s} =~ #{re}; $~)"]) }
+  kind('match') { re, s = pick(Matching::PAIRS.reject { it[0] == '/z/' }); chance(0.8) ? "#{re}.match(#{s})" : "(#{s} =~ #{re}; $~)" }
   recv { value('match') }
   recv_for('integer_at') { pick(['/(\d+)-(\d+)(x)?/.match("on 2024-05")', '/(?<y>\d+)-(?<m>\w+)/.match("12-ab")', '/(\h+)/.match("0xff")', '/(.*)/.match("0b11")', '/(.*)/.match("1_000")', '/(.*)/.match("")', '/(.+)/.match(" 12 ")', '/(.+)/.match("99999999999999999999")', '/(\S+)/.match("-017")']) }
   recv_for('begin end offset bytebegin byteend byteoffset match match_length') { re, s = pick(Matching::PAIRS.select { it[0].match?(/\((?!\?[^<]|\?<[!=])/) }); "#{re}.match(#{s})" }

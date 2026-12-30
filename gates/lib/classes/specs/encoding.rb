@@ -4,7 +4,7 @@ ClassSpec.define 'Encoding' do
   # they answer few questions, so there are few different calls
   few 'to_s', 'name', 'names', 'inspect', 'dummy?', 'ascii_compatible?', '_dump'
   kind('name') { chance(0.85) ? pick(['"utf-8"', '"UTF-8"', '"binary"', '"ASCII"', '"us-ascii"', '"latin1"', '"iso-8859-1"', '"UTF-16LE"', '"sjis"', '"eucJP"', '"CP1252"', '"external"', '"locale"', '"filesystem"', 'Encoding::UTF_8', '"utf8"', '"cp65001"', '"ANSI_X3.4-1968"', '"internal"']) : pick(['"nope"', 'nil', '1', ':utf_8', '""', 'ToStr.new("UTF-8")', '"UTF-8".encode("UTF-16LE")']) }
-  kind('either') { pick([value('encoding'), '"abc"', '"\u00e9"', '"\xff".b', '"abc".b', '""', ':abc', ':"\u00e9"', '/a/', '/\u00e9/', '"abc".encode("US-ASCII")', '"a".encode("UTF-16LE")', 'nil', '1', '"\u00e9".encode("ISO-8859-1")', '[]']) }
+  kind('either') { pick([value('encoding'), '"abc"', '"\u00e9"', '"\xff".b', '"abc".b', '""', ':abc', ':"\u00e9"', '/a/', '/\u00e9/', '"abc".dup.force_encoding("US-ASCII")', '"a".encode("UTF-16LE")', 'nil', '1', '"\u00e9".encode("ISO-8859-1")', '[]']) }
   sigs <<~S
     ._load: name
     .compatible?: either either
