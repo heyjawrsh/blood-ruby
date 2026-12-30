@@ -46,6 +46,8 @@ pub struct Const {
     pub line: u32 = 0
     /// The file to load for the value, as a symbol, while `val` is `Undef`.
     pub autoload: u32 = NONE
+    /// Using it gives a warning.
+    pub deprecated: bool = false
 }
 
 @derive(Copy, Eq)
@@ -503,9 +505,9 @@ pub fn Vm.const_owner(vm: Vm, scope: u32, name: u32) -> u32 {
 pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     vm.const_epoch += 1
     let at = vm.class_at(class)
-    let private = if vm.heap.classes[at].consts.get_cloned(name) is .Some(old) { old.private } else { false }
+    let (private, deprecated) = if vm.heap.classes[at].consts.get_cloned(name) is .Some(old) { (old.private, old.deprecated) } else { (false, false) }
     let (file, line) = vm.place()
-    vm.heap.classes[at].consts.insert(name, Const { val, private, file, line })
+    vm.heap.classes[at].consts.insert(name, Const { val, private, file, line, deprecated })
     if vm.heap.body(val) is .Class(named) {
         if (vm.heap.classes[named].name.is_empty() || vm.heap.classes[named].temporary) && !(vm.heap.classes[named].kind is .Singleton) {
             vm.heap.classes[named].name = vm.const_path(class, name)

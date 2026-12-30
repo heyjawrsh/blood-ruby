@@ -7,7 +7,7 @@ pub enum ModuleFn {
     PrependFeatures, ExtendObject, Hook, IncludedModules, IsIncluded, AttrReader, AttrWriter, AttrAccessor, DefineMethod, AliasMethod
     RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, ProtectedInstanceMethods, UndefinedInstanceMethods, InstanceMethod, IsDefined, IsPublic
     IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
-    Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
+    Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, DeprecateConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
     ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants, PublicInstanceMethod, RemoveCvar, SetTemporaryName, IsSingletonClass, ConstPlace, Ruby2Keywords, ConstantsHere
 }
 
@@ -73,6 +73,7 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def_private(m, "remove_const", .Module(.RemoveConst), 1, 1)
     vm.def(m, "const_missing", .Module(.ConstMissing), 1, 1)
     vm.def(m, "private_constant", .Module(.PrivateConstant), 0, NONE)
+    vm.def(m, "deprecate_constant", .Module(.DeprecateConstant), 0, NONE)
     vm.def(m, "public_constant", .Module(.PublicConstant), 0, NONE)
     vm.def(m, "class_variable_get", .Module(.CvarGet), 1, 1)
     vm.def(m, "class_variable_set", .Module(.CvarSet), 2, 2)
@@ -382,6 +383,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
             }
             vm.const_epoch += 1
+            if old.deprecated { vm.warn_deprecated(class, name)? }
             old.val.or_nil()
         },
         .ConstMissing => {
@@ -389,17 +391,17 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let path = std.text.from_utf8_lossy(vm.const_path(class, name))
             fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, me)
         },
-        .PrivateConstant | .PublicConstant => {
+        .PrivateConstant | .PublicConstant | .DeprecateConstant => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 let .Some(c) = vm.own_const(class, name) else {
                     let path = std.text.from_utf8_lossy(vm.const_path(class, name))
                     fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
                 }
-                vm.heap.classes[at].consts.insert(name, Const { private: f is .PrivateConstant, ..c })
+                vm.heap.classes[at].consts.insert(name, if f is .DeprecateConstant { Const { deprecated: true, ..c } } else { Const { private: f is .PrivateConstant, ..c } })
                 vm.const_epoch += 1
             }
-            .Nil
+            if f is .DeprecateConstant { me } else { .Nil }
         },
         .CvarGet => {
             let name = cvar_name(mut vm, first)?
@@ -615,7 +617,10 @@ priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { 
             fail vm.raise(Cls.TYPE_ERROR, "$shown does not refer to class/module")
         }
         on = if result is .Obj(id) { id } else { on }
-        result = if vm.settled(vm.find_const(on, name, inherit))? is .Some(c) { vm.const_value(on, name, c)? } else { vm.const_missing(on, name)? }
+        result = if vm.settled(vm.find_const(on, name, inherit))? is .Some(c) {
+            if c.deprecated { vm.warn_deprecated(vm.const_holder(on, name), name)? }
+            vm.const_value(on, name, c)?
+        } else { vm.const_missing(on, name)? }
     }
     result
 }

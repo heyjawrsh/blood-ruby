@@ -243,6 +243,11 @@ pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fa
             vm.start_library("autoload", [.Obj(owner), .Sym(name), path])?
             return .Undef
         }
+        // Not remembered, because every use counts.
+        if c.deprecated {
+            vm.warn_deprecated(vm.const_owner(scope, name), name)?
+            return c.val
+        }
         vm.const_sites[site] = ConstSite { name, scope, epoch: vm.const_epoch, val: c.val }
         return c.val
     }
@@ -270,9 +275,26 @@ pub fn Vm.const_in(mut vm: Vm, base: Val, name: u32) -> Val needs { Host } fails
             let path = std.text.from_utf8_lossy(vm.const_path(module, name))
             fail vm.name_error(Cls.NAME_ERROR, "private constant $path referenced", name, base)
         }
+        if c.deprecated { vm.warn_deprecated(vm.const_holder(module, name), name)? }
         return vm.const_value(module, name, c)?
     }
     vm.const_missing(module, name)?
+}
+
+/// The class whose own constant `name` is found in `module`.
+pub fn Vm.const_holder(vm: Vm, module: u32, name: u32) -> u32 {
+    for owner in vm.heap.classes[vm.class_at(module)].mro { if vm.own_const(owner, name) is .Some(_) { return owner } }
+    Cls.OBJECT
+}
+
+/// The warning for the use of a constant after `deprecate_constant`.
+pub fn Vm.warn_deprecated(mut vm: Vm, owner: u32, name: u32) needs { Host } fails { Unwind } {
+    let path = std.text.from_utf8_lossy(vm.const_path(owner, name))
+    let (file, line) = vm.place()
+    let top = if owner == Cls.OBJECT { "::" } else { "" }
+    let text = vm.new_str(warning_text(vm, file, line, "constant $top$path is deprecated"))
+    vm.root(text)
+    let _ = vm.call(vm.library, vm.symbols.intern("warn_deprecated"), [text])?
 }
 
 pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host } fails { Unwind } {

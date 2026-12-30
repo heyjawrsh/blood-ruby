@@ -58,6 +58,12 @@ module Kernel
   end
 end
 
+module Library__
+  def self.warn_deprecated(text)
+    Warning.warn(text, category: :deprecated) if Warning[:deprecated]
+  end
+end
+
 module Warning
   @on = { deprecated: false, experimental: true, performance: false, strict_unused_block: false }
 
