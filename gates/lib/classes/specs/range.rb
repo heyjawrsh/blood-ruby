@@ -38,7 +38,7 @@ ClassSpec.define 'Range' do
     count: | val | &test
     each reverse_each: &until | &map! | >.first(4) | >.size
     first last: | count | count
-    max min: | | count | &order | count &order
+    max min: | | count | &cmp | count &cmp
     overlap?: other
     initialize: edge edge | edge edge flag
     initialize_copy: other
@@ -66,7 +66,6 @@ ClassSpec.define 'Range' do
     (1.0..2.0).step(0.1).to_a
     ("a".."e").step(2).to_a
     ("a".."aaa").step("a").to_a
-    (Time.at(0).utc..Time.at(3).utc).step(1).to_a
     (1..10).step(0)
     (1..10).step(-1).to_a
     (10..1).step(-3).to_a
@@ -75,6 +74,9 @@ ClassSpec.define 'Range' do
     ([]..).step([1]).first(3)
     (1..3).step { |x| y << x }
     ("a".."c").step { |x| y << x }
+  C
+  across 'step', <<~C
+    (Time.at(0).utc..Time.at(3).utc).step(1).to_a
     (Time.at(0)..Time.at(3)).step
   C
   hand 'size', <<~'C'
@@ -145,10 +147,12 @@ ClassSpec.define 'Range' do
     ("a".."z").include?("bb")
     ("a".."z").cover?("bb")
     ("a".."z") === "bb"
-    (Time.at(0)..Time.at(5)).include?(Time.at(2))
     (1..).include?(5)
     (nil..nil).include?(1)
     ("a"..).include?("b")
+  C
+  across 'include?', <<~'C'
+    (Time.at(0)..Time.at(5)).include?(Time.at(2))
   C
   hand 'cover?', <<~'C'
     (1..5).cover?(2..3)
@@ -253,6 +257,7 @@ ClassSpec.define 'Enumerable' do
     else pick(['Pt.new(3, 1, 2)', '[3, 1, 2].each', '{a: 1, b: 2}.each', '[4, 5, 6].each_with_index', '"a,b".each_char', 'Each.new([1, 2], [3, 4])', 'Each.new([1, [2, 3]], 4)', 'Each.new(["a", 1], ["b", 2])', 'Each.new(0.1, 0.2, 0.3)', '(1..4).each_slice(2)', 'Args.new', 'Each.new(nil, false)']) end
   end
   recv { value('host') }
+  plain_refuses(/Args/) # yields nothing at all, which hardly any each does
   recv_for('to_h') { pick(['Each.new([1, 2], [3, 4])', 'Each2.new(3, 4)', '[[1, 2]].each', 'Each.new([1, 2], 3)', 'Each.new([1, 2, 3])', 'Each.new', 'Each.new(ToAry.new([1, 2]))', 'Each.new(["a", 1], ["a", 2])', "Each.new([#{k_elem}, #{k_elem}], [#{k_elem}, 5])", value('host')]) }
   recv_for('sum') { pick(["Each.new(#{Array.new(4) { k_real }.join(', ')})", 'Each.new(0.1, 0.2, 0.3)', 'Each.new("a", "b")', 'Each.new([1], [2])', 'Each.new(1, 2.5, 3r)', 'Each.new(3, 1i)', 'Each.new(1e100, 1.0, -1e100)', 'Each.new(1, 2, 3)', 'Each.new(2**62, 2**62)']) }
   kind('count') { chance(0.88) ? rng.rand(0..5).to_s : pick(%w[-1 nil 1.9 ToInt.new(2) 2**64 "2"]) }
@@ -284,12 +289,13 @@ ClassSpec.define 'Enumerable' do
     each_with_object: memo &fold!
     first: | count
     grep grep_v: pattern | pattern &map
-    group_by min_by max_by minmax_by sort_by: &key!
+    group_by min_by max_by minmax_by: &key!
+    sort_by: &sortkey!
     min_by max_by: &key! | count &key
     include? member?: elem
     inject reduce: &fold | elem &fold | op | elem op
-    max min: | | count | &order | count &order
-    minmax sort: | &order
+    max min: | | count | &cmp | count &cmp
+    minmax sort: | &cmp
     sum: | init | &key | init &key
     tally: | | tally
     to_a: | | elem
@@ -337,14 +343,18 @@ ClassSpec.define 'Enumerable' do
     Each.new(1, nil).chunk { |x| x }.to_a
   C
   hand 'lazy', <<~'C'
-    Each.new(1, 2, 3).lazy.map { |x| y << x; x * 2 }.first(2)
     Each.new(1, 2).lazy.inspect
     Each.new(1, 2).lazy.size
   C
+  across 'lazy', <<~'C'
+    Each.new(1, 2, 3).lazy.map { |x| y << x; x * 2 }.first(2)
+  C
   hand 'sort_by', <<~'C'
     Each.new(3, 1, 2).sort_by { |x| -x }
-    Each.new(1, "a").sort_by { |x| x }
     Each2.new(3, 1).sort_by { |a, b| a }
+  C
+  across 'sort_by', <<~'C'
+    Each.new(1, "a").sort_by { |x| x }
   C
   hand 'zip', <<~'C'
     Each.new(1, 2, 3).zip([4, 5].each)
@@ -385,10 +395,12 @@ ClassSpec.define 'Enumerable' do
     Each.new(1).cycle(2).size
   C
   hand 'max', <<~'C'
-    Each.new(1, "a").max
     Each.new(3, 1, 2).max(2)
     Each2.new(3, 1).max
     Each.new(1, 5, 3).max { |a, b| b <=> a }
+  C
+  across 'max', <<~'C'
+    Each.new(1, "a").max
   C
   hand 'to_set', <<~'C'
     Each.new(1, 1, 2).to_set

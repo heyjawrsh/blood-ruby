@@ -76,7 +76,7 @@ ClassSpec.define 'Struct' do
     Point.new(1, 2).x(3)
     Point.instance_methods(false).sort
     Point.superclass
-    Point.name
+    Point.name == "Point"
     Point.ancestors.include?(Enumerable)
     SubPoint.new(1, 2).z
     SubPoint.new(1, 2).inspect

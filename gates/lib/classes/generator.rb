@@ -1,6 +1,13 @@
 # Makes the calls of one method from its signatures, seeded per method, so that a run with --method
 # makes the same calls as a full run.
+# kind is hand0, hand1, ... for hand-picked calls, plain for ordinary generated ones, edge for all others,
+# across0, ... for hand-picked ones that count like edge calls, and constant.
 Call = Struct.new(:id, :method, :recv, :expr, :shape, :kind, :no_identity) do
+  def tier = kind.sub(/\d+\z/, '')
+  # these have to be right without exception
+  def strict? = %w[hand plain constant].include?(tier)
+
+
   # the call as a program of its own
   def snippet(sources)
     [*Generator.needs(self, sources).map { sources[it] }, 'y = []; k = 0', *(recv && "r = #{recv}"), expr].join("\n")
@@ -22,7 +29,9 @@ class Generator
   ODD_BLOCK = 0.22
   FROZEN = 0.07
 
-  attr_reader :rng, :spec
+  PLAIN = 12          # ordinary calls per method, as far as there are that many
+
+  attr_reader :rng, :spec, :plain
 
   def initialize(spec, seed, count)
     @spec, @seed, @count = spec, seed, count
@@ -44,11 +53,13 @@ class Generator
 
   # hand-picked calls first, then generated ones. No call appears twice.
   def calls(m)
+    @plain = false
     @rng = Variant.rng(@seed, m.id)
     out = by_hand(m)
     return out if spec.hand_only.include?(m.key)
-    want = spec.few.include?(m.key) || twin?(m) ? (@count / 4r).ceil : spec.many.include?(m.key) ? @count * 3 : @count
     seen = out.to_h { [[it.recv, it.expr], true] }
+    out.concat(ordinary(m, seen))
+    want = spec.few.include?(m.key) || twin?(m) ? (@count / 4r).ceil : spec.many.include?(m.key) ? @count * 3 : @count
     made = 0
     (want * 5).times do
       break if made >= want
@@ -60,6 +71,27 @@ class Generator
       made += 1
     end
     out
+  end
+
+  # Ordinary calls: the same generator without its odd turns, and only what passes Plain.
+  def ordinary(m, seen)
+    @plain = true
+    @rng = Variant.rng(@seed, "plain #{m.id}")
+    out = []
+    want = spec.few.include?(m.key) || twin?(m) ? PLAIN / 3 : PLAIN
+    (want * 30).times do
+      break if out.size >= want
+      c = one(m)
+      next if seen[[c.recv, c.expr]] || c.shape || !Plain.ok?(c, spec)
+      next unless Ruby::Prism.parse(c.expr).success?
+      seen[[c.recv, c.expr]] = true
+      c.kind = 'plain'
+      out << c
+    end
+    out
+  ensure
+    @plain = false
+    @rng = Variant.rng(@seed, m.id)
   end
 
   # where the calls of a method come from, for --list
@@ -77,9 +109,19 @@ class Generator
   def sigs_of(m) = spec.sig[m.key] || (spec.sig[other_key(m)] if twin?(m))
 
   def by_hand(m)
-    spec.by_hand[m.key].each_with_index.map do |line, i|
+    text = usual(m).map { ['hand', it] } + spec.by_hand[m.key].map { ['hand', it] } + spec.loose[m.key].map { ['across', it] }
+    text.uniq(&:last).each_with_index.map do |(kind, line), i|
       recv = line[/\Ar = (.*?); (?=\S)/, 1]
-      call(m, recv, recv ? line.sub(/\Ar = .*?; (?=\S)/, '') : line, "hand#{i}")
+      call(m, recv, recv ? line.sub(/\Ar = .*?; (?=\S)/, '') : line, "#{kind}#{i}")
+    end
+  end
+
+  def usual(m)
+    return spec.ordinary[m.key].map { it.gsub('NAME', m.name.to_s) } if spec.ordinary.key?(m.key)
+    return [] unless twin?(m)
+    spec.ordinary.fetch(other_key(m), []).filter_map do |text|
+      if m.type == :singleton then text.gsub(/(?<!\.)NAME(?=\()/, "#{m.owner}.#{m.name}")
+      else "r = #{spec.host}; #{text.gsub(/\b#{m.owner}\.NAME\(/, "r.send(:#{m.name}, ").gsub('NAME', m.name.to_s)}" end
     end
   end
 
@@ -91,11 +133,11 @@ class Generator
   def one(m)
     sigs = sigs_of(m) || generic(m)
     sig = sigs.flat_map { [it] * it.weight }.then { pick(it) }
-    return call(m, nil, value(sig.tokens[0].kind).sub('NAME', head(m)), 'generated') if sig.tokens[0]&.type == :whole
+    return call(m, nil, value(sig.tokens[0].kind).sub('NAME', head(m)), 'edge') if sig.tokens[0]&.type == :whole
     recv = receiver(m)
     args, keys, block, after = arguments(m, sig)
     text = write(m, args, keys, block)
-    call(m, recv, text + after, 'generated')
+    call(m, recv, text + after, 'edge')
   end
 
   # how a whole call in a pool names the method it is for
@@ -106,7 +148,7 @@ class Generator
     return spec.host if spec.host && m.type == :private
     from = spec.receivers(m)
     text = from.is_a?(Proc) ? instance_exec(&from) : pick(from)
-    chance(FROZEN) && spec.kinds['mutation'] ? "#{text}.freeze" : text
+    !plain && chance(FROZEN) && spec.kinds['mutation'] ? "#{text}.freeze" : text
   end
 
   # what C methods do not tell: the arity is all there is, so any kind of argument
@@ -141,12 +183,13 @@ class Generator
         given = t.mode == '?' ? chance(0.6) : chance(0.85)
         if given
           mutation = spec.kinds['mutation'] && value('mutation')
-          block = t.kind != 'until' && chance(ODD_BLOCK) ? odd_block(mutation) : send("b_#{t.kind}")
+          block = !%w[until cmp].include?(t.kind) && rng.rand < ODD_BLOCK && !plain ? odd_block(mutation) : send("b_#{t.kind}")
         elsif t.mode == '!'
           after << pick(ENUM_TAILS)
         end
       end
     end
+    return [args, keys, block, after] if plain
     args[rng.rand(args.size)] = k_any if !args.empty? && chance(ODD_ARGUMENT)
     if chance(ODD_COUNT) && !spec.kept.include?(m.key)
       args.empty? || chance(0.5) ? args << k_any : args.pop
@@ -175,5 +218,21 @@ class Generator
     return "#{on}.send(:#{name}#{", #{list}" unless list.empty?})" if name.match?(/\A\w+=\z/)
     passed = [*args, *keys, *(block if block&.start_with?('&'))].join(', ')
     "#{on}.#{name}#{"(#{passed})" unless passed.empty? && chance(0.8) && name.match?(/\A[a-z]\w*[?!]?\z/)}#{" #{block}" if block && !block.start_with?('&')}"
+  end
+end
+
+# Decides whether a generated call is one that ordinary programs make: small integers, short decimals,
+# short ASCII strings, simple arrays and hashes, no conversion objects and no edge values. A call that
+# raises in CRuby is not ordinary either, which the gate only knows after running it.
+module Plain
+  ODD = /(?<![\w])(?:#{(Pools::HELPERS.keys - %w[Each Cmp]).join('|')})\b|Object\.new|BasicObject|Float::|\*\*|[^\x20-\x7e]|
+         \\(?!n)|\.b\b|encod|Encoding|freeze|\.dup\b|compare_by_identity|zork|nope|lambda|proc|->|allocate|-0\.0|\d\.?\d*e[-+]?\d|\d{5}|\.\d{5}|
+         \d[ri]\b|Rational|Complex|\(q = |&nil|&3|\.hash\b|"[^"]{25,}"|\.inspect\z/x
+
+  def self.ok?(call, spec)
+    # the method may well be called encode or **, so its own name does not count
+    text = "#{call.recv}; #{call.expr.sub(/(?:\.|\br |\A)#{Regexp.escape(call.method.name.to_s)}(?!\w)/, '.it')}"
+    allowed = spec.plain_allows and text = text.gsub(allowed, '')
+    !ODD.match?(text) && !spec.plain_refuses&.match?(text)
   end
 end

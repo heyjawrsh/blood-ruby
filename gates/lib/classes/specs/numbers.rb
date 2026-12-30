@@ -307,6 +307,7 @@ ClassSpec.define 'Float' do
 end
 
 ClassSpec.define 'Rational' do
+  plain_allows(/(?<=\d)[ri]\b|\b(?:Rational|Complex)(?=\()/)
   recv { k_rat }
   kind('power') { chance(0.8) ? rng.rand(-6..8).to_s : pick(%w[0.5 2r (1/2r) 2**64 -2**64 1i nil "2" Coerce.new(2)]) }
   kind('eps') { chance(0.85) ? pick(%w[0.1 0.01 (1/100r) 1 (1/3r) 0.3]) : pick(%w[0 nil "x" Float::NAN]) }
@@ -364,6 +365,7 @@ ClassSpec.define 'Rational' do
 end
 
 ClassSpec.define 'Complex' do
+  plain_allows(/(?<=\d)[ri]\b|\b(?:Rational|Complex)(?=\()/)
   recv { chance(0.9) ? k_cpx : pick(['Complex(Float::NAN, 1)', 'Complex(Float::INFINITY, -1)', 'Complex(0.0, -0.0)', 'Complex(-0.0, -0.0)', 'Complex(1, Float::INFINITY)', 'Complex(3, 0)', 'Complex(1/2r, 3)', 'Complex(1e200, 1e200)']) }
   recv_for('to_f to_i to_r rationalize') { chance(0.75) ? "Complex(#{k_real}, 0)" : k_cpx }
   kind('operand') { chance(0.4) ? k_cpx : k_operand }

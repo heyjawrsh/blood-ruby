@@ -52,24 +52,29 @@ end
 DEFECTS = [
   ['a removed method', 'Set', 'Set#superset?', /1 missing.*Set#superset\?/, 'Set.undef_method(:superset?)'],
   ['a method made private', 'Symbol', 'Symbol#size', /1 missing/, 'Symbol.send(:private, :size)'],
-  ['a wrong value for some inputs', 'Symbol', 'Symbol#length', /below 90% or crashing: Symbol#length/,
+  ['a wrong value for some inputs', 'Symbol', 'Symbol#length', /calls wrong: Symbol#length;/,
    'class Symbol; alias old_length length; def length; old_length > 2 ? old_length + 1 : old_length; end; end'],
-  ['a wrong value for some instants', 'Time', 'Time#yday', /below 90% or crashing: Time#yday/, 'class Time; alias old_yday yday; def yday; old_yday > 59 ? old_yday - 1 : old_yday; end; end'],
-  ['the wrong encoding', 'String', 'String#center', /below 90% or crashing: String#center/, 'class String; alias old_center center; def center(*a); old_center(*a).b; end; end'],
-  ['a block that is given other values', 'Array', 'Array#each_index', /below 90% or crashing: Array#each_index/,
+  ['a wrong value for some instants', 'Time', 'Time#yday', /calls wrong: Time#yday;/, 'class Time; alias old_yday yday; def yday; old_yday > 59 ? old_yday - 1 : old_yday; end; end'],
+  # wrong for exactly one input, the most ordinary one: far above any floor
+  ['one ordinary input wrong', 'Math', 'Math.sqrt', /1 ordinary or hand-picked calls wrong: Math\.sqrt;/,
+   'module Math; class << self; alias old_sqrt sqrt; def sqrt(x); x.equal?(4) ? 2.5 : old_sqrt(x); end; end; end'],
+  ['one ordinary message wrong', 'Array', 'Array#first', /1 ordinary or hand-picked calls wrong: Array#first;|calls wrong: Array#first;/,
+   'class Array; alias old_first first; def first(*a, &b); old_first(*a, &b); rescue ArgumentError => e; raise ArgumentError, a == [-1] ? "negative size" : e.message; end; end'],
+  ['the wrong encoding', 'String', 'String#center', /calls wrong: String#center;/, 'class String; alias old_center center; def center(*a); old_center(*a).b; end; end'],
+  ['a block that is given other values', 'Array', 'Array#each_index', /calls wrong: Array#each_index;/,
    'class Array; alias old_ei each_index; def each_index(&b); b ? old_ei { |i| b.call(size - 1 - i) } : old_ei; end; end'],
-  ['the wrong exception class', 'Math', 'Math.sqrt', /below 90% or crashing: Math\.sqrt/,
+  ['the wrong exception class', 'Math', 'Math.sqrt', /calls wrong: Math\.sqrt;/,
    'module Math; class << self; alias old_sqrt sqrt; def sqrt(x); old_sqrt(x); rescue Math::DomainError => e; raise ArgumentError, e.message; end; end; end'],
-  ['a wrong message', 'Struct', 'Struct#[]', /messages below 95%/,
+  ['a wrong message', 'Struct', 'Struct#[]', /calls wrong: Struct#\[\];/,
    'class Struct; alias old_ref []; def [](i); old_ref(i); rescue NameError, IndexError, TypeError => e; raise e.class, "no " + e.message; end; end'],
-  ['a receiver changed for no reason', 'Set', 'Set#include?', /below 90% or crashing: Set#include\?/,
-   'class Set; alias old_include include?; def include?(x); found = old_include(x); add(x) unless found || frozen?; found; end; end'],
-  ['exit status 101 on one input', 'Set', 'Set#delete', /below 90% or crashing: Set#delete;.*crashes/,
+  ['a receiver changed for no reason', 'Set', 'Set#member?', /calls wrong: Set#member\?;/,
+   'class Set; alias old_member member?; def member?(x); found = old_member(x); add(x) unless found || frozen?; found; end; end'],
+  ['exit status 101 on one input', 'Set', 'Set#delete', /methods not good: Set#delete;.*crashes/,
    'class Set; alias old_delete delete; def delete(x); exit!(101) if x == 5; old_delete(x); end; end'],
   ['death by signal on one input', 'Struct', 'Struct#dig', /Struct#dig;.*crashes/,
    'class Struct; alias old_dig dig; def dig(*a); Process.kill(:SEGV, $$) if a[0] == :a; old_dig(*a); end; end; trap(:SEGV, "SYSTEM_DEFAULT") rescue nil'],
-  ['an early exit with status 0', 'Set', 'Set#reset', /below 90% or crashing: Set#reset/, 'class Set; def reset; exit!(0); end; end'],
-  ['a call that never returns', 'Set', 'Set#to_a', /below 90% or crashing: .*Set#to_a/, 'class Set; alias old_to_a to_a; def to_a; loop {} if size == 3; old_to_a; end; end'],
+  ['an early exit with status 0', 'Set', 'Set#reset', /calls wrong: Set#reset;/, 'class Set; def reset; exit!(0); end; end'],
+  ['a call that never returns', 'Set', 'Set#disjoint?', /methods not good: Set#disjoint\?/, 'class Set; alias old_disjoint disjoint?; def disjoint?(x); loop {} if size == 3; old_disjoint(x); end; end'],
   ['a wrong value under GC stress only', 'Symbol', 'Symbol#id2name', /change under GC stress: Symbol#id2name/,
    'if ENV["BLOOD_RUBY_GC_STRESS"]; class Symbol; alias old_id id2name; def id2name; size == 1 ? "?" : old_id; end; end; end'],
   ['a crash under GC stress only', 'Set', 'Set#reset', /Set#reset;.*crashes/, 'if ENV["BLOOD_RUBY_GC_STRESS"]; class Set; def reset; exit!(101); end; end; end']
@@ -88,6 +93,8 @@ Dir.mktmpdir('selftest') do |dir|
     lost = r.json['dropped'].to_a.sum { it['count'] }
     expect "#{c} loses few calls, each method keeps some", lost <= r.json['calls'].to_i * 0.03 && r.json['methods'].to_a.none? { it['calls'].zero? },
            "#{lost} dropped of #{lost + r.json['calls'].to_i}, #{(100.0 * r.json['raised'].to_i / r.json['calls'].to_i).round}% raise in CRuby"
+    bare = r.json['methods'].to_a.select { it['hand'] < 2 && !it['id'].end_with?(' constants') }.map { it['id'] }
+    expect "#{c} has at least two hand-picked calls for every method", bare.empty?, bare.empty? ? "#{r.json['strict']} calls have to be right" : bare.join(', ')
     listing = Open3.capture2(RUBY, GATE, c, '--list').first.lines
     expect "#{c} has a signature for every method", listing.none? { it.include?("\tgeneric") }, "#{listing.size} lines#{listing.grep(/\tgeneric/).map { " #{it.split.first}" }.join}"
   end

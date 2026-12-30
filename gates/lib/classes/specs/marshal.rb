@@ -45,7 +45,6 @@ ClassSpec.define 'Marshal' do
 
   hand '.dump', <<~'C'
     Marshal.dump([1, 2.5, "a", :b, nil, true, {c: 3}])
-    Marshal.dump("a".dup.force_encoding("Shift_JIS"))
     r = [1]; Marshal.dump([r, r])
     s = "a"; s.instance_variable_set(:@z, 1); Marshal.dump(s)
     o = Object.new; o.extend(Mod); Marshal.dump(o)
@@ -61,6 +60,9 @@ ClassSpec.define 'Marshal' do
     Marshal.dump(Process)
     Marshal.dump("a").encoding
     Marshal.dump([1.0, 1.0])
+  C
+  across '.dump', <<~'C'
+    Marshal.dump("a".dup.force_encoding("Shift_JIS"))
     Marshal.dump(Time.at(0, 5, :nsec).utc)
     Marshal.dump(Encoding::UTF_8)
     Marshal.dump(Random.new(3)).size
@@ -81,6 +83,8 @@ ClassSpec.define 'Marshal' do
     Marshal.load(Marshal.dump({a: 1}.compare_by_identity)).compare_by_identity?
     Marshal.load(Marshal.dump(["a", String]), freeze: true).map(&:frozen?)
     Marshal.load(Marshal.dump([1, "a", :b]), ->(x) { y << x; x })
+  C
+  across '.load', <<~'C'
     Marshal.load(Marshal.dump(Time.at(0, 5, :nsec).utc)).nsec
     r = Random.new(3); r.rand; s = Marshal.load(Marshal.dump(r)); r.rand == s.rand
   C

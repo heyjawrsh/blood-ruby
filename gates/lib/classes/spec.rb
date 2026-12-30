@@ -20,12 +20,13 @@ class ClassSpec
     def find(name) = ALL[name] || ALL.values.find { it.nick == name }
   end
 
-  attr_reader :name, :kinds, :sig, :by_hand, :shapes, :no_identity, :hand_only, :kernel_names, :sources, :kept
+  attr_reader :name, :kinds, :sig, :by_hand, :shapes, :no_identity, :hand_only, :kernel_names, :sources, :kept, :ordinary, :loose
 
   def initialize(name)
     @name = name
     @owners = [name]
     @kinds, @sig, @by_hand, @sources = {}, {}, Hash.new { |h, k| h[k] = [] }, {}
+    @ordinary, @loose = Hash.new { |h, k| h[k] = [] }, Hash.new { |h, k| h[k] = [] }
     @shapes, @no_identity, @hand_only, @few, @kept = [], [], [], [], []
   end
 
@@ -58,7 +59,25 @@ class ClassSpec
   def no_identity!(*names) = @no_identity.concat(names)
   def only_by_hand(*names) = @hand_only.concat(names)
 
-  # Calls that random generation would not reach. One call per line. "r = ...; " in front gives a receiver.
+  # The most ordinary uses of each method: "names;; call;; call". NAME in a call stands for the method.
+  # Every one of these has to be right. A module function that exists twice gets them in both forms.
+  def usual(text)
+    text.each_line(chomp: true) do |line|
+      next if line.strip.empty?
+      names, *calls = line.split(/\s*;;\s*/)
+      names.split.each { @ordinary[it].concat(calls) }
+    end
+  end
+
+  # Hand-picked calls that need another class of the fan-out, or where another right answer is possible.
+  # They count like generated ones.
+  def across(name, text) = @loose[name].concat(text.lines(chomp: true).map(&:strip).reject(&:empty?))
+
+  # What counts as an ordinary generated call: see Plain.
+  def plain_allows(re = nil) = re ? @plain_allows = re : @plain_allows
+  def plain_refuses(re = nil) = re ? @plain_refuses = re : @plain_refuses
+
+  # Calls that random generation would not reach, and every one has to be right. One call per line. "r = ...; " in front gives a receiver.
   def hand(name, text) = @by_hand[name].concat(text.lines(chomp: true).map(&:strip).reject(&:empty?))
 
   def sigs(text)

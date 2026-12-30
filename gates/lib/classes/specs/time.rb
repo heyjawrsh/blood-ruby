@@ -97,7 +97,7 @@ ClassSpec.define 'Time' do
     Time.at(5).hash == Time.at(6).hash
     {Time.at(5) => 1}[Time.at(5)]
   C
-  hand '_dump', <<~C
+  across '_dump', <<~C
     Marshal.load(Marshal.dump(Time.utc(2024, 2, 29, 1, 2, 3.5r)))
     Marshal.load(Marshal.dump(Time.new(2024, 2, 29, 1, 2, 3, "+09:00")))
     Marshal.dump(Time.utc(2024, 2, 29, 1, 2, 3.5r))

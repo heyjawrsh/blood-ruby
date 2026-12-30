@@ -138,6 +138,8 @@ ClassSpec.define 'Hash' do
     {a: 1}.each(&->(k) { y << k })
     {a: 1}.map { |k, v| [v, k] }
     {a: 1}.each_with_index.to_a
+  C
+  across 'each', <<~'C'
     {a: 1, b: 2}.each_pair.next
   C
   hand 'to_h', <<~'C'
