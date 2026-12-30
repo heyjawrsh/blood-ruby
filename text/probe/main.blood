@@ -153,6 +153,7 @@ priv fn next_case(mut f: Fields, any_option: bool)
     }
     let encoding = next_encoding(mut f)?
     let list = next_word(mut f)?
+    if list.is_empty() { fail .Malformed }
     let options: Vec<Vec<u8>> = []
     if list != "-" {
         for name in list.split(",") {
