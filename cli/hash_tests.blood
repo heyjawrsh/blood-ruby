@@ -1,3 +1,86 @@
-/// Tests for `vm/core/hash.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Hash conformance cases checked against CRuby 4.1.0 and with GC stress.
 namespace ruby.cli
+
+test "hash construction keeps values alive when a key clears its source pair" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class HashKey;attr_accessor :pair;def hash;@pair.clear;0;end;def eql?(other);equal?(other);end;end;key=HashKey.new;pair=[key,'v'*9];key.pair=pair;print Hash[[pair]].values", "[\"vvvvvvvvv\"]"),
+        ])?
+    }
+}
+
+test "hash equality ignores identity mode only for empty hashes" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a={}.compare_by_identity;print [a=={},a.eql?({}),{}==a,{}.eql?(a)];a[:a]=1;b={a:1};print [a==b,a.eql?(b),b==a,b.eql?(a)]", "[true, true, true, true][false, false, false, false]"),
+            ("print [{a:1}=={a:1.0},{a:1}.eql?({a:1.0})]", "[true, false]"),
+            ("class HashLike;def to_hash;{};end;def ==(other);other.empty?;end;def eql?(other);other.empty?;end;end;print [{}.eql?(HashLike.new),{}==HashLike.new,{a:1}.eql?(HashLike.new)]", "[true, true, false]"),
+        ])?
+    }
+}
+
+test "hash mutating enumerators use the block result" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("%i[delete_if keep_if reject! select! filter!].each{|m|h={a:1,b:2};seen=[];h.send(m).with_index(1).each{|pair,i|seen<<[pair,i];nil};print [m,seen,h]}", "[:delete_if, [[[:a, 1], 1], [[:b, 2], 2]], {a: 1, b: 2}][:keep_if, [[[:a, 1], 1], [[:b, 2], 2]], {}][:reject!, [[[:a, 1], 1], [[:b, 2], 2]], {a: 1, b: 2}][:select!, [[[:a, 1], 1], [[:b, 2], 2]], {}][:filter!, [[[:a, 1], 1], [[:b, 2], 2]], {}]"),
+            ("h={a:1,b:2};seen=[];h.transform_keys!.with_index(1).each{|k,i|seen<<[k,i];nil};print seen,h;h={a:1,b:2};seen=[];h.transform_values!.with_index(1).each{|v,i|seen<<[v,i];nil};print seen,h", "[[:a, 1], [:b, 2]]{nil => 2}[[1, 1], [2, 2]]{a: nil, b: nil}"),
+        ])?
+    }
+}
+
+test "hash conformance group 1" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("h=Hash.new(9);h[:b]=2;h[:a]=1;print [h.keys,h.values,h.shift,h.default,h.shift,h.shift]", "[[:b, :a], [2, 1], [:b, 2], 9, [:a, 1], nil]"),
+            ("print Hash[[[:a],[:b,2]]],Hash.try_convert([]).inspect,Hash.try_convert({a:1})", "{a: nil, b: 2}nil{a: 1}"),
+            ("print Hash.ruby2_keywords_hash?({}),Hash.ruby2_keywords_hash?(Hash.ruby2_keywords_hash({a:1}))", "falsetrue"),
+            ("h={a:1,b:nil};print h.select{|k,v|v},h.reject{|k,v|v},h.compact,h.except(:a),h.slice(:a)", "{a: 1}{b: nil}{a: 1}{b: nil}{a: 1}"),
+            ("h={a:1,b:2};print h.transform_keys(a: :b),h.transform_keys!{|k|k==:a ? :b : :a},h.transform_values!{|v|v+1}", "{b: 2}{b: 2, a: 3}{b: 2, a: 3}"),
+        ])?
+    }
+}
+
+test "hash conformance group 2" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print({a:1} < {a:1,b:2});print({a:1} >= {});print({a:1}.to_h{|k,v|[v,k]});print({a:[1]}.dig(:a,0))", "truetrue{1 => :a}1"),
+            ("[-> {Hash.new(nil){}},-> {Hash.new(capacity:nil)},-> {{}.default_proc=->(x){}},-> {{a:1}.to_h{nil}},-> {Hash[[1]]}].each{|f|begin;f.call;rescue=>e;print e.class,': ',e.message,';';end}", "ArgumentError: wrong number of arguments (given 1, expected 0);TypeError: no implicit conversion of nil into Integer;TypeError: default_proc takes two arguments (2 for 1);TypeError: wrong element type nil (expected array);ArgumentError: wrong element type Integer at 0 (expected array);"),
+            ("%i[clear compact! delete_if keep_if reject! select! transform_values! rehash].each{|m|begin;{}.freeze.send(m){true};rescue FrozenError=>e;print e.message,';';end}", "can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};can't modify frozen Hash: {};"),
+            ("h={a:1};begin;h.each{h[:b]=2};rescue=>e;print e.message;end;print h", "can't add a new key into hash during iteration{a: 1}"),
+            ("h={a:1};print h.select{h[:b]=2},h", "{a: 1}{a: 1, b: 2}"),
+        ])?
+    }
+}
+
+test "hash conformance group 3" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("h={[1]=>2};h.keys[0]<<3;h.rehash;print h[[1,3]]", "2"),
+            ("print({a:1}.inspect.encoding);print({'a'=>1}.inspect.encoding);print({a:'a'}.inspect.encoding)", "US-ASCIIUTF-8US-ASCII"),
+            ("h=Hash.new{|hash,key|hash[key]=key.to_s};print h[:x],h,h.default_proc.class;h.default=7;print h[:y],h.default_proc.inspect", "x{x: \"x\"}Proc7nil"),
+            ("class H<Hash;end;h=H[a:1];print h.class,h.to_h.class,h.merge(b:2).class,h.select{true}.class", "HHashHHash"),
+            ("h={}.compare_by_identity;a='x';b='x';h[a]=1;h[b]=2;print h.size,h[a],h[b],h.compact.compare_by_identity?", "212true"),
+        ])?
+    }
+}
+
+test "hash conformance group 4" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("h={a:1,b:2};h.each{|k,v|h.delete(k)};print h;h[:c]=3;print h", "{}{c: 3}"),
+            ("h={a:1};begin;h.each{h.rehash};rescue=>e;print e.message;end;print h.rehash", "rehash during iteration{a: 1}"),
+            ("h={a:1,b:2};print h.transform_values!{h.clear;9},h", "{}{}"),
+            ("h={a:1};h[:self]=h;print h.inspect,h==h,h.eql?(h)", "{a: 1, self: {...}}truetrue"),
+            ("print [:a,:b].map(&{a:1});print({a:1}.to_proc.lambda?);print({a:1}.to_proc.arity)", "[1, nil]true1"),
+        ])?
+    }
+}
+
+test "hash conformance group 5" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("h=Hash.new(5);h[:a]=nil;print h.compact.default,h.except.default.inspect,h.fetch(:x,7),h.fetch_values(:a,:x){|k|k}", "5nil7[nil, :x]"),
+            ("class HConvert;def to_hash;{a:1};end;end;print Hash.try_convert(HConvert.new),Hash[HConvert.new],{}.merge(HConvert.new)", "{a: 1}{a: 1}{a: 1}"),
+        ])?
+    }
+}

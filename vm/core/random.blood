@@ -11,6 +11,7 @@ pub struct Twister {
 
 /// A generator started from one 32 bit word, or from more.
 pub fn Twister.new(words: [u32]) -> Twister {
+    if words.is_empty() { return Twister { state: twister_start(0) } }
     if words.len() == 1 { return Twister { state: twister_start(words[0]) } }
     // CRuby takes a 1 at the top for a guard that it put there itself.
     let seed = if words[words.len() - 1] == 1 { words[0..words.len() - 1] } else { words }
@@ -89,26 +90,79 @@ pub fn Twister.unit(mut t: Twister, closed: bool) -> f64 {
 }
 
 @derive(Copy)
-pub enum RandomFn { Initialize, Rand, Bytes, Seed, Equal, SRand, NewSeed, KernelRand }
+pub enum RandomFn { Initialize, Rand, Bytes, Seed, Equal, SRand, NewSeed, KernelRand, Number, URandom, Copy, State, Left, Dump, Load }
 
 pub fn RandomFn.define(mut vm: Vm) {
     let c = Cls.RANDOM
-    vm.def_private(c, "initialize", .Random(.Initialize), 0, 1)
-    vm.def(c, "rand", .Random(.Rand), 0, 1)
-    vm.def(c, "bytes", .Random(.Bytes), 1, 1)
-    vm.def(c, "seed", .Random(.Seed), 0, 0)
+    let base = vm.new_class(Cls.OBJECT)
+    vm.set_const(c, vm.symbols.intern("Base"), .Obj(base))
+    vm.set_superclass(c, base)
+    vm.heap.classes[vm.class_at(base)].alloc = .None
+    let formatter = vm.new_module()
+    vm.set_const(c, vm.symbols.intern("Formatter"), .Obj(formatter))
+    let _ = vm.include_module(base, formatter)
+    let meta = vm.singleton_class(.Obj(base))
+    let _ = vm.include_module(meta, formatter)
+    vm.def(formatter, "rand", .Random(.Number), 0, 1)
+    vm.def(formatter, "random_number", .Random(.Number), 0, 1)
+    vm.def_primitive("random_initialize", .Random(.Initialize))
+    vm.def(base, "rand", .Random(.Rand), 0, 1)
+    vm.def(base, "bytes", .Random(.Bytes), 1, 1)
+    vm.def(base, "seed", .Random(.Seed), 0, 0)
     vm.def(c, "==", .Random(.Equal), 1, 1)
+    vm.def_private(c, "initialize_copy", .Random(.Copy), 1, 1)
+    vm.def_private(c, "state", .Random(.State), 0, 0)
+    vm.def_private(c, "left", .Random(.Left), 0, 0)
+    vm.def_private(c, "marshal_dump", .Random(.Dump), 0, 0)
+    vm.def_private(c, "marshal_load", .Random(.Load), 1, 1)
+    let single = vm.singleton_class(.Obj(c))
+    vm.set_superclass(single, meta)
+    vm.def_private(single, "state", .Random(.State), 0, 0)
+    vm.def_private(single, "left", .Random(.Left), 0, 0)
+    vm.def_primitive("random_urandom", .Random(.URandom))
     // These use the generator that `rand` has, see `random_source`.
-    vm.def_single(c, "rand", .Random(.Rand), 0, 1)
-    vm.def_single(c, "bytes", .Random(.Bytes), 1, 1)
-    vm.def_single(c, "seed", .Random(.Seed), 0, 0)
-    vm.def_single(c, "srand", .Random(.SRand), 0, 1)
-    vm.def_single(c, "new_seed", .Random(.NewSeed), 0, 0)
+    vm.def_primitive("random_rand", .Random(.Rand))
+    vm.def_primitive("random_bytes", .Random(.Bytes))
+    vm.def_primitive("random_seed", .Random(.Seed))
+    vm.def_primitive("random_srand", .Random(.SRand))
+    vm.def_primitive("random_new_seed", .Random(.NewSeed))
     vm.function("srand", .Random(.SRand), 0, 1)
     vm.function("rand", .Random(.KernelRand), 0, 1)
 }
 
-pub const RANDOM_RUBY: str = ""
+pub const RANDOM_RUBY: str = r##"
+class Random::Base
+  def initialize(seed = (missing = true; nil))
+    missing ? Primitive.random_initialize(self) : Primitive.random_initialize(self, seed)
+  end
+end
+
+class Random
+  def self.rand(limit = (missing = true; nil))
+    missing ? Primitive.random_rand(self) : Primitive.random_rand(self, limit)
+  end
+
+  def self.bytes(count)
+    Primitive.random_bytes(self, count)
+  end
+
+  def self.seed
+    Primitive.random_seed(self)
+  end
+
+  def self.srand(seed = (missing = true; nil))
+    missing ? Primitive.random_srand(self) : Primitive.random_srand(self, seed)
+  end
+
+  def self.new_seed
+    Primitive.random_new_seed(self)
+  end
+
+  def self.urandom(count)
+    Primitive.random_urandom(self, count)
+  end
+end
+"##
 
 pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -118,29 +172,33 @@ pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.check_frozen(me)?
             let seed = if args.count == 0 { new_seed(mut vm) } else { vm.to_integer(first)? }
             seed_with(mut vm, me, seed)
-            .Nil
+            me
         },
         .Rand => {
             let from = random_source(mut vm, me)
-            if args.count == 0 { return .Flo(random_unit(mut vm, from, false)) }
+            if args.count == 0 { return .Flo(random_unit(mut vm, from, false)?) }
             random_below(mut vm, from, first)?
         },
         .KernelRand => {
             let from = random_source(mut vm, .Nil)
-            if vm.heap.body(first) is .Range(r) { return random_in(mut vm, from, vm.heap.ranges[r])? }
+            if vm.heap.body(first) is .Range(r) {
+                let drawn = random_in(mut vm, from, vm.heap.ranges[r])?
+                if !(drawn is .False) { return drawn }
+            }
             let most = if first is .Nil { Val.Int(0) } else { vm.to_integer(first)? }
-            if most is .Int(0) { return .Flo(random_unit(mut vm, from, false)) }
+            if most is .Int(0) { return .Flo(random_unit(mut vm, from, false)?) }
             if vm.int_compare(most, .Int(0)) is .Less { most = vm.int_arith(.Sub, .Int(0), most)? }
-            random_integer(mut vm, from, vm.int_arith(.Sub, most, .Int(1))?)
+            random_integer(mut vm, from, vm.int_arith(.Sub, most, .Int(1))?)?
         },
-        .Bytes => {
-            let count = vm.to_i64(first)?
+        .Bytes | .URandom => {
+            let count = if f is .URandom { vm.to_i64(first)? } else { random_count(mut vm, first)? }
             if count < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative string size (or size too big)") }
             if count.to_u64() > RString.MAX_LEN { fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory") }
+            if f is .URandom { return vm.heap.new_string(Cls.STRING, RString { bytes: Host.random(count.to_u64()), encoding: .Binary }) }
             let from = random_source(mut vm, me)
             let out: Vec<u8> = []
             while out.len() < count.to_u64() {
-                let word = random_word(mut vm, from)
+                let word = random_word(mut vm, from)?
                 for i in 0u32..4 { if out.len() < count.to_u64() { out.push((word >> (8 * i) & 0xff).to_u8()) } }
             }
             vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: .Binary })
@@ -150,12 +208,13 @@ pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.ivar_get(from, vm.symbols.intern("seed")).or_nil()
         },
         .Equal => {
+            if me.same(first) { return .True }
             if vm.class_of(me) != vm.class_of(first) { return .False }
             let a = vm.data_at(me)
             let b = vm.data_at(first)
             if a == NONE || b == NONE { return .False }
             match (vm.heap.data[a], vm.heap.data[b]) {
-                (.Random(x), .Random(y)) => Val.bool(x.next == y.next && x.state == y.state),
+                (.Random(x), .Random(y)) => Val.bool(x.next == y.next && x.state == y.state && vm.int_compare(vm.ivar_get(me, vm.symbols.intern("seed")), vm.ivar_get(first, vm.symbols.intern("seed"))) is .Equal),
                 _ => .False,
             }
         },
@@ -168,6 +227,33 @@ pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             seed_with(mut vm, from, seed)
             old
         },
+        .Copy => {
+            if me.same(first) { return me }
+            vm.check_frozen(me)?
+            if vm.class_of(me) != vm.class_of(first) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            let from = random_source(mut vm, first)
+            vm.set_data(me, vm.heap.data[vm.data_at(from)].clone())
+            vm.ivar_set(me, vm.symbols.intern("seed"), vm.ivar_get(from, vm.symbols.intern("seed")))
+            me
+        },
+        .Number => {
+            let from = random_source(mut vm, me)
+            if args.count == 0 || first is .Nil { return .Flo(random_unit(mut vm, from, false)?) }
+            let out = random_limit(mut vm, from, first)?
+            if out is .Nil { return .Flo(random_unit(mut vm, from, false)?) }
+            if out is .False { fail invalid_limit(mut vm, first)? }
+            out
+        },
+        .State | .Left | .Dump => {
+            let from = random_source(mut vm, me)
+            let .Random(t) = vm.heap.data[vm.data_at(from)] else { return .Nil }
+            let left = Val.Int((625 - t.next).to_i64())
+            if f is .Left { return left }
+            let state = vm.int_from_words(t.state, false)
+            if f is .State { return state }
+            vm.new_array([state, left, vm.ivar_get(from, vm.symbols.intern("seed"))])
+        },
+        .Load => random_load(mut vm, me, first)?,
         .NewSeed => new_seed(mut vm),
     }
 }
@@ -175,7 +261,14 @@ pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } f
 /// The object whose generator to use: `me` if it has one, otherwise the one behind `rand`, which is
 /// made when it is first needed and kept in a hidden global variable.
 priv fn random_source(mut vm: Vm, me: Val) -> Val needs { Host } {
-    if vm.data_at(me) != NONE { return me }
+    if random_has_state(vm, me) { return me }
+    if vm.is_a(me, Cls.RANDOM) {
+        seed_with(mut vm, me, new_seed(mut vm))
+        return me
+    }
+    if !(me is .Nil) {
+        if !(me is .Obj(c) && vm.is_class(me) && vm.inherits(c, Cls.RANDOM)) { return me }
+    }
     let name = vm.symbols.intern("random")
     if vm.globals.get_cloned(name) is .Some(known) { return known }
     let made = vm.heap.new_object(Cls.RANDOM)
@@ -209,14 +302,27 @@ priv fn seed_with(mut vm: Vm, on: Val, seed: Val) {
 
 // Drawing. The generator changes, so it is taken out of the object and put back.
 
-priv fn random_word(mut vm: Vm, from: Val) -> u32 {
+priv fn random_word(mut vm: Vm, from: Val) -> u32 needs { Host } fails { Unwind } {
+    if !random_has_state(vm, from) {
+        let bytes = random_raw(mut vm, from, 4)?
+        return random_unpack(bytes, 0)
+    }
     let .Random(t) = move vm.take_data(from) else { return 0 }
     let word = t.word()
     vm.set_data(from, .Random(t))
     word
 }
 
-priv fn random_unit(mut vm: Vm, from: Val, closed: bool) -> f64 {
+priv fn random_unit(mut vm: Vm, from: Val, closed: bool) -> f64 needs { Host } fails { Unwind } {
+    if !random_has_state(vm, from) {
+        let bytes = random_raw(mut vm, from, 8)?
+        let a = random_unpack(bytes, 0).to_u64()
+        let b = random_unpack(bytes, 4).to_u64()
+        if !closed { return ((a >> 5) * 67108864 + (b >> 6)).to_f64() / 9007199254740992.0 }
+        let x = (a << 32) | b
+        let low = x << 53
+        return ((x >> 11) + (if low.wrapping_add(x) < low { 1u64 } else { 0 })).to_f64() / 9007199254740992.0
+    }
     let .Random(t) = move vm.take_data(from) else { return 0.0 }
     let unit = t.unit(closed)
     vm.set_data(from, .Random(t))
@@ -224,12 +330,35 @@ priv fn random_unit(mut vm: Vm, from: Val, closed: bool) -> f64 {
 }
 
 /// An integer from 0 up to and including `most`, which is not negative.
-priv fn random_integer(mut vm: Vm, from: Val, most: Val) -> Val {
-    if most is .Int(n) {
+priv fn random_integer(mut vm: Vm, from: Val, most: Val) -> Val needs { Host } fails { Unwind } {
+    vm.root(most)
+    if most is .Int(n) && random_has_state(vm, from) {
         let .Random(t) = move vm.take_data(from) else { return .Nil }
         let drawn = t.up_to(n.to_u64())
         vm.set_data(from, .Random(t))
         return .Int(drawn.to_i64())
+    }
+    if !random_has_state(vm, from) && most is .Int(n) && n <= 4611686018427387903 {
+        if n == 0 { return .Int(0) }
+        let limit = n.to_u64()
+        let width = 64 - limit.leading_zeros()
+        let mask = std.u64.MAX >> limit.leading_zeros()
+        let count: i64 = if width > 32 { 8 } else { 4 }
+        let full = if count == 8 { std.u64.MAX } else { 0xffff_ffffu64 }
+        let bits: u64 = 0
+        let rest: u64 = 0
+        loop {
+            if mask & ~rest != 0 {
+                let bytes = random_raw(mut vm, from, count)?
+                bits = random_unpack(bytes, 0).to_u64()
+                if count == 8 { bits |= random_unpack(bytes, 4).to_u64() << 32 }
+                rest = full
+            }
+            let drawn = bits & mask
+            bits >>= width
+            rest >>= width
+            if drawn <= limit { return .Int(drawn.to_i64()) }
+        }
     }
     // Word by word from the top, and again when it comes out too big.
     let limit: Vec<u32> = []
@@ -237,6 +366,25 @@ priv fn random_integer(mut vm: Vm, from: Val, most: Val) -> Val {
     while !rest.is_zero() {
         limit.push((rest.to_u64_wrapping() & 0xffff_ffff).to_u32())
         rest = rest.shr(32)
+    }
+    if !random_has_state(vm, from) {
+        let mask = std.u32.MAX >> limit[limit.len() - 1].leading_zeros()
+        loop {
+            let bytes = random_raw(mut vm, from, (limit.len() * 4).to_i64())?
+            let words: Vec<u32> = Vec.filled(limit.len(), 0u32)
+            let equal = true
+            let over = false
+            for i in 0..limit.len() {
+                let at = limit.len() - 1 - i
+                let word = random_unpack(bytes, i * 4) & (if i == 0 { mask } else { std.u32.MAX })
+                words[at] = word
+                if equal {
+                    if word > limit[at] { over = true }
+                    if word != limit[at] { equal = false }
+                }
+            }
+            if !over { return vm.int_from_words(words, false) }
+        }
     }
     loop {
         let words: Vec<u32> = Vec.filled(limit.len(), 0u32)
@@ -249,7 +397,7 @@ priv fn random_integer(mut vm: Vm, from: Val, most: Val) -> Val {
             if mask == 0 { if limit[i] != 0 { mask = std.u32.MAX >> limit[i].leading_zeros() } } else { mask = std.u32.MAX }
             let word: u32 = 0
             if mask != 0 {
-                word = random_word(mut vm, from) & mask
+                word = random_word(mut vm, from)? & mask
                 if equal {
                     if word > limit[i] { over = true }
                     if word < limit[i] { equal = false }
@@ -269,41 +417,136 @@ priv fn invalid_limit(mut vm: Vm, v: Val) -> Unwind needs { Host } fails { Unwin
 /// `Random#rand` with an argument: a float below a float, something in a range, or an integer below
 /// an integer.
 priv fn random_below(mut vm: Vm, from: Val, most: Val) -> Val needs { Host } fails { Unwind } {
-    if vm.heap.body(most) is .Range(r) {
-        let v = random_in(mut vm, from, vm.heap.ranges[r])?
-        if v is .Nil { fail invalid_limit(mut vm, most)? }
-        return v
+    let out = random_limit(mut vm, from, most)?
+    if out is .Nil { fail invalid_limit(mut vm, most)? }
+    if out is .False { let _ = random_count(mut vm, most)? }
+    out
+}
+
+priv fn random_limit(mut vm: Vm, from: Val, most: Val) -> Val needs { Host } fails { Unwind } {
+    if most is .Nil { return .Nil }
+    if !(most is .Flo(_)) {
+        let n = if vm.is_integer(most) { most } else {
+            if vm.check_call(most, Id.TO_INT)? is .Some(v) {
+                vm.root(v)
+                if vm.is_integer(v) { v } else { Val.Undef }
+            } else { Val.Undef }
+        }
+        if !(n is .Undef) {
+            if !(vm.int_compare(n, .Int(0)) is .Greater) { return .Nil }
+            return random_integer(mut vm, from, vm.int_arith(.Sub, n, .Int(1))?)?
+        }
     }
-    if most is .Flo(f) {
+    let float = if most is .Flo(_) { most } else if vm.is_a(most, Cls.NUMERIC) {
+        if vm.check_call(most, Id.TO_F)? is .Some(v) {
+            if v is .Flo(_) { v } else { Val.Undef }
+        } else { Val.Undef }
+    } else { Val.Undef }
+    if float is .Flo(f) {
         if !f.is_finite() { fail vm.system_error("EDOM", "") }
-        if f < 0.0 { fail invalid_limit(mut vm, most)? }
-        return .Flo(random_unit(mut vm, from, false) * (if f > 0.0 { f } else { 1.0 }))
+        if f < 0.0 { return .Nil }
+        return .Flo(random_unit(mut vm, from, false)? * (if f > 0.0 { f } else { 1.0 }))
     }
-    if most is .Nil { fail invalid_limit(mut vm, most)? }
-    let n = vm.to_integer(most)?
-    if !(vm.int_compare(n, .Int(0)) is .Greater) { fail invalid_limit(mut vm, most)? }
-    random_integer(mut vm, from, vm.int_arith(.Sub, n, .Int(1))?)
+    if vm.heap.body(most) is .Range(r) { return random_in(mut vm, from, vm.heap.ranges[r])? }
+    .False
+}
+
+priv fn random_count(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
+    vm.to_i64(vm.to_integer(v)?)?
+}
+
+priv fn random_load(mut vm: Vm, me: Val, dump: Val) -> Val needs { Host } fails { Unwind } {
+    vm.check_frozen(me)?
+    let .Array(a) = vm.heap.body(dump) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.type_text(dump)} (expected Array)") }
+    let n = vm.heap.arrays[a].len()
+    if n < 1 || n > 3 { fail vm.raise(Cls.ARGUMENT_ERROR, "wrong dump data") }
+    let state = vm.to_integer(vm.heap.arrays[a].get(0))?
+    let rest = vm.int_of(state).to_big().abs()
+    let words: Vec<u32> = []
+    for _ in 0..624 {
+        words.push((rest.to_u64_wrapping() & 0xffff_ffff).to_u32())
+        rest = rest.shr(32)
+    }
+    let at = vm.data_at(me)
+    let next = if at != NONE && vm.heap.data[at] is .Random(t) { t.next } else { 624 }
+    vm.set_data(me, .Random(Twister { state: words, next }))
+    let left_value = if n >= 2 { vm.heap.arrays[a].get(1) } else { Val.Int(1) }
+    let left = if vm.heap.body(left_value) is .Big(_) {
+        let big = vm.int_of(left_value).to_big().abs()
+        if !big.shr(64).is_zero() { fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'unsigned long'") }
+        625i64
+    } else { vm.to_i64(left_value)? }
+    if left < 1 || left > 624 { fail vm.raise(Cls.ARGUMENT_ERROR, "wrong value") }
+    let .Random(t) = move vm.take_data(me) else { return .Nil }
+    t.next = 625 - left.to_u64()
+    vm.set_data(me, .Random(t))
+    let seed = if n == 3 { vm.to_integer(vm.heap.arrays[a].get(2))? } else { Val.Int(0) }
+    vm.ivar_set(me, vm.symbols.intern("seed"), seed)
+    me
 }
 
 /// A number in a range of numbers, or `nil` when there is none.
-priv fn random_in(mut vm: Vm, from: Val, range: RRange) -> Val fails { Unwind } {
-    if !vm.is_real(range.first) || !vm.is_real(range.last) { fail vm.system_error("EDOM", "") }
-    if vm.is_integer(range.first) && vm.is_integer(range.last) {
-        let most = vm.int_arith(.Sub, range.last, range.first)?
-        if range.exclusive { most = vm.int_arith(.Sub, most, .Int(1))? }
-        if vm.int_compare(most, .Int(0)) is .Less { return .Nil }
-        return vm.int_arith(.Add, range.first, random_integer(mut vm, from, most))?
+priv fn random_in(mut vm: Vm, from: Val, range: RRange) -> Val needs { Host } fails { Unwind } {
+    if range.first is .Nil || range.last is .Nil { fail vm.system_error("EDOM", "") }
+    let width_value = if vm.is_integer(range.first) && vm.is_integer(range.last) {
+        vm.int_arith(.Sub, range.last, range.first)?
+    } else {
+        let minus = vm.symbols.intern("-")
+        if !vm.responds(range.last, minus)? { return .False }
+        vm.call(range.last, minus, [range.first])?
     }
-    let low = vm.real_to_float(range.first)
-    let high = vm.real_to_float(range.last)
-    if !low.is_finite() || !high.is_finite() { fail vm.system_error("EDOM", "") }
-    let width = high - low
-    if !width.is_finite() {
-        // Too wide for a float: at half the size, from the middle.
-        if low > high { return .Nil }
+    vm.root(width_value)
+    let integer = if vm.is_integer(width_value) { width_value } else if !(width_value is .Flo(_)) {
+        if vm.check_call(width_value, Id.TO_INT)? is .Some(v) {
+            if vm.is_integer(v) { v } else { Val.Undef }
+        } else { Val.Undef }
+    } else { Val.Undef }
+    if !(integer is .Undef) {
+        let most = if range.exclusive { vm.int_arith(.Sub, integer, .Int(1))? } else { integer }
+        if vm.int_compare(most, .Int(0)) is .Less { return .Nil }
+        let drawn = random_integer(mut vm, from, most)?
+        if vm.is_integer(range.first) { return vm.int_arith(.Add, range.first, drawn)? }
+        vm.root(drawn)
+        return vm.call(range.first, Id.ADD, [drawn])?
+    }
+    let float = if width_value is .Flo(_) { width_value } else if vm.is_a(width_value, Cls.NUMERIC) {
+        if vm.check_call(width_value, Id.TO_F)? is .Some(v) { v } else { Val.Undef }
+    } else { Val.Undef }
+    let .Flo(width) = float else { return .Nil }
+    if width.is_nan() { fail vm.system_error("EDOM", "") }
+    if width.is_infinite() {
+        let low_value = vm.call(range.first, Id.TO_F, [])?
+        let high_value = vm.call(range.last, Id.TO_F, [])?
+        let .Flo(low) = low_value else { fail vm.wrong_conversion(range.first, Id.TO_F, "Float", low_value) }
+        let .Flo(high) = high_value else { fail vm.wrong_conversion(range.last, Id.TO_F, "Float", high_value) }
+        if !low.is_finite() || !high.is_finite() { fail vm.system_error("EDOM", "") }
         let half = high / 2.0 - low / 2.0
-        return .Flo((random_unit(mut vm, from, !range.exclusive) - 0.5) * half * 2.0 + (high / 2.0 + low / 2.0))
+        if half <= 0.0 { return .Nil }
+        return .Flo((random_unit(mut vm, from, !range.exclusive)? - 0.5) * half * 2.0 + (high / 2.0 + low / 2.0))
     }
     if width < 0.0 || (width == 0.0 && range.exclusive) { return .Nil }
-    .Flo(low + random_unit(mut vm, from, !range.exclusive) * width)
+    let drawn = Val.Flo(if width == 0.0 { 0.0 } else { random_unit(mut vm, from, !range.exclusive)? * width })
+    if vm.is_real(range.first) { return .Flo(vm.real_to_float(range.first) + (if drawn is .Flo(x) { x } else { 0.0 })) }
+    vm.call(range.first, Id.ADD, [drawn])?
+}
+
+priv fn random_raw(mut vm: Vm, from: Val, count: i64) -> Vec<u8> needs { Host } fails { Unwind } {
+    let raw = vm.call(from, vm.symbols.intern("bytes"), [.Int(count)])?
+    let .String(s) = vm.heap.body(raw) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.type_text(raw)} (expected String)") }
+    let bytes = vm.heap.strings[s].bytes.clone()
+    let n = bytes.len()
+    if n < count.to_u64() { fail vm.raise(Cls.RANGE_ERROR, "random data too short $n") }
+    if n > count.to_u64() { fail vm.raise(Cls.RANGE_ERROR, "random data too long $n") }
+    bytes
+}
+
+priv fn random_unpack(bytes: [u8], offset: u64) -> u32 {
+    let word: u32 = 0
+    for i in 0..4 { word |= (if offset + i < bytes.len() { bytes[offset + i] } else { 0u8 }).to_u32() << (i.to_u32() * 8) }
+    word
+}
+
+priv fn random_has_state(vm: Vm, from: Val) -> bool {
+    let at = vm.data_at(from)
+    at != NONE && vm.heap.data[at] is .Random(_)
 }

@@ -3,8 +3,8 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum RationalFn {
-    Add, Sub, Mul, Div, Mod, Pow, Negate, Equal, Order(IntegerFn), Compare, Hash, ToS, Inspect, Numerator, Denominator, ToI, ToF, ToR, Floor
-    Ceil, Round, Abs, Coerce, Make
+    Add, Sub, Mul, Div, Fdiv, Mod, Pow, Negate, Equal, Order(IntegerFn), Compare, Hash, ToS, Inspect, Numerator, Denominator, ToI, ToF, ToR, Floor
+    Ceil, Round, Truncate, Abs, Positive, Negative, Dump, Coerce, Make
 }
 
 pub fn RationalFn.define(mut vm: Vm) {
@@ -14,6 +14,7 @@ pub fn RationalFn.define(mut vm: Vm) {
     vm.def(c, "*", .Rational(.Mul), 1, 1)
     vm.def(c, "/", .Rational(.Div), 1, 1)
     vm.def(c, "quo", .Rational(.Div), 1, 1)
+    vm.def(c, "fdiv", .Rational(.Fdiv), 1, 1)
     vm.def(c, "%", .Rational(.Mod), 1, 1)
     vm.def(c, "**", .Rational(.Pow), 1, 1)
     vm.def(c, "-@", .Rational(.Negate), 0, 0)
@@ -31,18 +32,64 @@ pub fn RationalFn.define(mut vm: Vm) {
     vm.def(Cls.INTEGER, "numerator", .Rational(.Numerator), 0, 0)
     vm.def(Cls.INTEGER, "denominator", .Rational(.Denominator), 0, 0)
     vm.def(c, "to_i", .Rational(.ToI), 0, 0)
-    vm.def(c, "truncate", .Rational(.ToI), 0, 0)
+    vm.def(c, "truncate", .Rational(.Truncate), 0, 1)
     vm.def(c, "to_f", .Rational(.ToF), 0, 0)
     vm.def(c, "to_r", .Rational(.ToR), 0, 0)
-    vm.def(c, "floor", .Rational(.Floor), 0, 0)
-    vm.def(c, "ceil", .Rational(.Ceil), 0, 0)
-    vm.def(c, "round", .Rational(.Round), 0, 0)
+    vm.def(c, "floor", .Rational(.Floor), 0, 1)
+    vm.def(c, "ceil", .Rational(.Ceil), 0, 1)
+    vm.def_keywords(c, "round", .Rational(.Round), 0, NONE)
     vm.def(c, "abs", .Rational(.Abs), 0, 0)
+    vm.def(c, "magnitude", .Rational(.Abs), 0, 0)
+    vm.def(c, "positive?", .Rational(.Positive), 0, 0)
+    vm.def(c, "negative?", .Rational(.Negative), 0, 0)
+    vm.def_private(c, "marshal_dump", .Rational(.Dump), 0, 0)
     vm.def(c, "coerce", .Rational(.Coerce), 1, 1)
-    vm.function("Rational", .Rational(.Make), 1, 2)
+    vm.function_keywords("Rational", .Rational(.Make), 1, 2)
 }
 
-pub const RATIONAL_RUBY: str = ""
+pub const RATIONAL_RUBY: str = r##"
+class Rational
+  class << self
+    undef_method :allocate
+  end
+
+  def rationalize(eps = (missing = true; nil))
+    return self if missing
+    e = eps.abs
+    rat = abs
+    a = rat - e
+    b = rat + e
+    return self if a == b
+    p0 = 0
+    p1 = 1
+    q0 = 1
+    q1 = 0
+    loop do
+      c = a.ceil
+      if c < b
+        p = c * p1 + p0
+        q = c * q1 + q0
+        return Rational(negative? ? -p : p, q)
+      end
+      k = c - 1
+      p2 = k * p1 + p0
+      q2 = k * q1 + q0
+      t = 1 / (b - k)
+      b = 1 / (a - k)
+      a = t
+      p0 = p1
+      q0 = q1
+      p1 = p2
+      q1 = q2
+    end
+  end
+
+  def self.convert(*args)
+    Rational(*args)
+  end
+  private_class_method :convert
+end
+"##
 
 pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -53,21 +100,65 @@ pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host
         .Sub => vm.number_arith(.Sub, me, other, Id.SUB)?,
         .Mul => vm.number_arith(.Mul, me, other, Id.MUL)?,
         .Div => vm.number_arith(.Div, me, other, Id.DIV)?,
+        .Fdiv => {
+            if vm.equal(other, .Int(0))? { return .Flo(ruby.num.float_div(vm.real_to_float(me), 0.0)) }
+            let result = vm.number_arith(.Div, me, other, Id.DIV)?
+            if vm.heap.body(result) is .Rational(_) { return .Flo(vm.real_to_float(result)) }
+            if result is .Flo(_) { return result }
+            return vm.then_call(args, result, Id.TO_F, [], 0, .None)?
+        },
         .Mod => vm.number_arith(.Mod, me, other, Id.MOD)?,
-        .Pow => vm.number_pow(me, other)?,
+        .Pow => {
+            if vm.heap.body(other) is .Complex(p) {
+                let pair = vm.heap.pairs[p]
+                if vm.is_real(pair.first) && vm.is_real(pair.second) && vm.real_compare(pair.first, .Int(0))? is .Some(.Equal) && vm.real_compare(pair.second, .Int(0))? is .Some(.Equal) {
+                    return vm.heap.new_rational(.Int(1), .Int(1))
+                }
+                if n is .Int(1) && d is .Int(1) { return me }
+            }
+            let exponent = other
+            if vm.heap.body(other) is .Rational(_) {
+                let (en, ed) = vm.ratio(other)
+                if ed is .Int(1) { exponent = en }
+            }
+            if vm.is_integer(exponent) || vm.heap.body(exponent) is .Rational(_) {
+                if exponent is .Int(0) { return vm.heap.new_rational(.Int(1), .Int(1)) }
+                if n is .Int(1) && d is .Int(1) { return me }
+                if n is .Int(0) {
+                    if vm.is_negative(vm.ratio(exponent).0) { fail vm.raise(Cls.ZERO_DIVISION_ERROR, "divided by 0") }
+                    return me
+                }
+                if n is .Int(-1) && d is .Int(1) && vm.is_integer(exponent) {
+                    return vm.heap.new_rational(if vm.int_of(exponent).is_odd() { .Int(-1) } else { .Int(1) }, .Int(1))
+                }
+                if vm.is_integer(exponent) && !(exponent is .Int(i) && i >= -4611686018427387904 && i <= 4611686018427387903) {
+                    fail vm.raise(Cls.ARGUMENT_ERROR, "exponent is too large")
+                }
+            }
+            vm.number_pow(me, exponent)?
+        },
         .Negate => vm.heap.new_rational(vm.int_arith(.Sub, .Int(0), n)?, d),
         .Equal => {
             if vm.is_real(other) { return Val.bool(vm.real_compare(me, other)? is .Some(.Equal)) }
-            Val.bool(other is .Obj(_) && !(vm.heap.body(other) is .String(_)) && vm.call(other, Id.EQ, [me])?.truthy())
+            Val.bool(vm.call(other, Id.EQ, [me])?.truthy())
         },
         .Order(which) => vm.number_order(which, me, other)?,
         .Compare => {
             if vm.is_real(other) { return order_value(vm.real_compare(me, other)?) }
-            vm.coerced(me, other, Id.CMP, false)?
+            if other is .Obj(_) && vm.responds(other, Id.COERCE)? {
+                let pair = vm.call(other, Id.COERCE, [me])?
+                if pair is .Nil { return .Nil }
+                vm.root(pair)
+                if vm.heap.body(pair) is .Array(a) && vm.heap.arrays[a].len() == 2 {
+                    return vm.call(vm.heap.arrays[a].get(0), Id.CMP, [vm.heap.arrays[a].get(1)])?
+                }
+                fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]")
+            }
+            .Nil
         },
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
-        .ToS => vm.new_str("${vm.int_text(n, 10)}/${vm.int_text(d, 10)}"),
-        .Inspect => vm.new_str("(${vm.int_text(n, 10)}/${vm.int_text(d, 10)})"),
+        .ToS => vm.new_ascii(std.bytes.of_str("${vm.int_text(n, 10)}/${vm.int_text(d, 10)}")),
+        .Inspect => vm.new_ascii(std.bytes.of_str("(${vm.int_text(n, 10)}/${vm.int_text(d, 10)})")),
         .Numerator => n,
         .Denominator => d,
         .ToI => {
@@ -77,33 +168,199 @@ pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host
         },
         .ToF => .Flo(vm.real_to_float(me)),
         .ToR => me,
-        .Floor => vm.int_arith(.Div, n, d)?,
-        .Ceil => vm.int_arith(.Sub, .Int(0), vm.int_arith(.Div, vm.int_arith(.Sub, .Int(0), n)?, d)?)?,
-        .Round => {
-            // Halves go away from zero.
-            let negative = vm.int_compare(n, .Int(0)) is .Less
-            let size = if negative { vm.int_arith(.Sub, .Int(0), n)? } else { n }
-            let twice = vm.int_arith(.Add, vm.int_arith(.Mul, size, .Int(2))?, d)?
-            let q = vm.int_arith(.Div, twice, vm.int_arith(.Mul, d, .Int(2))?)?
-            if negative { vm.int_arith(.Sub, .Int(0), q)? } else { q }
-        },
+        .Floor | .Ceil | .Round | .Truncate => rational_round(f, mut vm, args)?,
+        .Positive => Val.bool(vm.int_compare(n, .Int(0)) is .Greater),
+        .Negative => Val.bool(vm.int_compare(n, .Int(0)) is .Less),
+        .Dump => vm.new_array([n, d]),
         .Abs => if vm.int_compare(n, .Int(0)) is .Less { vm.heap.new_rational(vm.int_arith(.Sub, .Int(0), n)?, d) } else { me },
         .Coerce => {
             if vm.is_integer(other) { return vm.new_array([vm.heap.new_rational(other, .Int(1)), me]) }
             if other is .Flo(_) { return vm.new_array([other, .Flo(vm.real_to_float(me))]) }
-            vm.new_array([other, me])
+            if vm.heap.body(other) is .Rational(_) { return vm.new_array([other, me]) }
+            if vm.heap.body(other) is .Complex(p) {
+                let pair = vm.heap.pairs[p]
+                if vm.is_real(pair.second) && !(pair.second is .Flo(_)) && vm.real_compare(pair.second, .Int(0))? is .Some(.Equal) {
+                    let real = exact(mut vm, pair.first, false)?
+                    return vm.new_array([if vm.is_integer(real) { vm.heap.new_rational(real, .Int(1)) } else { real }, me])
+                }
+                return vm.new_array([other, vm.heap.new_complex(me, .Int(0))])
+            }
+            let kind = vm.class_text(vm.class_of(other))
+            fail vm.raise(Cls.TYPE_ERROR, "$kind can't be coerced into Rational")
         },
         .Make => {
-            let bottom = if args.count > 1 { vm.arg(args, 1) } else { Val.Int(1) }
-            let top = exact(mut vm, other)?
-            vm.ratio_arith(.Div, top, exact(mut vm, bottom)?)?
+            let loud = vm.named(args, ["exception"])?[0]
+            let result: Result<Val, Unwind> = try rational_make(mut vm, args)
+            match result {
+                .Ok(v) => v,
+                .Err(u) => {
+                    if loud is .False && u is .Raise(e) && (vm.is_a(e, Cls.TYPE_ERROR) || vm.is_a(e, Cls.ARGUMENT_ERROR)) { return .Nil }
+                    fail u
+                },
+            }
         },
     }
 }
 
-priv fn exact(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+priv fn rational_make(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let bottom = if args.count > 1 { vm.arg(args, 1) } else { Val.Int(1) }
+    if vm.arg(args, 0) is .Nil || bottom is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Rational") }
+    let quiet = vm.named(args, ["exception"])?[0] is .False
+    let top = rational_part(mut vm, vm.arg(args, 0), quiet, args.count > 1)?
+    if top is .Nil { return .Nil }
+    vm.root(top)
+    let den = rational_part(mut vm, bottom, quiet, true)?
+    if den is .Nil { return .Nil }
+    if vm.heap.body(top) is .Rational(_) && vm.real_compare(den, .Int(1))? is .Some(.Equal) { return top }
+    vm.ratio_arith(.Div, top, den)?
+}
+
+priv fn rational_part(mut vm: Vm, v: Val, quiet: bool, pair: bool) -> Val needs { Host } fails { Unwind } {
+    let result: Result<Val, Unwind> = try exact(mut vm, v, pair)
+    match result {
+        .Ok(r) => r,
+        .Err(u) => {
+            if quiet && vm.heap.body(v) is .String(_) && u is .Raise(e) && vm.is_a(e, Cls.ZERO_DIVISION_ERROR) { return .Nil }
+            fail u
+        },
+    }
+}
+
+priv fn exact(mut vm: Vm, input: Val, pair_mode: bool) -> Val needs { Host } fails { Unwind } {
+    let v = input
+    while vm.heap.body(v) is .Complex(p) {
+        let pair = vm.heap.pairs[p]
+        if !vm.is_real(pair.second) || !(vm.real_compare(pair.second, .Int(0))? is .Some(.Equal)) { break }
+        v = pair.first
+    }
+    if vm.heap.body(v) is .String(_) { return rational_string(mut vm, v)? }
     if v is .Flo(_) { return vm.call(v, vm.symbols.intern("to_r"), [])? }
     if vm.is_real(v) { return v }
+    let id = vm.symbols.intern("to_r")
+    if vm.check_call(v, id)? is .Some(r) {
+        if vm.heap.body(r) is .Rational(_) { return r }
+        fail vm.wrong_conversion(v, id, "Rational", r)
+    }
+    let converted: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_INT)
+    if converted is .Ok(.Some(i)) && vm.is_integer(i) { return i }
+    if pair_mode && !vm.is_a(v, Cls.NUMERIC) { fail vm.raise(Cls.TYPE_ERROR, "not an integer") }
     let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Rational")
+}
+
+// Parse decimal parts without passing through a Float, which would lose precision.
+priv fn rational_string(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    let text = std.text.from_utf8_lossy(vm.bytes_of(v)).trim()
+    let parts = text.split("/")
+    if parts.len() == 1 || (parts.len() == 2 && !parts[1].starts_with("-") && !parts[1].starts_with("+")) {
+        let top = decimal_ratio(mut vm, parts[0])?
+        if top is .Some(a) {
+            vm.root(a)
+            if parts.len() == 1 { return a }
+            if decimal_ratio(mut vm, parts[1])? is .Some(b) {
+                return vm.ratio_arith(.Div, a, b)?
+            }
+        }
+    }
+    let shown = std.text.from_utf8_lossy(vm.inspect(v)?)
+    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for convert(): $shown")
+}
+
+priv fn decimal_ratio(mut vm: Vm, text: str) -> Option<Val> fails { Unwind } {
+    let at: u64 = 0
+    let negative = false
+    if text.len() > 0 && (text.byte(0) == '+' || text.byte(0) == '-') {
+        negative = text.byte(0) == '-'
+        at = 1
+    }
+    let digits: Vec<u8> = []
+    let fraction: i64 = 0
+    let dot = false
+    let last_digit = false
+    while at < text.len() {
+        let ch = text.byte(at)
+        if ch >= '0' && ch <= '9' {
+            digits.push(ch)
+            if dot { fraction += 1 }
+            last_digit = true
+        } else if ch == '_' {
+            if !last_digit || at + 1 >= text.len() || text.byte(at + 1) < '0' || text.byte(at + 1) > '9' { return .None }
+            last_digit = false
+        } else if ch == '.' && !dot {
+            dot = true
+            last_digit = false
+        } else { break }
+        at += 1
+    }
+    if digits.is_empty() { return .None }
+    let exponent: i64 = 0
+    if at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        let start = at
+        if at < text.len() && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+        let first = at
+        while at < text.len() && ((text.byte(at) >= '0' && text.byte(at) <= '9') || text.byte(at) == '_') { at += 1 }
+        if at == first { return .None }
+        let exp = ruby.text.string_to_integer(std.bytes.of_str(text[start..at]), .UsAscii, 10) catch { ruby.num.RubyError { .. } => return .None }
+        exponent = exp.to_i64() ?? (if exp.is_negative() { -4611686018427387904 } else { 4611686018427387904 })
+    }
+    if at != text.len() { return .None }
+    if exponent > 4611686018427387903 { fail vm.raise(Cls.FLOAT_DOMAIN_ERROR, if negative { "-Infinity" } else { "Infinity" }) }
+    if exponent <= -4611686018427387904 { return .Some(vm.heap.new_rational(.Int(0), .Int(1))) }
+    let n = ruby.text.string_to_integer(digits, .UsAscii, 10) catch { e => fail vm.ruby_error(e) }
+    if negative { n = n.neg() }
+    let scale = fraction - exponent
+    let power = ruby.num.Int.pow(.Small(10), .Small(if scale < 0 { -scale } else { scale })) catch { e => fail vm.ruby_error(e) }
+    let .Int(unit) = power else { return .None }
+    if scale < 0 {
+        n = n.mul(unit) catch { e => fail vm.ruby_error(e) }
+        return .Some(vm.heap.new_rational(vm.int_val(n), .Int(1)))
+    }
+    .Some(vm.reduced_rational(vm.int_val(n), vm.int_val(unit)))
+}
+
+// Use owned numeric parts so conversions cannot leave intermediate heap values unrooted.
+priv fn rational_round(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let how: ruby.num.Rounding = match f { .Floor => .Floor, .Ceil => .Ceil, .Truncate => .Truncate, _ => .Round(.Up) }
+    let way = how
+    if f is .Round {
+        let half = vm.named(args, ["half"])?[0]
+        if !(half is .Undef | .Nil) {
+            let name = if half is .Sym(id) { vm.symbols.text(id) } else { std.text.from_utf8_lossy(vm.bytes_of(vm.string_or_undef(half)?)) }
+            way = match std.text.ascii_lower_str(name) {
+                "up" => .Round(.Up), "down" => .Round(.Down), "even" => .Round(.Even),
+                _ => {
+                    let text = std.text.from_utf8_lossy(vm.bytes_of(vm.to_s(half)?))
+                    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid rounding mode: $text")
+                },
+            }
+        }
+    }
+    if args.count > 1 { fail vm.wrong_arguments(args.count, 0, 1) }
+    if args.count > 0 && !vm.is_integer(vm.arg(args, 0)) { fail vm.raise(Cls.TYPE_ERROR, "not an integer") }
+    let digits = if args.count == 0 { 0i64 } else { vm.int_of(vm.arg(args, 0)).to_i64() ?? std.i64.MAX }
+    if digits == std.i64.MIN { fail vm.raise(Cls.ARGUMENT_ERROR, "exponent is too large") }
+    let (n, d) = vm.ratio(vm.recv(args))
+    let top = vm.int_of(n)
+    let bottom = vm.int_of(d)
+    let power = ruby.num.Int.pow(.Small(10), .Small(if digits < 0 { -digits } else { digits })) catch { e => fail vm.ruby_error(e) }
+    let .Int(scale) = power else { fail vm.raise(Cls.ARGUMENT_ERROR, "exponent is too large") }
+    if digits > 0 { top = top.mul(scale) catch { e => fail vm.ruby_error(e) } }
+    if digits < 0 { bottom = bottom.mul(scale) catch { e => fail vm.ruby_error(e) } }
+    let (q, r) = ruby.num.Int.divmod(top, bottom) catch { e => fail vm.ruby_error(e) }
+    let up = match way {
+        .Floor => false,
+        .Ceil => !r.is_zero(),
+        .Truncate => top.is_negative() && !r.is_zero(),
+        .Round(half) => match std.Ord.cmp(r.add(r), bottom) {
+            .Less => false,
+            .Greater => true,
+            .Equal => match half { .Up => !top.is_negative(), .Down => top.is_negative(), .Even => q.is_odd() },
+        },
+    }
+    if up { q = q.add(.Small(1)) }
+    if digits < 0 { return vm.int_val(q.mul(scale) catch { e => fail vm.ruby_error(e) }) }
+    let result = vm.int_val(q)
+    if digits == 0 { return result }
+    vm.reduced_rational(result, vm.int_val(scale))
 }

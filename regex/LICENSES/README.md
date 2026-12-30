@@ -11,6 +11,7 @@ itself.
 | `enc` `props` | `regenc.c`, `regenc.h`, `enc/unicode.c`, `enc/utf_8.c`, `enc/us_ascii.c`, `enc/ascii.c` | `ONIGMO.txt` |
 | `fault` | `regerror.c`, `re.c` | `ONIGMO.txt`, `RUBY.txt` |
 | `escape` `regex` | `re.c` | `RUBY.txt` |
+| `graphemes` | `string.c` | `RUBY.txt` |
 | `ucd/ranges` `ucd/names` `ucd/fold` | `enc/unicode/18.0.0/name2ctype.h`, `casefold.h` | `UNICODE.txt` |
 | `ucd/latin1` | `enc/unicode.c` | `ONIGMO.txt` |
 | `corpus/harvested.txt` | `test/ruby/test_regexp.rb` | `RUBY.txt` |

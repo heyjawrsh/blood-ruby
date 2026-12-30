@@ -2,31 +2,54 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum RangeFn { New, First, Last, IsExclusive, Cover, Equal, Eql, Hash, ToS, Inspect }
+pub enum RangeFn { Allocate, First, Last, IsExclusive, Equal, Eql, Hash, ToS, Inspect, Initialize, Copy, Sequence, FloatBits, BitsFloat, FloatSize, FloatAt, CheckString }
 
 pub fn RangeFn.define(mut vm: Vm) {
     let c = Cls.RANGE
-    vm.def_single(c, "new", .Range(.New), 2, 3)
+    vm.def_single(c, "allocate", .Range(.Allocate), 0, 0)
     vm.def(c, "begin", .Range(.First), 0, 0)
     vm.def(c, "end", .Range(.Last), 0, 0)
     vm.def(c, "exclude_end?", .Range(.IsExclusive), 0, 0)
-    vm.def(c, "cover?", .Range(.Cover), 1, 1)
-    vm.def(c, "===", .Range(.Cover), 1, 1)
     vm.def(c, "==", .Range(.Equal), 1, 1)
-    vm.def(c, "eql?", .Range(.Eql), 1, 1)
-    vm.def(c, "hash", .Range(.Hash), 0, 0)
+    vm.def_primitive("range_begin", .Range(.First))
+    vm.def_primitive("range_end", .Range(.Last))
+    vm.def_primitive("range_exclusive", .Range(.IsExclusive))
+    vm.def_primitive("range_eql", .Range(.Eql))
+    vm.def_primitive("range_hash", .Range(.Hash))
     vm.def(c, "to_s", .Range(.ToS), 0, 0)
     vm.def(c, "inspect", .Range(.Inspect), 0, 0)
+    vm.def_private(c, "initialize", .Range(.Initialize), 2, 3)
+    vm.def_private(c, "initialize_copy", .Range(.Copy), 1, 1)
+    vm.def_primitive("range_sequence", .Range(.Sequence))
+    vm.def_primitive("range_float_bits", .Range(.FloatBits))
+    vm.def_primitive("range_bits_float", .Range(.BitsFloat))
+    vm.def_primitive("range_float_size", .Range(.FloatSize))
+    vm.def_primitive("range_float_at", .Range(.FloatAt))
+    vm.def_primitive("range_check_string", .Range(.CheckString))
 }
 
 pub const RANGE_RUBY: str = r##"
 class Range
+  def self.new(*args, &block)
+    out = allocate
+    out.__send__(:initialize, *args, &block)
+    out
+  end
+
+  def eql?(other)
+    Primitive.range_eql(self, other)
+  end
+
+  def hash
+    Primitive.range_hash(self)
+  end
+
   def each
     return to_enum(:each) { size } unless block_given?
-    first = self.begin
-    last = self.end
+    first = Primitive.range_begin(self)
+    last = Primitive.range_end(self)
     if Integer === first && (last.nil? || Integer === last)
-      last -= 1 if last && exclude_end?
+      last -= 1 if last && Primitive.range_exclusive(self)
       i = first
       while last.nil? || i <= last
         yield i
@@ -34,16 +57,16 @@ class Range
       end
     elsif Symbol === first && (last.nil? || Symbol === last)
       if last
-        first.name.upto(last.name, exclude_end?) { |item| yield item.to_sym }
+        first.name.upto(last.name, Primitive.range_exclusive(self)) { |item| yield item.to_sym }
       else
         first.name.__send__(:__upto_forever) { |item| yield item.to_sym }
       end
-    elsif String === first || first.respond_to?(:to_str)
-      first = Primitive.to_string(first)
+    elsif (text = Primitive.range_check_string(first))
+      first = text
       if last.nil?
         first.__send__(:__upto_forever) { |item| yield item }
       else
-        first.upto(last, exclude_end?) { |item| yield item }
+        first.upto(last, Primitive.range_exclusive(self)) { |item| yield item }
       end
     else
       raise TypeError, "can't iterate from #{first.class}" unless first.respond_to?(:succ)
@@ -54,7 +77,11 @@ class Range
           i = i.succ
         end
       end
-      while (order = i <=> last) && (order < 0 || (order == 0 && !exclude_end?))
+      while true
+        compared = i <=> last
+        break if compared.nil?
+        order = Primitive.order(compared, i, last)
+        break if order > 0 || (order == 0 && Primitive.range_exclusive(self))
         yield i
         break if order == 0
         i = i.succ
@@ -64,12 +91,12 @@ class Range
   end
 
   def reverse_each(&block)
-    return to_enum(:reverse_each) unless block
-    raise TypeError, "can't iterate from #{self.end.class}" if self.end.nil?
-    return super unless Integer === self.end && (self.begin.nil? || Integer === self.begin)
-    i = self.end
-    i -= 1 if exclude_end?
-    while self.begin.nil? || i >= self.begin
+    return to_enum(:reverse_each) { __reverse_size } unless block
+    raise TypeError, "can't iterate from #{Primitive.range_end(self).class}" if Primitive.range_end(self).nil?
+    return super unless Integer === Primitive.range_end(self) && (Primitive.range_begin(self).nil? || Integer === Primitive.range_begin(self))
+    i = Primitive.range_end(self)
+    i -= 1 if Primitive.range_exclusive(self)
+    while Primitive.range_begin(self).nil? || i >= Primitive.range_begin(self)
       yield i
       i -= 1
     end
@@ -77,96 +104,392 @@ class Range
   end
 
   def size
-    raise TypeError, "can't iterate from #{self.begin.class}" unless Integer === self.begin
-    return Float::INFINITY if self.end.nil?
-    return nil unless Numeric === self.end
-    count = self.end.floor - self.begin + 1
-    count -= 1 if exclude_end? && self.end == self.end.floor
+    unless Integer === Primitive.range_begin(self)
+      raise TypeError, "can't iterate from #{Primitive.range_begin(self).class}" unless Primitive.range_begin(self).respond_to?(:succ)
+      return nil
+    end
+    return Float::INFINITY if Primitive.range_end(self).nil?
+    return nil unless Numeric === Primitive.range_end(self)
+    return Float::INFINITY if Primitive.range_end(self) == Float::INFINITY
+    return 0 if Primitive.range_end(self) == -Float::INFINITY
+    return Primitive.range_float_size(Primitive.range_begin(self).to_f, Primitive.range_end(self), 1.0, Primitive.range_exclusive(self)) if Float === Primitive.range_end(self)
+    count = Primitive.range_end(self).floor - Primitive.range_begin(self) + 1
+    count -= 1 if Primitive.range_exclusive(self) && Primitive.range_end(self) == Primitive.range_end(self).floor
     count < 0 ? 0 : count
   end
 
   def count(*args, &block)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" if args.size > 1
     return super if !args.empty? || block
-    return Float::INFINITY if self.begin.nil? || self.end.nil?
-    return size if Integer === self.begin && Integer === self.end
+    return Float::INFINITY if Primitive.range_begin(self).nil? || Primitive.range_end(self).nil?
+    return size if Integer === Primitive.range_begin(self) && Integer === Primitive.range_end(self)
     super
   end
 
   def to_a
-    raise RangeError, "cannot convert endless range to an array" if self.end.nil?
+    raise RangeError, "cannot convert endless range to an array" if Primitive.range_end(self).nil?
     super
   end
 
   def first(*args)
-    raise RangeError, "cannot get the first element of beginless range" if self.begin.nil?
-    return self.begin if args.empty?
-    super
+    raise RangeError, "cannot get the first element of beginless range" if Primitive.range_begin(self).nil?
+    return Primitive.range_begin(self) if args.empty?
+    __first_values(:each, args)
   end
 
   def last(*args)
-    raise RangeError, "cannot get the last element of endless range" if self.end.nil?
-    return self.end if args.empty?
+    raise RangeError, "cannot get the last element of endless range" if Primitive.range_end(self).nil?
+    return Primitive.range_end(self) if args.empty?
+    if Integer === Primitive.range_end(self) && (Primitive.range_begin(self).nil? || Integer === Primitive.range_begin(self))
+      stop = Primitive.range_exclusive(self) ? Primitive.range_end(self) - 1 : Primitive.range_end(self)
+      return [] if Primitive.range_begin(self) && stop < Primitive.range_begin(self)
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" unless args.size == 1
+      n = Primitive.to_long(args[0])
+      raise ArgumentError, "negative array size" if n < 0
+      n = [n, stop - Primitive.range_begin(self) + 1].min unless Primitive.range_begin(self).nil?
+      return (stop - n + 1..stop).to_a
+    end
     to_a.last(*args)
   end
 
   def min(*args, &block)
-    raise RangeError, "cannot get the minimum of beginless range" if self.begin.nil?
-    return super if block || !args.empty?
-    raise RangeError, "cannot get the minimum of endless range with custom comparison method" if self.end.nil? && block
-    return self.begin if self.end.nil?
-    order = self.begin <=> self.end
-    order > 0 || (order == 0 && exclude_end?) ? nil : self.begin
+    raise RangeError, "cannot get the minimum of beginless range" if Primitive.range_begin(self).nil?
+    if block
+      raise RangeError, "cannot get the minimum of endless range with custom comparison method" if Primitive.range_end(self).nil?
+      return super
+    end
+    return first(*args) unless args.empty?
+    return Primitive.range_begin(self) if Primitive.range_end(self).nil?
+    order = Primitive.order(Primitive.range_begin(self) <=> Primitive.range_end(self), Primitive.range_begin(self), Primitive.range_end(self))
+    order > 0 || (order == 0 && Primitive.range_exclusive(self)) ? nil : Primitive.range_begin(self)
   end
 
   def max(*args, &block)
-    raise RangeError, "cannot get the maximum of endless range" if self.end.nil?
-    return super if block || !args.empty? || (exclude_end? && !(Integer === self.end))
-    raise TypeError, "cannot exclude non Integer end value" if exclude_end? && !(Integer === self.end)
-    order = self.begin.nil? ? -1 : self.begin <=> self.end
-    return nil if order > 0 || (order == 0 && exclude_end?)
-    exclude_end? ? self.end - 1 : self.end
+    raise RangeError, "cannot get the maximum of endless range" if Primitive.range_end(self).nil?
+    if block || (Primitive.range_exclusive(self) && !(Numeric === Primitive.range_end(self)))
+      raise RangeError, "cannot get the maximum of beginless range with custom comparison method" if Primitive.range_begin(self).nil?
+      return super
+    end
+    return __first_values(:reverse_each, args) unless args.empty?
+    order = Primitive.range_begin(self).nil? ? -1 : Primitive.order(Primitive.range_begin(self) <=> Primitive.range_end(self), Primitive.range_begin(self), Primitive.range_end(self))
+    return nil if order > 0
+    if Primitive.range_exclusive(self)
+      raise TypeError, "cannot exclude non Integer end value" unless Integer === Primitive.range_end(self)
+      return nil if order == 0
+      raise TypeError, "cannot exclude end value with non Integer begin value" unless Primitive.range_begin(self).nil? || Integer === Primitive.range_begin(self)
+      return Primitive.range_end(self) - 1
+    end
+    Primitive.range_end(self)
   end
+
+  def __first_values(method, args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" unless args.size == 1
+    n = Primitive.to_long(args[0])
+    raise ArgumentError, "negative array size (or size too big)" if n < 0
+    out = []
+    __send__(method) do |item|
+      break if out.size >= n
+      out << item
+      break if out.size >= n
+    end
+    out
+  end
+  private :__first_values
+
+  def __reverse_size
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    raise TypeError, "can't iterate from #{e.class}" if e.nil?
+    return size if Integer === b && Numeric === e
+    return Float::INFINITY if b.nil? && Integer === e
+    raise TypeError, "can't iterate from #{e.class}" if Integer === b || b.nil? || !b.respond_to?(:succ)
+    nil
+  end
+  private :__reverse_size
 
   def minmax(&block)
     block ? super : [min, max]
   end
 
   def sum(init = 0, &block)
-    return super if block || !(Integer === self.begin && Integer === self.end)
-    last = exclude_end? ? self.end - 1 : self.end
-    last < self.begin ? init : init + (last - self.begin + 1) * (self.begin + last) / 2
+    return super if block || !(Integer === Primitive.range_begin(self) && Integer === Primitive.range_end(self))
+    last = Primitive.range_exclusive(self) ? Primitive.range_end(self) - 1 : Primitive.range_end(self)
+    last < Primitive.range_begin(self) ? init : init + (last - Primitive.range_begin(self) + 1) * (Primitive.range_begin(self) + last) / 2
   end
 
-  def step(by = 1)
-    return to_enum(:step, by) unless block_given?
-    raise ArgumentError, "step can't be 0" if by == 0
-    if Integer === by && (String === self.begin || Symbol === self.begin)
-      # Every `by`th of them.
+  def step(by = (missing = true; nil))
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    string = Primitive.range_check_string(b)
+    if missing
+      raise ArgumentError, "step is required for non-numeric ranges" unless Numeric === b || !string.nil? || Symbol === b || (b.nil? && Numeric === e)
+      by = 1
+    end
+    raise ArgumentError, "step can't be 0" if Numeric === b && Numeric === by && by == 0
+    unless block_given?
+      argv = missing ? [] : [by]
+      if Numeric === by && ((Numeric === b && (e.nil? || Numeric === e)) || (b.nil? && Numeric === e))
+        return Primitive.range_sequence(self, __callee__, argv)
+      end
+      raise ArgumentError, "#step for non-numeric beginless ranges is meaningless" if b.nil?
+      return to_enum(__callee__, *argv)
+    end
+    raise ArgumentError, "#step iteration for beginless ranges is meaningless" if b.nil?
+    if Integer === by && by >= -(2**62) && by < 2**62 && (!string.nil? || Symbol === b)
+      raise ArgumentError, "step can't be negative" if by < 0
+      raise ArgumentError, "step can't be 0" if by == 0
+      text = string || b.name
+      stop = Symbol === b && e ? e.name : e
+      items = e.nil? ? text.to_enum(:__upto_forever) : text.to_enum(:upto, stop, Primitive.range_exclusive(self))
       n = 0
-      each do |item|
-        yield item if n % by == 0
+      items.each do |item|
+        yield(Symbol === b ? item.to_sym : item) if n % by == 0
         n += 1
       end
       return self
     end
-    i = self.begin
+    if Numeric === b && Numeric === by && (Float === b || Float === e || Float === by)
+      start, unit = b.to_f, by.to_f
+      stop = e.nil? ? (unit < 0 ? -Float::INFINITY : Float::INFINITY) : e.to_f
+      count = Primitive.range_float_size(start, stop, unit, Primitive.range_exclusive(self))
+      n = 0
+      while n < count
+        yield Primitive.range_float_at(start, stop, unit, n)
+        n += 1
+      end
+      return self
+    end
+    i = b
+    if e.nil?
+      while true
+        yield i
+        i += by
+      end
+    end
+    numeric = Numeric === b && Numeric === by
+    direction = numeric ? (by < 0 ? 1 : -1) : Primitive.order(b <=> e, b, e)
+    if direction == 0
+      yield b unless Primitive.range_exclusive(self)
+      return self
+    end
+    return self if !numeric && Primitive.order(b <=> b + by, b, b + by) != direction
     n = 0
-    while self.end.nil? || (by < 0 ? i >= self.end : i <= self.end)
-      break if exclude_end? && i == self.end
+    while true
+      order = Primitive.order(i <=> e, i, e)
+      break unless order == direction || (order == 0 && !Primitive.range_exclusive(self))
       yield i
+      break if order == 0
       n += 1
-      i = Float === by || Float === self.begin ? self.begin + n * by : i + by
+      i = numeric && (Float === b || Float === e || Float === by) ? b.to_f + n * by.to_f : i + by
     end
     self
   end
 
+  def %(by, &block)
+    return step(by, &block) if block
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    Primitive.range_check_string(b)
+    raise ArgumentError, "step can't be 0" if Numeric === b && Numeric === by && by == 0
+    if Numeric === by && ((Numeric === b && (e.nil? || Numeric === e)) || (b.nil? && Numeric === e))
+      return Primitive.range_sequence(self, :%, [by])
+    end
+    raise ArgumentError, "#step for non-numeric beginless ranges is meaningless" if b.nil?
+    to_enum(:%, by)
+  end
+
   def include?(value)
-    cover?(value)
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    if Numeric === b || Numeric === e || Time === b || Time === e || b.respond_to?(:to_int) || e.respond_to?(:to_int)
+      return self === value
+    end
+    if String === b && String === e
+      return false unless String === value
+      each { |item| return true if item == value }
+      return false
+    end
+    if b.nil? || e.nil?
+      return true if b.nil? && e.nil? && (Numeric === value || Time === value)
+      raise TypeError, "cannot determine inclusion in beginless/endless ranges"
+    end
+    super
+  end
+
+  def ===(value)
+    __cover_value(value)
+  end
+
+  def __cover_value(value)
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    unless b.nil?
+      order = b <=> value
+      order = Primitive.order(order, b, value) if Float === b && Float === value
+      return false if order.nil? || Primitive.order(order, b, value) > 0
+    end
+    unless e.nil?
+      order = value <=> e
+      order = Primitive.order(order, value, e) if Float === value && Float === e
+      return false if order.nil?
+      order = Primitive.order(order, value, e)
+      return false if order > 0 || (order == 0 && Primitive.range_exclusive(self))
+    end
+    true
+  end
+  private :__cover_value
+
+  def cover?(value)
+    return __cover_value(value) unless Range === value
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    vb, ve = Primitive.range_begin(value), Primitive.range_end(value)
+    return false if (!e.nil? && ve.nil?) || (!b.nil? && vb.nil?)
+    unless vb.nil? || ve.nil?
+      order = vb <=> ve
+      order = Primitive.order(order, vb, ve) unless order.nil?
+      return false if order.nil? || order > 0 || (order == 0 && Primitive.range_exclusive(value))
+    end
+    return false if !vb.nil? && !__cover_value(vb)
+    order = e.nil? ? (ve.nil? ? 0 : 1) : e <=> ve
+    return false if order.nil?
+    order = Primitive.order(order, e, ve)
+    return order >= 0 if Primitive.range_exclusive(self) == Primitive.range_exclusive(value)
+    return order > 0 if Primitive.range_exclusive(self)
+    return true if order >= 0
+    begin
+      maximum = value.max
+    rescue TypeError
+      return false
+    end
+    !maximum.nil? && (e <=> maximum) >= 0
+  end
+
+  def overlap?(other)
+    raise TypeError, "wrong argument type #{other.class} (expected Range)" unless Range === other
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    ob, oe = Primitive.range_begin(other), Primitive.range_end(other)
+    return false if __empty_region(b, oe, Primitive.range_exclusive(other)) || __empty_region(ob, e, Primitive.range_exclusive(self))
+    if !b.nil? && !ob.nil?
+      order = b <=> ob
+      return false if order.nil?
+      return true if Primitive.order(order, b, ob) == 0
+    elsif b.nil? && ob.nil? && !e.nil? && !oe.nil?
+      return !(e <=> oe).nil?
+    end
+    !__empty_region(b, e, Primitive.range_exclusive(self)) && !__empty_region(ob, oe, Primitive.range_exclusive(other))
+  end
+
+  def __empty_region(b, e, exclusive)
+    return false if b.nil? || e.nil?
+    order = b <=> e
+    order.nil? || Primitive.order(order, b, e) > (exclusive ? -1 : 0)
+  end
+  private :__empty_region
+
+  def clamp(low, high = (missing = true; nil))
+    exclusive = false
+    if missing
+      if Range === low
+        low, high, exclusive = Primitive.range_begin(low), Primitive.range_end(low), Primitive.range_exclusive(low)
+      else
+        unless !(Enumerator::ArithmeticSequence === low) && low.respond_to?(:begin) && low.respond_to?(:end) && low.respond_to?(:exclude_end?)
+          raise TypeError, "wrong argument type #{Primitive.type_name(low)} (expected Range)"
+        end
+        low, high, exclusive = low.begin, low.end, low.exclude_end?
+      end
+    end
+    if !low.nil? && !high.nil? && Primitive.order(low <=> high, low, high) > 0
+      raise ArgumentError, "min argument must be less than or equal to max argument"
+    end
+    b, e, ex = Primitive.range_begin(self), Primitive.range_end(self), Primitive.range_exclusive(self)
+    cb = ce = 0
+    unless low.nil?
+      if b.nil? || Primitive.order(b <=> low, b, low) < 0
+        b, cb = low, -1
+      end
+      if !e.nil? && Primitive.order(e <=> low, e, low) < 0
+        e, ce = low, -1
+      end
+    end
+    unless high.nil?
+      if cb == 0 && !b.nil? && Primitive.order(b <=> high, b, high) > 0
+        b, cb = high, 1
+      end
+      if ce == 0
+        order = e.nil? ? 1 : Primitive.order(e <=> high, e, high)
+        if order > 0
+          e, ce, ex = high, 1, exclusive
+        elsif order == 0
+          ex ||= exclusive
+        end
+      end
+    end
+    ex = true if cb != 0 && cb == ce
+    Range.new(b, e, ex)
+  end
+
+  def to_set
+    raise RangeError, "cannot convert endless range to a set" if Primitive.range_end(self).nil?
+    super
+  end
+
+  def bsearch
+    b, e = Primitive.range_begin(self), Primitive.range_end(self)
+    floats = Float === b || Float === e
+    unless floats || (Integer === b && (e.nil? || Integer === e)) || (b.nil? && Integer === e)
+      raise TypeError, "can't do binary search for #{b.class}"
+    end
+    return to_enum(:bsearch) unless block_given?
+    if floats
+      b = Primitive.range_float_bits(b.nil? ? -Float::INFINITY : b.to_f)
+      e = Primitive.range_float_bits(e.nil? ? Float::INFINITY : e.to_f)
+    end
+    found = nil
+    unbounded = b.nil? || e.nil?
+    if unbounded
+      diff = b.nil? ? -1 : 1
+      while true
+        mid = (b.nil? ? e : b) + diff
+        answer = yield mid
+        if Numeric === answer
+          return mid if answer == 0
+          smaller = answer < 0
+        elsif answer == true || answer == false || answer.nil?
+          smaller = answer == true
+          found = mid if smaller
+        else
+          raise TypeError, "wrong argument type #{answer.class} (must be numeric, true, false or nil)"
+        end
+        if b.nil? ? !smaller : smaller
+          b.nil? ? b = mid : e = mid
+          break
+        end
+        b.nil? ? e = mid : b = mid
+        diff *= 2
+      end
+    end
+    low = b - 1
+    high = e + (unbounded || !Primitive.range_exclusive(self) ? 1 : 0)
+    while low + 1 < high
+      if (high < 0) == (low < 0)
+        mid = low + (high - low) / 2
+      else
+        total = low + high
+        mid = total < 0 ? -((-total) / 2) : total / 2
+      end
+      item = floats ? Primitive.range_bits_float(mid) : mid
+      answer = yield item
+      if Numeric === answer
+        return item if answer == 0
+        smaller = answer < 0
+      elsif answer == true || answer == false || answer.nil?
+        smaller = answer == true
+        found = item if smaller
+      else
+        raise TypeError, "wrong argument type #{answer.class} (must be numeric, true, false or nil)"
+      end
+      smaller ? high = mid : low = mid
+    end
+    found
   end
 
   alias member? include?
   alias entries to_a
-  alias % step
 end
 
 class String
@@ -178,7 +501,7 @@ class String
       stop = last.getbyte(0)
       stop -= 1 if exclusive
       while code <= stop
-        yield code.chr
+        yield code.chr.force_encoding(encoding)
         code += 1
       end
     elsif Primitive.string_all_digits(self) && Primitive.string_all_digits(last)
@@ -247,49 +570,159 @@ end
 pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
-    if f is .New {
-        let made = vm.new_range(first, vm.arg(args, 1), vm.arg(args, 2).truthy())?
-        if made is .Obj(id) && me is .Obj(class) && class != Cls.RANGE {
-            vm.heap.slots[id].class = class
-            vm.heap.slots[id].flags &= ~Flag.FROZEN
-        }
-        return made
+    if f is .Allocate {
+        let .Obj(class) = me else { fail vm.raise(Cls.TYPE_ERROR, "not a class") }
+        return vm.heap.new_object(class)
     }
-    let r = match vm.heap.body(me) { .Range(r) => vm.heap.ranges[r], _ => fail vm.raise(Cls.TYPE_ERROR, "not a range") }
+    if f is .CheckString { return vm.string_or_undef(me)?.or_nil() }
+    if f is .FloatSize || f is .FloatAt {
+        let .Flo(b) = me else { return .Nil }
+        let .Flo(e) = first else { return .Nil }
+        let .Flo(unit) = vm.arg(args, 1) else { return .Nil }
+        if f is .FloatAt {
+            let i = vm.real_to_float(vm.arg(args, 2))
+            let d = if !unit.is_finite() { b } else { std.f64.fma(i, unit, b) }
+            return .Flo(if unit >= 0.0 { std.num.min(d, e) } else { std.num.max(d, e) })
+        }
+        let n = range_float_size(b, e, unit, vm.arg(args, 2).truthy())
+        if !n.is_finite() { return .Flo(n) }
+        let integer = ruby.num.float_to_int(n) catch { err => fail vm.ruby_error(err) }
+        return vm.int_val(integer)
+    }
+    if f is .FloatBits {
+        let .Flo(x) = me else { return .Int(0) }
+        let magnitude = (x.to_bits() & 0x7fff_ffff_ffff_ffff).to_i64()
+        return .Int(if x < 0.0 { -magnitude } else { magnitude })
+    }
+    if f is .BitsFloat {
+        let n = vm.to_i64(me)?
+        if n < -0x7ff0_0000_0000_0000 || n > 0x7ff0_0000_0000_0000 { return .Nil }
+        return .Flo(std.f64.from_bits(if n < 0 { (-n).to_u64() | 0x8000_0000_0000_0000 } else { n.to_u64() }))
+    }
+    if f is .Sequence {
+        let out = vm.heap.new_object(Cls.ARITHMETIC_SEQUENCE)
+        vm.root(out)
+        vm.ivar_set(out, vm.symbols.intern("object"), me)
+        vm.ivar_set(out, vm.symbols.intern("method"), first)
+        vm.ivar_set(out, vm.symbols.intern("args"), vm.arg(args, 1))
+        return out
+    }
+    if f is .Initialize || f is .Copy {
+        range_check_frozen(mut vm, me)?
+        if vm.heap.body(me) is .Range(_) { fail vm.name_error(Cls.NAME_ERROR, "'initialize' called twice", Id.INITIALIZE, me) }
+        let value = if f is .Copy {
+            if vm.class_of(me) != vm.class_of(first) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            let .Range(at) = vm.heap.body(first) else { return me }
+            vm.heap.ranges[at]
+        } else {
+            if !(first is .Nil) && !(vm.arg(args, 1) is .Nil) {
+                let compared = vm.call(first, Id.CMP, [vm.arg(args, 1)])?
+                if compared is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "bad value for range") }
+            }
+            RRange { first, last: vm.arg(args, 1), exclusive: vm.arg(args, 2).truthy() }
+        }
+        if me is .Obj(id) {
+            if vm.heap.slots[id].body is .Object(old) {
+                let ivars = vm.heap.objects[old].clone()
+                vm.heap.objects[old] = RObject { shape: 0, vals: [] }
+                vm.heap.free.objects.push(old)
+                vm.heap.side_ivars.insert(id, ivars)
+                vm.heap.slots[id].flags |= Flag.SIDE_IVARS
+            }
+            let at = vm.heap.ranges.len().to_u32()
+            vm.heap.ranges.push(value)
+            vm.heap.slots[id].body = .Range(at)
+            if f is .Initialize && vm.heap.slots[id].class == Cls.RANGE { vm.heap.slots[id].flags |= Flag.FROZEN }
+        }
+        return if f is .Copy { me } else { .Nil }
+    }
+    let r = match vm.heap.body(me) { .Range(r) => vm.heap.ranges[r], _ => RRange { first: .Nil, last: .Nil, exclusive: false } }
     match f {
-        .New => .Nil,
+        .Allocate | .Initialize | .Copy | .Sequence | .FloatBits | .BitsFloat | .FloatSize | .FloatAt | .CheckString => .Nil,
         .First => r.first,
         .Last => r.last,
         .IsExclusive => Val.bool(r.exclusive),
-        .Cover => {
-            if !(r.first is .Nil) {
-                let below = vm.call(r.first, Id.CMP, [first])?
-                if below is .Nil || vm.order_of(below, r.first, first)? is .Greater { return .False }
+        .Equal | .Eql => {
+            if me.same(first) { return .True }
+            if !vm.is_a(first, Cls.RANGE) { return .False }
+            let other = match vm.heap.body(first) { .Range(o) => vm.heap.ranges[o], _ => RRange { first: .Nil, last: .Nil, exclusive: false } }
+            if !vm.start_visit(me, first)? { return .True }
+            let result: Result<bool, Unwind> = try {
+                let begin_same = if f is .Eql { vm.eql(r.first, other.first)? } else { vm.equal(r.first, other.first)? }
+                let end_same = begin_same && (if f is .Eql { vm.eql(r.last, other.last)? } else { vm.equal(r.last, other.last)? })
+                end_same && r.exclusive == other.exclusive
             }
-            if !(r.last is .Nil) {
-                let above = vm.call(first, Id.CMP, [r.last])?
-                if above is .Nil { return .False }
-                let order = vm.order_of(above, first, r.last)?
-                if order is .Greater || (order is .Equal && r.exclusive) { return .False }
+            vm.end_visit()
+            Val.bool(result?)
+        },
+        .Hash => {
+            if !vm.start_visit(me, me)? { return .Int(0) }
+            let result: Result<u64, Unwind> = try {
+                let begin_hash = vm.hash_code(r.first)?
+                mix_code(mix_code(begin_hash, vm.hash_code(r.last)?), if r.exclusive { 1 } else { 0 })
             }
-            .True
+            vm.end_visit()
+            .Int((result? >> 2).to_i64())
         },
-        .Equal => {
-            let .Range(o) = vm.heap.body(first) else { return .False }
-            let other = vm.heap.ranges[o]
-            Val.bool(r.exclusive == other.exclusive && vm.equal(r.first, other.first)? && vm.equal(r.last, other.last)?)
-        },
-        .Eql => Val.bool(vm.builtin_eql(me, first)?),
-        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
         .ToS | .Inspect => {
-            let out: Vec<u8> = []
             let inspect = f is .Inspect
-            if !(inspect && r.first is .Nil) { out.push_bytes(if inspect { vm.inspect(r.first)? } else { vm.bytes_of(vm.to_s(r.first)?) }) }
-            out.push_str(if r.exclusive { "..." } else { ".." })
-            if !(inspect && r.last is .Nil) || (r.first is .Nil && r.last is .Nil && inspect) {
-                out.push_bytes(if inspect { vm.inspect(r.last)? } else { vm.bytes_of(vm.to_s(r.last)?) })
-            }
-            vm.new_bytes(out)
+            if inspect && !vm.start_visit(me, me)? { return vm.heap.new_string(Cls.STRING, RString { bytes: std.bytes.of_str(if r.exclusive { "(... ... ...)" } else { "(... .. ...)" }), encoding: .Binary }) }
+            let result = try range_string(mut vm, r, inspect)
+            if inspect { vm.end_visit() }
+            result?
         },
     }
+}
+
+priv fn range_string(mut vm: Vm, r: RRange, inspect: bool) -> Val needs { Host } fails { Unwind } {
+    let out = RString { bytes: [], encoding: if inspect && r.first is .Nil && !(r.last is .Nil) { .Binary } else { .UsAscii } }
+    if !(inspect && r.first is .Nil && !(r.last is .Nil)) {
+        let text = if inspect { range_inspect_part(mut vm, r.first)? } else { vm.to_s(r.first)? }
+        vm.root(text)
+        if vm.heap.body(text) is .String(at) { out = vm.heap.strings[at].clone() }
+    }
+    out.bytes.push_str(if r.exclusive { "..." } else { ".." })
+    if !(inspect && r.last is .Nil) || (r.first is .Nil && r.last is .Nil && inspect) {
+        let text = if inspect { range_inspect_part(mut vm, r.last)? } else { vm.to_s(r.last)? }
+        vm.root(text)
+        vm.append(mut out, text)?
+    }
+    vm.heap.new_string(Cls.STRING, out)
+}
+
+priv fn range_check_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } {
+    if me is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
+    let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+    let class = vm.class_text(vm.class_of(me))
+    let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
+    fail u
+}
+
+priv fn range_inspect_part(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.is_native(vm.dispatch_class(v), Id.INSPECT) {
+        if vm.heap.body(v) is .String(at) {
+            return vm.heap.new_string(Cls.STRING, RString { bytes: inspect_string(vm.heap.strings[at]), encoding: vm.heap.strings[at].encoding })
+        }
+        if v is .Nil { return vm.new_ascii(b"nil") }
+        if vm.is_real(v) || v is .Sym(_) { return vm.new_ascii(vm.inspect(v)?) }
+    }
+    vm.call(v, Id.INSPECT, [])?
+}
+
+priv fn range_float_size(b: f64, e: f64, unit: f64, exclusive: bool) -> f64 {
+    if unit == 0.0 { return std.f64.INFINITY }
+    if unit.abs() == std.f64.INFINITY { return if (if unit > 0.0 { b <= e } else { b >= e }) { 1.0 } else { 0.0 } }
+    let n = (e - b) / unit
+    let err = std.num.min((b.abs() + e.abs() + (e - b).abs()) / unit.abs() * 2.220446049250313e-16, 0.5)
+    if exclusive {
+        if n <= 0.0 { return 0.0 }
+        n = if n < 1.0 { 0.0 } else { (n - err).floor() }
+    } else {
+        if n < 0.0 { return 0.0 }
+        n = (n + err).floor()
+    }
+    let d = ((n + 1.0) * unit) + b
+    if (if b < e { if exclusive { d < e } else { d <= e } } else if b > e { if exclusive { d > e } else { d >= e } } else { false }) { n += 1.0 }
+    n + 1.0
 }
