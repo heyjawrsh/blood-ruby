@@ -49,7 +49,8 @@ module Pools
 
   # the generator mixes these in; `rng` is its Random
   def pick(list) = list[rng.rand(list.size)]
-  def chance(share) = rng.rand < share
+  # for ordinary calls the likely branch is always taken, because the other one holds the edge cases
+  def chance(share) = plain && share >= 0.75 ? true : plain && share <= 0.25 ? false : rng.rand < share
 
   def k_small = pick(SMALL)
   # a count or position: small, at times converted, at times beyond what fits
@@ -124,6 +125,14 @@ module Pools
   def b_test = log('x', 'x', pick(TESTS))
   def b_order = log('a, b', '[a, b]', pick(ORDERS))
   def b_key = log('x', 'x', pick(KEYS))
+  # For sorting: which pairs are compared, and in what order equal ones end up, is up to the implementation.
+  # So these keep no log, and only equal values tie.
+  def b_cmp
+    return pick(['{ |a, b| raise Boom, "in block" }', '{ |a, b| break 7 }', '{ |a, b| nil }', '{ |a, b| "x" }', '{ next 0.0 / 0 }', '&3', '&:<=>']) if chance(0.15)
+    "{ |a, b| #{pick(['a <=> b', 'b <=> a', 'a.to_s <=> b.to_s', 'b.to_s <=> a.to_s', '(a <=> b).to_f', '[a.to_s, 1] <=> [b.to_s, 1]'])} }"
+  end
+  def b_relation = "{ |a, b| #{pick(['(a.to_s.size - b.to_s.size).abs < 1', 'a.class == b.class', 'a == b', 'true'])} }"
+  def b_sortkey = log('x', 'x', pick(['x.to_s', '-x', 'x', 'x.inspect', '[x.to_s, 1]', 'x.to_s.reverse', 'x.to_s + "a"']))
   def b_fold = log('a, b', '[a, b]', pick(FOLDS))
   def b_pair = log('a, b', '[a, b]', pick(['b', 'a', '[a, b]', '[b, a]', 'b == 1', 'a.to_s > "b"', 'nil', '!b', '(k += 1).even?', 'a.to_s + b.to_s']))
   def b_topair = log('x', 'x', pick(['[x, 1]', '[x.to_s, x]', '[k += 1, x]', 'x', '[x]', '[x, 1, 2]', 'nil', 'ToAry.new([x, 0])']))

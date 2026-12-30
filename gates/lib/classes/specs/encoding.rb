@@ -1,4 +1,5 @@
 ClassSpec.define 'Encoding' do
+  plain_allows(/Encoding::\w+/)
   kind('encoding') { pick(%w[Encoding::UTF_8 Encoding::BINARY Encoding::US_ASCII Encoding::UTF_8 Encoding::ASCII_8BIT Encoding::ISO_8859_1 Encoding::UTF_16LE Encoding::UTF_16BE Encoding::UTF_32LE Encoding::UTF_16 Encoding::Shift_JIS Encoding::EUC_JP Encoding::Windows_1252 Encoding::UTF_7 Encoding::ISO_2022_JP Encoding::Windows_31J]) }
   recv { value('encoding') }
   # they answer few questions, so there are few different calls
@@ -84,6 +85,8 @@ ClassSpec.define 'Encoding' do
     Encoding::UTF_8.clone
     Encoding.new
     Encoding::UTF_8 == Encoding.find("utf-8")
+  C
+  across 'to_s', <<~'C'
     Marshal.load(Marshal.dump(Encoding::UTF_8))
   C
 end

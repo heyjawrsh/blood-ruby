@@ -278,6 +278,8 @@ ClassSpec.define 'String' do
     "\u{1F600}".dump
     "\u00e9".b.dump
     "\u00e9".dump.undump
+  C
+  across 'dump', <<~'C'
     "\u00e9".encode("UTF-16LE").dump
   C
   hand 'succ', <<~'C'
@@ -326,18 +328,20 @@ ClassSpec.define 'String' do
     "a".casecmp?(1)
   C
   hand 'encode', <<~'C'
-    "\u00e9".encode("ISO-8859-1").bytes
     "\u00e9".encode("US-ASCII")
     "\u00e9".encode("US-ASCII", undef: :replace)
     "\u00e9".encode("US-ASCII", fallback: {"\u00e9" => "e"})
-    "a\xffb".encode("UTF-16LE", invalid: :replace).bytes
     "\xff".b.encode("UTF-8")
     "<a&\"b\">".encode(xml: :attr)
     "<a&\"b\">".encode(xml: :text)
     "a\nb".encode(crlf_newline: true)
-    "\u00e9".encode("UTF-16").bytes
     "a\xffb".encode("UTF-8", invalid: :replace)
     "\u00e9".encode("US-ASCII", xml: :text)
+  C
+  across 'encode', <<~'C'
+    "\u00e9".encode("ISO-8859-1").bytes
+    "a\xffb".encode("UTF-16LE", invalid: :replace).bytes
+    "\u00e9".encode("UTF-16").bytes
   C
   hand 'scrub', <<~'C'
     "a\xffb".scrub

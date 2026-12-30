@@ -143,7 +143,7 @@ ClassSpec.define 'Regexp' do
   hand 'match?', <<~'C'
     "x" =~ /x/; /l/.match?("hello"); $~[0]
   C
-  hand '.linear_time?', <<~'C'
+  across '.linear_time?', <<~'C'
     Regexp.linear_time?(/a+/)
     Regexp.linear_time?(/(a)\1/)
     Regexp.linear_time?("(?=a)")

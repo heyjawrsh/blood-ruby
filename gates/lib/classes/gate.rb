@@ -2,9 +2,10 @@
 class ClassGate < Gate
   CALLS = 60  # generated per method unless the class says otherwise, on top of the hand-picked ones
   BATCH = 40  # calls in one program
-  NEED = 98/100r
-  NEED_METHOD = 90/100r
-  NEED_MESSAGES = 95/100r
+  # floors for edge calls. Ordinary ones and hand-picked ones have no floor: all of them have to be right.
+  NEED = 99/100r
+  NEED_METHOD = 95/100r
+  NEED_MESSAGES = 97/100r
   STRESS = 'BLOOD_RUBY_GC_STRESS'
   SLOW = 300       # ms of processor time the reference may take for one call
   LONG = 3000      # bytes one call may print
@@ -17,6 +18,8 @@ class ClassGate < Gate
   # got and stress are Recs, or a word for why there is none
   Outcome = Struct.new(:call, :want, :got, :stress, :observed, :restless) do
     def shape? = call.shape || observed
+    def right? = ok? && (!want.raised? || message?)
+    def strict? = call.strict?
     def crash? = crashed?(got) || crashed?(stress)
     def crashed?(r) = r.is_a?(String) && r.start_with?('crash')
     def ok? = got.is_a?(Rec) && (shape? ? got.shape == want.shape : got.behaviour == want.behaviour)
@@ -157,6 +160,7 @@ class ClassGate < Gate
     outcomes = calls.filter_map do |c|
       next @lock.synchronize { @dropped[[@names[c.id], 'the reference ended here']] << written(c); nil } unless want[c.id].is_a?(Rec)
       a, b = first[c.id], want[c.id]
+      c.kind = 'edge' if c.kind == 'plain' && b.raised?
       Outcome.new(c, b, got[c.id], stress.fetch(c.id, got[c.id]), [a.behaviour, a.text] != [b.behaviour, b.text])
     end
     outcomes.reject(&:steady?).each { it.restless = restless?(it) }
@@ -237,14 +241,16 @@ class ClassGate < Gate
     invalid
   end
 
-  Row = Struct.new(:id, :calls, :ok, :raised, :messages, :crashes, :shaped, :unsteady) do
-    def ok? = ok >= (calls * NEED_METHOD).ceil && crashes.zero?
+  # strict and right count the hand-picked and ordinary calls, edge and edge_ok the others
+  Row = Struct.new(:id, :calls, :ok, :raised, :messages, :crashes, :shaped, :unsteady, :strict, :right, :edge, :edge_ok, :hand) do
+    def ok? = right == strict && edge_ok >= (edge * NEED_METHOD).ceil && crashes.zero?
   end
 
   def rows(outcomes)
     outcomes.group_by { @names[it.call.id] }.map do |id, list|
       raised = list.select { it.want.raised? }
-      Row.new(id, list.size, list.count(&:ok?), raised.size, raised.count(&:message?), list.count(&:crash?), list.count(&:shape?), list.count { !it.steady? })
+      Row.new(id, list.size, list.count(&:ok?), raised.size, raised.count(&:message?), list.count(&:crash?), list.count(&:shape?), list.count { !it.steady? },
+              *list.partition(&:strict?).then { |s, e| [s.size, s.count(&:right?), e.size, e.count(&:ok?)] }, list.count { it.call.tier == 'hand' })
     end
   end
 
@@ -252,15 +258,21 @@ class ClassGate < Gate
     table = rows(outcomes)
     total = methods.size + @constants.size
     n = { present: total - absent.size, total:, ok: table.sum(&:ok), calls: outcomes.size, messages: table.sum(&:messages), raised: table.sum(&:raised), crashes: table.sum(&:crashes) }
-    n[:need] = (n[:calls] * NEED).ceil
+    n.update(strict: table.sum(&:strict), right: table.sum(&:right), edge: table.sum(&:edge), edge_ok: table.sum(&:edge_ok))
+    n[:need] = n[:strict] + (n[:edge] * NEED).ceil
+    loose = outcomes.reject(&:strict?).select { it.want.raised? }
+    n.update(edge_raised: loose.size, edge_messages: loose.count(&:message?))
+    wrong = outcomes.select { it.strict? && !it.right? }.map { @names[it.call.id] }.tally
     weak = table.reject(&:ok?).map(&:id)
     untested = @refused.to_a.empty? ? methods.map(&:id) - table.map(&:id) : []
     unsteady = outcomes.reject(&:steady?)
     why = []
     why << "#{absent.size} missing" unless absent.empty?
-    why << "behaviour below #{(NEED * 100).to_i}%" if n[:ok] < n[:need] || n[:calls].zero?
-    why << "#{weak.size} below #{(NEED_METHOD * 100).to_i}% or crashing: #{weak.first(8).join(', ')}#{' ...' if weak.size > 8}" unless weak.empty?
-    why << "messages below #{(NEED_MESSAGES * 100).to_i}%" if n[:messages] < (n[:raised] * NEED_MESSAGES).ceil
+    why << "#{wrong.values.sum} ordinary or hand-picked calls wrong: #{wrong.keys.first(8).join(', ')}#{' ...' if wrong.size > 8}" unless wrong.empty?
+    why << "edge calls below #{(NEED * 100).to_i}%" if n[:edge_ok] < (n[:edge] * NEED).ceil
+    why << 'no calls' if n[:calls].zero?
+    why << "#{weak.size} methods not good: #{weak.first(8).join(', ')}#{' ...' if weak.size > 8}" unless weak.empty?
+    why << "messages below #{(NEED_MESSAGES * 100).to_i}%" if n[:edge_messages] < (n[:edge_raised] * NEED_MESSAGES).ceil
     why << "#{n[:crashes]} crashes" unless n[:crashes].zero?
     why << "#{unsteady.size} calls change under GC stress: #{unsteady.map { @names[it.call.id] }.uniq.first(8).join(', ')}" unless unsteady.empty?
     why << "the gate has no usable call for #{untested.join(', ')}" unless untested.empty?
@@ -276,7 +288,7 @@ class ClassGate < Gate
     verdict = if !opt.subset? then good ? 'PASS' : 'FAIL'
               else "#{good ? 'SUBSET' : 'FAIL'} (subset: #{methods.size} of #{@all || methods.size} methods, says nothing about the class)" end
     invalid
-    puts "#{opt.name}: presence #{n[:present]}/#{n[:total]} behaviour #{n[:ok]}/#{n[:calls]} (need #{n[:need]}) messages #{n[:messages]}/#{n[:raised]} " \
+    puts "#{opt.name}: presence #{n[:present]}/#{n[:total]} ordinary #{n[:right]}/#{n[:strict]} behaviour #{n[:ok]}/#{n[:calls]} (need #{n[:need]}) messages #{n[:messages]}/#{n[:raised]} " \
          "crashes=#{n[:crashes]} stress=#{n[:stress]} seed=#{opt.seed} => #{verdict}"
     good ? 0 : 1
   end
@@ -285,10 +297,10 @@ class ClassGate < Gate
 
   def print_table(table, absent)
     puts
-    puts format('%-44s %6s %10s %14s %8s %7s', 'method', 'calls', 'behaviour', 'messages', 'crashes', 'stress')
+    puts format('%-44s %9s %9s %6s %14s %8s %7s', 'method', 'ordinary', 'edge', '', 'messages', 'crashes', 'stress')
     table.each do |r|
       flag = [('MISSING' if absent.include?(r.id)), ('LOW' unless r.ok?), ('by shape' if r.shaped == r.calls)].compact.join(' ')
-      puts format('%-44s %6d %10s %14s %8d %7s  %s', r.id, r.calls, percent(r.ok, r.calls), r.raised.zero? ? '-' : "#{r.messages}/#{r.raised}", r.crashes, r.unsteady.zero? ? 'same' : "#{r.unsteady} off", flag).rstrip
+      puts format('%-44s %9s %9s %6s %14s %8d %7s  %s', r.id, "#{r.right}/#{r.strict}", "#{r.edge_ok}/#{r.edge}", percent(r.edge_ok, r.edge), r.raised.zero? ? '-' : "#{r.messages}/#{r.raised}", r.crashes, r.unsteady.zero? ? 'same' : "#{r.unsteady} off", flag).rstrip
     end
     puts
     return if absent.empty?
@@ -300,13 +312,15 @@ class ClassGate < Gate
 
   def failures(outcomes) = outcomes.select { !it.ok? || (it.want.raised? && !it.message?) || !it.steady? || it.crash? }
 
-  # one per method, those that count most first
+  # one per method, those that count most first: crashes, then ordinary calls, then the others
+  def rank(o) = o.crash? ? 0 : (o.strict? ? 1 : 3) + (o.ok? ? 1 : 0)
+
   def print_failures(outcomes)
     all = failures(outcomes)
-    shown = opt.verbose ? all : all.group_by { @names[it.call.id] }.map { |_, l| l.min_by { |o| o.crash? ? 0 : o.ok? ? 2 : 1 } }.sort_by { it.crash? ? 0 : it.ok? ? 2 : 1 }.first(12)
+    shown = opt.verbose ? all : all.group_by { @names[it.call.id] }.map { |_, l| l.min_by { |o| rank(o) } }.sort_by.with_index { |o, i| [rank(o), i] }.first(12)
     shown.each do |o|
       kind = o.crash? ? 'CRASH' : !o.ok? ? 'FAIL' : !o.steady? ? 'STRESS' : 'MESSAGE'
-      puts "#{kind} #{@names[o.call.id]}#{' (compared by shape)' if o.shape?}"
+      puts "#{kind} #{@names[o.call.id]} [#{o.call.tier}]#{' (compared by shape)' if o.shape?}"
       o.call.snippet(@generator.sources).lines(chomp: true).each { puts "    #{it}" }
       puts "  CRuby: #{line(o.want, o.got)}"
       puts "  BIN:   #{line(o.got, o.want)}"
@@ -347,9 +361,9 @@ class ClassGate < Gate
       seed: opt.seed, sandbox: opt.mode == :sandbox, mode: opt.mode, bin_env: opt.bin_env, environment: ENVIRONMENT, subset: opt.subset?, passed:, why:, **n,
       seconds: @seconds, refused: @refused || [], gate_sha256: gate_sha, missing: absent, excluded: @excluded,
       elsewhere: elsewhere(outcomes).to_h, dropped: @dropped.to_h.map { |(id, reason), l| { method: id, reason:, count: l.size, calls: l } },
-      methods: table.map { |r| { id: r.id, calls: r.calls, ok: r.ok, raised: r.raised, messages: r.messages, crashes: r.crashes, by_shape: r.shaped, stress_differs: r.unsteady, good: r.ok? } },
+      methods: table.map { |r| { id: r.id, calls: r.calls, ok: r.ok, raised: r.raised, messages: r.messages, crashes: r.crashes, by_shape: r.shaped, stress_differs: r.unsteady, strict: r.strict, right: r.right, edge: r.edge, edge_ok: r.edge_ok, hand: r.hand, good: r.ok? } },
       failures: failures(outcomes).map do |o|
-        { method: @names[o.call.id], kind: o.call.kind, call: clean(o.call.snippet(@generator.sources)), cruby: line(o.want, o.got), bin: line(o.got, o.want),
+        { method: @names[o.call.id], kind: o.call.kind, tier: o.call.tier, call: clean(o.call.snippet(@generator.sources)), cruby: line(o.want, o.got), bin: line(o.got, o.want),
           stress: o.steady? ? 'same' : line(o.stress, o.got), behaviour: o.ok?, message: o.want.raised? ? o.message? : nil, crash: o.crash? }
       end
     ))

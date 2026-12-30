@@ -78,8 +78,10 @@ A run with `--method` or `--calls` prints `SUBSET`, never `PASS`. The sandbox an
 A class passes when all of this holds:
 
 - **Presence**: every method that CRuby defines directly on the class is defined there with the same visibility, and every constant exists.
-- **Behaviour**: at least 98% of all calls and at least 90% of the calls of each method do the same. That is the class and `inspect` of the result (for strings also the encoding and frozen state), whether the result is the receiver, or the class of the exception. It also covers the receiver afterwards, its frozen state, and what the block was given.
-- **Messages**: at least 95% of the calls that raise in CRuby raise the same class with the same message.
+- **Ordinary calls**: all of them are right, message included. These are the hand-picked calls (tier `hand`), every method's commonest uses among them, and generated calls with small integers, short ASCII strings, simple arrays and hashes (tier `plain`). Constants count here too.
+- **Edge calls**: at least 99% of them, and at least 95% for each method, do the same (tier `edge`, and `across` for hand-picked calls that need another class).
+- What is compared is the class and `inspect` of the result (for strings also the encoding and frozen state), whether the result is the receiver, or the class of the exception. It also covers the receiver afterwards, its frozen state, and what the block was given.
+- **Messages**: at least 97% of the edge calls that raise in CRuby raise the same class with the same message.
 - **Crashes**: none, with or without stress. Exit status 101 and death by signal count.
 - **GC stress**: with `BLOOD_RUBY_GC_STRESS=1` every call gives what it gave without.
 
@@ -88,6 +90,7 @@ Both sides run the same generated program, 40 calls each, with `TZ=America/New_Y
 | File in `lib/classes/` | |
 |---|---|
 | `exclusions.rb` | methods that are not asked for, each with its reason. Every run prints the ones that apply |
+| `usual/*.rb` | per class: the most ordinary uses of each method |
 | `specs/*.rb` | per class: receivers, argument kinds, a signature per method, hand-picked calls |
 | `pools.rb` | arguments and blocks that all classes share |
 | `spec.rb` | the notation for signatures |

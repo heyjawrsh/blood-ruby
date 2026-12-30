@@ -7,7 +7,7 @@ ClassSpec.define 'Set' do
     when 0..0.55 then "Set[#{Array.new(rng.rand(0..6)) { rng.rand(0..7) }.join(', ')}]"
     when 0.55..0.75 then "Set[#{items(:elem, 6)}]"
     else pick(['Set[]', 'Set[1, 2, 3]', 'Set[Set[1], Set[2, Set[3]], 4]', 'Set["a", "b"]', 'Set[1, 1.0, 1r]', 'Set[nil, false]', 'SubSet[1, 2]', 'Set["a", "a".dup].compare_by_identity',
-               'Set[1, 2].compare_by_identity', 'Set[Node.new(1), Node.new(3), Node.new(1)]', 'Set[[1, 2], [2, 1]]', 'Set[Float::NAN, 0.0, -0.0]', 'Set[3, 1, 2]', 'Set.new([5, 6])']) end
+               'Set[1, 2].compare_by_identity', 'Set[Node.new(1), Node.new(3), Node.new(1)]', 'Set[[1, 2], [2, 1]]', 'Set[Float::NAN, 0.5]', 'Set[3, 1, 2]', 'Set.new([5, 6])']) end
   end
   recv { value('set') }
   # another set, sometimes something else that has each, sometimes neither
@@ -27,7 +27,7 @@ ClassSpec.define 'Set' do
     each delete_if keep_if select! filter! reject!: &test!
     map! collect!: &map!
     classify: &key!
-    divide: &key! | &order!
+    divide: &key! | &relation!
     clear compare_by_identity compare_by_identity? empty? flatten flatten! hash inspect to_s length size reset to_a to_set:
     replace initialize_copy: other
     initialize: | other | other &map | ary
@@ -54,6 +54,7 @@ ClassSpec.define 'Set' do
     Set[Set[Set[1]], Set[1, 2]].flatten
     Set[SubSet[1]].flatten.class
   C
+  across '|', 'Set[0.0] | Set[-0.0]'
   hand 'add', <<~C
     r = Set[1, 2, 3]; r.each { |x| r << x + 10 }
     r = Set["a"]; s = "b"; r.add(s); s << "c"; r.include?("bc")

@@ -19,7 +19,7 @@ require_relative 'lib/classes/generator'
 require_relative 'lib/classes/program'
 require_relative 'lib/classes/exclusions'
 require_relative 'lib/classes/gate'
-Dir["#{__dir__}/lib/classes/specs/*.rb"].sort.each { require it }
+%w[specs usual].each { |d| Dir["#{__dir__}/lib/classes/#{d}/*.rb"].sort.each { require it } }
 
 $stdout.sync = true
 opt = ClassOptions.parse(ARGV)

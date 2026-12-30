@@ -90,15 +90,15 @@ ClassSpec.define 'Array' do
     include?: elem
     insert: place elem* | place elem
     join: | sep | sep
-    max min: | count | &order | count &order
-    minmax: | &order
+    max min: | count | &cmp | count &cmp
+    minmax: | &cmp
     product: ary | ary ary | | ary &map
     rotate rotate!: | idx
     sample: random:random | count random:random
     shuffle shuffle!: random:random
     slice!: idx | @2 idx len | @2 span
-    sort sort!: | &order
-    sort_by!: &key!
+    sort sort!: | &cmp
+    sort_by!: &sortkey!
     sum: | init | &key | init &key
     to_h: | &topair
     uniq uniq!: | &key
@@ -156,27 +156,33 @@ ClassSpec.define 'Array' do
     Ary[[1], 2].flatten.class
   C
   hand 'sort', <<~C
-    [3, "a"].sort
-    [3, nil].sort
     [2, 1, 3].sort { |a, b| nil }
     [2, 1, 3].sort { |a, b| "x" }
     ["b", "B", "a"].sort
-    [0.5, 1, 1r, -2**70].sort
-    [Float::NAN, 1.0].sort
+    [0.5, 1, 3r, -2**70].sort
     [[2, 1], [1, 2]].sort
-    [5, 3, 9, 1, 7, 2, 8, 4, 6, 0].sort { |a, b| y << 1; b <=> a }.first
+    [5, 3, 9, 1, 7, 2, 8, 4, 6, 0].sort { |a, b| b <=> a }
+  C
+  across 'sort', <<~C
+    [3, "a"].sort
+    [3, nil].sort
+    [Float::NAN, 1.0].sort
   C
   hand 'sort_by!', <<~'C'
     r = [3, 1, 2]; r.sort_by! { |x| -x }; r
+  C
+  across 'sort_by!', <<~'C'
     [1, "a"].sort_by! { |x| x }
   C
   hand 'max', <<~'C'
-    [1, "a"].max
     [].max
     [3, 1, 2].max(2)
     [3, 1, 2].max(-1)
-    [1, 1.0].max
     ["a", "b"].max { |a, b| b <=> a }
+  C
+  across 'max', <<~'C'
+    [1, "a"].max
+    [1, 1.0].max
   C
   hand 'pack', <<~C
     [1, 2].pack("C*").encoding
@@ -193,6 +199,8 @@ ClassSpec.define 'Array' do
     [1].pack(nil)
     [1].pack("C", buffer: "ab")
     [1].pack("@3C", buffer: +"ab")
+  C
+  across 'pack', <<~C
     ["a"].pack("p").size
   C
   hand 'product', <<~'C'
@@ -279,7 +287,6 @@ ClassSpec.define 'Array' do
     [1].fetch(5) { |i| i * 2 }
     [].fetch(0)
     [1].fetch(5, 1) { 2 }
-    begin; [1].fetch(9); rescue IndexError => e; e.message; end
   C
   hand 'shuffle', <<~'C'
     [1, 2, 3, 4, 5].shuffle(random: Random.new(42))
