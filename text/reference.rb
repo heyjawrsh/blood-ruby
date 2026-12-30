@@ -124,6 +124,7 @@ end
 
 def case_options(field, any: false)
   return [] if field == "-"
+  raise Malformed if field.empty?
   field.split(",", -1).map do |option|
     raise Malformed unless any || CASE_OPTIONS.include?(option)
     option.to_sym
