@@ -41,7 +41,7 @@ pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .ToHash => vm.to_hash(me)?,
         .ToSymbol => .Sym(vm.to_name(me)?),
         .CheckFrozen => {
-            vm.check_frozen(me)?
+            vm.check_open(me)?
             .Nil
         },
         .Order => .Int(match vm.order_of(me, vm.arg(args, 0), vm.arg(args, 1))? { .Less => -1, .Equal => 0, .Greater => 1 }),

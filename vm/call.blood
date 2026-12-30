@@ -238,7 +238,7 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
         .Writer(name) => {
             if argc != 1 { fail vm.native_arity_error(entry.method, argc, 1, 1) }
             let v = vm.ex.stack[at + 1]
-            vm.check_frozen(vm.ex.stack[at])?
+            vm.check_open(vm.ex.stack[at])?
             vm.ivar_set(vm.ex.stack[at], name, v)
             vm.ex.stack.truncate(at)
             vm.push(v)

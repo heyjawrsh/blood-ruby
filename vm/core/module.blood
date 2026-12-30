@@ -153,14 +153,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             into
         },
         .AppendFeatures | .PrependFeatures => {
-            vm.check_frozen(first)?
+            vm.check_open(first)?
             let into = if first is .Obj(id) { id } else { NONE }
             let fine = if f is .AppendFeatures { vm.include_module(into, class) } else { vm.prepend_module(into, class) }
             if !fine { fail vm.raise(Cls.ARGUMENT_ERROR, if f is .AppendFeatures { "cyclic include detected" } else { "cyclic prepend detected" }) }
             me
         },
         .ExtendObject => {
-            vm.check_frozen(first)?
+            vm.check_open(first)?
             if !vm.can_have_singleton(first) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
             let single = vm.singleton_class(first)
             if !vm.include_module(single, class) { fail vm.raise(Cls.ARGUMENT_ERROR, "cyclic include detected") }
@@ -191,7 +191,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .RemoveCvar => {
             let name = cvar_name(mut vm, first)?
-            vm.check_frozen(me)?
+            vm.check_open(me)?
             let .Some(old) = vm.heap.classes[at].cvars.shift_remove(name) else {
                 let variable = vm.symbols.text(name)
                 let on = vm.class_text(class)
@@ -552,7 +552,7 @@ priv fn set_visibility(mut vm: Vm, class: u32, args: Args, visibility: Visibilit
 }
 
 priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibility) needs { Host } fails { Unwind } {
-    vm.check_frozen(.Obj(class))?
+    vm.check_open(.Obj(class))?
     let entry = vm.method_for_definition(class, name)
     if !entry.found() { fail vm.undefined_method(class, name) }
     if entry.visibility == visibility { return }

@@ -213,6 +213,7 @@ fail vm.raise(Cls.ARGUMENT_ERROR, "negative argument")
 | | |
 |---|---|
 | `vm.check_frozen(me)?` | `FrozenError`. Call it before any change, also when nothing would change |
+| `vm.check_open(me)?` | the same, with what the object's own `inspect` gives in the message. For anything that holds objects of the program |
 | `fail vm.wrong_arguments(given, min, max)` | `ArgumentError`, when the count depends on more than `min` and `max` |
 | `fail vm.name_error(Cls.NAME_ERROR, message, name, receiver)` | `NameError` and `NoMethodError` |
 | `fail vm.not_comparable(a, b, "comparator returned nil")` | "comparison of A with B failed" |

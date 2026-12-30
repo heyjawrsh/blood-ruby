@@ -24,7 +24,7 @@ pub fn Vm.definition(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .DefSingleton { name, code } => {
             let v = vm.top()
             if vm.can_have_singleton(v) {
-                if v is .Obj(_) { vm.check_frozen(v)? }
+                if v is .Obj(_) { vm.check_open(v)? }
                 let class = vm.singleton_class(v)
                 let _ = vm.add_method(class, name, Method { name, owner: class, visibility: .Public, body: .Code { code, scope } })
                 vm.method_added(class, name)?
@@ -339,7 +339,7 @@ pub fn Vm.set_cvar(mut vm: Vm, scope: u32, name: u32, val: Val) needs { Host } f
     let base = vm.cvar_base(scope)
     if base == Cls.OBJECT { fail vm.raise(Cls.RUNTIME_ERROR, "class variable access from toplevel") }
     let owner = vm.checked_cvar_owner(base, name)? ?? base
-    vm.check_frozen(.Obj(owner))?
+    vm.check_open(.Obj(owner))?
     let at = vm.class_at(owner)
     vm.heap.classes[at].cvars.insert(name, val)
 }
@@ -359,7 +359,7 @@ pub fn Vm.ivar_get_slow(mut vm: Vm, site: u32, me: Val) -> Val {
 }
 
 pub fn Vm.ivar_set_slow(mut vm: Vm, site: u32, me: Val, v: Val) needs { Host } fails { Unwind } {
-    vm.check_frozen(me)?
+    vm.check_open(me)?
     let name = vm.ivar_sites[site].name
     if vm.heap.body(me) is .Object(o) {
         let shape = vm.heap.objects[o].shape

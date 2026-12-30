@@ -222,7 +222,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .IvarGet => vm.ivar_get(me, ivar_name(mut vm, first)?).or_nil(),
         .IvarSet => {
             let name = ivar_name(mut vm, first)?
-            vm.check_frozen(me)?
+            vm.check_open(me)?
             vm.ivar_set(me, name, vm.arg(args, 1))
             vm.arg(args, 1)
         },
@@ -234,7 +234,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .IvarRemove => {
             let name = ivar_name(mut vm, first)?
-            vm.check_frozen(me)?
+            vm.check_open(me)?
             let old = vm.ivar_get(me, name)
             if old is .Undef {
                 let variable = vm.symbols.text(name)
@@ -346,7 +346,7 @@ pub fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails
 /// `initialize_copy`: the contents are copied before, so there is only the check left.
 priv fn copy_checked(mut vm: Vm, me: Val, from: Val) -> Val needs { Host } fails { Unwind } {
     if me.same(from) { return me }
-    vm.check_frozen(me)?
+    vm.check_open(me)?
     if vm.class_of(me) != vm.class_of(from) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
     me
 }
