@@ -106,11 +106,11 @@ pub fn Vm.builtin_hash(mut vm: Vm, v: Val, id: u32) -> u64 needs { Host } fails 
 /// contains itself. Raises `SystemStackError` when structures nest too deep, because a native that
 /// goes into them uses native stack at every level.
 pub fn Vm.start_visit(mut vm: Vm, a: Val, b: Val) -> bool fails { Unwind } {
-    let .Obj(x) = a else { return true }
-    let .Obj(y) = b else { return true }
-    if vm.visiting.contains((x, y)) { return false }
+    // Other values contain nothing, but `end_visit` takes one entry away in any case.
+    let pair = if a is .Obj(x) && b is .Obj(y) { (x, y) } else { (NONE, NONE) }
+    if pair.0 != NONE && vm.visiting.contains(pair) { return false }
     if vm.visiting.len() >= MAX_VISITS { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
-    vm.visiting.push((x, y))
+    vm.visiting.push(pair)
     true
 }
 

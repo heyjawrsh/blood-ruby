@@ -23,3 +23,11 @@ test "warnings go through `Warning.warn`" {
         ])?
     }
 }
+
+test "a frozen object is shown with its own `inspect`" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def t; yield; rescue Exception => e; p e.class, e.message; end; class Q; attr_accessor :a; def inspect = \"QQ\"; end; t { Q.new.freeze.a = 3 }; t { [Q.new].freeze << 1 }; t { a = []; a << a; a.freeze << 1 }; t { :a.instance_variable_set(:@a, 1) }; class Z; def inspect = (@n = 1); end; t { Z.new.freeze.inspect }; class R; def inspect = raise(\"no\"); end; t { R.new.freeze.instance_variable_set(:@a, 1) }", "FrozenError\n\"can't modify frozen Q: QQ\"\nFrozenError\n\"can't modify frozen Array: [QQ]\"\nFrozenError\n\"can't modify frozen Array: [[...]]\"\nFrozenError\n\"can't modify frozen Symbol: :a\"\nFrozenError\n\"can't modify frozen Z:  ...\"\nRuntimeError\n\"no\"\n"),
+        ])?
+    }
+}

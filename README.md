@@ -2,8 +2,9 @@
 
 Ruby 4.1, written in [Blood](https://github.com/anomalyco/blood).
 
-It runs the language itself: methods, blocks, classes, exceptions. Most of the core library is
-missing. First goal: match CRuby 4.1.0 on its own bootstrap tests.
+It runs the language, fibers, threads, files, processes and signals, and passes 99% of CRuby's
+`bootstraptest`. Parts of the core library are missing, `Marshal` and `String#unpack` among them, and so
+are refinements, `TracePoint` and the libraries written in C.
 
 ```sh
 scripts/build.sh                    # needs Blood 0.0.26, leaves dist/blood-ruby

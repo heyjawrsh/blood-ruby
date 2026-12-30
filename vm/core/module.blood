@@ -551,7 +551,7 @@ priv fn set_visibility(mut vm: Vm, class: u32, args: Args, visibility: Visibilit
     args_back(mut vm, args)
 }
 
-priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibility) fails { Unwind } {
+priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibility) needs { Host } fails { Unwind } {
     vm.check_frozen(.Obj(class))?
     let entry = vm.method_for_definition(class, name)
     if !entry.found() { fail vm.undefined_method(class, name) }

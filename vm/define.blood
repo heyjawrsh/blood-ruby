@@ -335,7 +335,7 @@ pub fn Vm.get_cvar(mut vm: Vm, scope: u32, name: u32) -> Val fails { Unwind } {
     fail vm.name_error(Cls.NAME_ERROR, "uninitialized class variable $variable in $class", name, .Obj(base))
 }
 
-pub fn Vm.set_cvar(mut vm: Vm, scope: u32, name: u32, val: Val) fails { Unwind } {
+pub fn Vm.set_cvar(mut vm: Vm, scope: u32, name: u32, val: Val) needs { Host } fails { Unwind } {
     let base = vm.cvar_base(scope)
     if base == Cls.OBJECT { fail vm.raise(Cls.RUNTIME_ERROR, "class variable access from toplevel") }
     let owner = vm.checked_cvar_owner(base, name)? ?? base
@@ -358,7 +358,7 @@ pub fn Vm.ivar_get_slow(mut vm: Vm, site: u32, me: Val) -> Val {
     vm.ivar_get(me, name)
 }
 
-pub fn Vm.ivar_set_slow(mut vm: Vm, site: u32, me: Val, v: Val) fails { Unwind } {
+pub fn Vm.ivar_set_slow(mut vm: Vm, site: u32, me: Val, v: Val) needs { Host } fails { Unwind } {
     vm.check_frozen(me)?
     let name = vm.ivar_sites[site].name
     if vm.heap.body(me) is .Object(o) {
