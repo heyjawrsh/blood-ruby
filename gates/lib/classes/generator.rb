@@ -1,0 +1,172 @@
+# Makes the calls of one method from its signatures, seeded per method, so that a run with --method
+# makes the same calls as a full run.
+Call = Struct.new(:id, :method, :recv, :expr, :shape, :kind, :no_identity) do
+  # the call as a program of its own
+  def snippet(sources)
+    [*Generator.needs(self, sources).map { sources[it] }, 'y = []; k = 0', *(recv && "r = #{recv}"), expr].join("\n")
+  end
+end
+
+Method_ = Struct.new(:owner, :type, :name) do # type is :public, :private or :singleton
+  def key = type == :singleton ? ".#{name}" : name.to_s # as signatures name it
+  def id = "#{owner}#{type == :singleton ? '.' : '#'}#{name}"
+end
+
+class Generator
+  include Pools
+
+  INFIX = %w[+ - * / % ** == != === =~ < <= > >= <=> << >> & | ^].freeze
+  ENUM_TAILS = ['', '', '.size', '.first(3)', '.to_a', '.with_index(1).to_a', '.with_index { |x, i| y << [x, i]; x }', '.each { |*x| y << x; x }'].freeze
+  ODD_ARGUMENT = 0.12 # share of calls where one argument is replaced by something of another kind
+  ODD_COUNT = 0.05    # share of calls with an argument too many or too few
+  ODD_BLOCK = 0.22
+  FROZEN = 0.07
+
+  attr_reader :rng, :spec
+
+  def initialize(spec, seed, count)
+    @spec, @seed, @count = spec, seed, count
+    @sources = Pools::HELPERS.merge(spec.sources)
+  end
+  attr_reader :sources
+
+  # helper classes a call mentions, and the ones those mention, in the order they have to be defined
+  def self.needs(call, sources)
+    want = [call.recv, call.expr].compact
+    found = []
+    until want.empty?
+      names = want.join(' ').scan(/\b[A-Z]\w*/).uniq.select { sources.key?(it) } - found
+      found.concat(names)
+      want = names.map { sources[it] }
+    end
+    sources.keys & found
+  end
+
+  # hand-picked calls first, then generated ones. No call appears twice.
+  def calls(m)
+    @rng = Variant.rng(@seed, m.id)
+    out = by_hand(m)
+    return out if spec.hand_only.include?(m.key)
+    want = spec.few.include?(m.key) || twin?(m) ? (@count / 4r).ceil : @count
+    seen = out.to_h { [[it.recv, it.expr], true] }
+    made = 0
+    (want * 5).times do
+      break if made >= want
+      c = one(m)
+      next if seen[[c.recv, c.expr]]
+      next unless Ruby::Prism.parse(c.expr).errors.all? { it.type == :invalid_yield }
+      seen[[c.recv, c.expr]] = true
+      out << c
+      made += 1
+    end
+    out
+  end
+
+  # where the calls of a method come from, for --list
+  def source(m)
+    return 'hand' if spec.hand_only.include?(m.key)
+    sigs_of(m) ? 'signature' : 'generic'
+  end
+
+  private
+
+  # `sqrt` where a module is included, next to `Math.sqrt`
+  def twin?(m) = m.type == :private && !spec.sig.key?(m.key) && spec.sig.key?(".#{m.name}")
+  def sigs_of(m) = spec.sig[m.key] || (spec.sig[".#{m.name}"] if m.type == :private)
+
+  def by_hand(m)
+    spec.by_hand[m.key].each_with_index.map do |line, i|
+      recv = line[/\Ar = (.*?); (?=\S)/, 1]
+      call(m, recv, recv ? line.sub(/\Ar = .*?; (?=\S)/, '') : line, "hand#{i}")
+    end
+  end
+
+  def call(m, recv, expr, kind)
+    shape = spec.shapes.include?(m.key) && !expr.include?('Random.new(')
+    Call.new(m.id, m, recv, expr, shape, kind, spec.no_identity.include?(m.key))
+  end
+
+  def one(m)
+    sigs = sigs_of(m) || generic(m)
+    sig = sigs.flat_map { [it] * it.weight }.then { pick(it) }
+    recv = receiver(m)
+    args, keys, block, after = arguments(m, sig, recv)
+    text = write(m, args, keys, block)
+    call(m, recv, text + after, 'generated')
+  end
+
+  def receiver(m)
+    return if m.type == :singleton
+    return spec.host if spec.host && m.type == :private
+    from = spec.owner_recv[m.owner] || spec.recv
+    text = from.is_a?(Proc) ? instance_exec(&from) : pick(from)
+    chance(FROZEN) && spec.kinds['mutation'] ? "#{text}.freeze" : text
+  end
+
+  # what C methods do not tell: the arity is all there is, so any kind of argument
+  def generic(m)
+    mod = Object.const_get(m.owner)
+    meth = m.type == :singleton ? mod.method(m.name) : mod.instance_method(m.name)
+    n = meth.arity
+    tokens = Array.new(n.negative? ? -n - 1 : n) { ClassSpec::Token.new(:arg, nil, 'any', '') }
+    tokens += [ClassSpec::Token.new(:arg, nil, 'any', '*')] if n.negative?
+    meth.parameters.each { |type, name| tokens << ClassSpec::Token.new(:key, name, 'any', '?') if %i[key keyreq].include?(type) }
+    [ClassSpec::Sig.new(tokens, 1)]
+  end
+
+  def value(kind)
+    own = spec.kinds[kind] or return send("k_#{kind}").to_s
+    (own.is_a?(Proc) ? instance_exec(&own) : pick(own)).to_s
+  end
+
+  def arguments(_m, sig, _recv)
+    args, keys, block, after = [], [], nil, +''
+    sig.tokens.each do |t|
+      case t.type
+      when :text then args << t.kind
+      when :after then after << t.kind
+      when :arg
+        times = { '' => 1, '?' => rng.rand(2), '*' => pick([0, 1, 1, 1, 2, 2, 3]) }[t.mode]
+        # an optional argument may only be left out when nothing follows
+        times.times { args << value(t.kind) }
+        break if t.mode == '?' && times.zero? && sig.tokens.none? { %i[block key].include?(it.type) }
+      when :key then keys << "#{t.key}: #{value(t.kind)}" if t.mode == '' || chance(0.5)
+      when :block
+        given = t.mode == '?' ? chance(0.6) : chance(0.85)
+        if given
+          mutation = spec.kinds['mutation'] && value('mutation')
+          block = t.kind != 'until' && chance(ODD_BLOCK) ? odd_block(mutation) : send("b_#{t.kind}")
+        elsif t.mode == '!'
+          after << pick(ENUM_TAILS)
+        end
+      end
+    end
+    args[rng.rand(args.size)] = k_any if !args.empty? && chance(ODD_ARGUMENT)
+    if chance(ODD_COUNT)
+      args.empty? || chance(0.5) ? args << k_any : args.pop
+    elsif chance(0.012)
+      keys << 'zork: 1'
+    end
+    [args, keys, block, after]
+  end
+
+  def write(m, args, keys, block)
+    name = m.name.to_s
+    list = (args + keys).join(', ')
+    if m.type == :private
+      return "#{m.owner}.new(#{list})#{" #{block}" if block && !block.start_with?('&')}" if name == 'initialize' && chance(0.7) && !block&.start_with?('&')
+      return "r.send(#{[":#{name}", *args, *keys, *(block if block&.start_with?('&'))].join(', ')})#{" #{block}" if block && !block.start_with?('&')}"
+    end
+    on = m.type == :singleton ? m.owner : 'r'
+    if block.nil? && keys.empty?
+      return "#{on}[#{list}]" if name == '[]'
+      return "#{on}[#{args[0..-2].join(', ')}] = #{args[-1]}" if name == '[]=' && args.size > 1 && chance(0.6)
+      return "#{on} #{name} #{args[0]}" if INFIX.include?(name) && args.size == 1 && chance(0.6)
+      return "#{on}.#{name} #{args[0]}" if name.match?(/\A\w+=\z/) && args.size == 1
+      return "#{name[0]}#{on}" if %w[-@ +@ ~].include?(name) && args.empty?
+    end
+    return "#{on}.send(:#{name}#{", #{list}" unless list.empty?})" if name.match?(/\A\w+=\z/)
+    passed = [*args, *keys, *(block if block&.start_with?('&'))].join(', ')
+    "#{on}.#{name}#{"(#{passed})" unless passed.empty? && chance(0.8) && name.match?(/\A[a-z]\w*[?!]?\z/)}#{" #{block}" if block && !block.start_with?('&')}"
+  end
+end

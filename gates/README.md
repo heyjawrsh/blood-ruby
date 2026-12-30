@@ -59,3 +59,37 @@ Before that, a BIN is refused if it links anything outside `/usr/lib`, contains 
 `--no-sandbox` and `--sandbox-control` exist for the self-test. Their results are never valid, and the line above the summary says so.
 
 `/bin/ps` does not run in the sandbox, so one `mspec-lang` example (`$0` sets the program name) always fails there.
+
+## The class gate
+
+Decides whether one core class is done. The list of methods and every expected result are read live from CRuby.
+
+    $R gates/classes.rb CLASS BIN               # exit 0 = passed, 1 = failed, 2 = could not run
+    $R gates/classes.rb --classes               # the classes and groups it knows
+    $R gates/classes.rb CLASS --list            # methods and calls per method, --verbose prints the calls
+    $R gates/classes.rb CLASS BIN --method NAME # repeatable: center, #center, .new, String#center
+    $R gates/classes.rb CLASS BIN --calls N     # generated calls per method, normally 60
+    $R gates/classes.rb CLASS BIN --seed N      # replay an earlier run
+    $R gates/classes.rb CLASS BIN --out r.json  # also --verbose, --jobs N, --timeout SECS, --bin-env KEY=VAL
+    $R gates/selftest_classes.rb [CLASS ...]    # prove it still discriminates, and score dist/blood-ruby
+
+A run with `--method` or `--calls` prints `SUBSET`, never `PASS`. The sandbox and the refusals are those of the rungs.
+
+A class passes when all of this holds:
+
+- **Presence**: every method that CRuby defines directly on the class is defined there with the same visibility, and every constant exists.
+- **Behaviour**: at least 98% of all calls and at least 90% of the calls of each method do the same. That is the class and `inspect` of the result (for strings also the encoding and frozen state), whether the result is the receiver, or the class of the exception. It also covers the receiver afterwards, its frozen state, and what the block was given.
+- **Messages**: at least 95% of the calls that raise in CRuby raise the same class with the same message.
+- **Crashes**: none, with or without stress. Exit status 101 and death by signal count.
+- **GC stress**: with `BLOOD_RUBY_GC_STRESS=1` every call gives what it gave without.
+
+Both sides run the same generated program, 40 calls each, with `TZ=America/New_York`. When BIN dies, the crash belongs to the call that was running and the rest is run again. CRuby runs everything twice. Results that differ between the two, and `hash` and unseeded random numbers, are compared by class and size only. The report names them.
+
+| File in `lib/classes/` | |
+|---|---|
+| `exclusions.rb` | methods that are not asked for, each with its reason. Every run prints the ones that apply |
+| `specs/*.rb` | per class: receivers, argument kinds, a signature per method, hand-picked calls |
+| `pools.rb` | arguments and blocks that all classes share |
+| `spec.rb` | the notation for signatures |
+
+A failure prints as Ruby that can be pasted and run. `y` collects what a block was given and `r` is the receiver.
