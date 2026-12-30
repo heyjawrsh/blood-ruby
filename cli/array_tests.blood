@@ -69,3 +69,54 @@ test "values that natives hold survive a collection" {
         ])?
     }
 }
+
+test "array packing and conformance regressions" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [0, 255, -1, 2**80].pack('C*').bytes, [1, 0x1234].pack('s> L!').bytes", "[0, 255, 255, 0][0, 1, 52, 18, 0, 0, 0, 0, 0, 0]"),
+            ("print ['abc'].pack('Z*').bytes, ['10101'].pack('B8').bytes, [''].pack('b5').bytes, ['f1'].pack('H*').bytes", "[97, 98, 99, 0][168, 0, 0][0, 0, 0][241]"),
+            ("print ['hello'].pack('m0'), ['hello ='].pack('M').bytes, ['hello'].pack('u').bytes", "aGVsbG8=[104, 101, 108, 108, 111, 32, 61, 51, 68, 61, 10][37, 58, 38, 53, 76, 59, 38, 92, 96, 10]"),
+            ("print [-64, 128, 2**70].pack('r*').bytes, [0, 128, 2**70].pack('w*').bytes, [0, 128, 2**70].pack('R*').bytes", "[192, 127, 128, 1, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1][0, 129, 0, 129, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0][0, 128, 1, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]"),
+            ("print [1.0, -0.0].pack('gG').bytes, [65, 0x20ac].pack('U*').bytes, [65].pack('U').encoding.name, [].pack('').encoding.name", "[63, 128, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0][65, 226, 130, 172]UTF-8US-ASCII"),
+            ("b = 'z'; print [1, 2].pack('C*', buffer: b).equal?(b), b.bytes, b.encoding.name; print [1].pack('x!4C@8X2').bytes", "true[122, 1, 2]UTF-8[1, 0, 0, 0, 0, 0]"),
+            ("%w[C! Q<> % x!].each { |f| begin; [].pack(f); rescue => e; print e.class, ':', e.message, ';'; end }", "ArgumentError:'!' allowed only after types sSiIlLqQjJ;RangeError:Can't use both '<' and '>';ArgumentError:% is not supported;ArgumentError:missing alignment;"),
+            ("b = ''.freeze; begin; [].pack('', buffer: b); rescue => e; print e.class, ':', e.message; end; begin; [1].pack('C', buffer: 2); rescue => e; print e.class, ':', e.message; end", "FrozenError:can't modify frozen String: \"\"TypeError:buffer must be String, not Integer"),
+            ("a = [[1], [2]].freeze; begin; a.push(3); rescue => e; print e.class, ':', e.message, e.receiver.equal?(a); end; print a.freeze.equal?(a)", "FrozenError:can't modify frozen Array: [[1], [2]]truetrue"),
+            ("print [1].inspect.encoding.name, ['a'].inspect.encoding.name, ['a'].join.encoding.name, [].join.encoding.name", "US-ASCIIUTF-8UTF-8US-ASCII"),
+            ("pairs = []; print [7, 2, 1].sort { |a, b| pairs << [a, b]; a <=> b }, pairs", "[1, 2, 7][[7, 2], [7, 1], [2, 1]]"),
+            ("pairs = []; print [7, 2, 1].min(1) { |a, b| pairs << [a, b]; a <=> b }, pairs; pairs = []; print [7, 2, 1].minmax { |a, b| pairs << [a, b]; a <=> b }, pairs", "[1][[7, 2], [1, 2]][1, 7][[7, 2], [1, 2], [1, 7]]"),
+            ("seen = []; begin; [1, 2, 3].sum { |x| seen << x; false }; rescue => e; print e.class, ':', e.message, seen; end; print ([0.1] * 10).sum { |x| x }", "TypeError:false can't be coerced into Integer[1]1.0"),
+            ("class A < Array; end; print A[1, 2].class; a = [9]; print a.send(:initialize, 2) { |i| i }, a, [1].fill(0, 3..1)", "A[0, 1][0, 1][1, nil, nil]"),
+            ("class BadRandom; def rand(n) = 99; end; begin; [1, 2].shuffle(random: BadRandom.new); rescue => e; print e.class, ':', e.message; end; begin; [1, 2].sample(random: nil); rescue => e; print e.class, ':', e.message; end", "RangeError:random number too big 99NoMethodError:private method 'rand' called for nil"),
+        ])?
+    }
+}
+
+test "array conversion ordering and partial mutations" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [nil, nil].pack('P0p*').bytes; b = ''; begin; [1, :bad].pack('C2', buffer: b); rescue => e; print e.class, b.bytes; end", "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]TypeError[1]"),
+            ("a = [1, 2]; begin; a.fill(0..4) { raise 'stop' }; rescue; print a; end; print [1].fill(0, 3, 0), [1].fill(0, 3)", "[1, 2, nil, nil, nil][1, nil, nil][1]"),
+            ("a = [1].freeze; print a.delete_at(9); begin; a.replace('x'); rescue => e; print e.class, ':', e.message; end", "TypeError:no implicit conversion of String into Array"),
+            ("seen = []; a = [1]; print a.sort_by! { |x| seen << x; x }, seen; print [['a', 1], ['b', 2]].inspect.encoding.name, [['a', 1], ['b', 2]].join.encoding.name", "[1][]UTF-8US-ASCII"),
+        ])?
+    }
+}
+
+test "array argument ordering and mutations during blocks" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; [1].fetch(9); rescue IndexError => e; print e.message.encoding.name; end; begin; [].send(:[]=, -3, 1, 2); rescue => e; print e.message; end", "ASCII-8BITindex -3 too small for array; minimum: 0"),
+            ("begin; [1, 2].fill(0, (0..4), nil); rescue => e; print e.class, ':', e.message; end; begin; [1].freeze.fill(0, 2, 2**62); rescue => e; print e.class, ':', e.message; end", "TypeError:no implicit conversion of Range into IntegerFrozenError:can't modify frozen Array: [1]"),
+            ("a = [1, 2, 3]; a.fill(0..4) { |i| a.pop; i }; print a; a = ['a', 'b', 'a']; n = 0; print a.uniq! { |x| a.unshift(0) if (n += 1) < 3; x }, a", "[0, 1][\"a\", \"b\"][\"a\", \"b\"]"),
+            ("a = [5, 2]; seen = []; print a.minmax { |x| seen << x; a.unshift(0) if seen.size < 3; x }, a, seen", "[2, 2][0, 0, 5, 2][5, 2, 2]"),
+            ("seen = []; a = [1]; print a.repeated_permutation(1) { |x| seen << x; a.unshift(0) if seen.size < 3 }, seen; print [Float::NAN] == [Float::NAN]", "[0, 0, 1][[1], [1], [1]]true"),
+            ("class CustomFloat; def to_f; raise 'must not run'; end; end; begin; [CustomFloat.new].pack('f'); rescue => e; print e.class, ':', e.message; end; [false, true].each { |v| begin; [v].pack('G'); rescue => e; print e.message; end }", "TypeError:can't convert CustomFloat into Floatcan't convert false into Floatcan't convert true into Float"),
+            ("[:first, :last].each { |m| a = [1, 2, 3]; n = Object.new; n.define_singleton_method(:to_int) { a.clear; 1 }; print a.send(m, n), a }; a = [1, 2]; n = Object.new; n.define_singleton_method(:to_int) { a << 3; -1 }; print a.fill(0, n)", "[][][][][1, 2, 0]"),
+            ("[:pop, :insert, :[]=].each { |m| a = [1, 2]; n = Object.new; n.define_singleton_method(:to_int) { a.clear; a.freeze; 1 }; begin; m == :pop ? a.pop(n) : a.send(m, n, 9); rescue FrozenError; print a; end }; a = [1]; n = Object.new; n.define_singleton_method(:to_ary) { a.freeze; [2] }; begin; a.concat(n); rescue FrozenError; print a; end", "[][][][1]"),
+            ("[[], [1, 2, 3]].each { |args| begin; [1].freeze.slice!(*args); rescue => e; print e.class; end; begin; [1].slice!(*args); rescue => e; print e.class; end }", "FrozenErrorArgumentErrorFrozenErrorArgumentError"),
+            ("%w[x!C! @!f!].each { |fmt| begin; [].pack(fmt); rescue => e; print e.class, ':', e.message; end }", "ArgumentError:'!' allowed only after types sSiIlLqQjJArgumentError:'!' allowed only after types sSiIlLqQjJ"),
+            ("%w[C! x! Q<> %].each { |fmt| begin; [].pack(fmt); rescue => e; print e.message.encoding.name; end }", "ASCII-8BITASCII-8BITASCII-8BITASCII-8BIT"),
+        ])?
+    }
+}
