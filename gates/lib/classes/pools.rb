@@ -28,6 +28,12 @@ module Pools
     'Boom' => 'class Boom < StandardError; end'
   }.freeze
 
+  # The default to_s holds an address, and blocks that sort by to_s would sort by that.
+  def self.named(source)
+    return source if source.match?(/def to_s\b/) || !source.match?(/def inspect\b.*end\z/m)
+    source.sub(/end\z/, 'def to_s; inspect; end; end')
+  end
+
   SMALL = %w[0 1 2 3 4 5 -1 -2 -3 7].freeze
   INTS = %w[0 1 -1 2 3 -3 7 -7 10 12 64 100 255 -256 1000003 2**31 (2**31-1) -2**31 2**32 2**53 (2**53+1) 2**62 (2**62-1) -2**62 (-2**62-1)
             2**63 (2**63-1) -2**63 (-2**63-1) 2**64 -2**64 (2**64+1) 3**50 -3**50 10**30 2**128].freeze
