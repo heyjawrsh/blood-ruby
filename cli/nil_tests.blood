@@ -1,3 +1,83 @@
-/// Tests for `vm/core/nil.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// NilClass, TrueClass and FalseClass conformance against CRuby 4.1.0.
 namespace ruby.cli
+
+test "nil and boolean strings preserve encoding freezing and identity" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,true,false].each { |v| s=v.to_s; p [s,s.class,s.encoding.name,s.frozen?,s.equal?(v.to_s)] }; s=nil.inspect; p [s,s.encoding.name,s.frozen?,s.equal?(nil.inspect)]; [true,false].each { |v| p v.inspect.equal?(v.to_s) }", "[\"\", String, \"US-ASCII\", true, true]\n[\"true\", String, \"US-ASCII\", true, true]\n[\"false\", String, \"US-ASCII\", true, true]\n[\"nil\", \"US-ASCII\", false, false]\ntrue\ntrue\n"),
+        ])?
+    }
+}
+
+test "nil collections are fresh and mutable" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a=nil.to_a; a << 1; h=nil.to_h; h[:a]=1; p [a,nil.to_a,h,nil.to_h,nil.to_a.frozen?,nil.to_h.frozen?]", "[[1], [], {a: 1}, {}, false, false]\n"),
+        ])?
+    }
+}
+
+test "nil numeric conversions preserve frozen literal identity" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p [nil.to_r.equal?(nil.to_r),nil.to_c.equal?(nil.to_c),nil.rationalize.equal?(nil.rationalize),nil.to_r.equal?(nil.rationalize)]; p [nil.to_i,nil.to_f,nil.to_r,nil.to_c,nil.rationalize]; [nil.to_r,nil.to_c,nil.rationalize].each { |v| p [v.class,v.frozen?] }; [nil,false,true,0,1.5,'x',Object.new].each { |x| p nil.rationalize(x) }; p nil.rationalize { raise 'unused' }", "[true, true, true, false]\n[0, 0.0, (0/1), (0+0i), (0/1)]\n[Rational, true]\n[Complex, true]\n[Rational, true]\n(0/1)\n(0/1)\n(0/1)\n(0/1)\n(0/1)\n(0/1)\n(0/1)\n(0/1)\n"),
+        ])?
+    }
+}
+
+test "nil and boolean operators use truthiness and identity" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,true,false].each { |a| [nil,false,true,0,'',[],{},Object.new].each { |b| p [a & b,a | b,a ^ b,a == b,a === b] } }", "[false, false, false, true, true]\n[false, false, false, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[true, true, false, true, true]\n[true, true, false, false, false]\n[true, true, false, false, false]\n[true, true, false, false, false]\n[true, true, false, false, false]\n[true, true, false, false, false]\n[false, false, false, false, false]\n[false, false, false, true, true]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n[false, true, true, false, false]\n"),
+        ])?
+    }
+}
+
+test "nil and boolean classes cannot construct instances" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[NilClass,TrueClass,FalseClass].each { |c| [:new,:allocate].each { |m| begin; c.send(m); rescue => e; p [e.class,e.message]; end }; p [c.respond_to?(:new),c.constants(false)] }", "[NoMethodError, \"undefined method 'new' for class NilClass\"]\n[TypeError, \"allocator undefined for NilClass\"]\n[false, []]\n[NoMethodError, \"undefined method 'new' for class TrueClass\"]\n[TypeError, \"allocator undefined for TrueClass\"]\n[false, []]\n[NoMethodError, \"undefined method 'new' for class FalseClass\"]\n[TypeError, \"allocator undefined for FalseClass\"]\n[false, []]\n"),
+        ])?
+    }
+}
+
+test "nil and boolean zero argument methods check arity" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,true,false].each { |v| [:to_s,:inspect,:to_a,:to_h,:to_i,:to_f,:to_r,:to_c,:nil?].each { |m| next unless v.respond_to?(m); begin; v.send(m,1); rescue => e; p [e.class,e.message]; end } }; begin; nil.rationalize(1,2); rescue => e; p [e.class,e.message]; end", "[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 0..1)\"]\n"),
+        ])?
+    }
+}
+
+test "nil and boolean operators check arity" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,true,false].each { |v| [:&,:|,:^,:==,:===].each { |m| [[],[1,2]].each { |a| begin; v.send(m,*a); rescue => e; p [e.class,e.message]; end } } }; [[],[1,2]].each { |a| begin; nil.send(:=~,*a); rescue => e; p [e.class,e.message]; end }", "[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n[ArgumentError, \"wrong number of arguments (given 2, expected 1)\"]\n"),
+        ])?
+    }
+}
+
+test "nil matching preserves match data and ignores blocks" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("/a/ =~ 'a'; p [nil =~ /x/,nil =~ Object.new,$$~[0]]; p nil.to_h { raise 'unused' }; p nil.to_a { raise 'unused' }", "[nil, nil, \"a\"]\n{}\n[]\n"),
+        ])?
+    }
+}
+
+test "nil and boolean case equality dispatches overridden equality" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class NilClass; def ==(other); 'truthy'; end; end; class TrueClass; def ==(other); false; end; end; class FalseClass; def ==(other); nil; end; end; p [nil === 1,nil === nil,true === 1,true === true,false === 1,false === false]", "[true, true, false, true, false, true]\n"),
+        ])?
+    }
+}
+
+test "nil and boolean classes expose their own methods" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,true,false].each { |v| p [v.dup.equal?(v),v.clone.equal?(v),v.nil?] }; p NilClass.public_instance_methods(false).sort; p TrueClass.public_instance_methods(false).sort; p FalseClass.public_instance_methods(false).sort", "[true, true, true]\n[true, true, false]\n[true, true, false]\n[:&, :==, :===, :=~, :^, :inspect, :nil?, :rationalize, :to_a, :to_c, :to_f, :to_h, :to_i, :to_r, :to_s, :|]\n[:&, :==, :===, :^, :inspect, :to_s, :|]\n[:&, :==, :===, :^, :inspect, :to_s, :|]\n"),
+        ])?
+    }
+}
+
