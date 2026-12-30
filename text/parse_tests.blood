@@ -65,3 +65,92 @@ test "literals" {
     assert float_literal("1_0.5e-1") is .Some(x) && x == 1.05
     assert float_literal("1.5x") is .None
 }
+
+priv fn to_r(text: [u8]) -> str {
+    match try string_to_r(text) {
+        .Ok(.Rational { num, den }) => "$num/$den",
+        .Ok(.Float(x)) => float_text(x),
+        .Ok(_) => "?",
+        .Err(e) => error_text(e),
+    }
+}
+
+priv fn rational(text: [u8], raises: bool) -> str {
+    match try string_to_rational(text, .Utf8, raises) {
+        .Ok(.Some((num, den))) => "$num/$den",
+        .Ok(.None) => "nil",
+        .Err(e) => error_text(e),
+    }
+}
+
+test "String#to_r reads as far as it can" {
+    assert to_r(" 3/6x") == "1/2"
+    assert to_r("-1.25") == "-5/4"
+    assert to_r("1.0e-2/3e-1") == "1/30"
+    assert to_r("1_0/1__5") == "10/1"
+    assert to_r("0_.5") == "1/2"
+    assert to_r("abc") == "0/1"
+    assert to_r("1/0") == "ZeroDivisionError: divided by 0"
+    assert to_r("1e99999999999") == "ArgumentError: exponent is too large"
+    assert to_r("1e99999999999999999999") == "FloatDomainError: Infinity"
+    assert to_r("-1e-99999999999999999999") == "-0.0"
+}
+
+test "Kernel#Rational is strict" {
+    assert rational(" 1.5/2.5 ", true) == "3/5"
+    assert rational("1e-99999999999999999999", true) == "0/1"
+    assert rational("1/2x", true) == "ArgumentError: invalid value for convert(): \"1/2x\""
+    assert rational("1/2x", false) == "nil"
+    assert rational("1/0", true) == "ZeroDivisionError: divided by 0"
+    assert rational("1/0", false) == "nil"
+    assert rational("1e99999999999999999999", false) == "nil"
+    // This one CRuby raises even with `exception: false`.
+    assert rational("1e99999999999", false) == "ArgumentError: exponent is too large"
+}
+
+priv fn to_c(text: [u8]) -> str {
+    match try string_to_c(text) {
+        .Ok(x) => shown(complex_inspect(x)),
+        .Err(e) => error_text(e),
+    }
+}
+
+priv fn complex(text: [u8], raises: bool) -> str {
+    match try string_to_complex(text, .Utf8, raises) {
+        .Ok(.Some(x)) => shown(complex_inspect(x)),
+        .Ok(.None) => "nil",
+        .Err(e) => error_text(e),
+    }
+}
+
+test "String#to_c reads as far as it can" {
+    assert to_c("1+2i") == "(1+2i)"
+    assert to_c("-1.5-3/4jx") == "(-1.5-(3/4)*i)"
+    assert to_c("i") == "(0+1i)"
+    assert to_c("1e400i") == "(0+Infinity*i)"
+    assert to_c("1+2") == "(1+0i)"
+    assert to_c("1_0__0i") == "(10+0i)"
+    assert to_c("1e+") == "(1.0+0i)"
+    assert to_c(b"1\x00+i") == "(1+0i)"
+    assert to_c("1+1/0i") == "ZeroDivisionError: divided by 0"
+}
+
+test "String#to_c reads polar form" {
+    assert to_c("2@0") == "(2+0.0i)"
+    assert to_c("0@1") == "(0+0.0i)"
+    assert to_c("1/3@3.141592653589793") == "((-1/3)+0.0i)"
+    assert to_c("2@1.5707963267948966") == "(0.0+2i)"
+    assert to_c("2@4.71238898038469") == "(0.0-2i)"
+    assert to_c("1@2") == "(-0.4161468365471424+0.9092974268256817i)"
+    assert to_c("1@x") == "(1+0i)"
+}
+
+test "Kernel#Complex is strict" {
+    assert complex(" 1+i ", true) == "(1+1i)"
+    assert complex("1+0/5i", true) == "(1+0i)"
+    assert complex("1+2", true) == "ArgumentError: invalid value for convert(): \"1+2\""
+    assert complex("1+2", false) == "nil"
+    assert complex(b"1\x00", true) == "ArgumentError: string contains null byte"
+    assert complex(b"1\x00", false) == "nil"
+    assert complex("1/0", false) == "ZeroDivisionError: divided by 0"
+}

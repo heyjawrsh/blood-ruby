@@ -5,16 +5,20 @@ These files follow the algorithms of CRuby 4.1.0 closely enough to count as deri
 | File | Follows | Notice |
 |---|---|---|
 | `parse_int.blood` | `bignum.c`, `util.c` | 1 |
+| `parse_ratio.blood` | `rational.c`, `complex.c`, `bignum.c` | 1 |
 | `parse_float.blood` | `object.c`, `missing/dtoa.c` (`strtod`) | 1, 2 |
 | `number.blood` | `numeric.c` (`format_float`) | 1 |
-| `inspect.blood`, `encoding.blood`, `succ.blood` | `string.c`, `symbol.c`, `encoding.c` | 1 |
+| `inspect.blood`, `undump.blood`, `encoding.blood`, `succ.blood` | `string.c`, `symbol.c`, `encoding.c` | 1 |
 | `case.blood` | `string.c`, `enc/unicode.c` | 1, 5 |
 | `char_class.blood` | `enc/unicode.c` | 5 |
 | `unicode.blood` | `enc/unicode/18.0.0/casefold.h`, `name2ctype.h`, `enc/unicode.c` | 5, 6 |
+| `normalize.blood` | `lib/unicode_normalize/normalize.rb` (Ayumu Nojima, Martin J. Dürst) | 1 |
+| `normal_forms.blood` | `lib/unicode_normalize/tables.rb` | 1, 6 |
 | `format.blood` | `sprintf.c` | 1 |
 | `format_float.blood` | `sprintf.c`, `vsnprintf.c`, `missing/dtoa.c` (`dtoa` and `hdtoa`) | 1, 2, 3, 4 |
 
-`tools/gen_unicode.rb` writes `unicode.blood`. The two headers it reads carry no licence line; their data
+`tools/gen_unicode.rb` writes `unicode.blood` and `tools/gen_normal_forms.rb` writes `normal_forms.blood`.
+The two headers and the table file they read carry no licence line; their data
 comes from the Unicode Character Database.
 
 ## 1. CRuby

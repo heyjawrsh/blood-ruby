@@ -1,0 +1,96 @@
+namespace ruby.text
+
+/// The four forms of a text, separated by `|`.
+priv fn forms(text: str) -> str {
+    let out: Vec<u8> = []
+    for name in ["nfc", "nfd", "nfkc", "nfkd"] {
+        if out.len() > 0 { out.push_byte('|') }
+        match try unicode_normalize(std.bytes.of_str(text), .Utf8, NormalForm.named(std.bytes.of_str(name))) {
+            .Ok(bytes) => out.push_bytes(bytes),
+            .Err(e) => return error_text(e),
+        }
+    }
+    shown(out)
+}
+
+priv fn normal(bytes: [u8], encoding: Encoding, form: str) -> str {
+    match try unicode_normalize(bytes, encoding, NormalForm.named(std.bytes.of_str(form))) {
+        .Ok(found) => shown(found),
+        .Err(e) => error_text(e),
+    }
+}
+
+test "String#unicode_normalize composes and decomposes" {
+    assert forms("abc") == "abc|abc|abc|abc"
+    assert forms("\u{e9}") == "\u{e9}|e\u{301}|\u{e9}|e\u{301}"
+    assert forms("e\u{301}") == "\u{e9}|e\u{301}|\u{e9}|e\u{301}"
+    assert forms("\u{fb01}") == "\u{fb01}|\u{fb01}|fi|fi"
+    assert forms("\u{212b}") == "\u{c5}|A\u{30a}|\u{c5}|A\u{30a}"
+    // U+0344 is excluded from composition.
+    assert forms("\u{344}") == "\u{308}\u{301}|\u{308}\u{301}|\u{308}\u{301}|\u{308}\u{301}"
+}
+
+test "String#unicode_normalize puts accents in order" {
+    // The cedilla has class 202 and moves before the acute accent, class 230.
+    assert normal("a\u{301}\u{327}", .Utf8, "nfd") == "a\u{327}\u{301}"
+    // Equal classes keep their order, and the second is blocked from composing.
+    assert normal("a\u{30a}\u{301}\u{300}", .Utf8, "nfc") == "\u{1fb}\u{300}"
+    assert normal("a\u{31b}\u{301}", .Utf8, "nfc") == "\u{e1}\u{31b}"
+    assert normal("o\u{301}\u{31b}", .Utf8, "nfc") == "\u{1edb}"
+}
+
+test "String#unicode_normalize computes Hangul" {
+    assert forms("\u{ac01}") == "\u{ac01}|\u{1100}\u{1161}\u{11a8}|\u{ac01}|\u{1100}\u{1161}\u{11a8}"
+    assert normal("\u{ac00}\u{11a8}", .Utf8, "nfc") == "\u{ac01}"
+    assert normal("\u{ac01}\u{11a8}", .Utf8, "nfc") == "\u{ac01}\u{11a8}"
+    assert normal("\u{1100}\u{301}\u{1161}", .Utf8, "nfc") == "\u{1100}\u{301}\u{1161}"
+}
+
+test "String#unicode_normalize refuses what CRuby refuses" {
+    assert normal("a", .Utf8, "foo") == "ArgumentError: Invalid normalization form foo."
+    assert normal(b"a\xff", .Utf8, "nfc") == "ArgumentError: invalid byte sequence in UTF-8"
+    assert normal("a", .Binary, "nfc")
+        == "Encoding::CompatibilityError: Unicode Normalization not appropriate for ASCII-8BIT"
+    // US-ASCII never looks at the form.
+    assert normal("a", .UsAscii, "foo") == "a"
+}
+
+test "String#unicode_normalized?" {
+    assert is_unicode_normalized("\u{e9}", .Utf8, .Nfc)?
+    assert !is_unicode_normalized("\u{e9}", .Utf8, .Nfd)?
+    assert is_unicode_normalized("\u{fb01}", .Utf8, .Nfd)?
+    assert !is_unicode_normalized("\u{fb01}", .Utf8, .Nfkc)?
+    assert is_unicode_normalized(b"\xff", .UsAscii, .Nfc)?
+    assert (try is_unicode_normalized(b"\xff", .Utf8, .Nfc)) is .Err(_)
+}
+
+priv fn undumped(text: [u8]) -> str {
+    match try undump(text, .UsAscii) {
+        .Ok((bytes, encoding)) => "${shown(inspect(bytes, encoding))} ${encoding.name()}",
+        .Err(e) => e.message,
+    }
+}
+
+test "String#undump" {
+    assert undumped("\"a\\n\\e\\\\\\\"\\x41\"") == "\"a\\n\\e\\\\\\\"A\" US-ASCII"
+    assert undumped("\"\\u3042\\u{41 1F600}\"") == "\"\u{3042}A\u{1f600}\" UTF-8"
+    assert undumped("\"\\xFF\".dup.force_encoding(\"binary\")") == "\"\\xFF\" ASCII-8BIT"
+    assert undumped("\"\\q\"") == "\"\\\\q\" US-ASCII"
+}
+
+test "String#undump refuses malformed text" {
+    assert undumped("\u{e9}") == "non-ASCII character detected"
+    assert undumped(b"\"\x00\"") == "string contains null byte"
+    assert undumped("\"") == "invalid dumped string; not wrapped with '\"' nor '\"...\".force_encoding(\"...\")' form"
+    assert undumped("\"a") == "unterminated dumped string"
+    assert undumped("\"\\") == "invalid escape"
+    assert undumped("\"\\xff\\u3042\"") == "hex escape and Unicode escape are mixed"
+    assert undumped("\"\\x4\"") == "invalid hex escape"
+    assert undumped("\"\\u12\"") == "invalid Unicode escape"
+    assert undumped("\"\\u{41") == "unterminated Unicode escape"
+    assert undumped("\"\\u{110000}\"") == "invalid Unicode codepoint (too large)"
+    assert undumped("\"\\ud800\"") == "invalid Unicode codepoint"
+    assert undumped("\"a\".force_encoding(\"nope\")") == "dumped string has unknown encoding name"
+    assert undumped("\"\\u0041\".force_encoding(\"UTF-8\")")
+        == "dumped string contained Unicode escape but used force_encoding"
+}

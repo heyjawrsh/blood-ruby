@@ -26,6 +26,12 @@
 #                            ascii, turkic, lithuanian and fold
 #   scasecmp ENC HEX ENC HEX a.casecmp(b)        scasecmpq ENC HEX ENC HEX  a.casecmp?(b)
 #   ssucc ENC HEX            s.succ
+#   snorm FORM ENC HEX       s.unicode_normalize(form), FORM being nfc, nfd, nfkc or nfkd
+#   snormq FORM ENC HEX      s.unicode_normalized?(form)
+#   sundump ENC HEX          s.undump
+#   stor HEX                 s.to_r as NUM/DEN   krat HEX              Rational(s) as NUM/DEN
+#   stoc HEX                 HEX of s.to_c.inspect
+#   kcomp HEX                HEX of Complex(s).inspect
 #   fmt HEX ARG...           format(fmt, *args), ARG being i:INT, f:BITS, s:HEX or n
 #
 # With --extra, both sides also print the HEX of an exception's message and answer:
@@ -37,9 +43,11 @@
 #   fmta ENC HEX ARG...      format(fmt, *args) with s:, a: and b: strings (utf8, ascii, binary) and
 #                            r:INT/INT rationals, and the result's encoding
 #   scaseb NAME ENC OPTS HEX s.public_send("name!", *opts), with any word as an option
+#   kratf HEX, kcompf HEX    Rational(s, exception: false), Complex(s, exception: false)
 #   cclass ENC HEX           for the first character, 1 or 0 for [[:alnum:]] alpha digit upper lower
 #                            space print
-# NAME may then be round:even or round:down.
+# NAME may then be round:even or round:down and FORM any word. `stor` adds the BITS of a Float and
+# `sundump` the HEX of the result's encoding name.
 
 abort "reference.rb needs CRuby 4.1.0, this is #{RUBY_DESCRIPTION}" unless RUBY_ENGINE == "ruby" && RUBY_VERSION == "4.1.0"
 $VERBOSE = nil
@@ -57,6 +65,7 @@ INT_UNARY = %w[-@ ~ abs bit_length bit_count to_f].freeze
 CASE_METHODS = %w[upcase downcase capitalize swapcase].freeze
 CASE_OPTIONS = %w[ascii turkic lithuanian fold].freeze
 CLASSES = %w[alnum alpha digit upper lower space].map { /\A[[:#{_1}:]]/ }.freeze
+FORMS = %w[nfc nfd nfkc nfkd].freeze
 ROUNDINGS = %w[round floor ceil truncate].freeze
 
 def bytes(field, encoding = Encoding::UTF_8)
@@ -95,6 +104,13 @@ def show(value)
   when Array then value.map { show(_1) }.join(" ")
   else "R #{hex(value.inspect)}"
   end
+end
+
+def ratio(value) = Digits.new("#{value.numerator}/#{value.denominator}#{" #{show(value)}" if EXTRA && value.is_a?(Float)}")
+
+def form(field)
+  raise Malformed unless EXTRA || FORMS.include?(field)
+  field.to_sym
 end
 
 # A rounding name, its receiver and its digit count.
@@ -144,6 +160,16 @@ def evaluate(op, f)
   when "scasecmp" then arity(f, 4); bytes(f[1], encoding(f[0])).casecmp(bytes(f[3], encoding(f[2])))
   when "scasecmpq" then arity(f, 4); bytes(f[1], encoding(f[0])).casecmp?(bytes(f[3], encoding(f[2])))
   when "ssucc" then arity(f, 2); bytes(f[1], encoding(f[0])).succ
+  when "snorm" then arity(f, 3); bytes(f[2], encoding(f[1])).unicode_normalize(form(f[0]))
+  when "snormq" then arity(f, 3); bytes(f[2], encoding(f[1])).unicode_normalized?(form(f[0]))
+  when "sundump"
+    arity(f, 2)
+    result = bytes(f[1], encoding(f[0])).undump
+    EXTRA ? [result, result.encoding.name] : result
+  when "stor" then arity(f, 1); ratio(bytes(f[0]).to_r)
+  when "krat" then arity(f, 1); ratio(Rational(bytes(f[0])))
+  when "stoc" then arity(f, 1); bytes(f[0]).to_c.inspect
+  when "kcomp" then arity(f, 1); Complex(bytes(f[0])).inspect
   when "stoi" then arity(f, 2); bytes(f[0]).to_i(int(f[1]))
   when "stof" then arity(f, 1); bytes(f[0]).to_f
   when "kint" then arity(f, 1); Integer(bytes(f[0]))
@@ -178,6 +204,8 @@ def evaluate_extra(op, f)
     # Symbol#inspect asks what is printable the way methods do; [[:print:]] differs on U+0085.
     flags << (c.ascii_only? ? c.match?(/[[:print:]]/) : c.encoding == Encoding::UTF_8 && "a#{c}".to_sym.inspect == ":a#{c}")
     Digits.new(flags.map { _1 ? "1" : "0" }.join)
+  when "kratf" then arity(f, 1); (r = Rational(bytes(f[0]), exception: false)) && ratio(r)
+  when "kcompf" then arity(f, 1); Complex(bytes(f[0]), exception: false)&.inspect
   when "fround" then arity(f, 3); round_with(f[0], bits(f[1]), int(f[2]))
   when "digits" then arity(f, 2); int(f[0]).digits(int(f[1]))
   when "fdivf" then arity(f, 2); int(f[0]).fdiv(bits(f[1]))
