@@ -1,0 +1,134 @@
+/// Reads `PATTERN FLAGS SUBJECT` lines, strings in hex, and prints what matching gives: `E` for a
+/// refused pattern, `N`, `X` for an error while matching, `B` when the steps or the stack ran out, or `M` with
+/// the byte offsets of every group.
+///
+/// With `--messages`, `E` is followed by the message in hex. With `--modes`, lines go on with the
+/// two encodings (`u`, `a` or `b`), `s`, `m` or `r` for a search, a match in place or a search
+/// backwards, and a byte offset.
+namespace ruby.regex.probe
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1u64 << 32)?
+    let text: [u8] = input.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let args: Vec<str> = std.os.args()
+    let messages: bool = args.len() > 0 && args[0] == "--messages"
+    let modes: bool = args.len() > 0 && args[0] == "--modes"
+    let sc: ruby.regex.Scratch = ruby.regex.Scratch.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = at
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        answer(text[at..end], messages, modes, mut out, mut sc)
+        at = end + 1
+        if out.len() > 1u64 << 16 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The next space-separated word of `line` from `at`, which moves past it.
+priv fn word(line: [u8], mut at: u64) -> (u64, u64) {
+    while at < line.len() && line[at] == ' ' { at += 1 }
+    let from: u64 = at
+    while at < line.len() && line[at] != ' ' { at += 1 }
+    (from, at)
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 0 }
+}
+
+priv fn unhex(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push(hex_digit(s[i]) * 16 + hex_digit(s[i + 1]))
+        i += 2
+    }
+    out
+}
+
+priv fn encoding(line: [u8], w: (u64, u64)) -> ruby.regex.Encoding {
+    if w.0 == w.1 || line[w.0] == 'u' { .Utf8 } else if line[w.0] == 'a' { .UsAscii } else { .Binary }
+}
+
+priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes, mut sc: ruby.regex.Scratch) {
+    let at: u64 = 0
+    let p: (u64, u64) = word(line, mut at)
+    let f: (u64, u64) = word(line, mut at)
+    let s: (u64, u64) = word(line, mut at)
+    let from: ruby.regex.Encoding = .Utf8
+    let to: ruby.regex.Encoding = .Utf8
+    let mode: u8 = 's'
+    let place: u64 = 0
+    if modes {
+        from = encoding(line, word(line, mut at))
+        to = encoding(line, word(line, mut at))
+        let m: (u64, u64) = word(line, mut at)
+        if m.0 < m.1 { mode = line[m.0] }
+        let n: (u64, u64) = word(line, mut at)
+        for b in line[n.0..n.1] { if b >= '0' && b <= '9' { place = place.saturating_mul(10).saturating_add((b - '0').to_u64()) } }
+    }
+    let options: ruby.regex.Options = ruby.regex.Options {}
+    for b in line[f.0..f.1] {
+        if b == 'i' { options.ignore_case = true }
+        if b == 'm' { options.multiline = true }
+        if b == 'x' { options.extended = true }
+        if b == 'f' { options.fixed_encoding = true }
+        if b == 'n' { options.no_encoding = true }
+    }
+    let pattern: Vec<u8> = unhex(line[p.0..p.1])
+    let subject: Vec<u8> = unhex(line[s.0..s.1])
+    let re: ruby.regex.Regex = ruby.regex.Regex.compile(pattern, options, from) catch {
+        e => {
+            out.push_byte('E')
+            if messages {
+                out.push_byte(' ')
+                for b in e.message(pattern, options, .Utf8) { out.push_hex(b.to_u64(), 2, .Lower) }
+            }
+            out.push_byte('\n')
+            return
+        },
+    }
+    let range: ruby.regex.CodeRange = ruby.regex.Encoding.code_range(to, subject)
+    let found: bool = try {
+        match mode {
+            'm' => re.match_at(subject, to, range, place, mut sc)?,
+            'r' => re.search_back(subject, to, range, place, mut sc)?,
+            _ => re.search(subject, to, range, place, mut sc)?,
+        }
+    } catch {
+        ruby.regex.MatchError.OutOfSteps | ruby.regex.MatchError.StackFull => {
+            out.push_str("B\n")
+            return
+        },
+        ruby.regex.MatchError.Internal => {
+            out.push_str("BUG\n")
+            return
+        },
+        // What Ruby raises on, whatever the reason.
+        e => {
+            out.push_str(if e is .SubjectTooLong { "BUG\n" } else { "X\n" })
+            return
+        },
+    }
+    if !found {
+        out.push_str("N\n")
+        return
+    }
+    out.push_byte('M')
+    for i in 0..re.group_count() + 1 {
+        if sc.span(i) is .Some(span) {
+            out.push_byte(' ')
+            out.push_u64(span.0)
+            out.push_byte(' ')
+            out.push_u64(span.1)
+        } else {
+            out.push_str(" -")
+        }
+    }
+    out.push_byte('\n')
+}

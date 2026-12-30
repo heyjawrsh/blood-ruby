@@ -1,0 +1,181 @@
+/// The match cache of Onigmo's `regexec.c`: once a search has failed often enough, remember which
+/// choice points already failed at which positions, so that no choice is tried twice there.
+namespace ruby.regex
+
+/// A choice point: an operation that pushes an alternative.
+@derive(Copy)
+priv struct MemoPoint {
+    pub point: i64
+    /// The counted loop around it, or -1.
+    pub outer: i32
+    pub at_outer: i64 = 0
+    pub in_outer: i64 = 0
+    pub outer_inc: i64 = 0
+    /// Depth of look-around, or -1 inside an atomic group.
+    pub nesting: i32
+    /// Operation that ends the look-around or atomic group.
+    pub done: i32 = -1
+}
+
+priv struct Memo {
+    /// Failures in this search, and how many start the cache. `never` turns it off.
+    pub fails: i64
+    pub limit: i64
+    pub on: bool
+    pub points: Vec<MemoPoint>
+    /// Index into `points` for each operation, or -1.
+    pub of_op: Vec<i32>
+    pub num_points: i64
+    /// One bit for each point and position. Large tables keep only the words in use.
+    pub flat: Vec<u64>
+    pub sparse: Map<i64, u64>
+}
+
+priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
+priv const FLAT_BITS: i64 = 1i64 << 29
+
+priv fn new_memo() -> Memo {
+    Memo { fails: 0, limit: NEVER, on: false, points: [], of_op: [], num_points: 0, flat: [], sparse: Map.new() }
+}
+
+priv fn reset_memo(mut m: Memo, len: u64) {
+    m.fails = 0
+    m.limit = len.to_i64()
+    if !m.on && m.points.len() == 0 { return }
+    m.on = false
+    m.points.truncate(0)
+    m.flat = []
+    m.sparse = Map.new()
+}
+
+priv fn memo_has(m: Memo, bit: i64) -> bool {
+    let w: u64 = if m.flat.len() > 0 { m.flat[(bit >> 6).to_u64()] } else { m.sparse.lookup(bit >> 6) ?? 0 }
+    ((w >> (bit & 63).to_u32()) & 1) != 0
+}
+
+priv fn memo_set(mut m: Memo, bit: i64) {
+    let i: i64 = bit >> 6
+    let one: u64 = 1u64 << (bit & 63).to_u32()
+    if m.flat.len() > 0 {
+        m.flat[i.to_u64()] = m.flat[i.to_u64()] | one
+    } else {
+        m.sparse.insert(i, (m.sparse.lookup(i) ?? 0) | one)
+    }
+}
+
+/// Called when failures reach the limit: start the cache, move the limit, or give up on it.
+@cold
+priv fn grow_memo(mut m: Memo, p: Program, len: u64) {
+    if m.points.len() == 0 {
+        if !find_points(mut m, p) || m.points.len() == 0 {
+            m.points.truncate(0)
+            m.limit = NEVER
+            return
+        }
+        m.limit = len.to_i64() * m.points.len().to_i64()
+        if m.fails < m.limit { return }
+    }
+    m.limit = NEVER
+    if m.num_points > (1i64 << 62) / (len.to_i64() + 1) { return }
+    let bits: i64 = m.num_points * (len.to_i64() + 1) + 1
+    if bits <= FLAT_BITS { m.flat = Vec.filled((bits / 64 + 1).to_u64(), 0u64) }
+    m.on = true
+}
+
+@derive(Copy)
+priv struct MemoScope {
+    /// The counted loop this scope belongs to, or -1 for a look-around or atomic group.
+    pub loop_id: i32
+    pub outer: i32
+    pub nesting: i32
+    /// First point inside.
+    pub first: u64
+    /// Points counted before the loop.
+    pub before: i64
+}
+
+/// List the choice points of a program. False when it has something the cache cannot follow.
+priv fn find_points(mut m: Memo, p: Program) -> bool {
+    m.of_op = Vec.filled(p.ops.len(), -1i32)
+    let scopes: Vec<MemoScope> = []
+    let outer: i32 = -1
+    let nesting: i32 = 0
+    let count: i64 = 0
+    for pc in 0..p.ops.len() {
+        match p.ops[pc] {
+            .Star { .. } | .StarPeek { .. } | .Push(_) | .PushPeek { .. } => {
+                count = add_point(mut m, pc, count, outer, nesting)
+            },
+            .Backref { .. } | .BackrefLevel { .. } | .BackrefLevelFold { .. } => return false,
+            .MemStart(_) | .MemStartPush(_) | .MemEnd(_) | .MemEndPush(_) | .MemEndRec(_) | .MemEndPushRec(_) => {
+                if nesting != 0 { return false }
+            },
+            .Repeat { id, .. } | .RepeatLazy { id, .. } => {
+                if outer != -1 { return false }
+                if p.ranges[id.to_u64()].lower == 0 { count = add_point(mut m, pc, count, outer, nesting) }
+                scopes.push(MemoScope { loop_id: id.to_i32(), outer, nesting, first: m.points.len(), before: count })
+                outer = id.to_i32()
+                count = 0
+            },
+            .RepeatInc { id, nested } | .RepeatIncLazy { id, nested } => {
+                if nested || id.to_i32() != outer { return false }
+                let .Some(sc) = scopes.try_pop() else { return false }
+                if sc.loop_id != outer { return false }
+                let r: Bounds = p.ranges[id.to_u64()]
+                let inside: i64 = count
+                if r.lower < r.upper { let _ = add_point(mut m, pc, inside, outer, nesting) }
+                let inc: i64 = if nesting != 0 { 2 } else { 1 }
+                let times: i64 = if r.upper == OPEN { 1 } else { (r.upper - r.lower).to_i64() }
+                // Few enough points for the products to stay far from the limits of `i64`.
+                if inside > (1i64 << 24) || sc.before > (1i64 << 48) { return false }
+                count = sc.before + inside * r.lower.to_i64() + (inside + inc) * times
+                for i in sc.first..m.points.len() {
+                    m.points[i].at_outer = sc.before
+                    m.points[i].in_outer = inside
+                    m.points[i].outer_inc = inc
+                }
+                outer = sc.outer
+            },
+            .PushPos | .PushPosNot(_) | .PushLookBehindNot { .. } => {
+                if nesting < 0 { return false }
+                scopes.push(MemoScope { loop_id: -1, outer, nesting, first: m.points.len(), before: 0 })
+                nesting += 1
+            },
+            .PushStop => {
+                if nesting != 0 { return false }
+                scopes.push(MemoScope { loop_id: -1, outer, nesting, first: m.points.len(), before: 0 })
+                nesting = -1
+            },
+            .PopPos | .FailPos | .FailLookBehindNot | .PopStop => {
+                let .Some(sc) = scopes.try_pop() else { return false }
+                if sc.loop_id != -1 { return false }
+                for i in sc.first..m.points.len() {
+                    if m.points[i].done < 0 { m.points[i].done = pc.to_i32() }
+                }
+                nesting = sc.nesting
+            },
+            .PushAbsentPos | .Absent(_) | .AbsentEnd | .Call(_) | .Return | .Condition { .. } => return false,
+            _ => (),
+        }
+    }
+    m.num_points = count
+    true
+}
+
+priv fn add_point(mut m: Memo, pc: u64, count: i64, outer: i32, nesting: i32) -> i64 {
+    m.of_op[pc] = m.points.len().to_i32()
+    m.points.push(MemoPoint { point: count, outer, nesting })
+    count + (if nesting != 0 { 2 } else { 1 })
+}
+
+/// The number of a choice point, given how often the loop around it has run.
+priv fn point_number(mp: MemoPoint, r: Bounds, runs: i32, is_inc: bool) -> i64 {
+    let count: i64 = (if is_inc { runs - 1 } else { runs }).to_i64()
+    let lower: i64 = r.lower.to_i64()
+    if count < lower { return mp.at_outer + mp.in_outer * count + mp.point }
+    if r.upper == OPEN {
+        let base: i64 = mp.at_outer + mp.in_outer * (if is_inc { lower - 1 } else { lower })
+        return base + (if is_inc { 0 } else { mp.outer_inc }) + mp.point
+    }
+    mp.at_outer + mp.in_outer * (lower - 1) + (mp.in_outer + mp.outer_inc) * (count - lower + 1) + mp.point
+}

@@ -1,0 +1,364 @@
+/// Ruby's own pass over a pattern before the regex compiler sees it (`rb_reg_preprocess` in
+/// `re.c`). It turns numeric escapes into bytes, drops comments, and works out whether the
+/// pattern is tied to one encoding.
+namespace ruby.regex
+
+/// The rewritten pattern, and the encoding its contents force, if any.
+priv struct Escaped {
+    pub text: Vec<u8>
+    pub fixed: Option<Encoding>
+}
+
+/// One level of `(?x: ...)`, whose `x` flag differs from the level outside.
+@derive(Copy)
+priv struct EscLevel {
+    pub extended: bool
+    pub nested: bool
+    pub parens: u64
+}
+
+priv struct EscScan {
+    pub out: Vec<u8>
+    pub fixed: Option<Encoding>
+    pub enc: Encoding
+    pub at: u64
+}
+
+priv fn unescape_pattern(pat: [u8], enc: Encoding, extended: bool) -> Escaped fails { Fault } {
+    let s = EscScan { out: Vec.with_capacity(pat.len() + 8), fixed: .None, enc, at: 0 }
+    let has_property: bool = false
+    let level: EscLevel = EscLevel { extended, nested: false, parens: 1 }
+    let outer: Vec<EscLevel> = []
+    let in_class: u64 = 0
+    let end: u64 = pat.len()
+    while s.at < end {
+        let n: i32 = precise_len(enc, pat, s.at, end)
+        if n <= 0 { fail fault(.InvalidMultibyteCharacter) }
+        if pat[s.at] >= 0x80 {
+            esc_copy(mut s, pat, n.to_u64())
+            esc_tie(mut s, enc, .NonAsciiInUtf8)?
+            continue
+        }
+        let c: u8 = pat[s.at]
+        s.at += 1
+        match c {
+            '\\' => esc_backslash(mut s, pat, mut has_property)?,
+            '#' => {
+                if level.extended && in_class == 0 {
+                    while s.at < end {
+                        let b: u8 = pat[s.at]
+                        s.at += 1
+                        if b == '\n' { break }
+                        if b >= 0x80 { esc_tie(mut s, enc, .NonAsciiInUtf8)? }
+                    }
+                    s.out.push_str("(?#)")
+                } else {
+                    s.out.push(c)
+                }
+            },
+            '[' => {
+                in_class += 1
+                s.out.push(c)
+            },
+            ']' => {
+                if in_class > 0 { in_class -= 1 }
+                s.out.push(c)
+            },
+            ')' => {
+                s.out.push(c)
+                if in_class == 0 && level.nested {
+                    level.parens -= 1
+                    if level.parens == 0 {
+                        level = outer.try_pop() ?? level
+                        if level.nested { level.parens -= 1 }
+                    }
+                }
+            },
+            '(' => {
+                if in_class > 0 || s.at + 1 >= end || pat[s.at] != '?' {
+                    if in_class == 0 && level.nested { level.parens += 1 }
+                    s.out.push(c)
+                    continue
+                }
+                if pat[s.at + 1] == '#' {
+                    let start: u64 = s.at
+                    if esc_comment(mut s, pat)? {
+                        s.out.push_str("(?#)")
+                    } else {
+                        // Unterminated: leave it for the compiler to refuse.
+                        s.at = start
+                        s.out.push(c)
+                    }
+                    continue
+                }
+                if level.nested { level.parens += 1 }
+                s.out.push(c)
+                match esc_extend_change(pat, s.at + 1, level.extended) {
+                    .Same => (),
+                    .Rest { on } => { level.extended = on },
+                    .Group { on } => {
+                        outer.push(level)
+                        level = EscLevel { extended: on, nested: true, parens: 1 }
+                    },
+                }
+            },
+            _ => s.out.push(c),
+        }
+    }
+    let fixed: Option<Encoding> = if s.fixed is .None && has_property { .Some(enc) } else { s.fixed }
+    Escaped { text: std.mem.take(mut s.out), fixed }
+}
+
+/// How an option group changes the `x` flag.
+@derive(Copy)
+priv enum ExtendChange {
+    Same
+    /// `(?x)`: until the end of the pattern text.
+    Rest { on: bool }
+    /// `(?x:...)`: until the matching `)`.
+    Group { on: bool }
+}
+
+priv fn esc_extend_change(pat: [u8], from: u64, extended: bool) -> ExtendChange {
+    let invert: bool = false
+    let seen: Option<bool> = .None
+    for i in from..pat.len() {
+        match pat[i] {
+            'x' => { seen = .Some(!invert) },
+            '-' => { invert = true },
+            ':' | ')' => {
+                let .Some(on) = seen else { return .Same }
+                if on == extended { return .Same }
+                return if pat[i] == ':' { .Group { on } } else { .Rest { on } }
+            },
+            'i' | 'm' => (),
+            'a' | 'd' | 'u' => if invert { return .Same },
+            _ => return .Same,
+        }
+    }
+    .Same
+}
+
+priv fn esc_copy(mut s: EscScan, pat: [u8], n: u64) {
+    s.out.push_bytes(pat[s.at..s.at + n])
+    s.at += n
+}
+
+/// Record that the pattern needs `enc`, or refuse when it already needs another one.
+priv fn esc_tie(mut s: EscScan, enc: Encoding, why: Refusal) fails { Fault } {
+    if s.fixed is .Some(f) {
+        if f != enc { fail fault(why) }
+    } else {
+        s.fixed = .Some(enc)
+    }
+}
+
+/// Skip `(?# ... )` from its `?`. Answers false when the comment never closes.
+priv fn esc_comment(mut s: EscScan, pat: [u8]) -> bool fails { Fault } {
+    let end: u64 = pat.len()
+    while s.at < end {
+        let c: u8 = pat[s.at]
+        if c == ')' {
+            s.at += 1
+            return true
+        }
+        if c == '\\' { s.at += 1 }
+        if c == '\\' || c >= 0x80 {
+            if s.at >= end { fail fault(.InvalidMultibyteCharacter) }
+            let n: i32 = precise_len(s.enc, pat, s.at, end)
+            if n <= 0 { fail fault(.InvalidMultibyteCharacter) }
+            if pat[s.at] >= 0x80 { esc_tie(mut s, s.enc, .NonAsciiInUtf8)? }
+            s.at += n.to_u64()
+            continue
+        }
+        s.at += 1
+    }
+    false
+}
+
+/// Handle one escape; `s.at` is just past the backslash.
+priv fn esc_backslash(mut s: EscScan, pat: [u8], mut has_property: bool) fails { Fault } {
+    let end: u64 = pat.len()
+    if s.at >= end { fail fault(.TooShortEscapeSequence) }
+    let n: i32 = precise_len(s.enc, pat, s.at, end)
+    if n <= 0 { fail fault(.InvalidMultibyteCharacter) }
+    if pat[s.at] >= 0x80 {
+        s.at -= 1
+        esc_copy(mut s, pat, n.to_u64() + 1)
+        esc_tie(mut s, s.enc, .NonAsciiInUtf8)?
+        return
+    }
+    let c: u8 = pat[s.at]
+    s.at += 1
+    match c {
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            // A back reference or a 7-bit octal escape stays as it is.
+            let (v, _): (u32, u64) = scan_octal(pat, s.at - 1)
+            if v > 0o177 {
+                s.at -= 2
+                esc_bytes(mut s, pat)?
+            } else {
+                s.out.push('\\')
+                s.out.push(c)
+            }
+        },
+        '0' | 'x' | 'c' | 'C' | 'M' => {
+            s.at -= 2
+            esc_bytes(mut s, pat)?
+        },
+        'u' => {
+            if s.at >= end { fail fault(.TooShortEscapeSequence) }
+            if pat[s.at] == '{' {
+                s.at += 1
+                esc_unicode_list(mut s, pat)?
+            } else {
+                let (v, len): (u32, u64) = scan_hex(pat, s.at, 4)
+                if len != 4 { fail fault(.InvalidUnicodeEscape) }
+                s.at += 4
+                esc_push_code(mut s, v)?
+            }
+        },
+        _ => {
+            if (c == 'p' || c == 'P') && s.fixed is .None { has_property = true }
+            s.out.push('\\')
+            s.out.push(c)
+        },
+    }
+}
+
+/// Up to three octal digits at `at`: the value and how many there were.
+priv fn scan_octal(pat: [u8], at: u64) -> (u32, u64) {
+    let v: u32 = 0
+    let n: u64 = 0
+    while n < 3 && at + n < pat.len() && pat[at + n] >= '0' && pat[at + n] <= '7' {
+        v = v * 8 + (pat[at + n] - '0').to_u32()
+        n += 1
+    }
+    (v, n)
+}
+
+/// Up to `max` hexadecimal digits at `at`. The value is only right for the first seven.
+priv fn scan_hex(pat: [u8], at: u64, max: u64) -> (u32, u64) {
+    let v: u32 = 0
+    let n: u64 = 0
+    while n < max && at + n < pat.len() && is_xdigit(pat[at + n].to_u32()) {
+        v = ((v & 0x0fff_ffff) << 4) | xdigit_value(pat[at + n].to_u32())
+        n += 1
+    }
+    (v, n)
+}
+
+/// Read `\u{H HH ...}` from just past the brace.
+priv fn esc_unicode_list(mut s: EscScan, pat: [u8]) fails { Fault } {
+    let any: bool = false
+    while true {
+        while s.at < pat.len() && std.bytes.is_space(pat[s.at]) { s.at += 1 }
+        let (v, len): (u32, u64) = scan_hex(pat, s.at, pat.len())
+        if len == 0 { break }
+        if len > 6 { fail fault(.InvalidUnicodeRange) }
+        s.at += len
+        esc_push_code(mut s, v)?
+        any = true
+    }
+    if !any || s.at >= pat.len() || pat[s.at] != '}' { fail fault(.InvalidUnicodeList) }
+    s.at += 1
+}
+
+/// Write a code point: ASCII as `\xHH`, so it stays literal, and the rest as UTF-8.
+priv fn esc_push_code(mut s: EscScan, code: u32) fails { Fault } {
+    if (code >= 0xd800 && code <= 0xdfff) || code > 0x10_ffff { fail fault(.InvalidUnicodeRange) }
+    if code < 0x80 {
+        esc_push_hex(mut s, code.to_u8())
+        return
+    }
+    push_code(.Utf8, mut s.out, code)
+    esc_tie(mut s, .Utf8, .Utf8CharacterInNonUtf8)?
+}
+
+priv fn esc_push_hex(mut s: EscScan, b: u8) {
+    s.out.push_str("\\x")
+    s.out.push_hex(b.to_u64(), 2, .Upper)
+}
+
+/// Read the escaped bytes of one character, starting at a backslash.
+priv fn esc_bytes(mut s: EscScan, pat: [u8]) fails { Fault } {
+    let start: u64 = s.at
+    if s.enc is .UsAscii {
+        let _ = esc_byte(mut s, pat)?
+        let stop: u64 = s.at
+        s.out.push_bytes(pat[start..stop])
+        return
+    }
+    let ch: Vec<u8> = [esc_byte(mut s, pat)?]
+    while ch.len() < 4 && precise_len(s.enc, ch, 0, ch.len()) < 0 { ch.push(esc_byte(mut s, pat)?) }
+    if precise_len(s.enc, ch, 0, ch.len()) == 0 { fail fault(.InvalidMultibyteEscape) }
+    if ch.len() == 1 && ch[0] < 0x80 {
+        esc_push_hex(mut s, ch[0])
+        return
+    }
+    s.out.push_bytes(ch)
+    esc_tie(mut s, s.enc, .EscapedNonAsciiInUtf8)?
+}
+
+/// Read one escaped byte: `\n`, `\OOO`, `\xHH`, `\cX`, `\C-X`, `\M-X` and their nestings.
+priv fn esc_byte(mut s: EscScan, pat: [u8]) -> u8 fails { Fault } {
+    let end: u64 = pat.len()
+    let p: u64 = s.at
+    if p >= end || pat[p] != '\\' { fail fault(.TooShortEscapedMultibyteCharacter) }
+    p += 1
+    let meta: bool = false
+    let ctrl: bool = false
+    let code: u32 = 0
+    while true {
+        if p >= end { fail fault(.TooShortEscapeSequence) }
+        let c: u8 = pat[p]
+        p += 1
+        match c {
+            '\\' => { code = '\\' },
+            'n' => { code = 10 },
+            't' => { code = 9 },
+            'r' => { code = 13 },
+            'f' => { code = 12 },
+            'v' => { code = 11 },
+            'a' => { code = 7 },
+            'e' => { code = 27 },
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let (v, n): (u32, u64) = scan_octal(pat, p - 1)
+                code = v
+                p += n - 1
+            },
+            'x' => {
+                let (v, n): (u32, u64) = scan_hex(pat, p, 2)
+                if n == 0 { fail fault(.InvalidHexEscape) }
+                code = v
+                p += n
+            },
+            'M' => {
+                if meta { fail fault(.DuplicateMetaEscape) }
+                meta = true
+                if p + 1 >= end || pat[p] != '-' || pat[p + 1] >= 0x80 { fail fault(.TooShortMetaEscape) }
+                p += 2
+                if pat[p - 1] == '\\' { continue }
+                code = pat[p - 1].to_u32()
+            },
+            'C' | 'c' => {
+                if c == 'C' {
+                    if p >= end || pat[p] != '-' { fail fault(.TooShortControlEscape) }
+                    p += 1
+                }
+                if ctrl { fail fault(.DuplicateControlEscape) }
+                ctrl = true
+                if p >= end || pat[p] >= 0x80 { fail fault(.TooShortControlEscape) }
+                p += 1
+                if pat[p - 1] == '\\' { continue }
+                code = pat[p - 1].to_u32()
+            },
+            _ => fail fault(.UnexpectedEscapeSequence),
+        }
+        break
+    }
+    if code > 0xff { fail fault(.InvalidEscapeCode) }
+    s.at = p
+    let b: u32 = if ctrl { code & 0x1f } else { code }
+    (if meta { b | 0x80 } else { b }).to_u8()
+}

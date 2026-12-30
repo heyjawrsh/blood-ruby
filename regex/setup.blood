@@ -1,0 +1,290 @@
+/// The pass that readies the tree for code generation: empty loops, case folding, look-behind
+/// and automatic possessive loops (`setup_tree` in Onigmo's `regcomp.c`).
+namespace ruby.regex
+
+priv const IN_ALT: u32 = 0x1
+priv const IN_NOT: u32 = 0x2
+priv const IN_REPEAT: u32 = 0x4
+priv const IN_VAR_REPEAT: u32 = 0x8
+priv const IN_CALL: u32 = 0x10
+priv const IN_RECCALL: u32 = 0x20
+priv const IN_LOOK_BEHIND: u32 = 0x40
+priv const IN_ATOMIC: u32 = 0x80
+
+@derive(Copy, Eq)
+priv enum SetupStep { Enter, Next, RepeatDone, LookDone }
+
+@derive(Copy)
+priv struct SetupJob {
+    pub step: SetupStep
+    pub id: u32
+    pub state: u32
+    /// The item after `id`, for `Next`.
+    pub other: u32 = 0xffff_ffff
+}
+
+priv fn setup_tree(mut t: Tree) fails { Fault } {
+    let jobs: Vec<SetupJob> = [SetupJob { step: .Enter, id: t.root, state: 0 }]
+    while jobs.try_pop() is .Some(j) {
+        spend(mut t, 1)?
+        match j.step {
+            .Enter => setup_enter(mut t, mut jobs, j)?,
+            .Next => setup_next(mut t, j.id, j.other, j.state)?,
+            .RepeatDone => unroll_string(mut t, j.id)?,
+            .LookDone => setup_look_behind(mut t, j.id)?,
+        }
+    }
+}
+
+priv fn setup_enter(mut t: Tree, mut jobs: Vec<SetupJob>, j: SetupJob) fails { Fault } {
+    let id: u32 = j.id
+    let state: u32 = j.state
+    let n: Node = node_at(t, id)
+    match n.kind {
+        .List | .Alt => {
+            // Pushed first to last, then turned around so that they run in that order.
+            let at: u64 = jobs.len()
+            let inner: u32 = if n.kind == .Alt { state | IN_ALT } else { state }
+            let prev: u32 = NIL
+            let c: u32 = id
+            while c != NIL {
+                spend(mut t, 1)?
+                let one: Node = node_at(t, c)
+                jobs.push(SetupJob { step: .Enter, id: one.sub, state: inner })
+                if n.kind == .List && prev != NIL {
+                    jobs.push(SetupJob { step: .Next, id: prev, other: one.sub, state })
+                }
+                prev = one.sub
+                c = one.next
+            }
+            let i: u64 = at
+            let k: u64 = jobs.len()
+            while i + 1 < k {
+                k -= 1
+                let x: SetupJob = jobs[i]
+                jobs[i] = jobs[k]
+                jobs[k] = x
+                i += 1
+            }
+        },
+        .Str => if (n.opt & OPT_ICASE) != 0 && !has_state(n, ST_RAW) { expand_folds(mut t, id, state)? },
+        .Bref => {
+            for k in 0..n.len {
+                let num: i32 = t.refs[(n.off + k).to_u64()]
+                if num > t.num_mem { fail fault(.InvalidBackref) }
+                t.backrefed = t.backrefed | mem_bit(num)
+                t.bt_start = t.bt_start | mem_bit(num)
+                if has_state(n, ST_LEVEL) { t.bt_end = t.bt_end | mem_bit(num) }
+            }
+        },
+        .Repeat => {
+            if (state & IN_REPEAT) != 0 { add_state(mut t, id, ST_IN_REPEAT) }
+            if n.upper != 0 && match_len(mut t, n.sub, false)? == 0 {
+                let kind: u8 = empty_kind(mut t, n.sub)?
+                t.nodes[id.to_u64()].empty = kind
+            }
+            let inner: u32 = state | IN_REPEAT | (if n.lower != n.upper { IN_VAR_REPEAT } else { 0 })
+            jobs.push(SetupJob { step: .RepeatDone, id, state })
+            jobs.push(SetupJob { step: .Enter, id: n.sub, state: inner })
+        },
+        .Enclose => setup_enclose(mut t, mut jobs, j)?,
+        .Anchor => {
+            let kind: u32 = n.num.to_u32()
+            let inner: u32 = match kind {
+                AN_PREC_READ => state | IN_ATOMIC,
+                AN_PREC_READ_NOT => state | IN_NOT | IN_ATOMIC,
+                AN_LOOK_BEHIND => state | IN_LOOK_BEHIND,
+                AN_LOOK_BEHIND_NOT => state | IN_NOT | IN_LOOK_BEHIND,
+                _ => return,
+            }
+            if (inner & IN_LOOK_BEHIND) != 0 {
+                if kind == AN_LOOK_BEHIND || kind == AN_LOOK_BEHIND_NOT {
+                    check_look_behind(mut t, n.sub, kind == AN_LOOK_BEHIND)?
+                    jobs.push(SetupJob { step: .LookDone, id, state })
+                }
+            }
+            jobs.push(SetupJob { step: .Enter, id: n.sub, state: inner })
+        },
+        _ => (),
+    }
+}
+
+priv fn setup_enclose(mut t: Tree, mut jobs: Vec<SetupJob>, j: SetupJob) fails { Fault } {
+    let n: Node = node_at(t, j.id)
+    let state: u32 = j.state
+    match n.enclose {
+        .Memory => {
+            if (state & (IN_ALT | IN_NOT | IN_VAR_REPEAT | IN_CALL)) != 0 { t.bt_start = t.bt_start | mem_bit(n.num) }
+            if has_state(n, ST_CALLED) { state = state | IN_CALL }
+            if has_state(n, ST_RECURSION) {
+                state = state | IN_RECCALL
+            } else if (state & IN_RECCALL) != 0 {
+                add_state(mut t, j.id, ST_RECURSION)
+            }
+        },
+        .Atomic => { state = state | IN_ATOMIC },
+        .Condition => {
+            if !has_state(n, ST_NAME_REF) && t.num_named > 0 { fail fault(.NumberedBackrefOrCallNotAllowed) }
+            if n.num > t.num_mem { fail fault(.InvalidBackref) }
+        },
+        .Option | .Absent => (),
+    }
+    jobs.push(SetupJob { step: .Enter, id: n.sub, state })
+}
+
+/// Refuse what Ruby does not allow in a look-behind.
+priv fn check_look_behind(mut t: Tree, root: u32, positive: bool) fails { Fault } {
+    let anchors: u32 = AN_LOOK_BEHIND | AN_LOOK_BEHIND_NOT | AN_BEGIN_LINE | AN_END_LINE | AN_BEGIN_BUF
+        | AN_BEGIN_POSITION | AN_KEEP | AN_WORD_BOUND | AN_NOT_WORD_BOUND
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(id) {
+        spend(mut t, 1)?
+        let n: Node = node_at(t, id)
+        let ok: bool = match n.kind {
+            .Bref => false,
+            .Enclose => n.enclose == .Option || (positive && n.enclose == .Memory),
+            .Anchor => (n.num.to_u32() & anchors) != 0,
+            _ => true,
+        }
+        if !ok { fail fault(.InvalidLookBehindPattern) }
+        if n.next != NIL { todo.push(n.next) }
+        if n.sub != NIL && n.kind != .Call { todo.push(n.sub) }
+    }
+}
+
+/// Fix the width of a look-behind, or split it by alternative when each has its own.
+priv fn setup_look_behind(mut t: Tree, id: u32) fails { Fault } {
+    let n: Node = node_at(t, id)
+    let len: i32 = char_length(mut t, n.sub)?
+    if len >= 0 {
+        t.nodes[id.to_u64()].char_len = len
+        return
+    }
+    if len == VARIES { fail fault(.InvalidLookBehindPattern) }
+    // `(?<=A|B)` becomes `(?<=A)|(?<=B)`, and `(?<!A|B)` becomes `(?<!A)(?<!B)`.
+    let kind: NodeKind = if n.num.to_u32() == AN_LOOK_BEHIND { .Alt } else { .List }
+    let c: u32 = n.sub
+    let items: Vec<u32> = []
+    while c != NIL {
+        let one: Node = node_at(t, c)
+        items.push(add_node(mut t, Node { sub: one.sub, char_len: -1, ..n })?)
+        c = one.next
+    }
+    let head: u32 = chain(mut t, kind, items)?
+    t.nodes[id.to_u64()] = node_at(t, head)
+}
+
+/// Write `x{n,}` for a short string `x` as the string repeated, then what is left of the loop.
+priv fn unroll_string(mut t: Tree, id: u32) fails { Fault } {
+    let q: Node = node_at(t, id)
+    let n: Node = node_at(t, q.sub)
+    if n.kind != .Str || q.lower <= 1 { return }
+    let len: u64 = n.len.to_u64()
+    let times: u64 = q.lower.to_u64()
+    if len > 0 { times = std.num.max(1, std.num.min(times, 100 / len)) }
+    let bytes: Vec<u8> = str_bytes(t, n).to_vec()
+    let long: u32 = str_node(mut t, bytes, n.opt)?
+    add_state(mut t, long, n.state)
+    if len > 0 { for _ in 1..times { str_push(mut t, long, bytes)? } }
+    let k: i32 = times.to_i32()
+    if q.upper != INFINITE && k >= q.upper {
+        t.nodes[id.to_u64()] = node_at(t, long)
+        return
+    }
+    let upper: i32 = if q.upper == INFINITE { INFINITE } else { q.upper - k }
+    let rest: u32 = add_node(mut t, Node { lower: q.lower - k, upper, ..q })?
+    let tail: u32 = cell(mut t, .List, rest, NIL)?
+    t.nodes[id.to_u64()] = Node { kind: .List, sub: long, next: tail }
+}
+
+/// The node that decides the first character of `root`, or `NIL` (Onigmo's
+/// `get_head_value_node`). With `exact` only a literal string counts.
+priv fn head_value(t: Tree, root: u32, exact: bool) -> u32 {
+    let at: u32 = root
+    while at != NIL {
+        let n: Node = node_at(t, at)
+        match n.kind {
+            .Word | .Class => return if exact { NIL } else { at },
+            .Str => {
+                let literal: bool = !exact || has_state(n, ST_RAW) || (n.opt & OPT_ICASE) == 0
+                return if n.len > 0 && literal { at } else { NIL }
+            },
+            .List => (),
+            .Repeat => if n.lower <= 0 { return NIL },
+            .Enclose => if n.enclose == .Absent { return NIL },
+            .Anchor => if n.num.to_u32() != AN_PREC_READ { return NIL },
+            _ => return NIL,
+        }
+        at = n.sub
+    }
+    NIL
+}
+
+/// Use what follows a greedy endless loop: remember the byte it must start with, and make
+/// `a*b` into `(?>a*)b` when `b` cannot start with an `a`.
+priv fn setup_next(mut t: Tree, first: u32, next: u32, state: u32) fails { Fault } {
+    let id: u32 = first
+    let n: Node = node_at(t, id)
+    while n.kind == .Enclose && n.enclose == .Memory && !has_state(n, ST_CALLED) {
+        spend(mut t, 1)?
+        id = n.sub
+        n = node_at(t, id)
+    }
+    if n.kind != .Repeat || !n.greedy || n.upper != INFINITE { return }
+    let lit: u32 = head_value(t, next, true)
+    if lit != NIL {
+        let b: u8 = str_bytes(t, node_at(t, lit))[0]
+        t.nodes[id.to_u64()].peek = b
+    }
+    if n.lower > 1 || (state & IN_ATOMIC) != 0 { return }
+    let kind: NodeKind = kind_of(t, n.sub)
+    if kind != .Str && kind != .Class && kind != .Word { return }
+    let x: u32 = head_value(t, n.sub, false)
+    let y: u32 = head_value(t, next, false)
+    if x == NIL || y == NIL || !excludes(t, node_at(t, x), node_at(t, y)) { return }
+    let inner: u32 = add_node(mut t, node_at(t, id))?
+    t.nodes[id.to_u64()] = Node { kind: .Enclose, enclose: .Atomic, opt: n.opt, sub: inner }
+}
+
+/// Whether nothing `x` matches first can start `y` (Onigmo's `is_not_included`).
+priv fn excludes(t: Tree, a: Node, b: Node) -> bool {
+    let x: Node = a
+    let y: Node = b
+    if (x.kind == .Word && y.kind != .Word) || (x.kind == .Class && y.kind == .Str) {
+        x = b
+        y = a
+    }
+    match x.kind {
+        .Word => y.flag != x.flag && y.ascii == x.ascii,
+        .Class => {
+            let xc: view Class = t.classes[x.num.to_u64()]
+            if y.kind == .Word {
+                if !y.flag && (xc.pairs.len() > 0 || xc.negated) { return false }
+                if y.flag && xc.pairs.len() > 0 { return false }
+                for i in 0..256u32 {
+                    let word: bool = if y.ascii { i < 0x80 && is_word_code(t.enc, i) } else { is_word_code(t.enc, i) }
+                    if word != y.flag && bit_at(xc.bits, i) != xc.negated { return false }
+                }
+                return true
+            }
+            let yc: view Class = t.classes[y.num.to_u64()]
+            for i in 0..256u32 {
+                if bit_at(xc.bits, i) != xc.negated && bit_at(yc.bits, i) != yc.negated { return false }
+            }
+            (xc.pairs.len() == 0 && !xc.negated) || (yc.pairs.len() == 0 && !yc.negated)
+        },
+        _ => {
+            let s: [u8] = str_bytes(t, x)
+            if y.kind == .Str {
+                if has_state(x, ST_FOLDED) || has_state(y, ST_FOLDED) { return false }
+                let o: [u8] = str_bytes(t, y)
+                for i in 0..std.num.min(s.len(), o.len()) { if s[i] != o[i] { return true } }
+                return false
+            }
+            let code: u32 = code_at(t.enc, s, 0, s.len())
+            if y.kind == .Class { return !class_has(t.enc, t.classes[y.num.to_u64()], code) }
+            let word: bool = if y.ascii { code < 0x80 && is_word_code(t.enc, code) } else { is_word_code(t.enc, code) }
+            word == y.flag
+        },
+    }
+}

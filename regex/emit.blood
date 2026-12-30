@@ -1,0 +1,563 @@
+/// Code generation, after `compile_tree` in Onigmo's `regcomp.c`. There is one operation here for
+/// each of Onigmo's, but strings have a single form and jumps are absolute.
+namespace ruby.regex
+
+@derive(Copy)
+priv enum Op {
+    End
+    Byte(u8)
+    /// `last` is the length of the string's last character.
+    Exact { off: u32, len: u32, last: u8 }
+    /// Compare with folded text.
+    Folded { off: u32, len: u32 }
+    Set(u32)
+    SetNot(u32)
+    Any
+    AnyLine
+    /// `.*`, and with a byte that has to follow; `line` lets it cross newlines.
+    Star { line: bool }
+    StarPeek { line: bool, next: u8 }
+    Word { ascii: bool, not: bool }
+    Bound { ascii: bool, not: bool }
+    BeginBuf
+    EndBuf
+    SemiEndBuf
+    BeginLine
+    EndLine
+    BeginPosition
+    Keep
+    MemStart(u32)
+    MemStartPush(u32)
+    MemEnd(u32)
+    MemEndPush(u32)
+    MemEndRec(u32)
+    MemEndPushRec(u32)
+    /// `n` group numbers from `at` in `refs`, tried last to first.
+    Backref { at: u32, n: u32, icase: bool }
+    BackrefLevel { at: u32, n: u32, level: i32 }
+    BackrefLevelFold { at: u32, n: u32, level: i32 }
+    NullStart(u32)
+    NullEnd(u32)
+    NullEndMem(u32)
+    NullEndRec(u32)
+    Jump(u32)
+    Push(u32)
+    PushPeek { to: u32, next: u8 }
+    Repeat { id: u32, to: u32 }
+    RepeatLazy { id: u32, to: u32 }
+    /// `nested` loops look their counter up on the stack.
+    RepeatInc { id: u32, nested: bool }
+    RepeatIncLazy { id: u32, nested: bool }
+    PushPos
+    PopPos
+    PushPosNot(u32)
+    FailPos
+    PushStop
+    PopStop
+    LookBehind(u32)
+    PushLookBehindNot { to: u32, chars: u32 }
+    FailLookBehindNot
+    PushAbsentPos
+    Absent(u32)
+    AbsentEnd
+    Call(u32)
+    Return
+    Condition { mem: u32, to: u32 }
+}
+
+@derive(Copy)
+priv struct Bounds {
+    pub lower: i32
+    pub upper: i32
+}
+
+/// A compiled pattern.
+priv struct Program {
+    pub enc: Encoding
+    pub ops: Vec<Op>
+    pub text: Vec<u8>
+    pub sets: Vec<Class>
+    pub refs: Vec<i32>
+    pub ranges: Vec<Bounds>
+    pub num_null: u64
+    pub num_mem: i32
+    pub bt_start: u32
+    pub bt_end: u32
+    pub hint: Hint
+}
+
+/// Operations allowed in one program.
+priv const MAX_OPS: u64 = 1u64 << 25
+/// The largest `{n}` counter, Onigmo's stand-in for an open upper bound.
+priv const OPEN: i32 = 0x7fff_ffff
+/// Loops whose body would take more bytes than this are counted, not written out.
+priv const EXPAND_LIMIT: u64 = 50
+/// Onigmo numbers loops with a `short`.
+priv const MAX_LOOPS: u64 = 32767
+
+/// Bytes of one run of a string, whose characters have `wide` bytes each.
+priv fn run_size(wide: u64, bytes: u64, folded: bool) -> u64 {
+    let n: u64 = (bytes + wide - 1) / wide
+    if folded { return if n == 1 { 1 + bytes } else { 5 + bytes } }
+    let head: u64 = match wide {
+        1 => if n <= 5 { 1 } else { 5 },
+        2 => if n <= 3 { 1 } else { 5 },
+        3 => 5,
+        _ => 9,
+    }
+    head + bytes
+}
+
+/// End of the run of equally long characters that starts at `p`, and their length.
+priv fn run_end(t: Tree, n: Node, s: [u8], p: u64) -> (u64, u64) {
+    let wide: u64 = if has_state(n, ST_RAW) { 1 } else { char_len(t.enc, s, p, s.len()) }
+    if has_state(n, ST_RAW | ST_FOLDED) { return (s.len(), wide) }
+    let q: u64 = p + wide
+    while q < s.len() && char_len(t.enc, s, q, s.len()) == wide { q += wide }
+    (q, wide)
+}
+
+priv fn str_size(t: Tree, n: Node) -> u64 {
+    let s: [u8] = str_bytes(t, n)
+    let size: u64 = 0
+    let p: u64 = 0
+    while p < s.len() {
+        let (q, wide): (u64, u64) = run_end(t, n, s, p)
+        size += run_size(wide, q - p, has_state(n, ST_FOLDED))
+        p = q
+    }
+    size
+}
+
+/// Whether `n` copies of `size` bytes stay within the limit.
+priv fn expands(size: u64, n: i32) -> bool { n <= 0 || size <= EXPAND_LIMIT / n.to_u64() }
+
+priv fn is_star(t: Tree, q: Node) -> bool { q.greedy && q.upper == INFINITE && kind_of(t, q.sub) == .Any }
+
+priv fn repeat_size(t: Tree, q: Node) -> u64 {
+    let one: u64 = node_at(t, q.sub).size
+    let lower: u64 = q.lower.to_u64()
+    if is_star(t, q) { return (if q.peek != 0 { 2 } else { 1 }) + one * lower }
+    let body: u64 = if q.empty != 0 { one + 6 } else { one }
+    if q.upper == INFINITE && (q.lower <= 1 || expands(one, q.lower)) {
+        let before: u64 = if q.lower == 1 && one > EXPAND_LIMIT { 5 } else { one * lower }
+        return before + body + (if q.greedy && q.peek != 0 { 11 } else { 10 })
+    }
+    if q.upper == 0 { return if has_state(q, ST_REFERRED) { 5 + one } else { 0 } }
+    if q.upper != INFINITE && q.greedy && (q.upper == 1 || expands(one + 5, q.upper)) {
+        return one * lower + (5 + one) * (q.upper - q.lower).to_u64()
+    }
+    if !q.greedy && q.upper == 1 && q.lower == 0 { return 10 + one }
+    3 + body + 7
+}
+
+/// Fill in `size` for the whole tree and the width of each look-behind that was split, and
+/// refuse conditions with three branches or more.
+priv fn measure_code(mut t: Tree) fails { Fault } {
+    let order: Vec<u32> = node_order(mut t)?
+    let i: u64 = order.len()
+    while i > 0 {
+        i -= 1
+        let at: u64 = order[i].to_u64()
+        let n: Node = t.nodes[at]
+        let inner: u64 = if n.sub == NIL { 0 } else { t.nodes[n.sub.to_u64()].size }
+        let size: u64 = match n.kind {
+            .List => inner,
+            .Alt => if n.next != NIL { inner + 10 } else { inner },
+            .Str => str_size(t, n),
+            .Class => {
+                let c: view Class = t.classes[n.num.to_u64()]
+                if c.pairs.len() == 0 { 33 } else { (if no_bits(c.bits) { 1 } else { 33 }) + 8 + c.pairs.len() * 4 }
+            },
+            .Word | .Any => 1,
+            .Bref => if has_state(n, ST_LEVEL) {
+                13 + n.len.to_u64() * 2
+            } else if n.len == 1 {
+                if (n.opt & OPT_ICASE) == 0 && t.refs[n.off.to_u64()] <= 2 { 1 } else { 3 }
+            } else {
+                5 + n.len.to_u64() * 2
+            },
+            .Call => 5,
+            .Repeat => repeat_size(t, n),
+            .Enclose => match n.enclose {
+                .Memory => inner + (if has_state(n, ST_CALLED) { 17 } else { 6 }),
+                .Option => inner,
+                .Atomic => inner + 2,
+                .Condition => {
+                    let yes: Node = node_at(t, n.sub)
+                    let no: Node = node_at(t, yes.next)
+                    if no.next != NIL { fail fault(.InvalidConditionPattern) }
+                    2 + inner
+                },
+                .Absent => inner + 7,
+            },
+            .Anchor => match n.num.to_u32() {
+                AN_PREC_READ => inner + 2,
+                AN_PREC_READ_NOT => inner + 6,
+                AN_LOOK_BEHIND => inner + 5,
+                AN_LOOK_BEHIND_NOT => inner + 10,
+                _ => 1,
+            },
+        }
+        if n.kind == .Anchor && n.char_len < 0 && (n.num.to_u32() & (AN_LOOK_BEHIND | AN_LOOK_BEHIND_NOT)) != 0 {
+            let chars: i32 = char_length(mut t, n.sub)?
+            if chars < 0 { fail fault(.InvalidLookBehindPattern) }
+            t.nodes[at].char_len = chars
+        }
+        // A cell's size covers the rest of its chain, so the first cell holds the total.
+        if n.next != NIL { size += t.nodes[n.next.to_u64()].size }
+        if size > MAX_PROGRAM { fail fault(.TooBigCompiledProgram) }
+        t.nodes[at].size = size
+    }
+}
+
+@derive(Copy)
+priv enum EmitJob {
+    Gen(u32)
+    Put(Op)
+    /// Bind a label to the current place.
+    Here(u32)
+    /// The body of a repetition with its empty-loop check.
+    Checked(u32)
+}
+
+priv struct Emitter {
+    pub t: Tree
+    pub p: Program
+    pub jobs: Vec<EmitJob>
+    /// Address of each label. Jumps hold labels until the end.
+    pub labels: Vec<u32>
+    /// Label of each called group, by node.
+    pub entries: Map<u32, u32>
+}
+
+/// Generate the program for a tree that `setup_tree` has finished.
+priv fn emit_program(move tree: Tree, hint: Hint) -> Program fails { Fault } {
+    let t: Tree = move tree
+    measure_code(mut t)?
+    let p: Program = Program {
+        enc: t.enc, ops: [], text: std.mem.take(mut t.pool), sets: std.mem.take(mut t.classes),
+        refs: [], ranges: [], num_null: 0, num_mem: t.num_mem, bt_start: t.bt_start, bt_end: t.bt_end,
+        hint,
+    }
+    let root: u32 = t.root
+    let e: Emitter = Emitter { t: move t, p: move p, jobs: [], labels: [], entries: Map.new() }
+    plan(mut e, [.Gen(root), .Put(.End)])
+    while e.jobs.try_pop() is .Some(j) {
+        spend(mut e.t, 1)?
+        match j {
+            .Gen(id) => gen(mut e, id)?,
+            .Put(op) => put(mut e, op)?,
+            .Here(label) => { e.labels[label.to_u64()] = e.p.ops.len().to_u32() },
+            .Checked(id) => {
+                let q: Node = node_at(e.t, id)
+                if q.empty == EMPTY_NO {
+                    e.jobs.push(.Gen(q.sub))
+                    continue
+                }
+                let n: u32 = e.p.num_null.to_u32()
+                e.p.num_null += 1
+                if e.p.num_null > MAX_LOOPS { fail fault(.TooManyNullCheck) }
+                put(mut e, .NullStart(n))?
+                let end: Op = match q.empty {
+                    EMPTY_MEM => .NullEndMem(n),
+                    EMPTY_REC => .NullEndRec(n),
+                    _ => .NullEnd(n),
+                }
+                plan(mut e, [.Gen(q.sub), .Put(end)])
+            },
+        }
+    }
+    resolve(mut e)
+    let Emitter { p, .. } = move e
+    p
+}
+
+/// Turn labels into addresses.
+priv fn resolve(mut e: Emitter) {
+    for i in 0..e.p.ops.len() {
+        e.p.ops[i] = match e.p.ops[i] {
+            .Jump(l) => .Jump(e.labels[l.to_u64()]),
+            .Push(l) => .Push(e.labels[l.to_u64()]),
+            .PushPeek { to, next } => .PushPeek { to: e.labels[to.to_u64()], next },
+            .Repeat { id, to } => .Repeat { id, to: e.labels[to.to_u64()] },
+            .RepeatLazy { id, to } => .RepeatLazy { id, to: e.labels[to.to_u64()] },
+            .PushPosNot(l) => .PushPosNot(e.labels[l.to_u64()]),
+            .PushLookBehindNot { to, chars } => .PushLookBehindNot { to: e.labels[to.to_u64()], chars },
+            .Absent(l) => .Absent(e.labels[l.to_u64()]),
+            .Call(l) => .Call(e.labels[l.to_u64()]),
+            .Condition { mem, to } => .Condition { mem, to: e.labels[to.to_u64()] },
+            other => other,
+        }
+    }
+}
+
+priv fn put(mut e: Emitter, op: Op) fails { Fault } {
+    if e.p.ops.len() >= MAX_OPS { fail fault(.TooBigCompiledProgram) }
+    e.p.ops.push(op)
+}
+
+/// Queue jobs so that they run in the order given.
+priv fn plan(mut e: Emitter, jobs: [EmitJob]) {
+    let i: u64 = jobs.len()
+    while i > 0 {
+        i -= 1
+        e.jobs.push(jobs[i])
+    }
+}
+
+priv fn new_label(mut e: Emitter) -> u32 {
+    e.labels.push(0)
+    (e.labels.len() - 1).to_u32()
+}
+
+priv fn gen(mut e: Emitter, id: u32) fails { Fault } {
+    let n: Node = node_at(e.t, id)
+    match n.kind {
+        .List => {
+            let at: u64 = e.jobs.len()
+            let c: u32 = id
+            while c != NIL {
+                e.jobs.push(.Gen(node_at(e.t, c).sub))
+                c = node_at(e.t, c).next
+            }
+            turn(mut e, at)?
+        },
+        .Alt => {
+            let at: u64 = e.jobs.len()
+            let end: u32 = new_label(mut e)
+            let c: u32 = id
+            while c != NIL {
+                let one: Node = node_at(e.t, c)
+                if one.next != NIL {
+                    let other: u32 = new_label(mut e)
+                    e.jobs.push(.Put(.Push(other)))
+                    e.jobs.push(.Gen(one.sub))
+                    e.jobs.push(.Put(.Jump(end)))
+                    e.jobs.push(.Here(other))
+                } else {
+                    e.jobs.push(.Gen(one.sub))
+                }
+                c = one.next
+            }
+            e.jobs.push(.Here(end))
+            turn(mut e, at)?
+        },
+        .Str => gen_string(mut e, n)?,
+        .Class => {
+            let set: u32 = n.num.to_u32()
+            put(mut e, if e.p.sets[set.to_u64()].negated { .SetNot(set) } else { .Set(set) })?
+        },
+        .Word => put(mut e, .Word { ascii: n.ascii, not: n.flag })?,
+        .Any => put(mut e, if (n.opt & OPT_MULTILINE) != 0 { .AnyLine } else { .Any })?,
+        .Bref => {
+            let at: u32 = e.p.refs.len().to_u32()
+            let k: u64 = n.len.to_u64()
+            while k > 0 {
+                k -= 1
+                let v: i32 = e.t.refs[n.off.to_u64() + k]
+                e.p.refs.push(v)
+            }
+            let icase: bool = (n.opt & OPT_ICASE) != 0
+            put(mut e, if !has_state(n, ST_LEVEL) {
+                .Backref { at, n: n.len, icase }
+            } else if icase {
+                .BackrefLevelFold { at, n: n.len, level: n.num }
+            } else {
+                .BackrefLevel { at, n: n.len, level: n.num }
+            })?
+        },
+        .Call => {
+            let entry: u32 = entry_label(mut e, n.sub)
+            put(mut e, .Call(entry))?
+        },
+        .Repeat => gen_repeat(mut e, id, n)?,
+        .Enclose => gen_enclose(mut e, id, n),
+        .Anchor => gen_anchor(mut e, n)?,
+    }
+}
+
+/// The label that calls of group `id` jump to.
+priv fn entry_label(mut e: Emitter, id: u32) -> u32 {
+    if e.entries.lookup(id) is .Some(l) { return l }
+    let l: u32 = new_label(mut e)
+    e.entries.insert(id, l)
+    l
+}
+
+/// Reverse the jobs from `at` on, which were pushed first to last.
+priv fn turn(mut e: Emitter, at: u64) fails { Fault } {
+    spend(mut e.t, e.jobs.len() - at)?
+    let i: u64 = at
+    let j: u64 = e.jobs.len()
+    while i + 1 < j {
+        j -= 1
+        let x: EmitJob = e.jobs[i]
+        e.jobs[i] = e.jobs[j]
+        e.jobs[j] = x
+        i += 1
+    }
+}
+
+priv fn gen_string(mut e: Emitter, n: Node) fails { Fault } {
+    let end: u32 = n.off + n.len
+    if n.len == 0 { return }
+    if has_state(n, ST_FOLDED) { return put(mut e, .Folded { off: n.off, len: n.len })? }
+    let last: u64 = 1
+    if !has_state(n, ST_RAW) {
+        let from: u64 = n.off.to_u64()
+        let head: u64 = prev_head(e.t.enc, e.p.text, from, end.to_u64(), end.to_u64()) ?? from
+        last = end.to_u64() - head
+    }
+    if n.len == 1 { return put(mut e, .Byte(e.p.text[n.off.to_u64()]))? }
+    put(mut e, .Exact { off: n.off, len: n.len, last: last.to_u8() })?
+}
+
+priv fn gen_copies(mut e: Emitter, id: u32, n: i32) {
+    if node_at(e.t, id).size == 0 { return }
+    for _ in 0..n { e.jobs.push(.Gen(id)) }
+}
+
+priv fn gen_repeat(mut e: Emitter, id: u32, q: Node) fails { Fault } {
+    let one: u64 = node_at(e.t, q.sub).size
+    // Jobs run last to first, so each branch queues what comes first at the end.
+    if is_star(e.t, q) {
+        let line: bool = (node_at(e.t, q.sub).opt & OPT_MULTILINE) != 0
+        e.jobs.push(.Put(if q.peek != 0 { .StarPeek { line, next: q.peek } } else { .Star { line } }))
+        gen_copies(mut e, q.sub, q.lower)
+        return
+    }
+    if q.upper == INFINITE && (q.lower <= 1 || expands(one, q.lower)) {
+        let top: u32 = new_label(mut e)
+        let body: u32 = new_label(mut e)
+        let end: u32 = new_label(mut e)
+        // `x+` with a large body enters the loop past its test and saves a copy.
+        let enter: bool = q.lower == 1 && one > EXPAND_LIMIT
+        if q.greedy {
+            let gate: Op = if q.peek != 0 { .PushPeek { to: end, next: q.peek } } else { .Push(end) }
+            plan(mut e, [.Here(top), .Put(gate), .Here(body), .Checked(id), .Put(.Jump(top)), .Here(end)])
+            if enter { e.jobs.push(.Put(.Jump(body))) }
+        } else {
+            plan(mut e, [.Put(.Jump(end)), .Here(body), .Checked(id), .Here(end), .Put(.Push(body))])
+            if enter { e.jobs.push(.Put(.Jump(body))) }
+        }
+        if !enter { gen_copies(mut e, q.sub, q.lower) }
+        return
+    }
+    if q.upper == 0 {
+        if has_state(q, ST_REFERRED) {
+            let end: u32 = new_label(mut e)
+            plan(mut e, [.Put(.Jump(end)), .Gen(q.sub), .Here(end)])
+        }
+        return
+    }
+    if q.upper != INFINITE && q.greedy && (q.upper == 1 || expands(one + 5, q.upper)) {
+        let end: u32 = new_label(mut e)
+        e.jobs.push(.Here(end))
+        for _ in q.lower..q.upper {
+            e.jobs.push(.Gen(q.sub))
+            e.jobs.push(.Put(.Push(end)))
+        }
+        gen_copies(mut e, q.sub, q.lower)
+        return
+    }
+    if !q.greedy && q.upper == 1 && q.lower == 0 {
+        let body: u32 = new_label(mut e)
+        let end: u32 = new_label(mut e)
+        plan(mut e, [.Put(.Push(body)), .Put(.Jump(end)), .Here(body), .Gen(q.sub), .Here(end)])
+        return
+    }
+    let loop_id: u32 = e.p.ranges.len().to_u32()
+    e.p.ranges.push(Bounds { lower: q.lower, upper: if q.upper == INFINITE { OPEN } else { q.upper } })
+    if e.p.ranges.len() > MAX_LOOPS { fail fault(.TooManyRangeRepeat) }
+    let end: u32 = new_label(mut e)
+    let nested: bool = e.t.num_call > 0 || has_state(q, ST_IN_REPEAT)
+    let first: Op = if q.greedy { .Repeat { id: loop_id, to: end } } else { .RepeatLazy { id: loop_id, to: end } }
+    let next: Op = if q.greedy { .RepeatInc { id: loop_id, nested } } else { .RepeatIncLazy { id: loop_id, nested } }
+    plan(mut e, [.Put(first), .Checked(id), .Put(next), .Here(end)])
+}
+
+priv fn gen_enclose(mut e: Emitter, id: u32, n: Node) {
+    match n.enclose {
+        .Option => e.jobs.push(.Gen(n.sub)),
+        .Atomic => plan(mut e, [.Put(.PushStop), .Gen(n.sub), .Put(.PopStop)]),
+        .Absent => {
+            let end: u32 = new_label(mut e)
+            plan(mut e, [.Put(.PushAbsentPos), .Put(.Absent(end)), .Gen(n.sub), .Put(.AbsentEnd), .Here(end)])
+        },
+        .Condition => {
+            let yes: Node = node_at(e.t, n.sub)
+            let no: Node = node_at(e.t, yes.next)
+            let other: u32 = new_label(mut e)
+            let end: u32 = new_label(mut e)
+            plan(mut e, [
+                .Put(.Condition { mem: n.num.to_u32(), to: other }), .Gen(yes.sub), .Put(.Jump(end)),
+                .Here(other), .Gen(no.sub), .Here(end),
+            ])
+        },
+        .Memory => {
+            let mem: u32 = n.num.to_u32()
+            let bit: u32 = mem_bit(n.num)
+            let rec: bool = has_state(n, ST_RECURSION)
+            let start: Op = if (e.t.bt_start & bit) != 0 { .MemStartPush(mem) } else { .MemStart(mem) }
+            let end: Op = if (e.t.bt_end & bit) != 0 {
+                if rec { .MemEndPushRec(mem) } else { .MemEndPush(mem) }
+            } else if rec {
+                .MemEndRec(mem)
+            } else {
+                .MemEnd(mem)
+            }
+            if !has_state(n, ST_CALLED) {
+                plan(mut e, [.Put(start), .Gen(n.sub), .Put(end)])
+                return
+            }
+            // The group's own place in the pattern calls it too. Calls from elsewhere go to the
+            // copy written last, as in Onigmo, where a loop has written the group out twice.
+            let entry: u32 = entry_label(mut e, id)
+            let own: u32 = new_label(mut e)
+            let past: u32 = new_label(mut e)
+            plan(mut e, [
+                .Put(.Call(own)), .Put(.Jump(past)), .Here(entry), .Here(own),
+                .Put(start), .Gen(n.sub), .Put(end), .Put(.Return), .Here(past),
+            ])
+        },
+    }
+}
+
+priv fn gen_anchor(mut e: Emitter, n: Node) fails { Fault } {
+    let kind: u32 = n.num.to_u32()
+    let op: Op = match kind {
+        AN_BEGIN_BUF => .BeginBuf,
+        AN_END_BUF => .EndBuf,
+        AN_SEMI_END_BUF => .SemiEndBuf,
+        AN_BEGIN_LINE => .BeginLine,
+        AN_END_LINE => .EndLine,
+        AN_BEGIN_POSITION => .BeginPosition,
+        AN_WORD_BOUND => .Bound { ascii: n.ascii, not: false },
+        AN_NOT_WORD_BOUND => .Bound { ascii: n.ascii, not: true },
+        AN_KEEP => .Keep,
+        AN_PREC_READ => {
+            plan(mut e, [.Put(.PushPos), .Gen(n.sub), .Put(.PopPos)])
+            return
+        },
+        AN_PREC_READ_NOT => {
+            let end: u32 = new_label(mut e)
+            plan(mut e, [.Put(.PushPosNot(end)), .Gen(n.sub), .Put(.FailPos), .Here(end)])
+            return
+        },
+        _ => {
+            let chars: u32 = n.char_len.to_u32()
+            if kind == AN_LOOK_BEHIND {
+                plan(mut e, [.Put(.LookBehind(chars)), .Gen(n.sub)])
+                return
+            }
+            let end: u32 = new_label(mut e)
+            plan(mut e, [
+                .Put(.PushLookBehindNot { to: end, chars }), .Gen(n.sub),
+                .Put(.FailLookBehindNot), .Here(end),
+            ])
+            return
+        },
+    }
+    put(mut e, op)?
+}

@@ -1,0 +1,5 @@
+/// `ruby.regex`: Ruby 4.1.0's `Regexp` engine in pure Blood. No capabilities, no FFI.
+Package {
+    name: "ruby.regex"
+    caps: []
+}

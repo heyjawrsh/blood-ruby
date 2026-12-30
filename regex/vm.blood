@@ -1,0 +1,978 @@
+/// The backtracking matcher, after `match_at` in Onigmo's `regexec.c`. Positions are `i32` with
+/// -1 for Onigmo's null pointer, and the backtrack stack is a heap vector.
+namespace ruby.regex
+
+/// Why a match could not be decided.
+@derive(Copy, Eq)
+pub enum MatchError {
+    /// The subject is not valid in its encoding.
+    BrokenSubject
+    /// The pattern and the subject have encodings that do not go together.
+    IncompatibleEncoding
+    /// The pattern does not compile in the subject's encoding.
+    BadPattern(Refusal)
+    /// The search used up its steps. This is not a "no match".
+    OutOfSteps
+    /// The backtrack stack reached its limit. This is not a "no match" either.
+    StackFull
+    /// The subject is longer than `MAX_SUBJECT` bytes.
+    SubjectTooLong
+    /// A bug in this engine.
+    Internal
+}
+
+/// The longest subject a search takes.
+pub const MAX_SUBJECT: u64 = 0x7fff_0000
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Alt
+    LookBehindNot
+    PosNot
+    MemStart
+    MemEnd
+    RepeatInc
+    NullStart
+    NullEnd
+    MemEndMark
+    Pos
+    Stop
+    Repeat
+    Call
+    Return
+    Void
+    AbsentPos
+    Absent
+    /// A memo point, whose bit number is split over `s` and `sprev`.
+    Memo
+    AtomicMemo
+}
+
+/// One entry of the backtrack stack. `a` is an address, a group, a loop or an index; for groups
+/// `sprev` and `keep` hold the old start and end, and for loops `s` is the address and `sprev`
+/// the count.
+@derive(Copy)
+priv struct Frame {
+    pub kind: FrameKind
+    /// Index of the nearest empty-loop mark at or below this entry.
+    pub null_at: i32
+    pub a: i32
+    pub s: i32
+    pub sprev: i32
+    pub keep: i32
+}
+
+/// Working memory for searches. Keep one and pass it to every call; nothing in it carries over
+/// from one search to the next but its buffers.
+pub struct Scratch {
+    /// Steps a search may take. When they run out the search fails with `OutOfSteps`.
+    pub budget: u64
+    /// Entries of 24 bytes the backtrack stack may hold, at most `MAX_STACK`. Past that the
+    /// search fails with `StackFull`.
+    pub stack_limit: u64
+    priv steps: u64
+    priv stack: Vec<Frame>
+    /// Start and end of each group: a stack index when the group is backtracked, else a position.
+    priv start: Vec<i32>
+    priv end: Vec<i32>
+    /// Stack index of each counted loop.
+    priv loops: Vec<i32>
+    /// Start and end of every group of the last match, -1 for a group that took no part.
+    priv spans: Vec<i32>
+    priv memo: Memo
+}
+
+/// The most backtrack entries a search may be allowed.
+pub const MAX_STACK: u64 = 1u64 << 26
+
+@inline
+priv fn push_frame(mut sc: Scratch, kind: FrameKind, a: i32, s: i32, sprev: i32, keep: i32) {
+    let n: u64 = sc.stack.len()
+    let null_at: i32 = if kind == .NullStart || kind == .NullEnd {
+        n.to_i32()
+    } else if n == 0 {
+        0
+    } else {
+        sc.stack[n - 1].null_at
+    }
+    sc.stack.push(Frame { kind, null_at, a, s, sprev, keep })
+}
+
+@inline
+priv fn is_choice(k: FrameKind) -> bool {
+    k == .Alt || k == .LookBehindNot || k == .PosNot
+}
+
+/// Frames that closing a look-around or an atomic group makes inert.
+@inline
+priv fn is_voided(k: FrameKind) -> bool { is_choice(k) || k == .NullStart || k == .NullEnd }
+
+@inline
+priv fn memo_bit(f: Frame) -> i64 { (f.sprev.to_i64() << 31) | f.s.to_i64() }
+
+/// Undo what an entry recorded about groups and loops.
+@inline
+priv fn undo_frame(mut sc: Scratch, f: Frame) {
+    if f.kind == .MemStart || f.kind == .MemEnd {
+        sc.start[f.a.to_u64()] = f.sprev
+        sc.end[f.a.to_u64()] = f.keep
+    } else if f.kind == .RepeatInc {
+        sc.stack[f.a.to_u64()].sprev -= 1
+    }
+}
+
+/// Unwind to the last choice.
+@inline
+priv fn pop_choice(mut sc: Scratch) -> Frame {
+    while sc.stack.try_pop() is .Some(f) {
+        if is_choice(f.kind) { return f }
+        undo_frame(mut sc, f)
+        if f.kind == .Memo { memo_set(mut sc.memo, memo_bit(f)) }
+        if f.kind == .AtomicMemo { memo_both(mut sc.memo, memo_bit(f)) }
+    }
+    Frame { kind: .Alt, null_at: 0, a: -1, s: 0, sprev: 0, keep: 0 }
+}
+
+priv fn memo_both(mut m: Memo, bit: i64) {
+    memo_set(mut m, bit)
+    memo_set(mut m, bit + 1)
+}
+
+/// Unwind through the entry of kind `kind`.
+priv fn pop_through(mut sc: Scratch, kind: FrameKind) {
+    while sc.stack.try_pop() is .Some(f) {
+        if f.kind == kind { return }
+        undo_frame(mut sc, f)
+        if kind == .PosNot {
+            if is_voided(f.kind) { sc.memo.fails += 1 }
+            if f.kind == .Memo { memo_both(mut sc.memo, memo_bit(f)) }
+        }
+    }
+}
+
+/// Close a look-ahead or an atomic group: keep what it captured, drop its choices. Answers the
+/// index of the entry that opened it, or -1.
+priv fn close_scope(mut sc: Scratch, kind: FrameKind) -> i32 {
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if is_voided(f.kind) {
+            sc.memo.fails += 1
+            sc.stack[k].kind = .Void
+        } else if f.kind == kind {
+            sc.stack[k].kind = .Void
+            return k.to_i32()
+        } else if f.kind == .Memo {
+            if kind == .Pos {
+                sc.stack[k].kind = .Void
+                memo_both(mut sc.memo, memo_bit(f))
+            } else {
+                sc.stack[k].kind = .AtomicMemo
+            }
+        }
+    }
+    -1
+}
+
+/// Fail a whole atomic group.
+priv fn fail_atomic(mut sc: Scratch) {
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if f.kind == .Stop {
+            sc.stack[k].kind = .Void
+            break
+        }
+        if f.kind == .Memo { memo_both(mut sc.memo, memo_bit(f)) }
+    }
+    sc.stack.truncate(k)
+}
+
+// Answers of `memo_check` other than an address to go on from.
+priv const MEMO_GO: i32 = -1
+priv const MEMO_FAIL: i32 = -2
+
+/// Look the choice at `pc` up, and note it on the stack when it is new.
+@cold
+priv fn memo_check(mut sc: Scratch, p: Program, pc: u64, s: i32, is_inc: bool) -> i32 {
+    let at: i32 = sc.memo.of_op[pc]
+    if at < 0 { return MEMO_GO }
+    let mp: MemoPoint = sc.memo.points[at.to_u64()]
+    let point: i64 = mp.point
+    if mp.outer >= 0 {
+        let runs: i32 = sc.stack[sc.loops[mp.outer.to_u64()].to_u64()].sprev
+        point = point_number(mp, p.ranges[mp.outer.to_u64()], runs, is_inc)
+    }
+    let bit: i64 = sc.memo.num_points * s.to_i64() + point
+    if !memo_has(sc.memo, bit) {
+        push_frame(mut sc, .Memo, 0, (bit & 0x7fff_ffff).to_i32(), (bit >> 31).to_i32(), 0)
+        return MEMO_GO
+    }
+    if mp.nesting == 0 || !memo_has(sc.memo, bit + 1) { return MEMO_FAIL }
+    if mp.nesting > 0 { return mp.done }
+    fail_atomic(mut sc)
+    MEMO_FAIL
+}
+
+/// Index of the opening entry of group `mem` at this level of recursion, or -1.
+priv fn find_mem_start(sc: Scratch, mem: i32) -> i32 {
+    let level: i32 = 0
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if (f.kind == .MemEnd || f.kind == .MemEndMark) && f.a == mem {
+            level += 1
+        } else if f.kind == .MemStart && f.a == mem {
+            if level == 0 { return k.to_i32() }
+            level -= 1
+        }
+    }
+    -1
+}
+
+/// Index of the counter of loop `id` at this level of recursion, or -1.
+priv fn find_loop(sc: Scratch, id: i32) -> i32 {
+    let level: i32 = 0
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if f.kind == .Repeat {
+            if level == 0 && f.a == id { return k.to_i32() }
+        } else if f.kind == .Call {
+            level -= 1
+        } else if f.kind == .Return {
+            level += 1
+        }
+    }
+    -1
+}
+
+/// Where the current call goes back to, or -1.
+priv fn find_return(sc: Scratch) -> i32 {
+    let level: i32 = 0
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if f.kind == .Call {
+            if level == 0 { return f.a }
+            level -= 1
+        } else if f.kind == .Return {
+            level += 1
+        }
+    }
+    -1
+}
+
+@derive(Copy, Eq)
+priv enum Emptiness {
+    Moved
+    Empty
+    /// Nothing was read, but a group now sits elsewhere.
+    EmptyElsewhere
+}
+
+/// Whether loop `id` read nothing since its body began. With `mems` a change to a group counts
+/// as progress, and with `rec` marks of finished inner calls are skipped.
+priv fn loop_state(sc: Scratch, p: Program, id: i32, s: i32, mems: bool, rec: bool) -> Emptiness {
+    let n: u64 = sc.stack.len()
+    if n == 0 { return .Moved }
+    let level: i32 = 0
+    let k: i64 = sc.stack[n - 1].null_at.to_i64()
+    while k >= 0 {
+        let f: Frame = sc.stack[k.to_u64()]
+        if f.kind == .NullStart && f.a == id {
+            if level == 0 {
+                if f.s != s { return .Moved }
+                return if mems { mem_state(sc, p, k.to_u64(), s) } else { .Empty }
+            }
+            level -= 1
+        } else if rec && f.kind == .NullEnd && f.a == id {
+            level += 1
+        }
+        k -= 1
+    }
+    .Moved
+}
+
+priv fn mem_state(sc: Scratch, p: Program, from: u64, s: i32) -> Emptiness {
+    let out: Emptiness = .Empty
+    for k in from..sc.stack.len() {
+        let f: Frame = sc.stack[k]
+        if f.kind != .MemStart { continue }
+        // The entry holds where the group was before the loop body opened it again.
+        if f.keep < 0 || f.sprev < 0 { return .Moved }
+        let end: i32 = if (p.bt_end & mem_bit(f.a)) != 0 { sc.stack[f.keep.to_u64()].s } else { f.keep }
+        if sc.stack[f.sprev.to_u64()].s != end { return .Moved }
+        if end != s { out = .EmptyElsewhere }
+    }
+    out
+}
+
+/// Compare text at `a` up to `a_end` with text at `s`, both folded. Answers where the second
+/// ends, or -1.
+priv fn same_folded(enc: Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32) -> i32 {
+    let x: i32 = a
+    let y: i32 = s
+    while x < a_end {
+        if y >= end { return -1 }
+        let f: FoldBytes = fold_at(enc, t, x.to_u64(), end.to_u64())
+        let g: FoldBytes = fold_at(enc, t, y.to_u64(), end.to_u64())
+        if f.n != g.n { return -1 }
+        for i in 0..f.n { if f.b[i] != g.b[i] { return -1 } }
+        x += f.took.to_i32()
+        y += g.took.to_i32()
+    }
+    y
+}
+
+/// Match the text `a..a_end` again at `s`. Answers where it ends, or -1.
+priv fn same_text(enc: Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32, icase: bool) -> i32 {
+    if icase { return same_folded(enc, t, a, a_end, s, end) }
+    let n: i32 = a_end - a
+    if n <= 0 { return if n <= end - s { s } else { -1 } }
+    if n > end - s { return -1 }
+    let i: u64 = a.to_u64()
+    let j: u64 = s.to_u64()
+    if std.bytes.eq(t[i..i + n.to_u64()], t[j..j + n.to_u64()]) { s + n } else { -1 }
+}
+
+/// Start and end of a group that has matched, or `.None`.
+@inline
+priv fn mem_span(sc: Scratch, p: Program, mem: i32) -> Option<(i32, i32)> {
+    let a: i32 = sc.start[mem.to_u64()]
+    let b: i32 = sc.end[mem.to_u64()]
+    if a < 0 || b < 0 { return .None }
+    let bit: u32 = mem_bit(mem)
+    let from: i32 = if (p.bt_start & bit) != 0 { sc.stack[a.to_u64()].s } else { a }
+    let to: i32 = if (p.bt_end & bit) != 0 { sc.stack[b.to_u64()].s } else { b }
+    .Some((from, to))
+}
+
+/// `\k<name+level>`: match what the group held `level` calls away. Answers the new position or
+/// -1.
+priv fn level_backref(
+    sc: Scratch, p: Program, t: [u8], refs: [i32], nest: i32, icase: bool, s: i32, end: i32,
+) -> i32 {
+    let level: i32 = 0
+    let to: i32 = -1
+    let k: u64 = sc.stack.len()
+    while k > 0 {
+        k -= 1
+        let f: Frame = sc.stack[k]
+        if f.kind == .Call {
+            level -= 1
+        } else if f.kind == .Return {
+            level += 1
+        } else if level == nest && (f.kind == .MemStart || f.kind == .MemEnd) {
+            let mine: bool = false
+            for r in refs { if r == f.a { mine = true } }
+            if !mine { continue }
+            if f.kind == .MemEnd {
+                to = f.s
+            } else if to >= 0 {
+                return same_text(p.enc, t, f.s, to, s, end, icase)
+            }
+        }
+    }
+    -1
+}
+
+/// Head of the last character of `t[from..to]`.
+priv fn last_head(enc: Encoding, t: [u8], from: i32, to: i32, end: i32) -> i32 {
+    let q: i32 = from
+    while true {
+        let n: i32 = char_len_approx(enc, t, q.to_u64(), end.to_u64()).to_i32()
+        if n <= 0 || q + n >= to { return q }
+        q += n
+    }
+    q
+}
+
+/// Whether the character at `s` is a word character; no character is none.
+@inline
+priv fn word_at(enc: Encoding, t: [u8], s: i32, end: i32, ascii: bool) -> bool {
+    if s < 0 || s >= end { return false }
+    let b: u8 = t[s.to_u64()]
+    if b < 0x80 { return is_word_code(enc, b.to_u32()) }
+    if ascii { return false }
+    is_word_code(enc, code_at(enc, t, s.to_u64(), end.to_u64()))
+}
+
+@inline
+priv fn newline_at(t: [u8], s: i32, end: i32) -> bool { s >= 0 && s < end && t[s.to_u64()] == '\n' }
+
+/// One character against a class. Answers the position after it, or -1.
+@inline
+priv fn step_set(enc: Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
+    if s >= end { return -1 }
+    let b: u8 = t[s.to_u64()]
+    if b < 0x80 { return if bit_at(c.bits, b.to_u32()) != not { s + 1 } else { -1 } }
+    step_set_wide(enc, c, t, s, end, not)
+}
+
+priv fn step_set_wide(enc: Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
+    let at: u64 = s.to_u64()
+    let len: i32 = char_len(enc, t, at, end.to_u64()).to_i32()
+    if c.pairs.len() == 0 || len == 1 {
+        return if bit_at(c.bits, t[at].to_u32()) != not { s + len } else { -1 }
+    }
+    let wide: i32 = char_len_approx(enc, t, at, end.to_u64()).to_i32()
+    if s + wide > end { return if not { end } else { -1 } }
+    let found: bool = in_pairs(c.pairs, 0, c.pairs.len() / 2, code_at(enc, t, at, end.to_u64()))
+    if found != not { s + wide } else { -1 }
+}
+
+/// Try to match at `at` exactly; `before` is the head of the character before it, or -1. Fills
+/// in `sc.spans` on success.
+priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, origin: i32) -> bool fails { MatchError } {
+    let enc: Encoding = p.enc
+    let end: i32 = t.len().to_i32()
+    let s: i32 = at
+    let sprev: i32 = before
+    let keep: i32 = at
+    let pc: u64 = 0
+    let left: u64 = sc.steps
+    let roof: u64 = std.num.min(sc.stack_limit, MAX_STACK)
+    for i in 0..sc.start.len() {
+        sc.start[i] = -1
+        sc.end[i] = -1
+    }
+    sc.stack.truncate(0)
+    push_frame(mut sc, .Alt, -1, 0, 0, 0)
+    while true {
+        if left == 0 { fail .OutOfSteps }
+        if sc.stack.len() > roof { fail .StackFull }
+        left -= 1
+        let ok: bool = match p.ops[pc] {
+            .End => {
+                sc.steps = left
+                set_spans(mut sc, p, if keep > s { s } else { keep }, s)
+                return true
+            },
+            .Byte(b) => if s < end && t[s.to_u64()] == b {
+                sprev = s
+                s += 1
+                pc += 1
+                true
+            } else {
+                false
+            },
+            .Exact { off, len, last } => {
+                let n: i32 = len.to_i32()
+                if n > end - s {
+                    false
+                } else {
+                    let i: u64 = off.to_u64()
+                    let j: u64 = s.to_u64()
+                    if std.bytes.eq(p.text.view_of()[i..i + len.to_u64()], t[j..j + len.to_u64()]) {
+                        s += n
+                        sprev = s - last.to_i32()
+                        pc += 1
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+            .Folded { off, len } => {
+                let i: u64 = off.to_u64()
+                let stop: u64 = i + len.to_u64()
+                let good: bool = true
+                while i < stop {
+                    if s >= end {
+                        good = false
+                        break
+                    }
+                    sprev = s
+                    let b: u8 = t[s.to_u64()]
+                    if b < 0x80 {
+                        if lower_ascii(b) != p.text[i] {
+                            good = false
+                            break
+                        }
+                        i += 1
+                        s += 1
+                        continue
+                    }
+                    let f: FoldBytes = fold_at(enc, t, s.to_u64(), end.to_u64())
+                    if f.n > stop - i {
+                        good = false
+                        break
+                    }
+                    for k in 0..f.n { if p.text[i + k] != f.b[k] { good = false } }
+                    if !good { break }
+                    i += f.n
+                    s += f.took.to_i32()
+                }
+                pc += 1
+                good
+            },
+            .Set(id) => {
+                let q: i32 = step_set(enc, p.sets[id.to_u64()], t, s, end, false)
+                if q < 0 {
+                    false
+                } else {
+                    sprev = s
+                    s = q
+                    pc += 1
+                    true
+                }
+            },
+            .SetNot(id) => {
+                let q: i32 = step_set(enc, p.sets[id.to_u64()], t, s, end, true)
+                if q < 0 {
+                    false
+                } else {
+                    sprev = s
+                    s = q
+                    pc += 1
+                    true
+                }
+            },
+            .Any | .AnyLine => {
+                let n: i32 = if s < end { char_len_approx(enc, t, s.to_u64(), end.to_u64()).to_i32() } else { 1 }
+                if s >= end || s + n > end || (p.ops[pc] is .Any && t[s.to_u64()] == '\n') {
+                    false
+                } else {
+                    sprev = s
+                    s += n
+                    pc += 1
+                    true
+                }
+            },
+            .Star { line } => {
+                let next: i32 = pc.to_i32() + 1
+                let good: bool = true
+                while s < end {
+                    if sc.stack.len() > roof { fail .StackFull }
+                    if sc.memo.on {
+                        let r: i32 = memo_check(mut sc, p, pc, s, false)
+                        if r != MEMO_GO {
+                            good = r >= 0
+                            next = r
+                            break
+                        }
+                    }
+                    push_frame(mut sc, .Alt, pc.to_i32() + 1, s, sprev, keep)
+                    let n: i32 = char_len_approx(enc, t, s.to_u64(), end.to_u64()).to_i32()
+                    if s + n > end || (!line && t[s.to_u64()] == '\n') {
+                        good = false
+                        break
+                    }
+                    sprev = s
+                    s += n
+                    left = left.saturating_sub(1)
+                }
+                pc = next.to_u64()
+                good
+            },
+            .StarPeek { line, next: b } => {
+                let next: i32 = pc.to_i32() + 1
+                let good: bool = true
+                let from: i32 = s
+                while s < end {
+                    if sc.stack.len() > roof { fail .StackFull }
+                    if sc.memo.on {
+                        let r: i32 = memo_check(mut sc, p, pc, s, false)
+                        if r != MEMO_GO {
+                            good = r >= 0
+                            next = r
+                            break
+                        }
+                    }
+                    let c: u8 = t[s.to_u64()]
+                    if c == b {
+                        push_frame(mut sc, .Alt, pc.to_i32() + 1, s, sprev, keep)
+                    } else {
+                        sc.memo.fails += 1
+                    }
+                    let n: i32 = if c < 0x80 { 1 } else { char_len_approx(enc, t, s.to_u64(), end.to_u64()).to_i32() }
+                    if s + n > end || (!line && c == '\n') {
+                        good = false
+                        break
+                    }
+                    sprev = s
+                    s += n
+                    left = left.saturating_sub(1)
+                }
+                if s == end { sprev = from }
+                pc = next.to_u64()
+                good
+            },
+            .Word { ascii, not } => if s < end && word_at(enc, t, s, end, ascii) != not {
+                sprev = s
+                s += char_len(enc, t, s.to_u64(), end.to_u64()).to_i32()
+                pc += 1
+                true
+            } else {
+                false
+            },
+            .Bound { ascii, not } => {
+                let here: bool = word_at(enc, t, s, end, ascii)
+                let prior: bool = s != 0 && word_at(enc, t, sprev, end, ascii)
+                pc += 1
+                (here != prior) != not
+            },
+            .BeginBuf => {
+                pc += 1
+                s == 0
+            },
+            .EndBuf => {
+                pc += 1
+                s == end
+            },
+            .SemiEndBuf => {
+                pc += 1
+                s == end || (newline_at(t, s, end) && s + 1 == end)
+            },
+            .BeginLine => {
+                pc += 1
+                s == 0 || (newline_at(t, sprev, end) && s != end)
+            },
+            .EndLine => {
+                pc += 1
+                s == end || newline_at(t, s, end)
+            },
+            .BeginPosition => {
+                pc += 1
+                s == origin
+            },
+            .Keep => {
+                keep = if s < at { at } else { s }
+                pc += 1
+                true
+            },
+            .MemStart(m) => {
+                sc.start[m.to_u64()] = s
+                sc.end[m.to_u64()] = -1
+                pc += 1
+                true
+            },
+            .MemStartPush(m) => {
+                let i: u64 = m.to_u64()
+                let top: i32 = sc.stack.len().to_i32()
+                push_frame(mut sc, .MemStart, m.to_i32(), s, sc.start[i], sc.end[i])
+                sc.start[i] = top
+                sc.end[i] = -1
+                pc += 1
+                true
+            },
+            .MemEnd(m) => {
+                sc.end[m.to_u64()] = s
+                pc += 1
+                true
+            },
+            .MemEndPush(m) | .MemEndPushRec(m) => {
+                let i: u64 = m.to_u64()
+                if p.ops[pc] is .MemEndPushRec(_) { sc.start[i] = find_mem_start(sc, m.to_i32()) }
+                let top: i32 = sc.stack.len().to_i32()
+                push_frame(mut sc, .MemEnd, m.to_i32(), s, sc.start[i], sc.end[i])
+                sc.end[i] = top
+                pc += 1
+                true
+            },
+            .MemEndRec(m) => {
+                let i: u64 = m.to_u64()
+                let k: i32 = find_mem_start(sc, m.to_i32())
+                if k < 0 { fail .Internal }
+                sc.end[i] = s
+                sc.start[i] = if (p.bt_start & mem_bit(m.to_i32())) != 0 { k } else { sc.stack[k.to_u64()].s }
+                push_frame(mut sc, .MemEndMark, m.to_i32(), 0, 0, 0)
+                pc += 1
+                true
+            },
+            .Backref { at: first, n, icase } => {
+                let q: i32 = -1
+                for i in first.to_u64()..(first + n).to_u64() {
+                    if mem_span(sc, p, p.refs[i]) is .Some(span) {
+                        q = same_text(enc, t, span.0, span.1, s, end, icase)
+                        if q >= 0 {
+                            left = left.saturating_sub((q - s).to_u64() / 8)
+                            break
+                        }
+                    }
+                }
+                if q > s { sprev = last_head(enc, t, s, q, end) }
+                let good: bool = q >= 0
+                if good { s = q }
+                pc += 1
+                good
+            },
+            .BackrefLevel { at: first, n, level } | .BackrefLevelFold { at: first, n, level } => {
+                let icase: bool = p.ops[pc] is .BackrefLevelFold { .. }
+                let refs: [i32] = p.refs.view_of()[first.to_u64()..(first + n).to_u64()]
+                let q: i32 = level_backref(sc, p, t, refs, level, icase, s, end)
+                left = left.saturating_sub(sc.stack.len() / 8)
+                if q > s { sprev = last_head(enc, t, s, q, end) }
+                let good: bool = q >= 0
+                if good { s = q }
+                pc += 1
+                good
+            },
+            .NullStart(id) => {
+                push_frame(mut sc, .NullStart, id.to_i32(), s, 0, 0)
+                pc += 1
+                true
+            },
+            .NullEnd(id) | .NullEndMem(id) | .NullEndRec(id) => {
+                let op: Op = p.ops[pc]
+                let rec: bool = op is .NullEndRec(_)
+                let state: Emptiness = loop_state(sc, p, id.to_i32(), s, rec || op is .NullEndMem(_), rec)
+                pc += 1
+                if state == .Moved {
+                    if rec { push_frame(mut sc, .NullEnd, id.to_i32(), 0, 0, 0) }
+                } else {
+                    // Leave the loop: skip the jump, push or count that would go round again.
+                    pc += 1
+                }
+                state != .EmptyElsewhere
+            },
+            .Jump(to) => {
+                pc = to.to_u64()
+                true
+            },
+            .Push(to) => {
+                let r: i32 = if sc.memo.on { memo_check(mut sc, p, pc, s, false) } else { MEMO_GO }
+                if r == MEMO_GO {
+                    push_frame(mut sc, .Alt, to.to_i32(), s, sprev, keep)
+                    pc += 1
+                } else {
+                    pc = r.to_u64()
+                }
+                r != MEMO_FAIL
+            },
+            .PushPeek { to, next } => {
+                let r: i32 = if sc.memo.on { memo_check(mut sc, p, pc, s, false) } else { MEMO_GO }
+                if r == MEMO_GO {
+                    if s < end && t[s.to_u64()] == next {
+                        push_frame(mut sc, .Alt, to.to_i32(), s, sprev, keep)
+                    } else {
+                        sc.memo.fails += 1
+                    }
+                    pc += 1
+                } else {
+                    pc = r.to_u64()
+                }
+                r != MEMO_FAIL
+            },
+            .Repeat { id, to } | .RepeatLazy { id, to } => {
+                let lazy: bool = p.ops[pc] is .RepeatLazy { .. }
+                let next: i32 = pc.to_i32() + 1
+                sc.loops[id.to_u64()] = sc.stack.len().to_i32()
+                push_frame(mut sc, .Repeat, id.to_i32(), next, 0, 0)
+                let r: i32 = MEMO_GO
+                if p.ranges[id.to_u64()].lower == 0 {
+                    if sc.memo.on { r = memo_check(mut sc, p, pc, s, false) }
+                    if r == MEMO_GO {
+                        push_frame(mut sc, .Alt, if lazy { next } else { to.to_i32() }, s, sprev, keep)
+                        if lazy { next = to.to_i32() }
+                    } else {
+                        next = r
+                    }
+                }
+                pc = next.to_u64()
+                r != MEMO_FAIL
+            },
+            .RepeatInc { id, nested } => {
+                let i: i32 = if nested { find_loop(sc, id.to_i32()) } else { sc.loops[id.to_u64()] }
+                if i < 0 { fail .Internal }
+                if nested { left = left.saturating_sub((sc.stack.len() - i.to_u64()) / 8) }
+                let k: u64 = i.to_u64()
+                let count: i32 = sc.stack[k].sprev.saturating_add(1)
+                sc.stack[k].sprev = count
+                let r: Bounds = p.ranges[id.to_u64()]
+                let next: i32 = pc.to_i32() + 1
+                let hit: i32 = MEMO_GO
+                if count < r.upper {
+                    if count >= r.lower {
+                        if sc.memo.on && !nested { hit = memo_check(mut sc, p, pc, s, true) }
+                        if hit == MEMO_GO { push_frame(mut sc, .Alt, next, s, sprev, keep) }
+                    }
+                    next = sc.stack[k].s
+                }
+                if hit == MEMO_GO {
+                    push_frame(mut sc, .RepeatInc, i, 0, 0, 0)
+                } else {
+                    // The point was seen before, so this round does not count.
+                    if k < sc.stack.len() { sc.stack[k].sprev -= 1 }
+                    next = hit
+                }
+                pc = next.to_u64()
+                hit != MEMO_FAIL
+            },
+            .RepeatIncLazy { id, nested } => {
+                let i: i32 = if nested { find_loop(sc, id.to_i32()) } else { sc.loops[id.to_u64()] }
+                if i < 0 { fail .Internal }
+                if nested { left = left.saturating_sub((sc.stack.len() - i.to_u64()) / 8) }
+                let k: u64 = i.to_u64()
+                let count: i32 = sc.stack[k].sprev.saturating_add(1)
+                sc.stack[k].sprev = count
+                let r: Bounds = p.ranges[id.to_u64()]
+                let body: i32 = sc.stack[k].s
+                let next: i32 = pc.to_i32() + 1
+                let hit: i32 = MEMO_GO
+                if count <= r.upper { push_frame(mut sc, .RepeatInc, i, 0, 0, 0) }
+                if count < r.upper {
+                    if count >= r.lower {
+                        if sc.memo.on && !nested { hit = memo_check(mut sc, p, pc, s, true) }
+                        if hit == MEMO_GO { push_frame(mut sc, .Alt, body, s, sprev, keep) } else { next = hit }
+                    } else {
+                        next = body
+                    }
+                }
+                pc = next.to_u64()
+                hit != MEMO_FAIL
+            },
+            .PushPos => {
+                push_frame(mut sc, .Pos, 0, s, sprev, keep)
+                pc += 1
+                true
+            },
+            .PopPos => {
+                let k: i32 = close_scope(mut sc, .Pos)
+                if k < 0 { fail .Internal }
+                s = sc.stack[k.to_u64()].s
+                sprev = sc.stack[k.to_u64()].sprev
+                pc += 1
+                true
+            },
+            .PushPosNot(to) => {
+                push_frame(mut sc, .PosNot, to.to_i32(), s, sprev, keep)
+                pc += 1
+                true
+            },
+            .FailPos => {
+                pop_through(mut sc, .PosNot)
+                false
+            },
+            .PushStop => {
+                push_frame(mut sc, .Stop, 0, 0, 0, 0)
+                pc += 1
+                true
+            },
+            .PopStop => {
+                let _ = close_scope(mut sc, .Stop)
+                pc += 1
+                true
+            },
+            .LookBehind(n) => {
+                pc += 1
+                if step_back(enc, t, s.to_u64(), end.to_u64(), n.to_u64()) is .Some(q) {
+                    s = q.to_i32()
+                    sprev = head_before(enc, t, s, end)
+                    true
+                } else {
+                    false
+                }
+            },
+            .PushLookBehindNot { to, chars } => {
+                if step_back(enc, t, s.to_u64(), end.to_u64(), chars.to_u64()) is .Some(q) {
+                    push_frame(mut sc, .LookBehindNot, to.to_i32(), s, sprev, keep)
+                    s = q.to_i32()
+                    sprev = head_before(enc, t, s, end)
+                    pc += 1
+                } else {
+                    // Too close to the start for the text to be there.
+                    pc = to.to_u64()
+                }
+                true
+            },
+            .FailLookBehindNot => {
+                pop_through(mut sc, .LookBehindNot)
+                false
+            },
+            .PushAbsentPos => {
+                push_frame(mut sc, .AbsentPos, 0, s, end, 0)
+                pc += 1
+                true
+            },
+            .Absent(to) => {
+                // `end` is where the text may end now; the entry has the end from before.
+                let limit: i32 = end
+                let .Some(f) = sc.stack.try_pop() else { fail .Internal }
+                let from: i32 = f.s
+                end = f.sprev
+                if from > limit && s > from {
+                    // The absent text is empty, so nothing at all can match.
+                    let _ = pop_choice(mut sc)
+                    false
+                } else if s >= limit && s > from {
+                    if s > limit || s > end {
+                        false
+                    } else {
+                        pc = to.to_u64()
+                        true
+                    }
+                } else if s == end {
+                    pc = to.to_u64()
+                    true
+                } else {
+                    push_frame(mut sc, .Alt, to.to_i32(), s, sprev, keep)
+                    let n: i32 = char_len(enc, t, s.to_u64(), if end < 0 { 0 } else { end.to_u64() }).to_i32()
+                    push_frame(mut sc, .AbsentPos, 0, from, end, 0)
+                    push_frame(mut sc, .Alt, pc.to_i32(), s + n, s, keep)
+                    push_frame(mut sc, .Absent, 0, 0, 0, 0)
+                    end = limit
+                    pc += 1
+                    true
+                }
+            },
+            .AbsentEnd => {
+                if sprev < end { end = sprev }
+                pop_through(mut sc, .Absent)
+                false
+            },
+            .Call(to) => {
+                push_frame(mut sc, .Call, pc.to_i32() + 1, 0, 0, 0)
+                pc = to.to_u64()
+                true
+            },
+            .Return => {
+                let k: i32 = find_return(sc)
+                if k < 0 { fail .Internal }
+                left = left.saturating_sub(sc.stack.len() / 64)
+                push_frame(mut sc, .Return, 0, 0, 0, 0)
+                pc = k.to_u64()
+                true
+            },
+            .Condition { mem, to } => {
+                let i: u64 = mem.to_u64()
+                pc = if sc.start[i] < 0 || sc.end[i] < 0 { to.to_u64() } else { pc + 1 }
+                true
+            },
+        }
+        if ok { continue }
+        let f: Frame = pop_choice(mut sc)
+        sc.memo.fails += 1
+        if sc.memo.fails >= sc.memo.limit { grow_memo(mut sc.memo, p, t.len()) }
+        if f.a < 0 {
+            sc.steps = left
+            return false
+        }
+        pc = f.a.to_u64()
+        s = f.s
+        sprev = f.sprev
+        keep = f.keep
+    }
+    false
+}
+
+priv fn head_before(enc: Encoding, t: [u8], s: i32, end: i32) -> i32 {
+    if prev_head(enc, t, 0, s.to_u64(), end.to_u64()) is .Some(q) { q.to_i32() } else { -1 }
+}
+
+priv fn set_spans(mut sc: Scratch, p: Program, from: i32, to: i32) {
+    sc.spans.truncate(0)
+    sc.spans.push(from)
+    sc.spans.push(to)
+    for i in 1..p.num_mem + 1 {
+        let span: (i32, i32) = if sc.end[i.to_u64()] < 0 { (-1, -1) } else { mem_span(sc, p, i) ?? (-1, -1) }
+        sc.spans.push(span.0)
+        sc.spans.push(span.1)
+    }
+}
