@@ -1,0 +1,53 @@
+/// Grapheme clusters as `String#grapheme_clusters` splits them, after `enumerate_grapheme_clusters`
+/// in CRuby's `string.c`: `\X` is matched at the start of what is left, over and over.
+namespace ruby.regex
+
+/// Splits strings into grapheme clusters. Keep one and reuse it: it holds the compiled `\X`,
+/// made when the first string needs it, and the matcher's buffers.
+pub struct Graphemes {
+    /// Limits for one string, not for one cluster. See `Scratch.budget` and `Scratch.stack_limit`.
+    pub scratch: Scratch
+    priv program: Option<Program>
+}
+
+pub fn Graphemes.new() -> Graphemes { Graphemes { scratch: Scratch.new(), program: .None } }
+
+/// The byte offset where each cluster of `text` ends, in order. A cluster starts where the one
+/// before it ends, and the first starts at 0. Empty text has none.
+///
+/// `text` may hold invalid bytes. Each is a cluster of its own, but a character cut off by the
+/// end of the text belongs to no cluster, as in CRuby, so the last offset can be less than
+/// `text.len()`. In US-ASCII and binary every byte is one cluster.
+///
+/// Fails with `OutOfSteps`, `StackFull` or `SubjectTooLong`, never because the text is invalid.
+pub fn Graphemes.ends(mut g: Graphemes, text: [u8], enc: Encoding) -> Vec<u64> fails { MatchError } {
+    if text.len() > MAX_SUBJECT { fail .SubjectTooLong }
+    let out: Vec<u64> = []
+    let n: u64 = text.len()
+    let at: u64 = 0
+    let steps: u64 = g.scratch.budget
+    while at < n {
+        let b: u8 = text[at]
+        let next: u8 = if at + 1 < n { text[at + 1] } else { 0 }
+        if !(enc is .Utf8) || (b < 0x80 && next < 0x80) {
+            // Two ASCII characters only stay together as CR LF.
+            at += if enc is .Utf8 && b == '\r' && next == '\n' { 2 } else { 1 }
+            out.push(at)
+            continue
+        }
+        if g.program is .None {
+            let names: Vec<GroupName> = []
+            g.program = .Some(build(['\\', 'X'], Options {}, .Utf8, mut names) catch { _ => fail .Internal })
+        }
+        let .Some(p) = g.program else { fail .Internal }
+        begin(p, text[at..], mut g.scratch)
+        g.scratch.steps = steps
+        if !match_here(mut g.scratch, p, text[at..], 0, -1, 0)? { return out }
+        steps = g.scratch.steps
+        let .Some(s) = g.scratch.span(0) else { fail .Internal }
+        if s.1 == 0 { return out }
+        at += s.1
+        out.push(at)
+    }
+    out
+}
