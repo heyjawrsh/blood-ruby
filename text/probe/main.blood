@@ -325,6 +325,25 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             finish(f)?
             push_bool(mut output, ruby.text.is_unicode_normalized(bytes, encoding, form)?)
         },
+        "sgraph" => {
+            let encoding: ruby.regex.Encoding = match next_encoding(mut f)? {
+                .Utf8 => .Utf8,
+                .UsAscii => .UsAscii,
+                .Binary => .Binary,
+            }
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let splitter = ruby.regex.Graphemes.new()
+            // Only text past the limits of the matcher fails, which CRuby has none of here.
+            let ends = splitter.ends(bytes, encoding) catch { _ => fail .Malformed }
+            if ends.len() == 0 { output.push_byte('-') }
+            let from: u64 = 0
+            for end in ends {
+                if from > 0 { output.push_byte(' ') }
+                push_hex(mut output, bytes.view_of()[from..end])
+                from = end
+            }
+        },
         "stor" => {
             let bytes = next_bytes(mut f)?
             finish(f)?
