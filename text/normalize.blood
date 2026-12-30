@@ -1,0 +1,206 @@
+/// `String#unicode_normalize`, `#unicode_normalize!` and `#unicode_normalized?`, as
+/// `lib/unicode_normalize/normalize.rb` of CRuby 4.1.0 does them. The tables are in `normal_forms.blood`.
+namespace ruby.text
+
+/// The normalization form a call asks for.
+pub enum NormalForm {
+    Nfc
+    Nfd
+    Nfkc
+    Nfkd
+    /// Anything else, with its `to_s` for the error message. Strings such as `"nfc"` belong here too:
+    /// Ruby takes only Symbols.
+    Unknown(Vec<u8>)
+}
+
+/// The form a Symbol names. Ruby uses `:nfc` when there is no argument.
+pub fn NormalForm.named(symbol: [u8]) -> NormalForm {
+    if symbol.eq(b"nfc") { return .Nfc }
+    if symbol.eq(b"nfd") { return .Nfd }
+    if symbol.eq(b"nfkc") { return .Nfkc }
+    if symbol.eq(b"nfkd") { return .Nfkd }
+    .Unknown(symbol.to_vec())
+}
+
+/// `String#unicode_normalize`. The result keeps the encoding. Fails with `Encoding::CompatibilityError`
+/// for binary text, and with `ArgumentError` for an unknown form or invalid UTF-8. US-ASCII text comes
+/// back as it is, whatever the form.
+pub fn unicode_normalize(bytes: [u8], encoding: Encoding, form: NormalForm) -> Vec<u8> fails { ruby.num.RubyError } {
+    if is_settled(bytes, encoding, form)? { return bytes.to_vec() }
+    let compatible = form is .Nfkc || form is .Nfkd
+    let chars = decompose(bytes, compatible)
+    if form is .Nfc || form is .Nfkc { compose(mut chars) }
+    let out: Vec<u8> = []
+    for entry in chars { push_code_point(mut out, char_of(entry)) }
+    out
+}
+
+/// `String#unicode_normalized?`. Fails as [[unicode_normalize]] does.
+pub fn is_unicode_normalized(bytes: [u8], encoding: Encoding, form: NormalForm) -> bool fails { ruby.num.RubyError } {
+    if is_settled(bytes, encoding, form)? { return true }
+    unicode_normalize(bytes, encoding, form)?.view_of().eq(bytes)
+}
+
+/// Checks the arguments, in CRuby's order. `true` when a look at the bytes shows that nothing changes.
+priv fn is_settled(bytes: [u8], encoding: Encoding, form: NormalForm) -> bool fails { ruby.num.RubyError } {
+    match encoding {
+        .UsAscii => return true,
+        .Binary => fail ruby.num.RubyError.new(
+            .Compatibility, "Unicode Normalization not appropriate for ${encoding.name()}",
+        ),
+        .Utf8 => {},
+    }
+    if form is .Unknown(name) {
+        let message: Vec<u8> = std.bytes.of_str("Invalid normalization form ")
+        message.push_bytes(name)
+        message.push_byte('.')
+        fail ruby.num.RubyError { class: .Argument, message }
+    }
+    if !is_valid(bytes, encoding) { fail ruby.num.RubyError.new(.Argument, "invalid byte sequence in UTF-8") }
+    // Nothing below U+0300 composes, and nothing in ASCII decomposes.
+    let limit: u8 = if form is .Nfc { 0xcc } else { 0x80 }
+    for b in bytes { if b >= limit { return false } }
+    true
+}
+
+/// Characters here carry their combining class above bit 32.
+priv fn char_of(entry: u64) -> u32 { (entry & 0xffff_ffff).to_u32() }
+
+priv fn class_of(entry: u64) -> u64 { entry >> 32 }
+
+/// The full decomposition of valid UTF-8 in canonical order.
+priv fn decompose(bytes: [u8], compatible: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while char_at(bytes, at, .Utf8) is .Some((c, len)) {
+        at += len
+        // A compatibility decomposition can hold characters that have a canonical one.
+        let to = if compatible { find_pair(COMPATIBLE, c) ?? c } else { c }
+        if to < NORMAL_SEQUENCE_BASE {
+            push_canonical(mut out, to)
+        } else {
+            let (first, end) = sequence_range(to)
+            for i in first..end { push_canonical(mut out, NORMAL_SEQUENCES[i]) }
+        }
+    }
+    // Sort each run of combining characters by class; equal classes keep their order.
+    let start: u64 = 0
+    while start < out.len() {
+        if class_of(out[start]) == 0 {
+            start += 1
+            continue
+        }
+        let end = start + 1
+        let sorted = true
+        while end < out.len() && class_of(out[end]) != 0 {
+            if class_of(out[end]) < class_of(out[end - 1]) { sorted = false }
+            end += 1
+        }
+        if !sorted { std.slice.sort_by_key(mut out[start..end], { entry => class_of(entry) }) }
+        start = end
+    }
+    out
+}
+
+/// Where in [[NORMAL_SEQUENCES]] the characters of a decomposition start and end.
+priv fn sequence_range(to: u32) -> (u64, u64) {
+    let at = (to - NORMAL_SEQUENCE_BASE).to_u64();
+    (at + 1, at + 1 + NORMAL_SEQUENCES[at].to_u64())
+}
+
+/// The first and last precomposed Hangul syllables, and the characters before the first trailing
+/// consonant and at the first leading consonant and vowel.
+priv const HANGUL_FIRST: u32 = 0xac00
+priv const HANGUL_LAST: u32 = 0xd7a3
+priv const LEAD: u32 = 0x1100
+priv const VOWEL: u32 = 0x1161
+priv const TRAIL: u32 = 0x11a7
+
+priv fn push_canonical(mut out: Vec<u64>, c: u32) {
+    if c < 0xc0 {
+        out.push(c.to_u64())
+    } else if c >= HANGUL_FIRST && c <= HANGUL_LAST {
+        let index = c - HANGUL_FIRST
+        out.push((LEAD + index / 588).to_u64())
+        out.push((VOWEL + index % 588 / 28).to_u64())
+        if index % 28 != 0 { out.push((TRAIL + index % 28).to_u64()) }
+    } else {
+        let to = find_pair(CANONICAL, c) ?? c
+        if to < NORMAL_SEQUENCE_BASE {
+            out.push(with_class(to))
+        } else {
+            let (first, end) = sequence_range(to)
+            for i in first..end { out.push(with_class(NORMAL_SEQUENCES[i])) }
+        }
+    }
+}
+
+/// The value of `key` in a table of sorted pairs.
+priv fn find_pair(table: [u32], key: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = table.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        let found = table[middle * 2]
+        if found == key { return .Some(table[middle * 2 + 1]) }
+        if found < key { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+priv fn with_class(c: u32) -> u64 {
+    if c < COMBINING_CLASSES[0] { return c.to_u64() }
+    let low: u64 = 0
+    let high = COMBINING_CLASSES.len() / 3
+    while low < high {
+        let middle = (low + high) / 2
+        if COMBINING_CLASSES[middle * 3 + 1] < c { low = middle + 1 } else { high = middle }
+    }
+    let row = low * 3
+    if row >= COMBINING_CLASSES.len() || c < COMBINING_CLASSES[row] { return c.to_u64() }
+    (COMBINING_CLASSES[row + 2].to_u64() << 32) | c.to_u64()
+}
+
+/// Joins each character to the last starter before it, unless something in between blocks it.
+priv fn compose(mut chars: Vec<u64>) {
+    let kept: u64 = 0
+    let starter: Option<u64> = .None
+    for i in 0..chars.len() {
+        let entry = chars[i]
+        let class = class_of(entry)
+        if starter is .Some(at) {
+            // Characters after the starter are in order of class, so the last one kept decides.
+            let open = kept == at + 1 || class_of(chars[kept - 1]) < class
+            if open && composed(char_of(chars[at]), char_of(entry)) is .Some(whole) {
+                chars[at] = whole.to_u64()
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(kept) }
+        chars[kept] = entry
+        kept += 1
+    }
+    chars.truncate(kept)
+}
+
+/// The character two characters compose to.
+priv fn composed(first: u32, second: u32) -> Option<u32> {
+    if first >= LEAD && first < LEAD + 19 && second >= VOWEL && second < VOWEL + 21 {
+        return .Some(HANGUL_FIRST + ((first - LEAD) * 21 + (second - VOWEL)) * 28)
+    }
+    if first >= HANGUL_FIRST && first <= HANGUL_LAST && second > TRAIL && second < TRAIL + 28 {
+        return if (first - HANGUL_FIRST) % 28 == 0 { .Some(first + (second - TRAIL)) } else { .None }
+    }
+    if second < 0x300 { return .None }
+    let low: u64 = 0
+    let high = COMPOSITIONS.len() / 3
+    while low < high {
+        let middle = (low + high) / 2
+        let row = middle * 3
+        let a = COMPOSITIONS[row]
+        let b = COMPOSITIONS[row + 1]
+        if a == first && b == second { return .Some(COMPOSITIONS[row + 2]) }
+        if a < first || (a == first && b < second) { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
