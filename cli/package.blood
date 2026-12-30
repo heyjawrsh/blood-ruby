@@ -2,7 +2,7 @@
 Package {
     name: "ruby.cli"
     entry: "ruby.cli.main"
-    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "ruby.prism", allow_ffi: true }
         Dep { name: "ruby.syntax" }

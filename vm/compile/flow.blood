@@ -317,7 +317,8 @@ priv fn Gen.defined_check(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id
             "expression"
         },
         .InstanceVariableReadNode(n) => {
-            g.defined_name(.Ivar, g.name(n.name), no)
+            // By its site only for the name, which is a hidden one in the prelude.
+            if g.ivar_place(mut vm, n.name) is .Ivar(site) { g.defined_name(.Ivar, vm.ivar_sites[site].name, no) }
             "instance-variable"
         },
         .GlobalVariableReadNode(n) => {

@@ -119,11 +119,13 @@ priv fn Vm.call_missing(mut vm: Vm, name: u32, at: u64, argc: u32, flags: u32, b
     vm.invoke(entry, at, argc + 1, flags & Call.KEYWORDS != 0, block)?
 }
 
-/// Takes the block argument off the stack and makes it a block.
+/// Takes the block argument off the stack and makes it a block. A new `Proc` is only in `held` until
+/// a frame has it.
 priv fn Vm.pop_block(mut vm: Vm) -> Blk needs { Host } fails { Unwind } {
     // It stays on the stack while `to_proc` runs.
     let b = vm.to_block(vm.top())?
     let _ = vm.pop()
+    if b is .Obj(p) { vm.root(.Obj(p)) }
     b
 }
 
@@ -201,7 +203,10 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
             }
             if count < m.min || count > m.max { fail vm.native_arity_error(entry.method, count, m.min, m.max) }
             vm.native = entry.method
+            let held = vm.held.len()
+            if block is .Obj(p) { vm.root(.Obj(p)) }
             let r = native.run(mut vm, Args { at, count, keywords: own, block })?
+            vm.held.truncate(held)
             vm.native = NONE
             if !(r is .Undef) {
                 vm.ex.stack.truncate(at)
@@ -233,7 +238,9 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
 /// `Primitive.name(...)`: like a native method, without the lookup.
 pub fn Vm.call_primitive(mut vm: Vm, native: Native, argc: u32) needs { Host } fails { Unwind } {
     let at = vm.ex.stack.len() - argc.to_u64() - 1
+    let held = vm.held.len()
     let r = native.run(mut vm, Args { at, count: argc, keywords: false, block: .None })?
+    vm.held.truncate(held)
     if !(r is .Undef) {
         vm.ex.stack.truncate(at)
         vm.push(r)
@@ -579,10 +586,11 @@ pub fn Vm.symbol_key(vm: Vm, hash: Val, name: u32) -> Val {
 
 /// An `ArgumentError` whose backtrace starts in the method that was called.
 priv fn Vm.raise_arity(mut vm: Vm, code: u32, method: u32, message: str) -> Unwind {
+    // A prelude method shows like a native.
+    if vm.codes[code].internal { vm.native = method }
     let u = vm.raise(Cls.ARGUMENT_ERROR, message)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) && !vm.codes[code].internal {
         vm.heap.exceptions[x].trace.insert_copy(0, TraceLine { code, pc: vm.codes[code].start + 1, method: NONE }) ?? ()
-        let _ = method
     }
     u
 }

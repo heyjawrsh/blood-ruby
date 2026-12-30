@@ -55,24 +55,16 @@ pub const FrameFlag.TOP: u32 = 0x100
 /// Calls that can be running inside each other before `SystemStackError`.
 priv const MAX_FRAMES: u64 = 100_000
 priv const MAX_STACK: u64 = 4_000_000
-/// Interpreter loops inside each other before `SystemStackError`. Each takes some of the native
-/// stack.
-priv const MAX_NESTED_LOOPS: u32 = 4_000
-
 /// Runs the top frame until it returns, and gives its value.
 pub fn Vm.run(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
     let top = vm.ex.frames.len() - 1
     let pc = vm.pc
     let native = vm.native
     vm.ex.frames[top].flags |= FrameFlag.LAST
-    if vm.nesting >= MAX_NESTED_LOOPS {
-        vm.ex.frames.truncate(top)
-        fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep")
-    }
-    vm.nesting += 1
     vm.native = NONE
-    let result = vm.run_frames()
-    vm.nesting -= 1
+    let held = vm.held.len()
+    let result = vm.run_frames(held)
+    vm.held.truncate(held)
     vm.native = native
     vm.pc = pc
     match result {
@@ -81,12 +73,13 @@ pub fn Vm.run(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
     }
 }
 
-priv fn Vm.run_frames(mut vm: Vm) -> Result<Val, Unwind> needs { Host } {
+priv fn Vm.run_frames(mut vm: Vm, held: u64) -> Result<Val, Unwind> needs { Host } {
     while true {
-        let u: Unwind = match try vm.interpret() {
+        let u: Unwind = match try vm.interpret(held) {
             .Ok(v) => return .Ok(v),
             .Err(u) => u,
         }
+        vm.held.truncate(held)
         // Either finds a handler and goes on there, or ends this loop.
         match vm.unwind(u) {
             .Resume => {},
@@ -129,8 +122,10 @@ priv fn Vm.set_two(mut vm: Vm, v: Val) {
 /// The outer loop picks up the top frame. The inner one runs instructions until the frame changes
 /// or a call may have changed something about it, and then breaks out. So every call and return
 /// passes the safepoint at the top.
-priv fn Vm.interpret(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
+priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind } {
     while true {
+        // What the last call held on to is in its frame now, or no longer needed.
+        vm.held.truncate(held)
         vm.safepoint()
         let top = vm.ex.frames.len() - 1
         let pc = vm.ex.frames[top].pc
@@ -509,6 +504,17 @@ priv fn Vm.interpret(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
                     break
                 },
                 .Primitive { native, argc } => {
+                    // These two are in every loop over an array.
+                    let n = vm.ex.stack.len()
+                    if native is .Array(.Length) && vm.ex.stack[n - 1] is .Obj(id) && vm.heap.slots[id].body is .Array(a) {
+                        vm.ex.stack[n - 1] = .Int(vm.heap.arrays[a].len().to_i64())
+                        continue
+                    }
+                    if native is .Array(.At) && vm.ex.stack[n - 1] is .Int(i) && i >= 0 && vm.ex.stack[n - 2] is .Obj(id) && vm.heap.slots[id].body is .Array(a) {
+                        vm.ex.stack.truncate(n - 1)
+                        vm.ex.stack[n - 2] = vm.heap.arrays[a].get(i.to_u64())
+                        continue
+                    }
                     vm.ex.frames[top].pc = pc
                     vm.call_primitive(native, argc.to_u32())?
                     break
@@ -535,8 +541,11 @@ priv fn Vm.interpret(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
                 .ReturnOuter => fail vm.return_target(vm.top()),
                 .BreakOuter => fail vm.break_target(vm.top()),
                 .LeaveBody(pad) => fail Unwind.Break { serial: vm.ex.frames[top - 1].serial, val: vm.top(), pad },
-                .RescueMatch(_) => vm.rescue_match(false)?,
-                .RescueMatchAny(_) => vm.rescue_match(true)?,
+                .RescueMatch(_) | .RescueMatchAny(_) => {
+                    let before = vm.held.len()
+                    vm.rescue_match(op is .RescueMatchAny(_))?
+                    vm.held.truncate(before)
+                },
                 .RescueEnd(d) => {
                     let v = vm.top()
                     let at = base + d.to_u64()
@@ -564,7 +573,9 @@ priv fn Vm.interpret(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
                 // The rest build values, and can call back into Ruby from there.
                 _ => {
                     vm.ex.frames[top].pc = pc
+                    let before = vm.held.len()
                     vm.build(op)?
+                    vm.held.truncate(before)
                     env = vm.env_index(vm.ex.frames[top].env)
                 },
             }

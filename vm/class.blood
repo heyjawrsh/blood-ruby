@@ -46,6 +46,8 @@ pub enum Visibility { Public, Private, Protected }
 pub struct Method {
     /// The name it was defined under. An alias keeps it, because `super` goes on from there.
     pub name: u32
+    /// The name it goes by, when that is another one.
+    pub called: u32 = NONE
     /// The class or module it was defined in.
     pub owner: u32
     pub visibility: Visibility
@@ -307,6 +309,8 @@ priv fn Vm.insert_modules(mut vm: Vm, into: u32, after: u64, module: u32) {
 
 /// `prepend` without the hooks. False when that would make a circle.
 pub fn Vm.prepend_module(mut vm: Vm, into: u32, module: u32) -> bool {
+    // The module can change any operator, now or later.
+    if vm.booted && position(BASIC_OWNERS, into) is .Some(_) { vm.basics_changed = true }
     if vm.heap.classes[vm.class_at(module)].chain.contains(into) { return false }
     let users = vm.heap.classes[vm.class_at(into)].includers.clone()
     users.push(into)

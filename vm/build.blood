@@ -50,7 +50,6 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .HashSplat => {
             let n = vm.ex.stack.len()
             let from = vm.to_hash_splat(vm.ex.stack[n - 1])?
-            vm.push(from)
             vm.hash_update(vm.ex.stack[n - 2], from)?
             vm.ex.stack.truncate(n - 1)
         },

@@ -1,0 +1,45 @@
+/// Helpers for the Ruby parts of every class, called as `Primitive.name(value, ...)`. Helpers of one
+/// class only are in its own file.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum PrimitiveFn { ToLong, ToArray, ToString, ToHash, ToSymbol, CheckFrozen, Order, DefaultInspect, TypeName }
+
+pub fn PrimitiveFn.define(mut vm: Vm) {
+    // An integer argument that has to fit 64 bits, such as a count or an index.
+    vm.def_primitive("to_long", .Primitive(.ToLong))
+    vm.def_primitive("to_array", .Primitive(.ToArray))
+    vm.def_primitive("to_string", .Primitive(.ToString))
+    vm.def_primitive("to_hash", .Primitive(.ToHash))
+    // The name of a method and the like, from a symbol or a string.
+    vm.def_primitive("to_symbol", .Primitive(.ToSymbol))
+    // Raises `FrozenError`.
+    vm.def_primitive("check_frozen", .Primitive(.CheckFrozen))
+    // `Primitive.order(a <=> b, a, b)`: -1, 0 or 1, or raises because `a` and `b` do not compare.
+    vm.def_primitive("order", .Primitive(.Order))
+    // How messages name the type of a value: `nil`, `true`, `false` or its class.
+    vm.def_primitive("type_name", .Primitive(.TypeName))
+    // What `inspect` gives unless redefined.
+    vm.def_primitive("default_inspect", .Primitive(.DefaultInspect))
+}
+
+pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    match f {
+        .ToLong => .Int(vm.to_i64(me)?),
+        .ToArray => vm.to_ary(me)?,
+        .ToString => vm.to_str(me)?,
+        .ToHash => vm.to_hash(me)?,
+        .ToSymbol => .Sym(vm.to_name(me)?),
+        .CheckFrozen => {
+            vm.check_frozen(me)?
+            .Nil
+        },
+        .Order => .Int(match vm.order_of(me, vm.arg(args, 0), vm.arg(args, 1))? { .Less => -1, .Equal => 0, .Greater => 1 }),
+        .TypeName => {
+            let name = vm.type_text(me)
+            vm.new_str(name)
+        },
+        .DefaultInspect => vm.new_bytes(vm.any_to_s(me)),
+    }
+}

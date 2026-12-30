@@ -68,6 +68,19 @@ pub fn float_text(f: f64) -> str {
     out
 }
 
+/// A float with at most 10 digits, as `%-.10g` in C. Only for messages about floats out of range.
+pub fn short_float_text(f: f64) -> str {
+    if f.is_nan() { return "NaN" }
+    if f.is_infinite() { return if f > 0.0 { "Inf" } else { "-Inf" } }
+    let text = float_text(f)
+    let at = 0u64
+    while at < text.len() && text.byte(at) != 'e' { at += 1 }
+    let digits = text[0..std.num.min(at, 12)].clone()
+    while digits.len() > 1 && (digits.ends_with("0") || digits.ends_with(".")) && digits.contains(".") { digits = digits[0..digits.len() - 1].clone() }
+    digits.push(text[at..])
+    digits
+}
+
 /// `String#inspect`
 pub fn inspect_string(s: RString) -> Vec<u8> {
     let out: Vec<u8> = b"\""

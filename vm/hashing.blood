@@ -30,9 +30,7 @@ pub fn Vm.hash_code(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
             if vm.is_native(vm.heap.slots[id].class, Id.HASH) { return vm.builtin_hash(v, id)? }
         },
     }
-    vm.root(v)
     let r = vm.call(v, Id.HASH, [])?
-    let _ = vm.pop()
     match r {
         .Int(i) => mix_code(0x757372, i.to_u64()),
         _ => if vm.heap.body(r) is .Big(b) { mix_code(0x757372, vm.heap.bigs[b].to_u64_wrapping()) } else {
@@ -48,7 +46,7 @@ pub fn Vm.builtin_hash(mut vm: Vm, v: Val, id: u32) -> u64 needs { Host } fails 
         .String(s) => bytes_code(vm.heap.strings[s].bytes),
         .Big(b) => mix_code(0x626967, vm.heap.bigs[b].to_u64_wrapping()),
         .Array(a) => {
-            if !vm.start_visit(v, v) { return mix_code(2, 1) }
+            if !vm.start_visit(v, v)? { return mix_code(2, 1) }
             let code = mix_code(0x617279, vm.heap.arrays[a].len())
             let i: u64 = 0
             let result: Result<(), Unwind> = try {
@@ -62,7 +60,7 @@ pub fn Vm.builtin_hash(mut vm: Vm, v: Val, id: u32) -> u64 needs { Host } fails 
             code
         },
         .Hash(h) => {
-            if !vm.start_visit(v, v) { return mix_code(2, 2) }
+            if !vm.start_visit(v, v)? { return mix_code(2, 2) }
             // The order of the entries does not count.
             let sum: u64 = vm.heap.hashes[h].len()
             let i: u64 = 0
@@ -94,14 +92,18 @@ pub fn Vm.builtin_hash(mut vm: Vm, v: Val, id: u32) -> u64 needs { Host } fails 
 }
 
 /// Notes that `a` and `b` are being looked into. False when they already are: a structure that
-/// contains itself.
-pub fn Vm.start_visit(mut vm: Vm, a: Val, b: Val) -> bool {
+/// contains itself. Raises `SystemStackError` when structures nest too deep, because a native that
+/// goes into them uses native stack at every level.
+pub fn Vm.start_visit(mut vm: Vm, a: Val, b: Val) -> bool fails { Unwind } {
     let .Obj(x) = a else { return true }
     let .Obj(y) = b else { return true }
     if vm.visiting.contains((x, y)) { return false }
+    if vm.visiting.len() >= MAX_VISITS { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
     vm.visiting.push((x, y))
     true
 }
+
+priv const MAX_VISITS: u64 = 10_000
 
 pub fn Vm.end_visit(mut vm: Vm) { vm.visiting.truncate(vm.visiting.len() - 1) }
 
@@ -134,7 +136,7 @@ pub fn Vm.builtin_eql(mut vm: Vm, a: Val, b: Val) -> bool needs { Host } fails {
         .Array(x) => {
             let .Array(y) = vm.heap.body(b) else { return false }
             if vm.heap.arrays[x].len() != vm.heap.arrays[y].len() { return false }
-            if !vm.start_visit(a, b) { return true }
+            if !vm.start_visit(a, b)? { return true }
             let same = true
             let i: u64 = 0
             let result: Result<(), Unwind> = try {
@@ -175,7 +177,7 @@ pub fn Vm.same_hash(mut vm: Vm, a: Val, b: Val, strict: bool) -> bool needs { Ho
     let .Hash(x) = vm.heap.body(a) else { return false }
     let .Hash(y) = vm.heap.body(b) else { return false }
     if vm.heap.hashes[x].len() != vm.heap.hashes[y].len() { return false }
-    if !vm.start_visit(a, b) { return true }
+    if !vm.start_visit(a, b)? { return true }
     let same = true
     let i: u64 = 0
     let result: Result<(), Unwind> = try {

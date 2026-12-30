@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum RangeFn { New, First, Last, IsExclusive, Cover, Equal, Eql, Hash, ToS, Inspect, Order }
+pub enum RangeFn { New, First, Last, IsExclusive, Cover, Equal, Eql, Hash, ToS, Inspect }
 
 pub fn RangeFn.define(mut vm: Vm) {
     let c = Cls.RANGE
@@ -17,7 +17,6 @@ pub fn RangeFn.define(mut vm: Vm) {
     vm.def(c, "hash", .Range(.Hash), 0, 0)
     vm.def(c, "to_s", .Range(.ToS), 0, 0)
     vm.def(c, "inspect", .Range(.Inspect), 0, 0)
-    vm.def_primitive("order", .Range(.Order))
 }
 
 pub const RANGE_RUBY: str = r##"
@@ -188,15 +187,17 @@ end
 pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
-    if f is .Order { return .Int(match vm.order_of(me, first, vm.arg(args, 1))? { .Less => -1, .Equal => 0, .Greater => 1 }) }
     if f is .New {
         let made = vm.new_range(first, vm.arg(args, 1), vm.arg(args, 2).truthy())?
-        if made is .Obj(id) && me is .Obj(class) { vm.heap.slots[id].class = class }
+        if made is .Obj(id) && me is .Obj(class) && class != Cls.RANGE {
+            vm.heap.slots[id].class = class
+            vm.heap.slots[id].flags &= ~Flag.FROZEN
+        }
         return made
     }
     let r = match vm.heap.body(me) { .Range(r) => vm.heap.ranges[r], _ => fail vm.raise(Cls.TYPE_ERROR, "not a range") }
     match f {
-        .New | .Order => .Nil,
+        .New => .Nil,
         .First => r.first,
         .Last => r.last,
         .IsExclusive => Val.bool(r.exclusive),

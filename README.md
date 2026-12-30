@@ -11,3 +11,5 @@ dist/blood-ruby FILE                # run a program
 dist/blood-ruby -c FILE             # check the syntax
 scripts/check.sh                    # all checks, needs CRuby 4.1.0 as well
 ```
+
+To add to the core library, read [docs/builtins.md](docs/builtins.md).

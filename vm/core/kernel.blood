@@ -4,7 +4,7 @@ namespace ruby.vm
 @derive(Copy)
 pub enum KernelFn {
     Print, Puts, P, Raise, BlockGiven, Proc, Lambda, Exit, ExitNow, Abort, AtExit, Throw, Integer, Float, String, Array, Format, Caller
-    MethodName, Require, Rand, CatchTag, Warn, Sleep, Binding
+    MethodName, CalledName, Require, CatchTag, Warn, Sleep, Binding
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
@@ -30,9 +30,9 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("sprintf", .Kernel(.Format), 1, NONE)
     vm.function("caller", .Kernel(.Caller), 0, 2)
     vm.function("__method__", .Kernel(.MethodName), 0, 0)
+    vm.function("__callee__", .Kernel(.CalledName), 0, 0)
     vm.function("require", .Kernel(.Require), 1, 1)
     vm.function("require_relative", .Kernel(.Require), 1, 1)
-    vm.function("rand", .Kernel(.Rand), 0, 1)
     vm.function("warn", .Kernel(.Warn), 0, NONE)
     vm.function("sleep", .Kernel(.Sleep), 0, 1)
     let raise = vm.search_method(k, vm.symbols.intern("raise"), 0).method
@@ -203,14 +203,14 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let method = vm.ex.frames[vm.ex.frames.len() - 1].method
             if method == NONE { .Nil } else { .Sym(vm.methods[method].name) }
         },
+        .CalledName => {
+            let method = vm.ex.frames[vm.ex.frames.len() - 1].method
+            if method == NONE { return .Nil }
+            let m = vm.methods[method]
+            .Sym(if m.called == NONE { m.name } else { m.called })
+        },
         // Libraries are not there yet. The ones that are part of the core need no loading.
         .Require => .False,
-        .Rand => {
-            vm.seed = mix_code(vm.seed, 0x5bd1_e995).wrapping_add(0x9e37_79b9)
-            let unit = (vm.seed >> 11).to_f64() / 9007199254740992.0
-            if first is .Int(n) && n != 0 { return .Int((vm.seed % n.unsigned_abs()).to_i64()) }
-            .Flo(unit)
-        },
         .Warn => {
             if vm.verbose is .Nil { return .Nil }
             let out: Vec<u8> = []
@@ -218,7 +218,20 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.write_to(Id.STDERR, out)?
             .Nil
         },
-        .Sleep => .Int(0),
+        .Sleep => {
+            vm.flush()
+            if args.count == 0 || first is .Nil { fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "sleep without a time is not supported yet") }
+            if !vm.is_real(first) {
+                let class = vm.class_text(vm.class_of(first))
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
+            }
+            let seconds = vm.real_to_float(first)
+            if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
+            if !(seconds < 1.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
+            let start = Host.ticks()
+            Host.sleep((seconds * 1.0e9).to_i64())
+            .Int((Host.ticks() - start + 500_000_000) / 1_000_000_000)
+        },
         .Binding => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "binding is not supported yet"),
     }
 }
@@ -287,7 +300,7 @@ priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
 pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unwind } {
     let list = if vm.heap.body(v) is .String(_) { Val.Undef } else { vm.array_or_undef(v)? }
     if vm.heap.body(list) is .Array(a) {
-        if !vm.start_visit(list, list) {
+        if !vm.start_visit(list, list)? {
             out.push_str("[...]\n")
             return
         }

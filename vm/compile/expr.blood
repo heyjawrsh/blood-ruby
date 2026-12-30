@@ -155,23 +155,23 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         .LocalVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, g.local(g.name(n.name), n.depth), n.binary_operator, n.value, want)?,
 
         .InstanceVariableReadNode(n) => if want {
-            let p = ivar_place(mut vm, g.name(n.name))
+            let p = g.ivar_place(mut vm, n.name)
             g.load_place(p)
         },
         .InstanceVariableWriteNode(n) => {
-            let p = ivar_place(mut vm, g.name(n.name))
+            let p = g.ivar_place(mut vm, n.name)
             g.write(mut vm, t, p, n.value, want)?
         },
         .InstanceVariableAndWriteNode(n) => {
-            let p = ivar_place(mut vm, g.name(n.name))
+            let p = g.ivar_place(mut vm, n.name)
             g.logic_write(mut vm, t, p, n.value, false, want)?
         },
         .InstanceVariableOrWriteNode(n) => {
-            let p = ivar_place(mut vm, g.name(n.name))
+            let p = g.ivar_place(mut vm, n.name)
             g.logic_write(mut vm, t, p, n.value, true, want)?
         },
         .InstanceVariableOperatorWriteNode(n) => {
-            let p = ivar_place(mut vm, g.name(n.name))
+            let p = g.ivar_place(mut vm, n.name)
             g.operator_write(mut vm, t, id, p, n.binary_operator, n.value, want)?
         },
 

@@ -30,9 +30,17 @@ pub fn Gen.it_level(g: Gen) -> u32 {
     up
 }
 
-priv fn ivar_place(mut vm: Vm, name: u32) -> Place {
+/// In the prelude, `@x` is a hidden variable: `x`.
+pub fn Gen.ivar_place(g: Gen, mut vm: Vm, id: ruby.syntax.ConstantId) -> Place {
+    let name = g.name(id)
+    if g.internal { name = vm.symbols.intern(vm.symbols.name(name)[1..].to_vec()) }
     vm.ivar_sites.push(IvarSite { name })
     .Ivar(vm.ivar_sites.len().to_u32() - 1)
+}
+
+pub fn Gen.store_ivar(mut g: Gen, mut vm: Vm, id: ruby.syntax.ConstantId) {
+    let p = g.ivar_place(mut vm, id)
+    g.store_place(p)
 }
 
 priv fn const_place(mut vm: Vm, name: u32) -> Place {
@@ -353,7 +361,7 @@ pub fn Gen.assign(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, target: ru
     match t.tree.node(target) {
         .LocalVariableTargetNode(n) => g.store_place(g.local(g.name(n.name), n.depth)),
         .RequiredParameterNode(n) => g.store_place(g.local(g.name(n.name), 0)),
-        .InstanceVariableTargetNode(n) => g.store_place(ivar_place(mut vm, g.name(n.name))),
+        .InstanceVariableTargetNode(n) => g.store_ivar(mut vm, n.name),
         .GlobalVariableTargetNode(n) => g.store_place(.Global(g.name(n.name))),
         .ClassVariableTargetNode(n) => g.store_place(.Cvar(g.name(n.name))),
         .ConstantTargetNode(n) => g.store_place(const_place(mut vm, g.name(n.name))),

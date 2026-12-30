@@ -5,7 +5,7 @@ priv fn outcome(args: [str], code: [u8]) -> (u8, str, str) needs { ruby.syntax.P
     let words: Vec<Vec<u8>> = []
     for arg in args { words.push(std.bytes.of_str(arg)) }
     let command = read_command(words)?
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.write("t.rb", code.to_vec())?
         let status = run(command)
         (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
@@ -26,6 +26,27 @@ test "--ast-stats counts nodes in byte order of their types" {
         assert outcome(["--ast-stats", "t.rb"], "a; b")? == (0, want, "")
         let (status, out, _) = outcome(["--ast-stats", "t.rb"], "a (")?
         assert status == 1 && out == ""
+    }
+}
+
+test "string literals are frozen when asked, by option or comment" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let code = "print 'a'.frozen?"
+        assert outcome(["t.rb"], code)? == (0, "false", "")
+        assert outcome(["--enable=frozen-string-literal", "t.rb"], code)? == (0, "true", "")
+        assert outcome(["--enable-frozen-string-literal", "t.rb"], "# frozen_string_literal: false\n$code")? == (0, "false", "")
+        assert outcome(["t.rb"], "# frozen_string_literal: true\n$code")? == (0, "true", "")
+    }
+}
+
+test "the environment is in ENV" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let command = read_command([b"-e", b"print ENV['A'], ENV['B'].inspect, ENV.fetch('C', 1), ENV.to_h"])?
+        command.environment = [b"A=x=y", b"B="]
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            assert run(command) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "x=y\"\"1{\"A\" => \"x=y\", \"B\" => \"\"}"
+        }
     }
 }
 

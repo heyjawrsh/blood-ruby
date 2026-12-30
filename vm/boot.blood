@@ -101,7 +101,7 @@ priv fn Vm.set_globals(mut vm: Vm, options: Options) {
     let stdout = vm.heap.new_object(Cls.IO)
     let stderr = vm.heap.new_object(Cls.IO)
     let stdin = vm.heap.new_object(Cls.IO)
-    let fileno = vm.symbols.intern("@fileno")
+    let fileno = vm.symbols.intern("fileno")
     vm.ivar_set(stdin, fileno, .Int(0))
     vm.ivar_set(stdout, fileno, .Int(1))
     vm.ivar_set(stderr, fileno, .Int(2))
@@ -137,6 +137,6 @@ priv fn Vm.set_globals(mut vm: Vm, options: Options) {
         pairs.push(vm.new_array([name, value]))
     }
     let list = vm.new_array(pairs)
-    vm.ivar_set(env, vm.symbols.intern("@pairs"), list)
+    vm.ivar_set(env, vm.symbols.intern("pairs"), list)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("ENV"), env)
 }

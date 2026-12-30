@@ -1,0 +1,71 @@
+/// `Array`, the exemplar class. The other core classes have a file like this one.
+namespace ruby.cli
+
+test "array elements are read and written by index, start and range" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = [1, 2, 3, 4]; print a[1], a[-1], a[1, 2], a[2..], a[..1], a[9].inspect, a[4, 1], a[5, 1].inspect", "24[2, 3][3, 4][1, 2]nil[]nil"),
+            ("a = [1]; a[3] = 4; a[1, 2] = [5, 6, 7]; print a", "[1, 5, 6, 7, 4]"),
+            ("print [1, 2, 3].values_at(0, -1, 5, 1..4)", "[1, 3, nil, 2, 3, nil, nil]"),
+            ("a = [1, 2, 3]; print a.insert(-2, 9); print a.slice!(0, 2), a; print a.fill(0, 1); print a.rotate!", "[1, 2, 9, 3][1, 2][9, 3][9, 0][0, 9]"),
+            ("begin; [1][-3] = 1; rescue IndexError => e; print e.message; end", "index -3 too small for array; minimum: -1"),
+            ("begin; [3].fetch(7); rescue IndexError => e; print e.message; end", "index 7 outside of array bounds: -1...1"),
+        ])?
+    }
+}
+
+test "blocks can change the array they run over, and stop halfway" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = [1, 2]; a.each { |x| a << x + 2 if a.size < 6 }; print a", "[1, 2, 3, 4, 5, 6]"),
+            ("a = [1, 2, 3, 4]; a.map { |x| a.pop; x }.then { |b| print b }", "[1, 2]"),
+            ("a = [1, 2, 3, 4]; a.select! { |x| break if x == 3; x > 1 }; print a", "[2, 3, 4]"),
+            ("a = [1, 2, 3, 4]; begin; a.reject! { |x| raise if x == 3; x < 2 }; rescue; end; print a", "[2, 3, 4]"),
+            ("print [3, 1, 2].sort { |a, b| break a }", "3"),
+        ])?
+    }
+}
+
+test "sorting, combining and counting" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [3, 1, 2].sort, [3, 1, 2].sort { |a, b| b <=> a }, %w[bb a].sort_by(&:size), [2, 1.5, 3].max(2)", "[1, 2, 3][3, 2, 1][\"a\", \"bb\"][3, 2]"),
+            ("begin; [3, nil].sort; rescue ArgumentError => e; print e.message; end", "comparison of Integer with nil failed: comparator returned nil"),
+            ("print [1, 2, 3].combination(2).to_a, [1, 2, 3].permutation(2).count, [1, 2].product([3], [4, 5]).size", "[[1, 2], [1, 3], [2, 3]]64"),
+            ("print [1, 1, 2] | [3], [1, 2] & [2], [1, 2, 2] - [1], [1, 1].uniq", "[1, 2, 3][2][2, 2][1]"),
+            ("print ([0.1] * 10).sum, ' ', [1, 2r].sum, ' ', %w[a b].sum('')", "1.0 3/1 ab"),
+            ("print [1, 2].zip(5.., [6]), [[1, 2]].to_h, [1, [2, [3]]].flatten(1), [[1], [2]].transpose", "[[1, 5, 6], [2, 6, nil]]{1 => 2}[1, 2, [3]][[1, 2]]"),
+        ])?
+    }
+}
+
+test "an array that contains itself" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = [1]; a << a; print a.inspect, a == a, a.hash == a.hash, a <=> a", "[1, [...]]truetrue0"),
+            ("a = [1]; a << a; begin; a.flatten; rescue ArgumentError => e; print e.message; end", "tried to flatten recursive array"),
+            ("a = [7]; 3000.times { a = [a] }; print a.flatten, a.flatten(2) == a[0][0]", "[7]true"),
+        ])?
+    }
+}
+
+test "frozen arrays do not change" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; [1].freeze << 2; rescue FrozenError => e; print e.message, e.receiver; end", "can't modify frozen Array: [1][1]"),
+            ("a = [2, 1].freeze; %i[sort! clear pop uniq! compact! shuffle!].each do |m| a.send(m); rescue FrozenError; print 1; end; print a", "111111[2, 1]"),
+        ])?
+    }
+}
+
+test "values that natives hold survive a collection" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            // What `to_ary`, `to_str` and `to_a` give is reachable from nowhere else.
+            ("class L; def to_ary = [Object.new, 'x' * 9]; end; class T; def to_s = 'y' * 9; end; print ([1] + L.new).size, [L.new, T.new].join('-')[-9..]", "3yyyyyyyyy"),
+            ("class S; def to_str = '+' * 3; end; class T; def to_s = 'y' * 3; end; print [T.new, T.new, T.new].join(S.new)", "yyy+++yyy+++yyy"),
+            ("class K; def initialize(n) = @n = n; def hash = [@n].hash; def eql?(o) = [1].map { true }[0]; end; print ((1..20).map { K.new(_1 % 3) } | [K.new(1)]).size", "3"),
+            ("class C; def <=>(o) = [0].map { 'z' * 3 }.size - 1; include Comparable; end; print [C.new, C.new] <=> [C.new, C.new]", "0"),
+        ])?
+    }
+}

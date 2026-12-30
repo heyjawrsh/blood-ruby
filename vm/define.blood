@@ -108,7 +108,9 @@ pub fn Vm.alias_method(mut vm: Vm, class: u32, new_name: u32, old_name: u32) nee
     let entry = vm.method_for_definition(class, old_name)
     if !entry.found() { fail vm.undefined_method(class, old_name) }
     let m = vm.methods[entry.method]
-    let _ = vm.add_method(class, new_name, Method { visibility: entry.visibility, ..m })
+    // Core methods with two names are defined twice in CRuby, so neither is an alias.
+    let name = if vm.booted { m.name } else { new_name }
+    let _ = vm.add_method(class, new_name, Method { visibility: entry.visibility, name, called: new_name, ..m })
     vm.method_added(class, new_name)?
 }
 

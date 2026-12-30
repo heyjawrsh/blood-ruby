@@ -306,7 +306,7 @@ pub fn HashFn.run(f: HashFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         },
         .Replace => {
             vm.check_frozen(me)?
-            let from = to_hash(mut vm, first)?
+            let from = vm.to_hash(first)?
             if vm.heap.body(from) is .Hash(o) && o != h {
                 let table = vm.heap.hashes[o].clone()
                 table.walkers = 0
@@ -316,7 +316,7 @@ pub fn HashFn.run(f: HashFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         },
         .Update => {
             vm.check_frozen(me)?
-            let from = to_hash(mut vm, first)?
+            let from = vm.to_hash(first)?
             vm.root(from)
             vm.hash_update(me, from)?
             me
@@ -391,11 +391,6 @@ pub fn HashFn.run(f: HashFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
     }
 }
 
-priv fn to_hash(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
-    if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into Hash") }
-    vm.to_hash_splat(v)?
-}
-
 /// `Hash[key, value, ...]`, `Hash[pairs]` and `Hash[hash]`.
 priv fn hash_create(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Unwind } {
     let made = vm.heap.new_hash(if me is .Obj(id) { id } else { Cls.HASH }, RHash.new())
@@ -429,7 +424,7 @@ priv fn hash_create(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails
 
 priv fn hash_inspect(mut vm: Vm, me: Val, h: u32) -> Val needs { Host } fails { Unwind } {
     if vm.heap.hashes[h].len() == 0 { return vm.new_str("{}") }
-    if !vm.start_visit(me, me) { return vm.new_str("{...}") }
+    if !vm.start_visit(me, me)? { return vm.new_str("{...}") }
     let out: Vec<u8> = b"{"
     let i: u64 = 0
     let result: Result<(), Unwind> = try {

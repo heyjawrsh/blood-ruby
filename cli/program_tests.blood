@@ -11,7 +11,7 @@ priv fn printed(code: str) -> str needs { ruby.syntax.Parser } fails { std.Malfo
 
 priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.syntax.Parser } fails { std.Malformed } {
     let command = Command { program: .Inline(std.bytes.of_str(code)), warnings: 0, gc_stress }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
         let status = run(command)
         let out = std.sys.Stdio.Capture.stdout_text()?
         if status == 0 { out } else { "$out[status $status] ${std.sys.Stdio.Capture.stderr_text()?}" }
@@ -19,7 +19,7 @@ priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.syntax.Parser }
 }
 
 /// Checks programs that come in pairs with their output.
-priv fn check_programs(cases: [(str, str)]) needs { ruby.syntax.Parser } fails { std.Malformed } {
+pub fn check_programs(cases: [(str, str)]) needs { ruby.syntax.Parser } fails { std.Malformed } {
     for (code, want) in cases { assert printed(code)? == want }
 }
 
@@ -28,7 +28,7 @@ test "arithmetic moves between small and big integers" {
         check_programs([
             ("print 9223372036854775807 + 1", "9223372036854775808"),
             ("print -9223372036854775808 - 1", "-9223372036854775809"),
-            ("print (9223372036854775807 + 1 - 1).equal?(9223372036854775807)", "true"),
+            ("print (4611686018427387903 + 1 - 1).equal?(4611686018427387903), 2 ** 64 == 2 ** 64, (2 ** 64).eql?(2 ** 64)", "truetruetrue"),
             ("print -9223372036854775808 / -1, ' ', -9223372036854775808 % -1", "9223372036854775808 0"),
             ("print -7 / 2, ' ', -7 % 3, ' ', 7.remainder(-3), ' ', -7.0 % 3", "-4 2 1 2.0"),
             ("print 3 ** 50, ' ', 2 ** -2, ' ', (1 << 70) >> 69", "717897987691852588770249 1/4 2"),
@@ -107,6 +107,7 @@ test "methods take their arguments in every form" {
             ("def f(...) = g(...); def g(a, b: 1, &c) = [a, b, c.()]; print f(1, b: 2) { 3 }", "[1, 2, 3]"),
             ("def f(a) = a; print f(b: 1)", "{b: 1}"),
             ("def f(a, b) = 1; begin; f(1); rescue ArgumentError => e; print e.message; end", "wrong number of arguments (given 1, expected 2)"),
+            ("begin; 'a'.clone(x: 1); rescue ArgumentError => e; print e.message; end; print 'a'.clone(freeze: true).frozen?", "unknown keyword: :xtrue"),
             ("def f(a:, b:) = 1; begin; f; rescue ArgumentError => e; print e.message; end", "missing keywords: :a, :b"),
             ("def f(a: 1) = 1; begin; f(b: 1); rescue ArgumentError => e; print e.message; end", "unknown keyword: :b"),
             ("a, (b, *c), d = 1, [2, 3, 4], 5; print [a, b, c, d]", "[1, 2, [3, 4], 5]"),

@@ -16,18 +16,21 @@ pub fn ComparableFn.define(mut vm: Vm) {
 pub const COMPARABLE_RUBY: str = r##"
 module Comparable
   def between?(min, max)
-    self >= min && self <= max
+    Primitive.order(self <=> min, self, min) >= 0 && Primitive.order(self <=> max, self, max) <= 0
   end
 
-  def clamp(min, max = (range = min; nil))
-    if range
-      raise TypeError, "wrong argument type #{range.class} (expected Range)" unless Range === range
+  def clamp(min, max = (one = true; nil))
+    if one
+      range = min
+      raise TypeError, "wrong argument type #{Primitive.type_name(range)} (expected Range)" unless Range === range
       raise ArgumentError, "cannot clamp with an exclusive range" if range.exclude_end? && !range.end.nil?
       min, max = range.begin, range.end
     end
-    raise ArgumentError, "min argument must be less than or equal to max argument" if min && max && min > max
-    return min if min && (self <=> min) < 0
-    return max if max && (self <=> max) > 0
+    if !min.nil? && !max.nil? && Primitive.order(min <=> max, min, max) > 0
+      raise ArgumentError, "min argument must be less than or equal to max argument"
+    end
+    return min if !min.nil? && Primitive.order(self <=> min, self, min) < 0
+    return max if !max.nil? && Primitive.order(self <=> max, self, max) > 0
     self
   end
 end
@@ -65,19 +68,16 @@ pub fn Vm.compare(mut vm: Vm, a: Val, b: Val) -> Ordering needs { Host } fails {
 /// The order that a `<=>` result stands for.
 pub fn Vm.order_of(mut vm: Vm, r: Val, a: Val, b: Val) -> Ordering needs { Host } fails { Unwind } {
     if r is .Int(i) { return i.cmp(0) }
-    if r is .Nil { fail vm.not_comparable(a, b) }
+    if r is .Nil { fail vm.not_comparable(a, b, "comparator returned nil") }
     if vm.is_integer(r) { return vm.int_compare(r, .Int(0)) }
     if vm.call(r, Id.GT, [.Int(0)])?.truthy() { return .Greater }
     if vm.call(r, Id.LT, [.Int(0)])?.truthy() { return .Less }
     .Equal
 }
 
-pub fn Vm.not_comparable(mut vm: Vm, a: Val, b: Val) -> Unwind {
+/// The error for values that do not compare, with the reason.
+pub fn Vm.not_comparable(mut vm: Vm, a: Val, b: Val, why: str) -> Unwind {
     let class = vm.class_text(vm.class_of(a))
-    // Values with a short text are shown themselves.
-    let other = match b {
-        .Nil | .True | .False | .Int(_) | .Flo(_) => std.text.from_utf8_lossy(vm.quick_inspect(b)),
-        _ => vm.class_text(vm.class_of(b)),
-    }
-    vm.raise(Cls.ARGUMENT_ERROR, "comparison of $class with $other failed")
+    let other = vm.short_text(b)
+    vm.raise(Cls.ARGUMENT_ERROR, "comparison of $class with $other failed: $why")
 }

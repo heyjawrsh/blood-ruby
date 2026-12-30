@@ -251,7 +251,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .IsConstDefined => {
             let inherit = args.count < 2 || vm.arg(args, 1).truthy()
-            let text = vm.symbols.text(vm.to_name(first)?)
+            let text = vm.symbols.text(const_path_name(mut vm, first)?)
             let c = class
             for part in text.split("::") {
                 if part.is_empty() { continue }
@@ -371,7 +371,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
 
 priv fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
     if vm.is_module(v) && v is .Obj(id) { return id }
-    let class = vm.class_text(vm.class_of(v))
+    let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
 }
 
@@ -470,8 +470,11 @@ priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     name
 }
 
+/// The name of a constant, or a path such as `A::B`.
+priv fn const_path_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } { vm.to_name(if v is .Sym(_) { v } else { vm.to_str(v)? })? }
+
 priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { Host } fails { Unwind } {
-    let text = vm.symbols.text(vm.to_name(v)?)
+    let text = vm.symbols.text(const_path_name(mut vm, v)?)
     let on = class
     let result: Val = .Obj(class)
     for part in text.split("::") {

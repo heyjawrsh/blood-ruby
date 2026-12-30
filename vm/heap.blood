@@ -55,8 +55,8 @@ pub const Flag.HAS_ID: u32 = 0x10
 pub const Flag.LITERAL: u32 = 0x20
 
 /// Instance variables: `vals[i]` belongs to the name that `shape` has at `i`. A removed or unset
-/// one is `Undef`.
-pub struct RObject { pub shape: u32, pub vals: Vec<Val> }
+/// one is `Undef`. `data` is the object's place in `Heap.data`, if it has any.
+pub struct RObject { pub shape: u32, pub data: u32 = NONE, pub vals: Vec<Val> }
 
 @derive(Copy)
 pub struct RRange { pub first: Val, pub last: Val, pub exclusive: bool }
@@ -79,6 +79,7 @@ pub struct Heap {
     pub pairs: Vec<RPair>
     pub methods: Vec<RMethod>
     pub pendings: Vec<Unwind>
+    pub data: Vec<RData>
     pub side_ivars: Map<u32, RObject>
     pub object_ids: Map<u32, i64>
     priv next_object_id: i64
@@ -110,6 +111,7 @@ pub struct FreeLists {
     pairs: Vec<u32> = []
     methods: Vec<u32> = []
     pendings: Vec<u32> = []
+    data: Vec<u32> = []
 }
 
 priv const FIRST_LIMIT: u64 = 100_000
@@ -117,7 +119,7 @@ priv const FIRST_LIMIT: u64 = 100_000
 pub fn Heap.new(stress: bool) -> Heap {
     Heap {
         slots: [], objects: [], classes: [], strings: [], arrays: [], hashes: [], ranges: [], procs: [], envs: [],
-        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], side_ivars: Map.new(), object_ids: Map.new(),
+        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
         next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, runs: 0,
     }
 }
@@ -218,6 +220,9 @@ pub fn Heap.new_pending(mut h: Heap, u: Unwind) -> Val {
     let at = place(mut h.pendings, mut h.free.pendings, u)
     h.add(NONE, 0, .Pending(at))
 }
+
+/// A place for `RObject.data`. Use `Vm.set_data`.
+pub fn Heap.new_data(mut h: Heap) -> u32 { place(mut h.data, mut h.free.data, .None) }
 
 /// Whether the object refuses changes. Numbers, symbols, `nil`, `true` and `false` always do.
 pub fn Heap.is_frozen(h: Heap, v: Val) -> bool {
@@ -362,6 +367,11 @@ priv fn Heap.release(mut h: Heap, id: u32, slot: Slot) {
     match slot.body {
         .Free => {},
         .Object(at) => {
+            let data = h.objects[at].data
+            if data != NONE {
+                h.data[data] = .None
+                h.free.data.push(data)
+            }
             h.objects[at] = RObject { shape: 0, vals: [] }
             h.free.objects.push(at)
         },

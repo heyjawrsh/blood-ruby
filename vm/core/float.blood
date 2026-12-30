@@ -99,7 +99,8 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             }
             let whole = vm.to_integer(.Flo(round_as(f, x)))?
             if digits == 0 { return whole }
-            let unit = vm.int_pow(.Int(10), .Int(-digits))?
+            // No float has that many digits before the point.
+            let unit = vm.int_pow(.Int(10), .Int(-std.num.max(digits, -400)))?
             let moved = match f { .Floor => whole, .Ceil => vm.int_arith(.Sub, vm.int_arith(.Add, whole, unit)?, .Int(1))?, _ => vm.int_arith(.Add, whole, vm.int_arith(.Div, unit, .Int(2))?)? }
             vm.int_arith(.Mul, vm.int_arith(.Div, moved, unit)?, unit)?
         },

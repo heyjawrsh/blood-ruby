@@ -6,7 +6,7 @@ namespace ruby.vm
 pub enum IntegerFn {
     Add, Sub, Mul, Div, Mod, Pow, Negate, Plus, Equal, Lt, Le, Gt, Ge, Compare, And, Or, Xor, Invert, Shl, Shr, Aref, ToS, ToI, ToF, ToR
     Hash, Succ, Pred, Abs, Size, IntDiv, DivMod, Remainder, FDiv, IsZero, IsEven, IsOdd, Chr, Coerce, BitLength, Gcd, IsInteger, Floor
-    Digits, ToC
+    Digits, ToC, Eql
 }
 
 pub fn IntegerFn.define(mut vm: Vm) {
@@ -42,6 +42,7 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "to_f", .Integer(.ToF), 0, 0)
     vm.def(c, "to_r", .Integer(.ToR), 0, 0)
     vm.def(Cls.NUMERIC, "to_c", .Integer(.ToC), 0, 0)
+    vm.def(c, "eql?", .Integer(.Eql), 1, 1)
     vm.def(c, "hash", .Integer(.Hash), 0, 0)
     vm.def(c, "succ", .Integer(.Succ), 0, 0)
     vm.def(c, "next", .Integer(.Succ), 0, 0)
@@ -69,6 +70,10 @@ pub fn IntegerFn.define(mut vm: Vm) {
 /// The methods that run a block are Ruby: see the rule in `docs/builtins.md`.
 pub const INTEGER_RUBY: str = r##"
 class Integer
+  def ceildiv(other)
+    -div(0 - other)
+  end
+
   def times
     return to_enum(:times) { self } unless block_given?
     i = 0
@@ -101,6 +106,10 @@ class Integer
 end
 
 class Numeric
+  def to_int
+    self.to_i
+  end
+
   def integer?
     false
   end
@@ -149,6 +158,18 @@ class Numeric
     self
   end
 end
+
+class Complex
+  def to_i
+    raise RangeError, "can't convert #{self} into Integer" unless imaginary.eql?(0)
+    real.to_i
+  end
+
+  def to_f
+    raise RangeError, "can't convert #{self} into Float" unless imaginary.eql?(0)
+    real.to_f
+  end
+end
 "##
 
 pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
@@ -194,7 +215,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .And | .Or | .Xor => {
             if !vm.is_integer(other) {
                 if other is .Flo(_) || !vm.responds(other, Id.COERCE)? {
-                    let class = vm.type_text(other)
+                    let class = vm.short_text(other)
                     fail vm.raise(Cls.TYPE_ERROR, "$class can't be coerced into Integer")
                 }
                 return vm.coerced(me, other, match f { .And => Id.AND, .Or => Id.OR, _ => Id.XOR }, true)?
@@ -225,6 +246,7 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .ToF => .Flo(vm.int_to_float(me)),
         .ToR => vm.heap.new_rational(me, .Int(1)),
         .ToC => vm.heap.new_complex(me, .Int(0)),
+        .Eql => Val.bool(me.same(other) || vm.builtin_eql(me, other)?),
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
         .Succ => vm.int_arith(.Add, me, .Int(1))?,
         .Pred => vm.int_arith(.Sub, me, .Int(1))?,
@@ -336,7 +358,7 @@ pub fn Vm.number_arith(mut vm: Vm, op: Arith, a: Val, b: Val, name: u32) -> Val 
 
 pub fn Vm.number_order(mut vm: Vm, f: IntegerFn, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
     if !vm.is_real(b) {
-        if !(b is .Obj(_)) || !vm.responds(b, Id.COERCE)? { fail vm.not_comparable(a, b) }
+        if !(b is .Obj(_)) || !vm.responds(b, Id.COERCE)? { fail vm.not_comparable(a, b, "coercion was not possible") }
         return vm.coerced(a, b, match f { .Lt => Id.LT, .Le => Id.LE, .Gt => Id.GT, _ => Id.GE }, true)?
     }
     let .Some(order) = vm.real_compare(a, b)? else { return .False }
@@ -360,7 +382,7 @@ pub fn Vm.coerced(mut vm: Vm, a: Val, b: Val, name: u32, strict: bool) -> Val ne
         if strict { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
     }
     if !strict { return .Nil }
-    let class = vm.type_text(b)
+    let class = vm.short_text(b)
     let mine = vm.class_text(vm.class_of(a))
     fail vm.raise(Cls.TYPE_ERROR, "$class can't be coerced into $mine")
 }

@@ -29,8 +29,34 @@ pub fn Vm.args_from(vm: Vm, args: Args, from: u32) -> Vec<Val> {
 /// The hash of keywords, or `nil`. Only for methods defined with `keywords`.
 pub fn Vm.keywords(vm: Vm, args: Args) -> Val { if args.keywords { vm.ex.stack[args.at + 1 + args.count.to_u64()] } else { .Nil } }
 
+/// The values of the keywords `names`, in that order, `Undef` where one was not given. Raises
+/// `ArgumentError` when there are others. Only for methods defined with `keywords`.
+pub fn Vm.named(mut vm: Vm, args: Args, names: [str]) -> Vec<Val> fails { Unwind } {
+    let out: Vec<Val> = Vec.filled(names.len(), Val.Undef)
+    let .Hash(h) = vm.heap.body(vm.keywords(args)) else { return out }
+    let unknown: Vec<str> = []
+    let at = vm.heap.hashes[h].next_entry(0)
+    while at < vm.heap.hashes[h].keys.len() {
+        let key = vm.heap.hashes[h].keys[at]
+        let text = if key is .Sym(s) { vm.symbols.text(s) } else { "" }
+        let known = false
+        for i in 0..names.len() {
+            if names[i] == text {
+                out[i] = vm.heap.hashes[h].vals[at]
+                known = true
+            }
+        }
+        if !known { unknown.push(std.text.from_utf8_lossy(vm.quick_inspect(key))) }
+        at = vm.heap.hashes[h].next_entry(at + 1)
+    }
+    if unknown.is_empty() { return out }
+    let list = std.text.join(unknown, ", ")
+    fail vm.raise(Cls.ARGUMENT_ERROR, "unknown keyword${if unknown.len() > 1 { "s" } else { "" }}: $list")
+}
+
 /// Keeps `v` alive until the native returns.
-pub fn Vm.root(mut vm: Vm, v: Val) { vm.ex.stack.push(v) }
+@inline
+pub fn Vm.root(mut vm: Vm, v: Val) { vm.held.push(v) }
 
 // Making values.
 
@@ -51,33 +77,54 @@ pub fn Vm.sym(mut vm: Vm, name: str) -> Val { .Sym(vm.symbols.intern(name)) }
 // `Fiber.yield` cannot cross them. Use them for conversions and comparisons. A method that runs a
 // block belongs in the prelude.
 
-/// Calls a method and waits for its value. Private methods are fine.
+/// Calls from natives into Ruby that can be inside each other before `SystemStackError`. Each takes
+/// up to 8 KiB of native stack, measured, plus what the native itself uses.
+priv const MAX_NESTED_CALLS: u32 = 10_000
+
+/// Counts a call that uses native stack. `await` takes it back.
+priv fn Vm.nest(mut vm: Vm) fails { Unwind } {
+    if vm.nesting >= MAX_NESTED_CALLS { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+    vm.nesting += 1
+}
+
+/// Calls a method and waits for its value. Private methods are fine. The value is not rooted.
 pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
+    vm.nest()?
     let at = vm.ex.stack.len()
     vm.ex.stack.push(on)
     for a in args { vm.ex.stack.push(a) }
     let frames = vm.ex.frames.len()
     let native = vm.native
-    vm.dispatch(name, at, args.len().to_u32(), Call.OWN, .None)?
-    vm.await(frames, native)?
+    let started: Result<(), Unwind> = try { vm.dispatch(name, at, args.len().to_u32(), Call.OWN, .None)? }
+    vm.await(started, at, frames, native)?
 }
 
 /// Calls a block and waits for its value.
 pub fn Vm.call_block(mut vm: Vm, block: Blk, args: [Val]) -> Val needs { Host } fails { Unwind } {
+    vm.nest()?
     let at = vm.ex.stack.len()
     vm.ex.stack.push(.Nil)
     for a in args { vm.ex.stack.push(a) }
     let frames = vm.ex.frames.len()
     let native = vm.native
-    vm.enter_block(block, at, at, args.len().to_u32(), false, .None, BlockCall {})?
-    vm.await(frames, native)?
+    let started: Result<(), Unwind> = try { vm.enter_block(block, at, at, args.len().to_u32(), false, .None, BlockCall {})? }
+    vm.await(started, at, frames, native)?
 }
 
-/// Runs the frame that a call has just pushed, if it has, and takes the result off the stack.
-priv fn Vm.await(mut vm: Vm, frames: u64, native: u32) -> Val needs { Host } fails { Unwind } {
-    let v = if vm.ex.frames.len() > frames { vm.run()? } else { vm.pop() }
+/// Runs the frame that a call has just pushed, if it has, and takes the result off the stack. The
+/// stack is as before the call, also after a failure, so a native may catch one.
+priv fn Vm.await(mut vm: Vm, started: Result<(), Unwind>, at: u64, frames: u64, native: u32) -> Val needs { Host } fails { Unwind } {
+    let result: Result<Val, Unwind> = match started {
+        .Ok(_) => if vm.ex.frames.len() > frames { try vm.run() } else { .Ok(vm.top()) },
+        .Err(u) => .Err(u),
+    }
+    vm.ex.stack.truncate(at)
     vm.native = native
-    v
+    vm.nesting -= 1
+    match result {
+        .Ok(v) => v,
+        .Err(u) => fail u,
+    }
 }
 
 /// Ends a native with a method call: `return vm.then_call(args, on, name, ...)`. The call's value
@@ -148,12 +195,23 @@ pub fn Vm.type_text(mut vm: Vm, v: Val) -> str {
     }
 }
 
-/// Converts with an implicit conversion method such as `to_str`. `.None` when `v` has none.
+/// How messages about operators name the other value: small ones by their text, others by class.
+pub fn Vm.short_text(mut vm: Vm, v: Val) -> str {
+    let small = match v {
+        .Obj(_) => false,
+        // CRuby has 62 bits for these.
+        .Int(i) => i < 1 << 62 && i >= -(1 << 62),
+        _ => true,
+    }
+    if small { std.text.from_utf8_lossy(vm.quick_inspect(v)) } else { vm.class_text(vm.class_of(v)) }
+}
+
+/// Converts with an implicit conversion method such as `to_str`. `.None` when `v` has none. The
+/// result is rooted, since callers go on to use what is in it.
 priv fn Vm.convert(mut vm: Vm, v: Val, name: u32, kind: str) -> Option<Val> needs { Host } fails { Unwind } {
     if !(v is .Obj(_)) || !vm.responds(v, name)? { return .None }
-    vm.root(v)
     let r = vm.call(v, name, [])?
-    let _ = vm.pop()
+    vm.root(r)
     let right = match vm.heap.body(r) {
         .String(_) => name == Id.TO_STR || name == Id.TO_S,
         .Array(_) => name == Id.TO_ARY || name == Id.TO_A,
@@ -178,11 +236,9 @@ pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
                 let text = float_text(f)
                 fail vm.raise(Cls.FLOAT_DOMAIN_ERROR, text)
             }
-            return vm.int_from_float(f)
-        },
-        .Nil | .True | .False => {
-            let kind = vm.type_text(v)
-            fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion from $kind to integer")
+            let whole = vm.int_from_float(f)
+            vm.root(whole)
+            return whole
         },
         _ => {},
     }
@@ -192,10 +248,28 @@ pub fn Vm.to_integer(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
     fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Integer")
 }
 
-/// The same, raising `RangeError` when it does not fit 64 bits.
+/// The same, for a number that has to fit 64 bits, such as an index or a count.
 pub fn Vm.to_i64(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
-    if vm.to_integer(v)? is .Int(i) { return i }
-    fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'")
+    if v is .Int(i) { return i }
+    if v is .Flo(f) {
+        if f < 9223372036854775808.0 && f >= -9223372036854775808.0 { return f.to_i64() }
+        let text = short_float_text(f)
+        fail vm.raise(Cls.RANGE_ERROR, "float $text out of range of integer")
+    }
+    if vm.heap.body(v) is .Big(_) { fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'") }
+    let r = vm.convert(v, Id.TO_INT, "Integer")?
+    if r is .Some(.Int(i)) { return i }
+    if r is .Some(_) { fail vm.raise(Cls.RANGE_ERROR, "bignum too big to convert into 'long'") }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Integer")
+}
+
+/// The same, for a number that has to fit 32 bits, such as a depth or a number of digits.
+pub fn Vm.to_i32(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
+    let n = vm.to_i64(v)?
+    if n > 2147483647 { fail vm.raise(Cls.RANGE_ERROR, "integer $n too big to convert to 'int'") }
+    if n < -2147483648 { fail vm.raise(Cls.RANGE_ERROR, "integer $n too small to convert to 'int'") }
+    n
 }
 
 /// A string argument: takes strings and anything with `to_str`.
@@ -204,6 +278,12 @@ pub fn Vm.to_str(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.convert(v, Id.TO_STR, "String")? is .Some(r) { return r }
     let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into String")
+}
+
+/// `v` as a string if it is one or has `to_str`, otherwise `Undef`.
+pub fn Vm.string_or_undef(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.body(v) is .String(_) { return v }
+    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) { r } else { .Undef }
 }
 
 /// An array argument: takes arrays and anything with `to_ary`.
@@ -228,13 +308,60 @@ pub fn Vm.to_a_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } 
     vm.new_array([v])
 }
 
-/// The hash for `**v`.
-pub fn Vm.to_hash_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+/// The hash for `**v`: `nil` gives an empty one.
+pub fn Vm.to_hash_splat(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } { if v is .Nil { vm.new_hash() } else { vm.to_hash(v)? } }
+
+/// A hash argument: takes hashes and anything with `to_hash`.
+pub fn Vm.to_hash(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .Hash(_) { return v }
-    if v is .Nil { return vm.new_hash() }
     if vm.convert(v, Id.TO_HASH, "Hash")? is .Some(r) { return r }
     let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of $class into Hash")
+}
+
+/// Turns a start and length, or a range, into a start and count that fit `len`. `.None` when the
+/// start is outside.
+pub fn Vm.span(mut vm: Vm, args: Args, len: u64) -> Option<(u64, u64)> needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    if args.count == 1 && vm.heap.body(first) is .Range(r) {
+        let range = vm.heap.ranges[r]
+        return vm.range_span(range, len)?
+    }
+    let start = vm.to_i64(first)?
+    let count = vm.to_i64(vm.arg(args, 1))?
+    let n = len.to_i64()
+    if start < 0 { start += n }
+    if start < 0 || start > n || count < 0 { return .None }
+    .Some((start.to_u64(), std.num.min(count, n - start).to_u64()))
+}
+
+pub fn Vm.range_span(mut vm: Vm, range: RRange, len: u64) -> Option<(u64, u64)> needs { Host } fails { Unwind } {
+    let n = len.to_i64()
+    let start = if range.first is .Nil { 0 } else { vm.to_i64(range.first)? }
+    let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
+    let exclusive = range.exclusive && !(range.last is .Nil)
+    if start < 0 { start += n }
+    if start < 0 || start > n { return .None }
+    if end < 0 { end += n }
+    if !exclusive { end = end.saturating_add(1) }
+    let stop = std.num.min(end, n)
+    .Some((start.to_u64(), std.num.max(stop - start, 0).to_u64()))
+}
+
+/// A range as a start and count for a sequence of `len`, which it can go past. Raises `RangeError`
+/// when the start is before the beginning.
+pub fn Vm.range_bounds(mut vm: Vm, v: Val, range: RRange, len: u64) -> (u64, u64) needs { Host } fails { Unwind } {
+    let n = len.to_i64()
+    let start = if range.first is .Nil { 0 } else { vm.to_i64(range.first)? }
+    let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
+    if start < 0 { start += n }
+    if start < 0 {
+        let text = std.text.from_utf8_lossy(vm.inspect(v)?)
+        fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
+    }
+    if end < 0 { end += n }
+    if !range.exclusive || range.last is .Nil { end = end.saturating_add(1) }
+    (start.to_u64(), std.num.max(end - start, 0).to_u64())
 }
 
 /// A method, variable or constant name: a symbol or a string.
@@ -254,9 +381,7 @@ pub fn Vm.bytes_of(vm: Vm, v: Val) -> Vec<u8> { if vm.heap.body(v) is .String(s)
 pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .String(_) { return v }
     if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_bytes(text) }
-    vm.root(v)
     let s = vm.call(v, Id.TO_S, [])?
-    let _ = vm.pop()
     if vm.heap.body(s) is .String(_) { return s }
     vm.new_bytes(vm.any_to_s(v))
 }
@@ -264,9 +389,7 @@ pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
 /// The bytes that `inspect` gives.
 pub fn Vm.inspect(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
     if vm.is_native(vm.dispatch_class(v), Id.INSPECT) && vm.simple_inspect(v) is .Some(text) { return text }
-    vm.root(v)
     let s = vm.call(v, Id.INSPECT, [])?
-    let _ = vm.pop()
     vm.bytes_of(vm.to_s(s)?)
 }
 

@@ -22,7 +22,7 @@ pub fn IoFn.define(mut vm: Vm) {
 
 pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
-    let number = vm.ivar_get(me, vm.symbols.intern("@fileno"))
+    let number = vm.ivar_get(me, vm.symbols.intern("fileno"))
     let out: Vec<u8> = []
     match f {
         .Write | .Print | .Append => { for v in vm.args_from(args, 0) { out.push_bytes(vm.bytes_of(vm.to_s(v)?)) } },
@@ -37,13 +37,13 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         // The number says where the output goes. A copy has a new one of its own.
         .Reopen => {
             let to = vm.arg(args, 0)
-            vm.ivar_set(me, vm.symbols.intern("@target"), io_target(mut vm, to))
+            vm.ivar_set(me, vm.symbols.intern("target"), io_target(mut vm, to))
             return me
         },
         .Copied => {
-            vm.ivar_set(me, vm.symbols.intern("@target"), io_target(mut vm, vm.arg(args, 0)))
+            vm.ivar_set(me, vm.symbols.intern("target"), io_target(mut vm, vm.arg(args, 0)))
             vm.next_fileno += 1
-            vm.ivar_set(me, vm.symbols.intern("@fileno"), .Int(vm.next_fileno))
+            vm.ivar_set(me, vm.symbols.intern("fileno"), .Int(vm.next_fileno))
             return me
         },
         .Fileno => return number.or_nil(),
@@ -61,6 +61,6 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
 
 /// 1 or 2 for the output that writing to this object reaches.
 pub fn io_target(mut vm: Vm, io: Val) -> Val {
-    let set = vm.ivar_get(io, vm.symbols.intern("@target"))
-    if set is .Undef { vm.ivar_get(io, vm.symbols.intern("@fileno")) } else { set }
+    let set = vm.ivar_get(io, vm.symbols.intern("target"))
+    if set is .Undef { vm.ivar_get(io, vm.symbols.intern("fileno")) } else { set }
 }

@@ -7,7 +7,7 @@ pub enum ObjectFn {
     Initialize, Hook, Same, NotEqual, Not, Send, PublicSend, InstanceEval, InstanceExec, MethodMissing, Id
     Class, SingletonClass, Freeze, IsFrozen, IsNil, CaseEqual, Compare, NoMatch, Hash, Inspect, ToS, IsA, InstanceOf, RespondTo
     RespondToMissing, Dup, Clone, InitializeCopy, InitializeDup, Extend, Method, Methods, SingletonMethods, IvarGet, IvarSet, IvarDefined
-    IvarNames, IvarRemove, DefineSingleton, Itself, DefaultInspect
+    IvarNames, IvarRemove, DefineSingleton, Itself
     NilInspect, NilToA, NilToH, ToI, ToF, And, Or, Xor
 }
 
@@ -66,7 +66,6 @@ pub fn ObjectFn.define(mut vm: Vm) {
     vm.def(k, "remove_instance_variable", .Object(.IvarRemove), 1, 1)
     vm.def(k, "define_singleton_method", .Object(.DefineSingleton), 1, 2)
     vm.def(k, "itself", .Object(.Itself), 0, 0)
-    vm.def_primitive("default_inspect", .Object(.DefaultInspect))
 
     vm.def(Cls.NIL_CLASS, "inspect", .Object(.NilInspect), 0, 0)
     vm.def(Cls.NIL_CLASS, "to_a", .Object(.NilToA), 0, 0)
@@ -144,13 +143,12 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .IsNil => Val.bool(me is .Nil),
         .CaseEqual => Val.bool(me.same(first) || vm.equal(me, first)?),
         .Compare => if me.same(first) || vm.equal(me, first)? { .Int(0) } else { .Nil },
-        .NoMatch => Val.bool(!vm.call(me, Id.MATCH, [first])?.truthy()),
+        .NoMatch => Val.bool(me is .Nil || !vm.call(me, Id.MATCH, [first])?.truthy()),
         .Hash => {
             // `Int` of the full 64 bits would need big numbers now and then, so drop some.
             .Int((vm.default_hash(me)? >> 2).to_i64())
         },
         .Inspect => object_inspect(mut vm, me)?,
-        .DefaultInspect => vm.new_bytes(vm.any_to_s(me)),
         .ToS => {
             if me.same(vm.main) { return vm.new_str("main") }
             if me is .Nil | .True | .False {
@@ -175,7 +173,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .RespondToMissing => .False,
         .Dup => object_copy(mut vm, me, false)?,
         .Clone => {
-            let freeze = vm.symbol_key(vm.keywords(args), vm.symbols.intern("freeze"))
+            let freeze = vm.named(args, ["freeze"])?[0]
             let copy = object_copy(mut vm, me, true)?
             if freeze is .True || (!(freeze is .False) && vm.heap.is_frozen(me)) { vm.heap.freeze(copy) }
             copy
@@ -277,7 +275,7 @@ priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind
     let out = vm.any_to_s(me)
     if names.is_empty() { return vm.new_bytes(out) }
     out.truncate(out.len() - 1)
-    if !vm.start_visit(me, me) {
+    if !vm.start_visit(me, me)? {
         out.push_str(" ...>")
         return vm.new_bytes(out)
     }
@@ -306,6 +304,8 @@ priv fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fail
                 vm.heap.objects[n].shape = vm.heap.objects[o].shape
                 vm.heap.objects[n].vals = vm.heap.objects[o].vals.clone()
             }
+            let data = vm.heap.objects[o].data
+            if data != NONE { vm.set_data(made, vm.heap.data[data].clone()) }
             made
         },
         .String(s) => vm.heap.new_string(class, RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }),
@@ -315,7 +315,12 @@ priv fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fail
             table.walkers = 0
             vm.heap.new_hash(class, table)
         },
-        .Range(r) => vm.heap.new_range(class, vm.heap.ranges[r]),
+        .Range(r) => {
+            let made = vm.heap.new_range(class, vm.heap.ranges[r])
+            // Unlike the range itself.
+            if made is .Obj(n) { vm.heap.slots[n].flags &= ~Flag.FROZEN }
+            made
+        },
         .Proc(p) => vm.heap.new_proc(class, vm.heap.procs[p]),
         .Exception(x) => {
             let e = RException {

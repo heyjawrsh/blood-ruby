@@ -17,6 +17,9 @@ pub fn Encoding.name(e: Encoding) -> str {
 pub struct RString { pub bytes: Vec<u8>, pub encoding: Encoding }
 
 /// A UTF-8 string.
+/// More bytes than a string can have. A native that makes a long one checks this before it does.
+pub const RString.MAX_LEN: u64 = 0x7fff_ffff
+
 pub fn RString.new(move bytes: Vec<u8>) -> RString { RString { bytes, encoding: .Utf8 } }
 
 // Arrays.

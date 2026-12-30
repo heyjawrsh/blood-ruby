@@ -18,7 +18,9 @@ pub enum Native {
     Module(ModuleFn)
     Object(ObjectFn)
     Pattern(PatternFn)
+    Primitive(PrimitiveFn)
     Proc(ProcFn)
+    Random(RandomFn)
     Range(RangeFn)
     Rational(RationalFn)
     String(StringFn)
@@ -41,7 +43,9 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Module(f) => f.run(mut vm, args)?,
         .Object(f) => f.run(mut vm, args)?,
         .Pattern(f) => f.run(mut vm, args)?,
+        .Primitive(f) => f.run(mut vm, args)?,
         .Proc(f) => f.run(mut vm, args)?,
+        .Random(f) => f.run(mut vm, args)?,
         .Range(f) => f.run(mut vm, args)?,
         .Rational(f) => f.run(mut vm, args)?,
         .String(f) => f.run(mut vm, args)?,
@@ -64,11 +68,13 @@ priv fn define_natives(mut vm: Vm) {
     SymbolFn.define(mut vm)
     ArrayFn.define(mut vm)
     HashFn.define(mut vm)
+    RandomFn.define(mut vm)
     RangeFn.define(mut vm)
     ProcFn.define(mut vm)
     ExceptionFn.define(mut vm)
     IoFn.define(mut vm)
     PatternFn.define(mut vm)
+    PrimitiveFn.define(mut vm)
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
@@ -118,5 +124,5 @@ pub fn Vm.def_alias(mut vm: Vm, class: u32, new_name: str, old_name: str) {
     let old = vm.symbols.intern(old_name)
     let new = vm.symbols.intern(new_name)
     let entry = vm.search_method(class, old, 0)
-    if entry.found() { let _ = vm.add_method(class, new, vm.methods[entry.method]) }
+    if entry.found() { let _ = vm.add_method(class, new, Method { name: new, ..vm.methods[entry.method] }) }
 }

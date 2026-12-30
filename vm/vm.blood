@@ -7,6 +7,15 @@ pub service Host {
     /// Writes all of `bytes` to standard output (1) or standard error (2). False when it failed.
     fn write(to: u8, bytes: [u8]) -> bool;
     fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure };
+    /// `n` random bytes.
+    fn random(n: u64) -> Vec<u8>;
+    /// Nanoseconds since 1970 in UTC.
+    fn now() -> i64;
+    /// Nanoseconds on a clock that is never set back.
+    fn ticks() -> i64;
+    fn sleep(nanoseconds: i64);
+    /// Seconds east of UTC in the local time zone, at a time in nanoseconds since 1970.
+    fn zone_offset(at: i64) -> i64;
 }
 
 pub struct Vm {
@@ -44,7 +53,7 @@ pub struct Vm {
     /// The native method that is running, or `NONE`.
     pub native: u32
     priv serial: u64
-    /// Interpreter loops inside each other: natives that called back into Ruby.
+    /// Natives in progress that have called back into Ruby, one inside the other.
     pub nesting: u32
     pub main: Val
     pub at_exit: Vec<Val>
@@ -53,12 +62,13 @@ pub struct Vm {
     /// Standard output not yet passed to `Host`.
     pub output: Vec<u8>
     pub verbose: Val
+    /// Values that natives in progress hold on to. Each interpreter loop and each call cuts it back to
+    /// what it found.
+    pub held: Vec<Val>
     /// Compound objects that `inspect`, `==` or `hash` is in the middle of.
     pub visiting: Vec<(u32, u32)>
     /// The last number `IO#fileno` gave out.
     pub next_fileno: i64
-    /// State of `Kernel#rand`.
-    pub seed: u64
 }
 
 /// One thread of control: a value stack and the calls running on it. A fiber has its own.
@@ -85,7 +95,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
-        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, visiting: [], next_fileno: 4, seed: 0x2545_f491_4f6c_dd1d,
+        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], visiting: [], next_fileno: 4,
     }
     vm.boot(options)
     vm
@@ -126,6 +136,8 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         vm.last_error = if last is .Err(.Raise(e)) { e } else { .Nil }
         vm.ex.frames.clear()
         vm.ex.stack.clear()
+        vm.held.clear()
+        vm.visiting.clear()
         vm.native = NONE
         vm.nesting = 0
         if vm.at_exit.is_empty() { break }
@@ -196,6 +208,7 @@ pub fn Vm.safepoint(mut vm: Vm) { if vm.heap.debt >= vm.heap.limit { vm.collect(
 @inline(never)
 priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark_all(vm.ex.stack)
+    vm.heap.mark_all(vm.held)
     for f in vm.ex.frames {
         vm.heap.mark_id(f.env)
         if f.flags & FrameFlag.PARENT_ENV != 0 { vm.heap.mark_id(f.parent) }

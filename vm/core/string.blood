@@ -7,7 +7,7 @@ pub enum StringFn {
     Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
     Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Encoding, Tr
-    IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear
+    IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf
 }
 
 pub fn StringFn.define(mut vm: Vm) {
@@ -63,6 +63,8 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def(c, "rstrip", .String(.Rstrip), 0, 0)
     vm.def(c, "chomp", .String(.Chomp), 0, 1)
     vm.def(c, "chop", .String(.Chop), 0, 0)
+    vm.def(c, "delete_prefix", .String(.DeletePrefix), 1, 1)
+    vm.def(c, "delete_prefix!", .String(.DeletePrefixSelf), 1, 1)
     vm.def(c, "replace", .String(.Replace), 1, 1)
     vm.def_private(c, "initialize_copy", .String(.Replace), 1, 1)
     vm.def(c, "ord", .String(.Ord), 0, 0)
@@ -96,11 +98,22 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.append_text(mut out, from)
             vm.heap.new_string(Cls.STRING, out)
         },
+        .DeletePrefix | .DeletePrefixSelf => {
+            if f is .DeletePrefixSelf { vm.check_frozen(me)? }
+            let prefix = vm.bytes_of(vm.to_str(other)?)
+            // `to_str` can have changed the receiver, so look at it only now.
+            let found = std.bytes.starts_with(vm.heap.strings[s].bytes, prefix)
+            let rest = vm.heap.strings[s].bytes.view_of()[(if found { prefix.len() } else { 0 })..].to_vec()
+            if f is .DeletePrefix { return vm.heap.new_string(Cls.STRING, RString { bytes: rest, encoding: vm.heap.strings[s].encoding }) }
+            if !found || prefix.is_empty() { return .Nil }
+            vm.heap.strings[s].bytes = rest
+            me
+        },
         .Repeat => {
             let n = vm.to_i64(other)?
             if n < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative argument") }
             let size = vm.heap.strings[s].bytes.len()
-            if size > 0 && n.to_u64() > MAX_STRING / size { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
+            if size > 0 && n.to_u64() > RString.MAX_LEN / size { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
             let bytes: Vec<u8> = Vec.with_capacity(size * n.to_u64())
             for _ in 0..(if size == 0 { 0 } else { n.to_u64() }) { bytes.push_bytes(vm.heap.strings[s].bytes) }
             vm.heap.new_string(Cls.STRING, RString { bytes, encoding: vm.heap.strings[s].encoding })
@@ -110,7 +123,8 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let added = RString { bytes: [], encoding: vm.heap.strings[s].encoding }
             for v in vm.args_from(args, 0) {
                 if v is .Int(code) && !(f is .Prepend) {
-                    if code < 0 || code > 0x10ffff { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
+                    let most: i64 = if added.encoding is .Utf8 { 0x10ffff } else { 255 }
+                    if code < 0 || code > most { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
                     if added.encoding is .Utf8 { let _ = added.bytes.push_scalar(code.to_u32()) } else { added.bytes.push(code.to_u8()) }
                 } else {
                     vm.append_text(mut added, vm.to_str(v)?)
@@ -278,8 +292,9 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let width = vm.to_i64(other)?
             let pad: Vec<u8> = if args.count > 1 { vm.bytes_of(vm.to_str(vm.arg(args, 1))?) } else { b" " }
             if pad.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "zero width padding") }
+            if width > RString.MAX_LEN.to_i64() { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
             let have = vm.heap.strings[s].char_count().to_i64()
-            let room = std.num.max(width - have, 0).to_u64()
+            let room = std.num.max(std.num.max(width, 0) - have, 0).to_u64()
             let left = match f { .Ljust => 0, .Rjust => room, _ => room / 2 }
             let chars = RString.new(pad).chars()
             let out: Vec<u8> = []
@@ -307,8 +322,6 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     }
 }
 
-/// Bytes a string can have at most.
-priv const MAX_STRING: u64 = 0x7fff_ffff
 
 pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
@@ -383,35 +396,6 @@ pub fn find_bytes(bytes: [u8], part: [u8], from: u64) -> Option<u64> {
         at += 1
     }
     .None
-}
-
-/// Turns a start and length, or a range, into a start and count that fit `len`. `.None` when the
-/// start is outside.
-pub fn Vm.span(mut vm: Vm, args: Args, len: u64) -> Option<(u64, u64)> needs { Host } fails { Unwind } {
-    let first = vm.arg(args, 0)
-    if vm.heap.body(first) is .Range(r) {
-        let range = vm.heap.ranges[r]
-        return vm.range_span(range, len)?
-    }
-    let start = vm.to_i64(first)?
-    let count = vm.to_i64(vm.arg(args, 1))?
-    let n = len.to_i64()
-    if start < 0 { start += n }
-    if start < 0 || start > n || count < 0 { return .None }
-    .Some((start.to_u64(), std.num.min(count, n - start).to_u64()))
-}
-
-pub fn Vm.range_span(mut vm: Vm, range: RRange, len: u64) -> Option<(u64, u64)> needs { Host } fails { Unwind } {
-    let n = len.to_i64()
-    let start = if range.first is .Nil { 0 } else { vm.to_i64(range.first)? }
-    let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
-    let exclusive = range.exclusive && !(range.last is .Nil)
-    if start < 0 { start += n }
-    if start < 0 || start > n { return .None }
-    if end < 0 { end += n }
-    if !exclusive { end = end.saturating_add(1) }
-    let stop = std.num.min(end, n)
-    .Some((start.to_u64(), std.num.max(stop - start, 0).to_u64()))
 }
 
 priv fn string_slice(mut vm: Vm, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {

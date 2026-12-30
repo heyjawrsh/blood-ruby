@@ -1,4 +1,5 @@
-/// Instance variables. An object's shape says which variables it has and in what order; objects that
+/// Instance variables. A name without `@` is hidden: natives and the prelude keep their state under
+/// such names, and programs never see them. An object's shape says which variables it has and in what order; objects that
 /// got the same ones in the same order share it, so code can remember where a variable is.
 namespace ruby.vm
 
@@ -96,7 +97,8 @@ pub fn Vm.ivar_set(mut vm: Vm, v: Val, name: u32, val: Val) {
     } }
 }
 
-/// The names of the instance variables that are set, in the order they were first set.
+/// The names of the instance variables that are set, in the order they were first set. Hidden ones
+/// are left out.
 pub fn Vm.ivar_names(vm: Vm, v: Val) -> Vec<u32> {
     let .Obj(id) = v else { return [] }
     let shape: u32 = 0
@@ -110,6 +112,6 @@ pub fn Vm.ivar_names(vm: Vm, v: Val) -> Vec<u32> {
     }
     let names = vm.shapes.names(shape)
     let out: Vec<u32> = []
-    for i in 0..names.len() { if !(vals[i] is .Undef) { out.push(names[i]) } }
+    for i in 0..names.len() { if !(vals[i] is .Undef) && vm.symbols.name(names[i]).starts_with(b"@") { out.push(names[i]) } }
     out
 }

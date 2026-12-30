@@ -8,7 +8,7 @@ priv const VERSION: str = "blood-ruby 0.0.2 (ruby 4.1.0)"
 /// before the end.
 priv const STACK_BYTES: u64 = 1_073_741_824
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Threads } {
     let args: Vec<Vec<u8>> = []
     for arg in std.os.args_bytes() { args.push(arg.view_of().to_vec()) }
     let command = read_command(args) catch {
@@ -34,11 +34,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Thre
     }
 }
 
-priv fn execute(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.prism.Native } {
+priv fn execute(command: Command) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.prism.Native } {
     provide { ruby.prism.Live } { run(command) }
 }
 
-priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.syntax.Parser } {
+priv fn run(command: Command) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     if command.version {
         let status = print("$VERSION\n")
         if command.action is .Run && command.program is .Stdin { return status }

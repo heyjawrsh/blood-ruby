@@ -5,7 +5,7 @@ pub const ENUMERABLE_RUBY: str = r##"
 module Kernel
   def to_enum(method = :each, *args, &size)
     enum = Enumerator.allocate
-    enum.__send__(:setup, self, method, args, size)
+    enum.__send__(:setup, self, Primitive.to_symbol(method), args, size)
     enum
   end
 
@@ -28,14 +28,14 @@ module Enumerable
   end
 
   def map
-    return to_enum(:map) unless block_given?
+    return to_enum(__callee__) unless block_given?
     out = []
     each { |*item| out << yield(*item) }
     out
   end
 
   def flat_map
-    return to_enum(:flat_map) unless block_given?
+    return to_enum(__callee__) unless block_given?
     out = []
     each do |*item|
       value = yield(*item)
@@ -46,7 +46,7 @@ module Enumerable
   end
 
   def select
-    return to_enum(:select) unless block_given?
+    return to_enum(__callee__) unless block_given?
     out = []
     each_entry { |item| out << item if yield(item) }
     out
@@ -69,8 +69,8 @@ module Enumerable
     out
   end
 
-  def find(none = nil)
-    return to_enum(:find, none) unless block_given?
+  def find(none = (missing = true; nil))
+    return to_enum(__callee__, *(missing ? [] : [none])) unless block_given?
     each_entry { |item| return item if yield(item) }
     none&.call
   end
@@ -102,8 +102,12 @@ module Enumerable
   end
 
   def inject(*args)
-    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
-    operator = args.pop if args.size == 2 || (args.size == 1 && !block_given?)
+    if args.size > 2 || (args.empty? && !block_given?)
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{block_given? ? 0 : 1}..2)"
+    end
+    given = args.size
+    operator = args.pop if given == 2 || !block_given?
+    operator = Primitive.to_symbol(operator) if args.size < given
     started = !args.empty?
     memo = args[0]
     each_entry do |item|
@@ -181,6 +185,7 @@ module Enumerable
       each_entry { |item| return item }
       return nil
     end
+    count = Primitive.to_long(count)
     raise ArgumentError, "attempt to take negative size" if count < 0
     out = []
     return out if count == 0
@@ -192,7 +197,7 @@ module Enumerable
   end
 
   def take(count)
-    first(count)
+    first(Primitive.to_long(count))
   end
 
   def take_while
@@ -206,6 +211,7 @@ module Enumerable
   end
 
   def drop(count)
+    count = Primitive.to_long(count)
     raise ArgumentError, "attempt to drop negative size" if count < 0
     out = []
     at = 0
@@ -228,7 +234,7 @@ module Enumerable
   end
 
   def min(count = nil, &block)
-    return sort(&block).first(count) if count
+    return Primitive.array_least(sort(&block), count) unless count.nil?
     best = nil
     started = false
     each_entry do |item|
@@ -243,7 +249,7 @@ module Enumerable
   end
 
   def max(count = nil, &block)
-    return sort(&block).reverse.first(count) if count
+    return Primitive.array_least(sort(&block).reverse, count) unless count.nil?
     best = nil
     started = false
     each_entry do |item|
@@ -261,26 +267,26 @@ module Enumerable
     [min(&block), max(&block)]
   end
 
-  def min_by(count = nil, &block)
-    return to_enum(:min_by, count) unless block
-    return sort_by(&block).first(count) if count
+  def min_by(count = (missing = true; nil), &block)
+    return to_enum(:min_by, *(missing ? [] : [count])) unless block
+    return Primitive.array_least(sort_by(&block), count) unless count.nil?
     best = key = nil
     started = false
     each_entry do |item|
       value = yield(item)
-      best, key, started = item, value, true if !started || (value <=> key) < 0
+      best, key, started = item, value, true if !started || Primitive.order(value <=> key, value, key) < 0
     end
     best
   end
 
-  def max_by(count = nil, &block)
-    return to_enum(:max_by, count) unless block
-    return sort_by(&block).reverse.first(count) if count
+  def max_by(count = (missing = true; nil), &block)
+    return to_enum(:max_by, *(missing ? [] : [count])) unless block
+    return Primitive.array_least(sort_by(&block).reverse, count) unless count.nil?
     best = key = nil
     started = false
     each_entry do |item|
       value = yield(item)
-      best, key, started = item, value, true if !started || (value <=> key) > 0
+      best, key, started = item, value, true if !started || Primitive.order(value <=> key, value, key) > 0
     end
     best
   end
@@ -290,15 +296,14 @@ module Enumerable
   end
 
   def sort_by
-    return to_enum(:sort_by) unless block_given?
+    return to_enum(:sort_by) { size if respond_to?(:size) } unless block_given?
     pairs = []
     each_entry { |item| pairs << [yield(item), item] }
-    pairs.sort { |a, b| a[0] <=> b[0] }.map { |pair| pair[1] }
+    pairs.sort { |a, b| Primitive.order(a[0] <=> b[0], a[0], b[0]) }.map { |pair| pair[1] }
   end
 
-  def sum(init = 0)
-    each_entry { |item| init += block_given? ? yield(item) : item }
-    init
+  def sum(init = 0, &block)
+    to_a.sum(init, &block)
   end
 
   def group_by
@@ -317,8 +322,14 @@ module Enumerable
   end
 
   def each_slice(count)
-    return to_enum(:each_slice, count) unless block_given?
+    given = count
+    count = Primitive.to_long(count)
     raise ArgumentError, "invalid slice size" if count <= 0
+    unless block_given?
+      return to_enum(:each_slice, given) do
+        respond_to?(:size) && size ? (size + count - 1).div(count) : nil
+      end
+    end
     part = []
     each_entry do |item|
       part << item
@@ -332,8 +343,14 @@ module Enumerable
   end
 
   def each_cons(count)
-    return to_enum(:each_cons, count) unless block_given?
+    given = count
+    count = Primitive.to_long(count)
     raise ArgumentError, "invalid size" if count <= 0
+    unless block_given?
+      return to_enum(:each_cons, given) do
+        respond_to?(:size) && size ? [size - count + 1, 0].max : nil
+      end
+    end
     part = []
     each_entry do |item|
       part.shift if part.size == count
@@ -343,23 +360,21 @@ module Enumerable
     self
   end
 
-  def zip(*others)
-    lists = others.map(&:to_a)
-    out = []
-    at = 0
-    each_entry do |item|
-      out << [item, *lists.map { |list| list[at] }]
-      at += 1
-    end
-    return out unless block_given?
-    out.each { |row| yield row }
-    nil
+  def zip(*others, &block)
+    to_a.zip(*others, &block)
   end
 
-  def tally
-    out = {}
-    each_entry { |item| out[item] = (out[item] || 0) + 1 }
-    out
+  def tally(into = (missing = true; {}))
+    unless missing
+      into = Primitive.to_hash(into)
+      Primitive.check_frozen(into)
+    end
+    each_entry do |item|
+      count = into.fetch(item, 0)
+      raise TypeError, "wrong argument type #{count.class} (expected Integer)" unless Integer === count
+      into[item] = count + 1
+    end
+    into
   end
 
   def uniq(&block)
@@ -377,25 +392,55 @@ module Enumerable
     out
   end
 
-  def reverse_each(&block)
-    return to_enum(:reverse_each) unless block
-    to_a.reverse_each(&block)
+  def reverse_each(*args, &block)
+    return to_enum(:reverse_each, *args) unless block
+    to_a(*args).reverse_each(&block)
     self
   end
 
-  def cycle(count = nil)
-    return to_enum(:cycle, count) unless block_given?
-    items = to_a
-    return nil if items.empty?
-    done = 0
-    while count.nil? || done < count
-      items.each { |item| yield item }
-      done += 1
-    end
-    nil
+  def cycle(*args, &block)
+    return to_enum(:cycle, *args) unless block
+    to_a.cycle(*args, &block)
   end
 
+  def minmax_by(&block)
+    return to_enum(:minmax_by) { size if respond_to?(:size) } unless block
+    [min_by(&block), max_by(&block)]
+  end
+
+  def slice_when(&block)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    __split_where(block, true)
+  end
+
+  def chunk_while(&block)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    __split_where(block, false)
+  end
+
+  def __split_where(test, split)
+    items = self
+    Enumerator.new do |out|
+      part = nil
+      last = nil
+      items.each_entry do |item|
+        if part.nil?
+          part = [item]
+        elsif (test.call(last, item) ? true : false) == split
+          out << part
+          part = [item]
+        else
+          part << item
+        end
+        last = item
+      end
+      out << part if part
+    end
+  end
+  private :__split_where
+
   alias entries to_a
+  alias find_all select
   alias collect map
   alias collect_concat flat_map
   alias filter select
