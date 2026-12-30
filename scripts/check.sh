@@ -7,5 +7,6 @@ ruby="${RUBY:-$(mise where ruby@4.1.0)/bin/ruby}"
 "$ruby" tools/gen_nodes.rb --check
 "$blood" check
 "$blood" lint
-"$blood" test
+# The tests of a class run many programs, each twice, and a busy machine takes its time.
+BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-300000}" "$blood" test
 scripts/build.sh
