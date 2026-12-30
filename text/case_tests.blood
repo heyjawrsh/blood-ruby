@@ -1,0 +1,101 @@
+namespace ruby.text
+
+/// The mapped text, the text itself when nothing changes, or the error.
+priv fn mapped(text: [u8], method: CaseMethod, options: CaseOptions) -> str {
+    match try map_case(text, .Utf8, method, options) {
+        .Ok(result) => match result {
+            .Some(bytes) => shown(bytes),
+            .None => shown(text),
+        },
+        .Err(e) => error_text(e),
+    }
+}
+
+test "case mapping covers one to many and titlecase" {
+    let none = CaseOptions {}
+    assert mapped("straße ﬁ \u{390}", .Upcase, none) == "STRASSE FI \u{399}\u{308}\u{301}"
+    assert mapped("ǆ ǆ", .Capitalize, none) == "ǅ ǆ"
+    assert mapped("ßA", .Capitalize, none) == "Ssa"
+    assert mapped("ΑΣ", .Downcase, none) == "ασ"
+    assert mapped("aBǅß", .Swapcase, none) == "AbdŽSS"
+    assert mapped("İ", .Downcase, none) == "i̇"
+    assert mapped("ẞß", .Downcase, CaseOptions { fold: true }) == "ssss"
+    assert mapped("iIıİ", .Upcase, CaseOptions { turkic: true }) == "İIIİ"
+    assert mapped("iIıİ", .Downcase, CaseOptions { turkic: true }) == "iııi"
+    assert mapped("éa", .Upcase, CaseOptions { ascii: true }) == "éA"
+    assert mapped("Ⴀა", .Capitalize, none) == "Ⴀა"
+}
+
+test "case mapping reports no change and broken text" {
+    assert map_case("ABC É", .Utf8, .Upcase, CaseOptions {})? is .None
+    assert map_case("", .Utf8, .Capitalize, CaseOptions {})? is .None
+    assert mapped(b"a\xff", .Upcase, CaseOptions {}) == "ArgumentError: input string invalid"
+    assert mapped(b"a\xff", .Swapcase, CaseOptions { ascii: true }) == "ArgumentError: input string invalid"
+    assert map_case(b"a\xff", .Utf8, .Upcase, CaseOptions { ascii: true })? is .Some(out) && out.len() == 2 && out[0] == 'A'
+    assert map_case(b"a\xe9", .Binary, .Upcase, CaseOptions {})? is .Some(out) && out[1] == 0xe9
+}
+
+priv fn option_error(names: [Vec<u8>], method: CaseMethod) -> str {
+    match try CaseOptions.parse(names, method) {
+        .Ok(_) => "",
+        .Err(e) => error_text(e),
+    }
+}
+
+test "case options" {
+    let ascii: Vec<Vec<u8>> = [b"ascii"]
+    let fold: Vec<Vec<u8>> = [b"fold"]
+    let turkic: Vec<Vec<u8>> = [b"lithuanian", b"turkic"]
+    let twice: Vec<Vec<u8>> = [b"turkic", b"turkic"]
+    let other: Vec<Vec<u8>> = [b""]
+    let mixed: Vec<Vec<u8>> = [b"ascii", b"turkic"]
+    assert CaseOptions.parse(ascii, .Swapcase)?.ascii
+    assert CaseOptions.parse(turkic, .Upcase)?.turkic
+    assert option_error(fold, .Downcase) == ""
+    assert option_error(fold, .Upcase) == "ArgumentError: option :fold only allowed for downcasing"
+    assert option_error(twice, .Upcase) == "ArgumentError: invalid second option"
+    assert option_error(other, .Upcase) == "ArgumentError: invalid option"
+    assert option_error(mixed, .Upcase) == "ArgumentError: too many options"
+}
+
+test "casecmp folds ASCII and casecmp? folds Unicode" {
+    assert compare_ignoring_ascii_case("aBc", .Utf8, "AbC", .Utf8) is .Some(.Equal)
+    assert compare_ignoring_ascii_case("a", .Utf8, "[", .Utf8) is .Some(.Greater)
+    assert compare_ignoring_ascii_case("é", .Utf8, "É", .Utf8) is .Some(.Greater)
+    assert compare_ignoring_ascii_case("ab", .Utf8, "ABC", .Utf8) is .Some(.Less)
+    assert compare_ignoring_ascii_case("é", .Utf8, b"\xff", .Binary) is .None
+    assert equal_ignoring_case("ß", .Utf8, "SS", .Utf8)? is .Some(true)
+    assert equal_ignoring_case("é", .Utf8, "e", .Utf8)? is .Some(false)
+    assert equal_ignoring_case("é", .Utf8, b"\xff", .Binary)? is .None
+    assert (try equal_ignoring_case(b"\xff", .Utf8, "a", .Utf8)) is .Err(_)
+}
+
+priv fn next(text: [u8]) -> str { shown(succ(text, .Utf8)) }
+
+test "succ counts up letters and digits" {
+    assert next("az") == "ba"
+    assert next("zz") == "aaa"
+    assert next("a9") == "b0"
+    assert next("Zz") == "AAa"
+    assert next("-9") == "-10"
+    assert next("9") == "10"
+    assert next("1.9.9") == "2.0.0"
+    assert next("<<koala>>") == "<<koalb>>"
+    assert next("***") == "**+"
+    assert next("") == ""
+    assert next("あん") == "あゔ"
+    assert next("ω") == "ϊ"
+}
+
+test "succ without letters carries through bytes" {
+    let bytes = succ(b"\xff\xff", .Binary)
+    assert bytes.len() == 3 && bytes[0] == 1 && bytes[1] == 0 && bytes[2] == 0
+    assert next(b"\x7f") == "\u{1}\u{0}"
+}
+
+test "character classes" {
+    assert is_class('a', .Alpha, .Binary) && is_class('5', .Alnum, .UsAscii)
+    assert is_class(0xe9, .Lower, .Utf8) && !is_class(0xe9, .Lower, .Binary)
+    assert is_class(0x3b1, .Alpha, .Utf8) && is_class(0x661, .Digit, .Utf8)
+    assert is_class(0x3000, .Space, .Utf8) && !is_class(0x10ffff, .Print, .Utf8)
+}

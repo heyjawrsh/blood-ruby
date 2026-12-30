@@ -1,3 +1,75 @@
-/// Tests for `vm/core/set.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Set conformance cases, verified against CRuby 4.1.0.
 namespace ruby.cli
+
+test "Set construction and ordered membership" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p Set[3,1,3,2].to_a; p Set.new([1,2,3]) { |x| x%2 }; p Set.new(nil); p [1,2,1].to_set", "[3, 1, 2]\nSet[1, 0]\nSet[]\nSet[1, 2]\n"),
+            ("s=Set[1,2]; p [s.add?(2),s.add?(3),s.delete?(9),s.delete?(1)]; p [s.include?(2),s.member?(3),s===9,s.size,s.empty?]", "[nil, Set[2, 3], nil, Set[2, 3]]\n[true, true, false, 2, false]\n"),
+            ("class Item; attr_reader :n; def initialize(n); @n=n; end; def hash; 1; end; def eql?(o); Item===o && n==o.n; end; end; s=Set[Item.new(1),Item.new(2),Item.new(1)]; p [s.size,s.include?(Item.new(2))]; p Set['x'].to_a[0].frozen?", "[2, true]\ntrue\n"),
+        ])?
+    }
+}
+
+test "Set algebra and relations" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s=Set[3,1,2]; p s|[2,4]; p s&[2,3,2]; p s-[1,9]; p s^[2,4,4]; p s; p s.merge([4],[5]); p s.subtract([1,3])", "Set[3, 1, 2, 4]\nSet[2, 3]\nSet[3, 2]\nSet[3, 1, 4]\nSet[3, 1, 2]\nSet[3, 1, 2, 4, 5]\nSet[2, 4, 5]\n"),
+            ("a=Set[1,2]; b=Set[2,1,3]; p [a<b,a<=b,b>a,b>=a,a<=>b,b<=>a,a<=>[1],a==Set[2,1],a.eql?(Set[1,2])]; p [a.intersect?([2]),a.disjoint?([4]),a==[1,2]]; p(a.hash==Set[2,1].hash)", "[true, true, true, true, -1, 1, nil, true, true]\n[true, true, false]\ntrue\n"),
+            ("p Set[1,2].partition { |x| x.odd? }; p Set[1,2,3].map { |x| x*2 }; p Set[3,1,2].select { |x| x>1 }", "[[1], [2]]\n[2, 4, 6]\n[3, 2]\n"),
+        ])?
+    }
+}
+
+test "Set blocks and grouping" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s=Set[1,2,3]; p s.map! { |x| x%2 }; p s.reject! { |x| false }; p s.select! { |x| x==1 }; p s.keep_if { |x| true }; p s.delete_if { |x| true }", "Set[1, 0]\nnil\nSet[1]\nSet[1]\nSet[]\n"),
+            ("p Set[1,2,3,4].classify { |x| x%2 }; p Set[1,2,3,4].divide { |x| x%2 }; p Set[1,2,4].divide { |a,b| (a-b).abs<2 }", "{1 => Set[1, 3], 0 => Set[2, 4]}\nSet[Set[1, 3], Set[2, 4]]\nSet[Set[1, 2], Set[4]]\n"),
+            ("s=Set[1,2]; begin; s.map! { |x| raise \"stop\" if x==2; x+1 }; rescue; end; p s; begin; s.delete_if { |x| raise \"stop\" if x==2; true }; rescue; end; p s", "Set[1, 2]\nSet[2]\n"),
+            ("s=Set[1,2]; p [s.each.size,s.map!.size,s.select!.size,s.classify.size,s.divide.size]; p s.each { |x| break 8 }; p s", "[2, 2, 2, 2, 2]\n8\nSet[1, 2]\n"),
+        ])?
+    }
+}
+
+test "Set identity copying and freezing" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s=Set.new([1]); p s.dup.send(:initialize,[2]); p s.clone.send(:initialize,[3]); begin; s.send(:initialize); rescue => e; p [e.class,e.message]; end", "Set[1, 2]\nSet[1, 3]\n[RuntimeError, \"cannot reinitialize set\"]\n"),
+            ("a=+\"a\"; b=+\"a\"; s=Set.new.compare_by_identity; s.add(a).add(b); p [s.size,s.include?(a),s.include?(+\"a\"),s.compare_by_identity?]; t=s.dup; t.delete(a); p [s.size,t.size,t.compare_by_identity?]", "[2, true, false, true]\n[2, 1, true]\n"),
+            ("s=Set[1,2].freeze; t=s.dup; t.add(3); p [s,t,s.clone.frozen?,t.frozen?]; begin; s.add(2); rescue => e; p [e.class,e.message,e.receiver.equal?(s)]; end; p s.flatten!", "[Set[1, 2], Set[1, 2, 3], true, false]\n[FrozenError, \"can't modify frozen Set: Set[1, 2]\", true]\nnil\n"),
+            ("s=Set.allocate; p s.to_a; p s.send(:initialize,[1]); begin; s.send(:initialize); rescue => e; p [e.class,e.message]; end; begin; s.send(:initialize_copy,[]); rescue => e; p [e.class,e.message]; end", "[]\nSet[1]\n[RuntimeError, \"cannot reinitialize set\"]\n[TypeError, \"wrong argument type Array (expected set)\"]\n"),
+            ("class Child < Set; end; p Child[1,2]; p Child[1].to_set; p Set::CoreSet[1,2]; p Set.constants", "#<Child: {1, 2}>\nSet[1]\nSet::CoreSet[1, 2]\n[:CoreSet]\n"),
+        ])?
+    }
+}
+
+test "Set flattening reset and inspection" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s=Set[Set[1,Set[2]],3,Set[2,4]]; p s.flatten; p s.flatten!; p s; p s.flatten!; a=[1]; t=Set[a]; a<<2; t.add(a); p t.size; t.reset; p t.size", "Set[1, 2, 3, 4]\nSet[1, 2, 3, 4]\nSet[1, 2, 3, 4]\nnil\n2\n1\n"),
+            ("s=Set[]; s.add(s); p s; begin; s.flatten; rescue => e; p [e.class,e.message]; end; p [Set[].inspect.encoding,Set[\"é\"].inspect.encoding]; p Set[1,2].join(\"-\"); p Set[1,2].join.encoding", "Set[Set[...]]\n[ArgumentError, \"tried to flatten recursive Set\"]\n[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>]\n\"1-2\"\n#<Encoding:US-ASCII>\n"),
+            ("s=Set[1,2]; begin; s.each { s.add(3) }; rescue => e; p [e.class,e.message]; end; begin; s.each { s.reset }; rescue => e; p [e.class,e.message]; end; p s", "[RuntimeError, \"can't add a new item into set during iteration\"]\n[RuntimeError, \"reset during iteration\"]\nSet[1, 2]\n"),
+        ])?
+    }
+}
+
+test "Set argument errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[:subset?,:superset?,:proper_subset?,:proper_superset?].each { |m| begin; Set[1].send(m,[]); rescue => e; p [e.class,e.message]; end }; [:merge,:subtract,:replace,:intersection,:union].each { |m| begin; Set[1].send(m,4); rescue => e; p [e.class,e.message]; end }", "[ArgumentError, \"value must be a set\"]\n[ArgumentError, \"value must be a set\"]\n[ArgumentError, \"value must be a set\"]\n[ArgumentError, \"value must be a set\"]\n[ArgumentError, \"value must be enumerable\"]\n[ArgumentError, \"value must be enumerable\"]\n[ArgumentError, \"value must be enumerable\"]\n[ArgumentError, \"value must be enumerable\"]\n[ArgumentError, \"value must be enumerable\"]\n"),
+            ("begin; Set.new(3); rescue => e; p [e.class,e.message]; end; begin; Set[].merge(a:1); rescue => e; p [e.class,e.message]; end; begin; Set[1].add; rescue => e; p [e.class,e.message]; end", "[ArgumentError, \"value must be enumerable\"]\n[ArgumentError, \"no keywords accepted\"]\n[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"]\n"),
+        ])?
+    }
+}
+
+test "Set entry deletion and merge dispatch" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("s=Set[[1],[2]]; p s.delete_if { |x| x<<3; true }; s=Set[[1],[2]]; p s.reject! { |x| x<<3; true }; s=Set[[1],[2]]; p s.keep_if { |x| x<<3; false }", "Set[]\nSet[]\nSet[[1, 3], [2, 3]]\n"),
+            ("s=Set[1,2,3]; p s.delete_if { |x| s.delete(x); true }; s=Set[1,2,3]; p s.delete_if { s.clear; true }; s=Set[1,2]; begin; s.delete_if { s.freeze; true }; rescue => e; p [e.class,e.message]; end", "Set[]\nSet[]\n[FrozenError, \"can't modify frozen Set: Set[1, 2]\"]\n"),
+            ("class InputArray < Array; def each; raise \"wrong each\"; end; def each_entry; raise \"wrong each_entry\"; end; end; class InputSet < Set::CoreSet; def each; raise \"wrong each\"; end; end; class Target < Set::CoreSet; def add(x); raise \"wrong add\"; end; end; p Target[0].merge(InputArray[1,2],InputSet[3,4])", "Target[0, 1, 2, 3, 4]\n"),
+            ("class Entries; def each; p yield(5); p yield(6); end; end; p Set[0].merge(Entries.new); class Child < Set; end; p Child[1].merge(Child[2]); begin; Child[1].freeze.merge(Child[]); rescue => e; p [e.class,e.message]; end", "5\n6\nSet[0, 5, 6]\n#<Child: {1, 2}>\n[FrozenError, \"can't modify frozen Child: #<Child: {1}>\"]\n"),
+        ])?
+    }
+}

@@ -140,6 +140,33 @@ priv fn next_encoding(mut f: Fields) -> ruby.text.Encoding fails { Failure } {
     fail .Malformed
 }
 
+/// The fields of a case mapping. Contract lines only name the four options Ruby knows.
+priv fn next_case(mut f: Fields, any_option: bool)
+    -> (ruby.text.CaseMethod, ruby.text.Encoding, Vec<Vec<u8>>, Vec<u8>) fails { Failure }
+{
+    let method: ruby.text.CaseMethod = match next_word(mut f)? {
+        "upcase" => .Upcase,
+        "downcase" => .Downcase,
+        "capitalize" => .Capitalize,
+        "swapcase" => .Swapcase,
+        _ => fail .Malformed,
+    }
+    let encoding = next_encoding(mut f)?
+    let list = next_word(mut f)?
+    if list.is_empty() { fail .Malformed }
+    let options: Vec<Vec<u8>> = []
+    if list != "-" {
+        for name in list.split(",") {
+            let known = name == "ascii" || name == "turkic" || name == "lithuanian" || name == "fold"
+            if !known && !any_option { fail .Malformed }
+            options.push(std.bytes.of_str(name))
+        }
+    }
+    let bytes = next_bytes(mut f)?
+    finish(f)?;
+    (method, encoding, options, bytes)
+}
+
 /// The next field as text; field names are ASCII.
 priv fn next_word(mut f: Fields) -> str fails { Failure } {
     let (start, end) = next_field(mut f)?
@@ -240,6 +267,36 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             finish(f)?
             ruby.text.check_symbol(bytes, .Utf8)?
             push_hex(mut output, ruby.text.symbol_inspect(bytes, .Utf8))
+        },
+        "scase" => {
+            let (method, encoding, options, bytes) = next_case(mut f, false)?
+            let mapped = ruby.text.map_case(bytes, encoding, method, ruby.text.CaseOptions.parse(options, method)?)?
+            push_hex(mut output, mapped ?? bytes)
+        },
+        "scasecmp" => {
+            let a_encoding = next_encoding(mut f)?
+            let a = next_bytes(mut f)?
+            let b_encoding = next_encoding(mut f)?
+            let b = next_bytes(mut f)?
+            finish(f)?
+            push_order(mut output, ruby.text.compare_ignoring_ascii_case(a, a_encoding, b, b_encoding))
+        },
+        "scasecmpq" => {
+            let a_encoding = next_encoding(mut f)?
+            let a = next_bytes(mut f)?
+            let b_encoding = next_encoding(mut f)?
+            let b = next_bytes(mut f)?
+            finish(f)?
+            match ruby.text.equal_ignoring_case(a, a_encoding, b, b_encoding)? {
+                .Some(equal) => push_bool(mut output, equal),
+                .None => output.push_str("nil"),
+            }
+        },
+        "ssucc" => {
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            push_hex(mut output, ruby.text.succ(bytes, encoding))
         },
         "stoi" => {
             let bytes = next_bytes(mut f)?
@@ -344,6 +401,21 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             push_hex(mut output, result)
         },
         // Beyond the contract.
+        "scaseb" if extra => {
+            let (method, encoding, options, bytes) = next_case(mut f, true)?
+            match ruby.text.map_case(bytes, encoding, method, ruby.text.CaseOptions.parse(options, method)?)? {
+                .Some(mapped) => push_hex(mut output, mapped),
+                .None => output.push_str("nil"),
+            }
+        },
+        "cclass" if extra => {
+            let encoding = next_encoding(mut f)?
+            let bytes = next_bytes(mut f)?
+            finish(f)?
+            let .Some((c, _)) = ruby.text.char_at(bytes, 0, encoding) else { fail .Malformed }
+            let classes: [ruby.text.CharClass; 7] = [.Alnum, .Alpha, .Digit, .Upper, .Lower, .Space, .Print]
+            for class in classes { output.push_byte(if ruby.text.is_class(c, class, encoding) { '1' } else { '0' }) }
+        },
         "fmta" if extra => {
             let encoding = next_encoding(mut f)?
             let format = next_bytes(mut f)?

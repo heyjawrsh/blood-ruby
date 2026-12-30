@@ -1,0 +1,208 @@
+/// `upcase`, `downcase`, `capitalize`, `swapcase`, `casecmp` and `casecmp?` for String and Symbol.
+/// Follows `string.c` and `onigenc_unicode_case_map` in `enc/unicode.c` of CRuby 4.1.0, which maps each
+/// character on its own: a final sigma is not special, and `:lithuanian` changes nothing.
+namespace ruby.text
+
+/// Which method a case mapping is for.
+@derive(Copy, Eq)
+pub enum CaseMethod {
+    Upcase
+    Downcase
+    Capitalize
+    Swapcase
+}
+
+/// What the arguments of a case method ask for. `CaseOptions {}` is a call without any.
+@derive(Copy, Eq)
+pub struct CaseOptions {
+    /// `:ascii`: only A to Z and a to z change.
+    pub ascii: bool = false
+    /// `:turkic`: i with and without a dot are different letters.
+    pub turkic: bool = false
+    /// `:fold`: Unicode case folding, for `downcase` only.
+    pub fold: bool = false
+}
+
+/// The options in the arguments of a case method: the name of each Symbol, and an empty name for an
+/// argument that is not a Symbol. Fails with the `ArgumentError` CRuby raises for a bad combination.
+pub fn CaseOptions.parse(names: [Vec<u8>], method: CaseMethod) -> CaseOptions fails { ruby.num.RubyError } {
+    let options = CaseOptions {}
+    if names.len() == 0 { return options }
+    if names.len() > 2 { fail case_error("too many options") }
+    let first: [u8] = names[0]
+    let turkic = first.eq(b"turkic")
+    if turkic || first.eq(b"lithuanian") {
+        options.turkic = turkic
+        if names.len() == 2 {
+            let second: [u8] = names[1]
+            if !second.eq(if turkic { "lithuanian" } else { "turkic" }) { fail case_error("invalid second option") }
+            options.turkic = true
+        }
+        return options
+    }
+    if names.len() > 1 { fail case_error("too many options") }
+    if first.eq(b"ascii") {
+        options.ascii = true
+    } else if first.eq(b"fold") {
+        if !(method is .Downcase) { fail case_error("option :fold only allowed for downcasing") }
+        options.fold = true
+    } else {
+        fail case_error("invalid option")
+    }
+    options
+}
+
+priv fn case_error(message: str) -> ruby.num.RubyError { ruby.num.RubyError.new(.Argument, message) }
+
+/// The column of [[CASE_GROUPS]] with the steps for a mapping.
+priv const UPCASE: u64 = 3
+priv const DOWNCASE: u64 = 4
+priv const TITLECASE: u64 = 5
+priv const SWAPCASE: u64 = 6
+priv const FOLD: u64 = 7
+
+/// The string with its case mapped, or `.None` when nothing changes: `upcase!` answers `nil` then, and
+/// `upcase` a copy. The encoding stays the same. Fails with `ArgumentError`, "input string invalid",
+/// where CRuby does; some mappings leave invalid bytes alone.
+pub fn map_case(bytes: [u8], encoding: Encoding, method: CaseMethod, options: CaseOptions) -> Option<Vec<u8>>
+    fails { ruby.num.RubyError }
+{
+    let unicode = encoding is .Utf8 && !options.ascii
+    // `swapcase(:ascii)` is the one ASCII mapping that looks at whole characters.
+    let checked = unicode || (options.ascii && method is .Swapcase)
+    if checked && !is_valid(bytes, encoding) { fail case_error("input string invalid") }
+    let column = match method {
+        .Upcase => UPCASE,
+        .Downcase => if options.fold { FOLD } else { DOWNCASE },
+        .Capitalize => TITLECASE,
+        .Swapcase => SWAPCASE,
+    }
+    let out: Vec<u8> = []
+    // Everything before this is in `out`, mapped.
+    let copied: u64 = 0
+    let at: u64 = 0
+    let changed = false
+    while at < bytes.len() {
+        let start = at
+        let byte = bytes[at]
+        at += 1
+        if byte < 0x80 {
+            let mapped = map_ascii(byte, column)
+            let dotted = unicode && options.turkic && (byte | 32) == 'i' && mapped != byte
+            if mapped != byte {
+                out.push_bytes(bytes[copied..start])
+                // Turkic pairs i with U+0130 and I with U+0131.
+                if dotted { push_code_point(mut out, if byte == 'i' { 0x130 } else { 0x131 }) } else { out.push_byte(mapped) }
+                copied = at
+                changed = true
+            }
+        } else if unicode && char_at(bytes, start, encoding) is .Some((c, len)) {
+            at = start + len
+            let step = case_step(c, column)
+            if step != 0 {
+                out.push_bytes(bytes[copied..start])
+                if c == 0x130 && options.turkic {
+                    out.push_byte('i')
+                } else {
+                    push_step(mut out, c, step)
+                }
+                copied = at
+                changed = true
+            }
+        }
+        if column == TITLECASE { column = DOWNCASE }
+    }
+    if !changed { return .None }
+    out.push_bytes(bytes[copied..])
+    .Some(out)
+}
+
+priv fn map_ascii(byte: u8, column: u64) -> u8 {
+    if byte >= 'a' && byte <= 'z' && column != DOWNCASE && column != FOLD { return byte - 32 }
+    if byte >= 'A' && byte <= 'Z' && column != UPCASE && column != TITLECASE { return byte + 32 }
+    byte
+}
+
+/// The step for a character above ASCII, in the terms of [[CASE_GROUPS]].
+priv fn case_step(c: u32, column: u64) -> i32 {
+    let code = c.to_i32()
+    // Finds the last group that starts at or before `c`.
+    let low: u64 = 0
+    let high = CASE_GROUPS.len() / 8
+    while low < high {
+        let middle = (low + high) / 2
+        if CASE_GROUPS[middle * 8] <= code { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return 0 }
+    let row = (low - 1) * 8
+    let from_first = code - CASE_GROUPS[row]
+    if code > CASE_GROUPS[row + 1] { return 0 }
+    let gap = CASE_GROUPS[row + 2]
+    if gap < 0 {
+        if (from_first & 1) == 0 { return if column == UPCASE || column == TITLECASE { 0 } else { 1 } }
+        return if column == DOWNCASE || column == FOLD { 0 } else { -1 }
+    }
+    if gap > 1 && from_first % gap != 0 { return 0 }
+    CASE_GROUPS[row + column]
+}
+
+priv fn push_step(mut out: Vec<u8>, c: u32, step: i32) {
+    if step < SEQUENCE_BASE {
+        push_code_point(mut out, (c.to_i32() + step).to_u32())
+        return
+    }
+    let at = (step - SEQUENCE_BASE).to_u64()
+    let count = CASE_SEQUENCES[at].to_u64()
+    for i in 1..=count { push_code_point(mut out, CASE_SEQUENCES[at + i]) }
+}
+
+/// `casecmp`: compares with A to Z equal to a to z and nothing else folded. `.None` (`nil`) when the
+/// encodings are incompatible.
+pub fn compare_ignoring_ascii_case(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encoding) -> Option<Ordering> {
+    let joined = try { join_encoding(a, a_encoding, b, b_encoding)? } catch { ruby.num.RubyError { .. } => return .None }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] < 0x80 && b[j] < 0x80 {
+            let x = map_ascii(a[i], DOWNCASE)
+            let y = map_ascii(b[j], DOWNCASE)
+            if x != y { return .Some(x.cmp(y)) }
+            i += 1
+            j += 1
+            continue
+        }
+        // Whole characters, by their bytes.
+        let x = a[i..char_end(a, i, joined)]
+        let y = b[j..char_end(b, j, joined)]
+        let shorter = if x.len() < y.len() { x.len() } else { y.len() }
+        for k in 0..shorter { if x[k] != y[k] { return .Some(x[k].cmp(y[k])) } }
+        if x.len() != y.len() { return .Some(x.len().cmp(y.len())) }
+        i += x.len()
+        j += y.len()
+    }
+    .Some((a.len() - i).cmp(b.len() - j))
+}
+
+/// `casecmp?`: whether the strings are equal after Unicode case folding. `.None` (`nil`) when the
+/// encodings are incompatible. Fails with `ArgumentError`, "input string invalid", for broken UTF-8.
+pub fn equal_ignoring_case(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encoding) -> Option<bool>
+    fails { ruby.num.RubyError }
+{
+    let _ = try { join_encoding(a, a_encoding, b, b_encoding)? } catch { ruby.num.RubyError { .. } => return .None }
+    if is_ascii(a) && is_ascii(b) {
+        return .Some(a.len() == b.len() && compare_ignoring_ascii_case(a, .UsAscii, b, .UsAscii) is .Some(.Equal))
+    }
+    let options = CaseOptions { fold: true }
+    let x = map_case(a, a_encoding, .Downcase, options)?
+    let y = map_case(b, b_encoding, .Downcase, options)?
+    .Some(match x {
+        .Some(left) => match y {
+            .Some(right) => left == right,
+            .None => left.view_of().eq(b),
+        },
+        .None => match y {
+            .Some(right) => right.view_of().eq(a),
+            .None => a.eq(b),
+        },
+    })
+}

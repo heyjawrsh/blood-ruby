@@ -1,16 +1,851 @@
-/// `Time`. Still to be written. `Host` has the clock and the time zone.
+/// Exact instants and Gregorian calendar arithmetic, with host local-zone rules.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum TimeFn { Todo }
+pub enum TimeFn { Now, Offset, Zone }
 
-pub fn TimeFn.define(mut vm: Vm) {}
-
-pub const TIME_RUBY: str = ""
+pub fn TimeFn.define(mut vm: Vm) {
+    vm.def_primitive("time_clock", .Time(.Now))
+    vm.def_primitive("time_offset", .Time(.Offset))
+    vm.def_primitive("time_zone", .Time(.Zone))
+}
 
 pub fn TimeFn.run(f: TimeFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .Now => .Int(Host.now()),
+        .Offset => .Int(Host.zone_offset(vm.to_i64(vm.arg(args, 0))?)),
+        .Zone => vm.new_ascii(Host.zone_name(vm.to_i64(vm.arg(args, 0))?)),
     }
 }
+
+pub const TIME_RUBY: str = r##"
+class Time
+  include Comparable
+
+  def self.now(**options)
+    t = allocate
+    t.send(:__set, Rational(Primitive.time_clock(nil), 1000000000), nil)
+    z = t.send(:__keywords, options)
+    t.localtime(z) unless z.nil?
+    t
+  end
+
+  def self.at(time, subsec = false, unit = :microsecond, **options)
+    t = allocate
+    z = t.send(:__keywords, options)
+    if subsec != false
+      scale = case unit
+      when :nanosecond, :nsec then 1000000000
+      when :microsecond, :usec then 1000000
+      when :millisecond then 1000
+      else raise ArgumentError, "unexpected unit: #{unit}"
+      end
+      t.send(:__set, t.send(:__exact, time) + t.send(:__exact, subsec) / Rational(scale), nil)
+    elsif Time === time
+      t.send(:__set, time.to_r, time.send(:__zone_mode))
+    else
+      t.send(:__set, t.send(:__exact, time), nil)
+    end
+    z = t.send(:__keywords, options)
+    t.localtime(z) unless z.nil?
+    t
+  end
+
+  def self.utc(*args)
+    allocate.send(:__calendar_args, args, true)
+  end
+  class << self
+    alias gm utc
+  end
+  def self.local(*args)
+    allocate.send(:__calendar_args, args, nil)
+  end
+  class << self
+    alias mktime local
+  end
+
+  def self._load(data)
+    data = Primitive.to_string(data)
+    raise TypeError, 'marshaled time format differ' if data.bytesize < 8
+    a = 0
+    b = 0
+    4.times do |i|
+      a |= data.getbyte(i) << (i * 8)
+      b |= data.getbyte(i + 4) << (i * 8)
+    end
+    if a & (1 << 31) == 0
+      return at(a, b)
+    end
+    y = ((a >> 14) & 65535) + 1900
+    if data.bytesize > 8
+      count = data.getbyte(8)
+      pos = 9
+      if count > 5 && count < 128
+        count -= 5
+      elsif count > 0 && count <= 4
+        bytes = count
+        count = 0
+        bytes.times do |i|
+          raise TypeError, 'marshaled time format differ' if pos >= data.bytesize
+          count |= data.getbyte(pos) << (8 * i)
+          pos += 1
+        end
+      else
+        count = 0
+      end
+      extension = 0
+      count.times do |i|
+        raise TypeError, 'marshaled time format differ' if pos >= data.bytesize
+        extension |= data.getbyte(pos) << (8 * i)
+        pos += 1
+      end
+      y += y == 1900 ? -extension : extension
+    end
+    t = utc(y, ((a >> 10) & 15) + 1, (a >> 5) & 31, a & 31, (b >> 26) & 63, (b >> 20) & 63, b & 1048575)
+    a & (1 << 30) == 0 ? t.localtime : t
+  end
+  private_class_method :_load
+
+  def initialize(year = (missing = true; nil), mon = nil, day = nil, hour = nil, min = nil, sec = nil, zone = nil, precision: 9, **options)
+    __check_frozen
+    z = __keywords(options)
+    if zone && !z.nil?
+      raise ArgumentError, 'timezone argument given as positional and keyword arguments'
+    end
+    zone = z unless zone
+    if missing
+      raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+      __set(Rational(Primitive.time_clock(nil), 1000000000), nil)
+      localtime(zone) unless zone.nil?
+      return self
+    end
+    if mon.nil? && (String === year || year.respond_to?(:to_str))
+      __parse(Primitive.to_string(year), zone, precision)
+    else
+      __calendar(year, mon, day, hour, min, sec, zone)
+    end
+    self
+  end
+
+  def to_r
+    __ready
+    Rational(@seconds)
+  end
+  def to_i
+    __ready
+    @seconds.floor
+  end
+  alias tv_sec to_i
+  def to_f
+    __ready
+    __float(@seconds)
+  end
+  def subsec
+    __ready
+    v = @seconds - @seconds.floor
+    v == 0 ? 0 : v
+  end
+  def nsec
+    (subsec * 1000000000).floor
+  end
+  alias tv_nsec nsec
+  def usec
+    (subsec * 1000000).floor
+  end
+  alias tv_usec usec
+  def utc?
+    __ready
+    @zone_mode == true
+  end
+  alias gmt? utc?
+  def utc_offset
+    __ready
+    return 0 if @zone_mode == true
+    if __custom_zone?
+      t = Time.at(@seconds.floor, in: 'UTC')
+      local = @zone_mode.utc_to_local(t)
+      return local.to_i - @seconds.floor
+    end
+    return @zone_mode unless @zone_mode.nil?
+    Primitive.time_offset(nil, __host_stamp)
+  end
+  alias gmtoff utc_offset
+  alias gmt_offset utc_offset
+  def zone
+    __ready
+    return 'UTC'.dup.force_encoding('US-ASCII') if @zone_mode == true
+    return @zone_mode if __custom_zone?
+    return nil unless @zone_mode.nil?
+    Primitive.time_zone(nil, __host_stamp)
+  end
+  def dst?
+    __ready
+    return @zone_mode.respond_to?(:dst?) ? !!@zone_mode.dst?(Time.at(@seconds.floor, in: 'UTC')) : false if __custom_zone?
+    return false unless @zone_mode.nil?
+    # The host exposes the local abbreviation and offset, not a DST bit.
+    name = zone
+    return true if ['EDT', 'CDT', 'MDT', 'PDT', 'AKDT', 'EWT', 'EPT', 'CWT', 'CPT', 'MWT', 'MPT', 'PWT', 'PPT', 'ADT', 'NDT', 'CEST', 'BST', 'AEDT', 'NZDT'].include?(name)
+    false
+  end
+  alias isdst dst?
+
+  def year; __parts[0]; end
+  def mon; __parts[1]; end
+  alias month mon
+  def mday; __parts[2]; end
+  alias day mday
+  def hour; __parts[3]; end
+  def min; __parts[4]; end
+  def sec; __parts[5]; end
+  def wday; __ready; @calendar_unknown[0] = false; (__local_seconds.floor.div(86400) + 4) % 7; end
+  def yday; __ready; @calendar_unknown[0] = false; __local_seconds.floor.div(86400) - __days(year, 1, 1) + 1; end
+  def sunday?; wday == 0; end
+  def monday?; wday == 1; end
+  def tuesday?; wday == 2; end
+  def wednesday?; wday == 3; end
+  def thursday?; wday == 4; end
+  def friday?; wday == 5; end
+  def saturday?; wday == 6; end
+
+  def to_a
+    [sec, min, hour, mday, mon, year, wday, yday, dst?, zone]
+  end
+  def deconstruct_keys(keys)
+    unless keys.nil? || Array === keys
+      raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
+    end
+    h = {year: year, month: mon, day: mday, yday: yday, wday: wday, hour: hour, min: min, sec: sec, subsec: subsec, dst: dst?, zone: zone}
+    return h if keys.nil?
+    out = {}
+    keys.each { |k| out[k] = h[k] if h.key?(k) }
+    out
+  end
+  def <=>(other)
+    __ready
+    return @seconds <=> other.to_r if Time === other
+    return nil unless other.respond_to?(:<=>)
+    c = other <=> self
+    return nil if c.nil?
+    -(c <=> 0)
+  end
+  def eql?(other)
+    __ready
+    Time === other && @seconds == other.to_r
+  end
+  def hash
+    __ready
+    n = @seconds * 1000000000
+    (n.denominator == 1 ? n.numerator : n).hash
+  end
+  def +(number)
+    raise TypeError, 'time + time?' if Time === number
+    Time.allocate.send(:__set, @seconds + __exact(number), @zone_mode)
+  end
+  def -(number)
+    return __float(@seconds - number.to_r) if Time === number
+    Time.allocate.send(:__set, @seconds - __exact(number), @zone_mode)
+  end
+  def gmtime
+    __ready
+    return self if @zone_mode == true
+    __check_frozen
+    @zone_mode = true
+    self
+  end
+  alias utc gmtime
+  def localtime(zone = nil)
+    __ready
+    return self if zone.nil? && __custom_zone?
+    mode = __offset(zone)
+    return self if mode == @zone_mode
+    __check_frozen
+    @zone_mode = mode
+    self
+  end
+  def getutc
+    __copy_at(@seconds, true)
+  end
+  alias getgm getutc
+  def getlocal(zone = nil)
+    __copy_at(@seconds, zone.nil? && __custom_zone? ? @zone_mode : __offset(zone))
+  end
+  def round(ndigits = 0)
+    __round_time(ndigits, :round)
+  end
+  def floor(ndigits = 0)
+    __round_time(ndigits, :floor)
+  end
+  def ceil(ndigits = 0)
+    __round_time(ndigits, :ceil)
+  end
+  def to_s
+    (__strftime('%Y-%m-%d %H:%M:%S ', false) + (utc? ? 'UTC' : __zone_text(0, false))).force_encoding('US-ASCII')
+  end
+  def inspect
+    s = __strftime('%Y-%m-%d %H:%M:%S', false)
+    f = subsec
+    if f != 0
+      if (f * 1000000000).denominator == 1
+        digits = __pad(nsec, 9)
+        digits = digits[0, digits.size - 1] while digits.end_with?('0')
+        s += '.' + digits
+      else
+        s += ' ' + f.to_s
+      end
+    end
+    (s + ' ' + (utc? ? 'UTC' : __zone_text(0, true))).force_encoding('US-ASCII')
+  end
+  def asctime
+    __ready
+    return ('?' + __strftime(' %b %e %H:%M:%S %Y', false)).force_encoding('US-ASCII') if @calendar_unknown[0]
+    strftime('%a %b %e %H:%M:%S %Y').force_encoding('US-ASCII')
+  end
+  alias ctime asctime
+  def xmlschema(digits = 0)
+    digits = Primitive.to_long(digits)
+    digits = 0 if digits < 0
+    raise ArgumentError, 'argument out of range' if digits > 1000000
+    s = __strftime('%Y-%m-%dT%H:%M:%S', false)
+    s += '.' + __pad(((__local_seconds % 1) * 10 ** digits).floor, digits) if digits > 0
+    (s + (utc? ? 'Z' : __zone_text(1, false))).force_encoding('US-ASCII')
+  end
+  alias iso8601 xmlschema
+
+  def strftime(format)
+    __strftime(format, true)
+  end
+  def __strftime(format, complete)
+    __ready
+    @calendar_unknown[0] = false if complete
+    format = Primitive.to_string(format)
+    encoding = format.encoding
+    format = format.b
+    out = ''.b
+    i = 0
+    while i < format.bytesize
+      if format[i, 1] != '%'
+        out += format[i, 1]
+        i += 1
+        next
+      end
+      start = i
+      i += 1
+      flag = nil
+      upper = false
+      swap = false
+      while i < format.bytesize && ['-', '_', '0', '^', '#'].include?(format[i, 1])
+        c = format[i, 1]
+        flag = c if ['-', '_', '0'].include?(c)
+        upper = true if c == '^'
+        swap = true if c == '#'
+        i += 1
+      end
+      width_text = ''
+      while i < format.bytesize && format.getbyte(i) >= 48 && format.getbyte(i) <= 57
+        width_text += format[i, 1]
+        i += 1
+      end
+      width = width_text.empty? ? nil : width_text.to_i
+      raise Errno::ERANGE, 'Result too large - strftime' if width && width > 1000000
+      colons = 0
+      while format[i, 1] == ':'
+        colons += 1
+        i += 1
+      end
+      modifier = ['E', 'O'].include?(format[i, 1]) ? format[i, 1] : nil
+      i += 1 if modifier
+      code = i >= format.size ? nil : format[i, 1]
+      raise ArgumentError, "invalid format: #{format}" if code.nil? && colons == 0 && !['E', 'O'].include?(format[i - 1, 1])
+      i += 1
+      allowed = modifier.nil? || (modifier == 'E' ? ['c', 'C', 'x', 'X', 'y', 'Y'] : ['d', 'e', 'H', 'I', 'm', 'M', 'S', 'u', 'U', 'V', 'w', 'W', 'y']).include?(code)
+      allowed = false if colons > 0 && code != 'z'
+      text, default_width, default_pad = allowed ? __directive(code, width, colons) : [nil, 0, ' ']
+      if text.nil?
+        out += format[start, i - start]
+        next
+      end
+      text = text.upcase if upper
+      if swap
+        text = text.swapcase if ['p', 'P', 'Z'].include?(code)
+        text = text.upcase if ['a', 'A', 'b', 'B', 'h'].include?(code)
+      end
+      if code == 'z' && allowed && colons <= 3
+        sign = text[0, 1]
+        sign = '-' if utc? && flag == '-'
+        rest = text[1, text.size - 1]
+        rest = rest[1, rest.size - 1] if flag == '_' && rest.start_with?('0')
+        text = sign + rest
+        w = width || (colons == 0 ? 5 : (colons == 1 ? 6 : (colons == 2 ? 9 : text.size)))
+        pad = flag == '_' ? ' ' : '0'
+        if text.size < w
+          text = pad == '0' ? sign + pad * (w - text.size) + rest : pad * (w - text.size) + text
+        end
+        out += text
+        next
+      end
+      if text.empty?
+        next
+      end
+      if flag != '-' || (width && ['c', 'D', 'F', 'r', 'R', 'T', 'v', 'x', 'X'].include?(code))
+        w = width || default_width
+        w += 1 if width.nil? && ['Y', 'G'].include?(code) && text.start_with?('-')
+        pad = flag == '_' ? ' ' : (flag == '0' ? '0' : default_pad)
+        if w && text.bytesize < w
+          if pad == '0' && ['-', '+'].include?(text[0, 1])
+            text = text[0, 1] + pad * (w - text.bytesize) + text[1, text.bytesize - 1]
+          else
+            text = pad * (w - text.bytesize) + text
+          end
+        end
+      end
+      out += text
+    end
+    out.force_encoding(encoding)
+  end
+
+  private :__strftime
+  private
+
+  def _dump(depth = nil)
+    t = getutc
+    y = t.year
+    extension = nil
+    if y < 1900
+      extension = 1900 - y
+      y = 1900
+    elsif y > 67435
+      extension = y - 67435
+      y = 67435
+    end
+    a = (1 << 31) | ((utc? ? 1 : 0) << 30) | ((y - 1900) << 14) | ((t.mon - 1) << 10) | (t.mday << 5) | t.hour
+    b = (t.min << 26) | (t.sec << 20) | usec
+    out = ''.b
+    [a, b].each do |word|
+      4.times do
+        out += (word & 255).chr
+        word >>= 8
+      end
+    end
+    if extension
+      bytes = ''.b
+      while extension > 0
+        bytes += (extension & 255).chr
+        extension >>= 8
+      end
+      n = bytes.size
+      if n < 123
+        out += (n + 5).chr
+      else
+        packed = ''.b
+        while n > 0
+          packed += (n & 255).chr
+          n >>= 8
+        end
+        out += packed.size.chr + packed
+      end
+      out += bytes
+    end
+    out
+  end
+  def __check_frozen
+    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+  end
+  def __float(seconds)
+    return seconds.to_f if seconds.denominator == 1 && seconds * 1000000000 >= -(2**62) && seconds * 1000000000 < 2**62
+    nanos = seconds * 1000000000
+    nanos.denominator == 1 ? nanos.to_f / 1000000000.0 : seconds.to_f
+  end
+  def __custom_zone?
+    !@zone_mode.nil? && @zone_mode != true && !(Numeric === @zone_mode)
+  end
+  def __keywords(options)
+    unknown = options.keys - [:in]
+    unless unknown.empty?
+      raise ArgumentError, "unknown keyword#{unknown.size > 1 ? 's' : ''}: #{unknown.map { |k| k.inspect }.join(', ')}"
+    end
+    options[:in]
+  end
+  def __ready
+    raise TypeError, 'uninitialized Time' if @seconds.nil?
+  end
+  def __zone_mode
+    __ready
+    @zone_mode
+  end
+  def __set(seconds, mode)
+    @calendar_unknown = [false]
+    @owner = self
+    @seconds = seconds
+    @zone_mode = mode
+    self
+  end
+  def __exact(value)
+    return value if Integer === value || Rational === value
+    if Complex === value && value.imaginary != 0
+      raise RangeError, "can't convert #{value} into Rational"
+    end
+    unless value.nil? || String === value
+      if value.respond_to?(:to_r)
+        r = value.to_r
+        return r if value.respond_to?(:to_int) && (Integer === r || Rational === r)
+      elsif value.respond_to?(:to_int)
+        r = value.to_int
+        return r if Integer === r
+      end
+    end
+    raise TypeError, "can't convert #{Primitive.type_name(value)} into an exact number"
+  end
+  def __copy_at(seconds, mode = @zone_mode)
+    __ready
+    self.class.allocate.send(:__set, seconds, mode)
+  end
+  def initialize_copy(other)
+    return self if equal?(other)
+    __check_frozen
+    raise TypeError, 'initialize_copy should take same class object' unless self.class == other.class
+    raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+    __set(other.to_r, other.send(:__zone_mode))
+  end
+  def __round_time(digits, how)
+    digits = digits.nil? ? 0 : Primitive.to_long(digits)
+    raise ArgumentError, 'negative ndigits given' if digits < 0
+    return __copy_at(@seconds) if digits > 1000
+    scale = 10 ** digits
+    v = @seconds * scale
+    # Time rounds half seconds toward the future, including before the epoch.
+    n = how == :round ? (v + Rational(1, 2)).floor : v.send(how)
+    Time.allocate.send(:__set, Rational(n, scale), @zone_mode)
+  end
+  def __offset(z, validate = true)
+    return nil if z.nil?
+    return z if z.respond_to?(:utc_to_local) || z.respond_to?(:local_to_utc)
+    original = z
+    if String === z || z.respond_to?(:to_str)
+      z = Primitive.to_string(z)
+      return true if z.upcase == 'UTC' || z == 'Z'
+      if z.size == 1
+        n = z.ord
+        return (n - 64) * 3600 if n >= 65 && n <= 73
+        return (n - 65) * 3600 if n >= 75 && n <= 77
+        return (77 - n) * 3600 if n >= 78 && n <= 89
+      end
+      if /\A[+-]\d\d(?::?\d\d(?::?\d\d)?)?\z/ =~ z
+        s = z[1, z.size - 1].split(':').join
+        h = s[0, 2].to_i
+        m = s.size >= 4 ? s[2, 2].to_i : 0
+        sec = s.size >= 6 ? s[4, 2].to_i : 0
+        if m < 60 && sec < 60
+          n = h * 3600 + m * 60 + sec
+          return true if n == 0 && z.start_with?('-')
+          n = -n if z.start_with?('-')
+          raise ArgumentError, 'utc_offset out of range' if validate && (n <= -86400 || n >= 86400)
+          return n
+        end
+      end
+      raise ArgumentError, '"+HH:MM", "-HH:MM", "UTC" or "A".."I","K".."Z" expected for utc_offset: ' + original.to_s
+    end
+    n = __exact(z)
+    raise ArgumentError, 'utc_offset out of range' if validate && (n <= -86400 || n >= 86400)
+    n
+  end
+  def __days(y, m, d)
+    y -= 1 if m <= 2
+    era = y.div(400)
+    yo = y - era * 400
+    mp = m + (m > 2 ? -3 : 9)
+    era * 146097 + yo * 365 + yo.div(4) - yo.div(100) + (153 * mp + 2).div(5) + d - 1 - 719468
+  end
+  def __civil(days)
+    z = days + 719468
+    era = z.div(146097)
+    doe = z - era * 146097
+    yo = (doe - doe.div(1460) + doe.div(36524) - doe.div(146096)).div(365)
+    y = yo + era * 400
+    dy = doe - (365 * yo + yo.div(4) - yo.div(100))
+    mp = (5 * dy + 2).div(153)
+    d = dy - (153 * mp + 2).div(5) + 1
+    m = mp + (mp < 10 ? 3 : -9)
+    y += 1 if m <= 2
+    [y, m, d]
+  end
+  def __local_seconds
+    __ready
+    @seconds + utc_offset
+  end
+  def __parts
+    n = __local_seconds.floor
+    __civil(n.div(86400)) + [n.div(3600) % 24, n.div(60) % 60, n % 60]
+  end
+  def __host_stamp(seconds = @seconds)
+    n = seconds.floor * 1000000000
+    # CRuby uses the earliest standard-time rule before the system transition table.
+    return -2208960000000000000 if seconds < -2717650800
+    return n if n >= -9223372036854775808 && n <= 9223372036854775807
+    # Map distant dates to the same Gregorian calendar in the host clock range.
+    y, m, d = __civil(seconds.floor.div(86400))
+    if y < 1900
+      y = 1800
+    else
+      weekday = __days(y, 1, 1) % 7
+      leap = __days(y + 1, 1, 1) - __days(y, 1, 1)
+      y = 2010
+      y += 1 until __days(y, 1, 1) % 7 == weekday && __days(y + 1, 1, 1) - __days(y, 1, 1) == leap
+    end
+    (__days(y, m, d) * 86400 + seconds.floor % 86400) * 1000000000
+  end
+  def __component(v, default, bits = nil)
+    return default if v.nil?
+    n = String === v ? Integer(v, 10) : Primitive.to_int(v)
+    raise ArgumentError, 'argument out of range' if bits && (n < 0 || n >= 2 ** bits)
+    n
+  end
+  def __calendar_args(args, mode)
+    unless (args.size >= 1 && args.size <= 8) || args.size == 10
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..8)"
+    end
+    dst = nil
+    if args.size == 10
+      dst = !!args[8]
+      a = [args[5], args[4], args[3], args[2], args[1], args[0]]
+    else
+      a = args[0, 6]
+    end
+    __calendar(a[0], a[1], a[2], a[3], a[4], a[5], mode == true ? 'UTC' : nil, args.size == 7 ? args[6] : nil, dst)
+    @calendar_unknown[0] = false
+    self
+  end
+  def __calendar(y, m, d, h, mi, s, z, us = nil, dst = nil)
+    if z == :dst || z == :std
+      dst = z == :dst
+      z = nil
+    end
+    y.to_i if Float === y && !y.finite?
+    y = String === y ? Integer(y, 10) : (Integer === y ? y : Primitive.to_long(y))
+    if String === m || (!m.nil? && m.respond_to?(:to_str))
+      m = Primitive.to_string(m)
+      names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+      idx = names.index(m.downcase)
+      m = idx ? idx + 1 : __component(m, 1, 4)
+    else
+      m = __component(m, 1, 4)
+    end
+    d = __component(d, 1, 5)
+    h = __component(h, 0, 5)
+    mi = __component(mi, 0, 6)
+    if !us.nil?
+      s = __component(s, 0, 6)
+      us = Integer(us, 10) if String === us
+      us = __exact(us)
+      microseconds = us
+      s += us / Rational(1000000) if us >= 0 && us < 1000000
+    else
+      s = s.nil? ? 0 : (String === s ? Integer(s, 10) : __exact(s))
+      Primitive.to_long(s.floor) if s.floor < -(2**63) || s.floor >= 2**63
+      raise ArgumentError, 'argument out of range' if s.floor < 0 || s.floor >= 64
+    end
+    # Timezone objects are converted only after calendar validation.
+    deferred_zone = !z.nil? && !(String === z) && !(Integer === z)
+    mode = if deferred_zone
+      z
+    else
+      __offset(z, false)
+    end
+    raise ArgumentError, 'mon out of range' unless m >= 1 && m <= 12
+    raise ArgumentError, 'mday out of range' unless d >= 1 && d <= 31
+    raise ArgumentError, 'hour out of range' unless h >= 0 && h <= 24
+    raise ArgumentError, 'min out of range' unless mi >= 0 && mi <= (h == 24 ? 0 : 59)
+    raise ArgumentError, 'sec out of range' unless s.floor >= 0 && s.floor <= (h == 24 ? 0 : 60)
+    raise ArgumentError, 'subsecx out of range' if microseconds && (microseconds < 0 || microseconds >= 1000000)
+    raise ArgumentError, 'utc_offset out of range' if !deferred_zone && Numeric === mode && (mode <= -86400 || mode >= 86400)
+    raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+    mode = __offset(z, false) if deferred_zone
+    raise ArgumentError, 'utc_offset out of range' if Numeric === mode && (mode <= -86400 || mode >= 86400)
+    wall = __days(y, m, d) * 86400 + h * 3600 + mi * 60 + s
+    if mode.nil?
+      off = Primitive.time_offset(nil, __host_stamp(wall))
+      candidate = wall - off
+      off2 = Primitive.time_offset(nil, __host_stamp(candidate))
+      if off != off2
+        other = wall - off2
+        # A gap moves forward; an overlap prefers the later instant.
+        valid = other + Primitive.time_offset(nil, __host_stamp(other)) == wall
+        candidate = valid ? other : [candidate, other].max
+      end
+      # Resolve repeated autumn hours using the requested DST bit, default standard time.
+      [candidate - 3600, candidate + 3600].each do |other|
+        other_off = Primitive.time_offset(nil, __host_stamp(other))
+        if other + other_off == wall
+          candidate = dst == true ? [candidate, other].min : [candidate, other].max
+        end
+      end
+      raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+      __set(candidate, nil)
+    elsif mode != true && !(Numeric === mode)
+      raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+      __exact(mode) unless mode.respond_to?(:local_to_utc)
+      utc = mode.local_to_utc(Time.at(wall.floor, in: 'UTC'))
+      raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+      __set(utc.to_i + (wall - wall.floor), mode)
+    else
+      raise TypeError, "already initialized #{self.class}" if @owner.equal?(self)
+      __set(wall - (mode == true ? 0 : mode), mode)
+    end
+    @calendar_unknown[0] = true if mode == true || (!mode.nil? && !(Numeric === mode))
+    self
+  end
+  def __two_digits(text, at, name, bits)
+    digits = text[at, 2]
+    after = text.getbyte(at + 2)
+    unless digits && /\A\d\d\z/ =~ digits && !(after && after >= 48 && after <= 57)
+      before = text[at - 1, 1]
+      suffix = ['-', ':'].include?(before) ? " after '#{before}'" : ''
+      raise ArgumentError, "two digits #{name} is expected#{suffix}: #{text[at - 1, 11]}"
+    end
+    n = digits.to_i
+    raise ArgumentError, "#{name} out of range" if n >= 2 ** bits
+    n
+  end
+  def __parse(text, zone, precision)
+    precision = Primitive.to_long(precision) unless precision.nil? || Integer === precision
+    unless precision.nil?
+      raise RangeError, "bignum too big to convert into 'unsigned long long'" if precision < -(2**63) || precision >= 2**64
+      precision %= 2**64
+    end
+    if text.empty? || text.strip != text
+      raise ArgumentError, "can't parse: #{text.inspect}"
+    end
+    ym = /\A[+-]?(\d+)/.match(text)
+    raise ArgumentError, "can't parse: #{text.inspect}" unless ym
+    raise ArgumentError, "year must be 4 or more digits: #{ym[1]}" if ym[1].size < 4
+    at = ym[0].size
+    y = ym[0]
+    return __calendar(y, nil, nil, nil, nil, nil, zone) if at == text.size
+    mon = nil
+    day = nil
+    h = nil
+    mi = nil
+    sec = nil
+    if text[at, 1] == '-'
+      mon = __two_digits(text, at + 1, 'mon', 4)
+      at += 3
+      if text[at, 1] == '-'
+        day = __two_digits(text, at + 1, 'mday', 5)
+        at += 3
+        if [' ', 'T'].include?(text[at, 1]) && text.getbyte(at + 1) && text.getbyte(at + 1) >= 48 && text.getbyte(at + 1) <= 57
+          start = at + 1
+          h = __two_digits(text, at + 1, 'hour', 5)
+          at += 3
+          raise ArgumentError, "fraction hour is not supported: #{text[start, at - start + 1]}" if text[at, 1] == '.'
+          raise ArgumentError, "missing min part: #{text[start, at - start + 1]}" unless text[at, 1] == ':'
+          mi = __two_digits(text, at + 1, 'min', 6)
+          at += 3
+          raise ArgumentError, "fraction min is not supported: #{text[start, at - start + 1]}" if text[at, 1] == '.'
+          raise ArgumentError, "missing sec part: #{text[start, at - start + 1]}" unless text[at, 1] == ':'
+          sec = __two_digits(text, at + 1, 'sec', 6)
+          at += 3
+          if text[at, 1] == '.'
+            at += 1
+            fm = /\A\d+/.match(text[at, text.size - at])
+            p = precision.nil? ? (fm ? fm[0].size : 0) : precision
+            p = text.size if p < 0 || p > text.size
+            if !fm || p == 0
+              raise ArgumentError, "subsecond expected after dot: #{text[start, at - start + (at < text.size ? 1 : 0)]}"
+            end
+            fraction = fm[0][0, p]
+            sec += Rational(fraction.to_i, 10 ** fraction.size)
+            at += fm[0].size
+          end
+        end
+      end
+    end
+    rest = text[at, text.size - at].strip
+    if rest.empty?
+      raise ArgumentError, 'no time information' if h.nil?
+    else
+      tokens = rest.split(' ')
+      raise ArgumentError, "can't parse at: #{tokens[1, tokens.size - 1].join(' ')}" if tokens.size > 1
+      zone = rest
+    end
+    __calendar(y, mon, day, h, mi, sec, zone)
+  end
+  def __pad(n, width, pad = '0')
+    s = n.to_s
+    if s.start_with?('-') && pad == '0'
+      '-' + '0' * [width - s.size, 0].max + s[1, s.size - 1]
+    else
+      pad * [width - s.size, 0].max + s
+    end
+  end
+  def __zone_text(colons, seconds)
+    n = utc_offset.round
+    sign = n < 0 ? '-' : '+'
+    n = n.abs
+    h = __pad(n.div(3600), 2)
+    m = __pad(n.div(60) % 60, 2)
+    s = __pad(n % 60, 2)
+    return sign + h + ':' + m + ':' + s if colons == 2
+    return sign + h + (n % 3600 == 0 ? '' : ':' + m + (n % 60 == 0 ? '' : ':' + s)) if colons == 3
+    return sign + h + ':' + m if colons == 1
+    sign + h + m + (seconds && n % 60 != 0 ? s : '')
+  end
+  def __directive(c, width, colons)
+    p = __parts
+    weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+    months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+    n = nil
+    w = 2
+    pad = '0'
+    case c
+    when 'Y' then n = p[0]; w = 4
+    when 'C' then n = p[0].div(100)
+    when 'y' then n = p[0] % 100
+    when 'm' then n = p[1]
+    when 'd' then n = p[2]
+    when 'e' then n = p[2]; pad = ' '
+    when 'H' then n = p[3]
+    when 'k' then n = p[3]; pad = ' '
+    when 'I', 'l' then n = (p[3] + 11) % 12 + 1; pad = ' ' if c == 'l'
+    when 'M' then n = p[4]
+    when 'S' then n = p[5]
+    when 'j' then n = yday; w = 3
+    when 'w' then n = wday; w = 1
+    when 'u' then n = (wday + 6) % 7 + 1; w = 1
+    when 'U' then n = (yday + 6 - wday).div(7)
+    when 'W' then n = (yday + 6 - (wday + 6) % 7).div(7)
+    when 'G', 'g', 'V'
+      thursday = __local_seconds.floor.div(86400) + 3 - (wday + 6) % 7
+      iy = __civil(thursday)[0]
+      if c == 'G'; n = iy; w = 4
+      elsif c == 'g'; n = iy % 100
+      else; n = (thursday - __days(iy, 1, 1)).div(7) + 1
+      end
+    when 's' then n = to_i; w = 0
+    when 'L', 'N'
+      digits = width || (c == 'L' ? 3 : 9)
+      return [__pad((subsec * 10 ** digits).floor, digits), 0, '0']
+    when 'a' then return [weekdays[wday][0, 3], 0, ' ']
+    when 'A' then return [weekdays[wday], 0, ' ']
+    when 'b', 'h' then return [months[p[1] - 1][0, 3], 0, ' ']
+    when 'B' then return [months[p[1] - 1], 0, ' ']
+    when 'p' then return [p[3] < 12 ? 'AM' : 'PM', 0, ' ']
+    when 'P' then return [p[3] < 12 ? 'am' : 'pm', 0, ' ']
+    when 'z' then return [colons <= 3 ? __zone_text(colons, false) : nil, 0, '0']
+    when 'Z'
+      name = __custom_zone? ? (@zone_mode.respond_to?(:abbr) ? @zone_mode.abbr(getutc) : '') : (zone || '')
+      return [name, 0, ' ']
+    when '%' then return ['%', 0, ' ']
+    when 'n' then return ["\n", 0, ' ']
+    when 't' then return ["\t", 0, ' ']
+    when 'c' then return [strftime('%a %b %e %H:%M:%S %Y'), 0, ' ']
+    when 'D', 'x' then return [strftime('%m/%d/%y'), 0, ' ']
+    when 'F' then return [strftime('%Y-%m-%d'), 0, ' ']
+    when 'v' then return [strftime('%e-%^b-%Y'), 0, ' ']
+    when 'r' then return [strftime('%I:%M:%S %p'), 0, ' ']
+    when 'R' then return [strftime('%H:%M'), 0, ' ']
+    when 'T', 'X' then return [strftime('%H:%M:%S'), 0, ' ']
+    else return [nil, 0, ' ']
+    end
+    [n.to_s, w, pad]
+  end
+end
+"##

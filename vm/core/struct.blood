@@ -1,16 +1,406 @@
-/// `Struct`. Still to be written.
+/// Struct classes keep immutable member metadata; each slot is a hidden ivar on the instance.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum StructFn { Todo }
+pub enum StructFn { Pair, Lookup, Accessor(u64), Writer(u64), ClassInspect, CheckFrozen, Create, Members, ClassMembers, Keyword, Get, Set, At, Put, Length, ToA, Copy, Inspect, Equal, Eql, Hash, Keys }
 
-pub fn StructFn.define(mut vm: Vm) {}
+pub fn StructFn.define(mut vm: Vm) {
+    let c = Cls.STRUCT
+    vm.heap.classes[vm.class_at(c)].alloc = .None
+    vm.def_primitive("struct_pair", .Struct(.Pair))
+    vm.def_primitive("struct_lookup", .Struct(.Lookup))
+    vm.def_primitive("struct_get", .Struct(.Get))
+    vm.def_primitive("struct_frozen", .Struct(.CheckFrozen))
+    vm.def_primitive("struct_create", .Struct(.Create))
+    vm.def_primitive("struct_at", .Struct(.At))
+    vm.def_primitive("struct_put", .Struct(.Put))
+    vm.def_primitive("struct_members", .Struct(.Members))
+    vm.def_primitive("struct_length", .Struct(.Length))
+    vm.def(c, "[]", .Struct(.Get), 1, 1)
+    vm.def(c, "[]=", .Struct(.Set), 2, 2)
+    vm.def(c, "members", .Struct(.Members), 0, 0)
+    vm.def(c, "size", .Struct(.Length), 0, 0)
+    vm.def(c, "length", .Struct(.Length), 0, 0)
+    for name in ["to_a", "values", "deconstruct"] { vm.def(c, name, .Struct(.ToA), 0, 0) }
+    for name in ["inspect", "to_s"] { vm.def(c, name, .Struct(.Inspect), 0, 0) }
+    vm.def(c, "==", .Struct(.Equal), 1, 1)
+    vm.def(c, "eql?", .Struct(.Eql), 1, 1)
+    vm.def(c, "hash", .Struct(.Hash), 0, 0)
+    vm.def(c, "deconstruct_keys", .Struct(.Keys), 1, 1)
+    vm.def_private(c, "initialize_copy", .Struct(.Copy), 1, 1)
+}
 
-pub const STRUCT_RUBY: str = ""
+pub const STRUCT_RUBY: str = r##"
+class Struct
+  include Enumerable
+  def self.new(*members, keyword_init: nil, &block)
+    klass = Primitive.struct_create(self, members, keyword_init)
+    send(:inherited, klass)
+    klass.class_eval(&block) if block
+    klass
+  end
+
+  def initialize(*args, **keywords)
+    Primitive.struct_frozen(self)
+    names = Primitive.struct_members(self)
+    mode = self.class.keyword_init?
+    if mode == true
+      args << keywords unless keywords.empty?
+      if args.size > 1 || (args.size == 1 && !args[0].is_a?(Hash))
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)"
+      end
+      keywords = args.empty? ? {} : args[0]
+    elsif mode == false
+      args << keywords unless keywords.empty?
+      keywords = nil
+    elsif args.empty? && !keywords.empty?
+    else
+      args << keywords unless keywords.empty?
+      keywords = nil
+    end
+    if keywords
+      i = 0
+      while i < names.size
+        Primitive.struct_put(self, i, nil)
+        i += 1
+      end
+      unknown = []
+      keywords.each_pair do |key, value|
+        name = key.is_a?(String) ? key.to_sym : key
+        index = names.index(name)
+        if index
+          Primitive.struct_put(self, index, value)
+        else
+          unknown << key.to_s
+        end
+      end
+      raise ArgumentError, 'unknown keywords: ' + unknown.join(', ') unless unknown.empty?
+    else
+      raise ArgumentError, 'struct size differs' if args.size > names.size
+      i = 0
+      while i < names.size
+        Primitive.struct_put(self, i, args[i])
+        i += 1
+      end
+    end
+    nil
+  end
+
+  def each
+    return to_enum(__callee__) { Primitive.struct_length(self) } unless block_given?
+    i = 0
+    while i < Primitive.struct_length(self)
+      yield Primitive.struct_at(self, i)
+      i += 1
+    end
+    self
+  end
+
+  def each_pair
+    return to_enum(__callee__) { Primitive.struct_length(self) } unless block_given?
+    names = Primitive.struct_members(self)
+    i = 0
+    while i < names.size
+      yield [names[i], Primitive.struct_at(self, i)]
+      i += 1
+    end
+    self
+  end
+
+  def select
+    return to_enum(__callee__) { Primitive.struct_length(self) } unless block_given?
+    out = []
+    i = 0
+    while i < Primitive.struct_length(self)
+      out << Primitive.struct_at(self, i) if yield Primitive.struct_at(self, i)
+      i += 1
+    end
+    out
+  end
+  alias filter select
+
+  def to_h
+    out = {}
+    names = Primitive.struct_members(self)
+    i = 0
+    while i < names.size
+      key = names[i]
+      value = Primitive.struct_at(self, i)
+      if block_given?
+        pair = yield(key, value)
+        pair = Primitive.struct_pair(pair)
+        out[pair[0]] = pair[1]
+      else
+        out[key] = value
+      end
+      i += 1
+    end
+    out
+  end
+
+  def dig(key, *rest)
+    value = Primitive.struct_lookup(self, key)
+    return value if rest.empty? || value.nil?
+    unless value.respond_to?(:dig)
+      raise TypeError, "#{value.class} does not have #dig method"
+    end
+    value.dig(*rest)
+  end
+
+  def values_at(*indices)
+    out = []
+    indices.each do |index|
+      if index.is_a?(Range)
+        first = index.begin.nil? ? 0 : Primitive.to_long(index.begin)
+        last = index.end.nil? ? -1 : Primitive.to_long(index.end)
+        n = Primitive.struct_length(self)
+        first += n if first < 0
+        raise RangeError, "#{index.inspect} out of range" if first < 0
+        last += n if last < 0
+        last -= 1 if index.exclude_end? && !index.end.nil?
+        raise ArgumentError, 'argument too big' if last - first + 1 > 4294967295 - out.size
+        while first <= last
+          out << (first < n ? Primitive.struct_at(self, first) : nil)
+          first += 1
+        end
+      else
+        out << Primitive.struct_get(self, Primitive.to_long(index))
+      end
+    end
+    out
+  end
+  private :initialize
+end
+"##
+
+priv fn struct_metadata(mut vm: Vm, class: u32) -> Val {
+    let c = class
+    let key = vm.symbols.intern("struct_members")
+    while c != NONE {
+        let found = vm.ivar_get(.Obj(c), key)
+        if !(found is .Undef) { return found }
+        c = vm.heap.classes[vm.class_at(c)].superclass
+    }
+    .Nil
+}
+
+priv fn struct_slot(mut vm: Vm, me: Val, i: u64) -> Val { vm.ivar_get(me, vm.symbols.intern("struct_slot_$i")).or_nil() }
+priv fn struct_store(mut vm: Vm, me: Val, i: u64, value: Val) { vm.ivar_set(me, vm.symbols.intern("struct_slot_$i"), value) }
+
+priv fn struct_position(mut vm: Vm, me: Val, key: Val, strict: bool) -> Option<u64> needs { Host } fails { Unwind } {
+    let names = vm.list_items(struct_metadata(mut vm, vm.class_of(me)))
+    if key is .Sym(_) || vm.heap.body(key) is .String(_) {
+        let id = vm.to_name(key)?
+        for i in 0..names.len() { if names[i].same(.Sym(id)) { return .Some(i) } }
+        if strict { fail vm.name_error(Cls.NAME_ERROR, "no member '${vm.symbols.text(id)}' in struct", id, me) }
+        return .None
+    }
+    let original = vm.to_i64(key)?
+    let index = if original < 0 { original + names.len().to_i64() } else { original }
+    if index >= 0 && index < names.len().to_i64() { return .Some(index.to_u64()) }
+    if strict {
+        fail vm.raise(Cls.INDEX_ERROR, "offset $original too ${if original < 0 { "small" } else { "large" }} for struct(size:${names.len()})")
+    }
+    .None
+}
 
 pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .Pair {
+        let list = vm.array_or_undef(me)?
+        if list is .Undef { fail vm.raise(Cls.TYPE_ERROR, "wrong element type ${vm.type_text(me)} (expected array)") }
+        let n = vm.list_items(list).len()
+        if n != 2 { fail vm.raise(Cls.ARGUMENT_ERROR, "element has wrong array length (expected 2, was $n)") }
+        return list
     }
+    if f is .Lookup {
+        let pos = struct_position(mut vm, me, first, false)?
+        return if pos is .Some(i) { struct_slot(mut vm, me, i) } else { .Nil }
+    }
+    if f is .CheckFrozen { struct_frozen(mut vm, me)?; return me }
+    if f is .Accessor(i) { return struct_slot(mut vm, me, i) }
+    if f is .Writer(i) { struct_frozen(mut vm, me)?; struct_store(mut vm, me, i, first); return first }
+    if f is .ClassInspect {
+        let .Obj(c) = me else { return .Nil }
+        let out = vm.class_name(c)
+        if vm.ivar_get(me, vm.symbols.intern("struct_keyword")).truthy() { out.push_str("(keyword_init: true)") }
+        let named = !vm.heap.classes[vm.class_at(c)].name.is_empty()
+        return vm.heap.new_string(Cls.STRING, RString { encoding: if named { symbol_encoding(out) } else { .Binary }, bytes: out })
+    }
+    if f is .Create {
+        let inputs = vm.list_items(first)
+        for input in inputs { vm.root(input) }
+        let start: u64 = if inputs.len() > 0 && !(inputs[0] is .Sym(_)) { 1 } else { 0 }
+        let names: Vec<Val> = []
+        for i in start..inputs.len() {
+            let id = vm.to_name(inputs[i])?
+            let text = vm.symbols.text(id)
+            if text.ends_with("=") && !text.contains(" ") && text != "==" && text != "===" && text != "!=" && text != "<=" && text != ">=" && text != "=" && text != "[]=" { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid struct member: $text") }
+            if (names.any { v => v.same(.Sym(id)) }) { fail vm.raise(Cls.ARGUMENT_ERROR, "duplicate member: $text") }
+            names.push(.Sym(id))
+        }
+        let .Obj(parent) = me else { return .Nil }
+        let c = vm.new_class(parent)
+        vm.heap.classes[vm.class_at(c)].alloc = .Object
+        let made = Val.Obj(c)
+        vm.root(made)
+        vm.ivar_set(made, vm.symbols.intern("struct_members"), vm.new_array(names.clone()))
+        for i in 0..names.len() {
+            if names[i] is .Sym(id) {
+                let name = vm.symbols.text(id)
+                if match name { "" | "+" | "-" | "*" | "/" | "%" | "**" | "<" | ">" | "<=" | ">=" | "<=>" | "==" | "===" | "!=" | "=~" | "!~" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!" | "+@" | "-@" | "`" | "=" => true, _ => false } {
+                    fail vm.name_error(Cls.NAME_ERROR, "cannot make operator ID :$name attrset", id, made)
+                }
+                vm.def(c, name, .Struct(.Accessor(i)), 0, 0)
+                vm.def(c, if name == "[]" || name == "[]=" { "[]=" } else { "$name=" }, .Struct(.Writer(i)), 1, 1)
+            }
+        }
+        vm.def_single(c, "inspect", .Struct(.ClassInspect), 0, 0)
+        let mode = vm.arg(args, 1)
+        vm.ivar_set(made, vm.symbols.intern("struct_keyword"), if mode.truthy() { .True } else { mode })
+        vm.def_keywords(vm.singleton_class(made), "new", .Class(.New), 0, NONE)
+        vm.def_keywords(vm.singleton_class(made), "[]", .Class(.New), 0, NONE)
+        vm.def_single(c, "members", .Struct(.ClassMembers), 0, 0)
+        vm.def_single(c, "keyword_init?", .Struct(.Keyword), 0, 0)
+        if start == 1 && !(inputs[0] is .Nil) {
+            let name = vm.to_str(inputs[0])?
+            let id = vm.to_name(name)?
+            let text = vm.symbols.text(id)
+            if !is_attribute_name(text) || text.byte(0) < 'A' || text.byte(0) > 'Z' { fail vm.name_error(Cls.NAME_ERROR, "identifier $text needs to be constant", id, me) }
+            vm.set_const(parent, id, made)
+        }
+        return made
+    }
+    if f is .ClassMembers { return vm.new_array(vm.list_items(struct_metadata(mut vm, if me is .Obj(c) { c } else { Cls.STRUCT }))) }
+    if f is .Keyword {
+        let c = if me is .Obj(c) { c } else { Cls.STRUCT }
+        let key = vm.symbols.intern("struct_keyword")
+        let above = c
+        while above != NONE {
+            let found = vm.ivar_get(.Obj(above), key)
+            if !(found is .Undef) { return found }
+            above = vm.heap.classes[vm.class_at(above)].superclass
+        }
+        return .Nil
+    }
+    let names = vm.list_items(struct_metadata(mut vm, vm.class_of(me)))
+    match f {
+        .Members => vm.new_array(names),
+        .Length => .Int(names.len().to_i64()),
+        .At => { let i = vm.to_i64(first)?; if i < 0 || i >= names.len().to_i64() { .Nil } else { struct_slot(mut vm, me, i.to_u64()) } },
+        .Put => {
+            struct_frozen(mut vm, me)?
+            let i = vm.to_i64(first)?
+            if i >= 0 && i < names.len().to_i64() { struct_store(mut vm, me, i.to_u64(), vm.arg(args, 1)) }
+            vm.arg(args, 1)
+        },
+        .Get | .Set => {
+            let .Some(i) = struct_position(mut vm, me, first, true)? else { return .Nil }
+            if f is .Get { return struct_slot(mut vm, me, i) }
+            struct_frozen(mut vm, me)?
+            struct_store(mut vm, me, i, vm.arg(args, 1))
+            vm.arg(args, 1)
+        },
+        .ToA => {
+            let values: Vec<Val> = []
+            for i in 0..names.len() { values.push(struct_slot(mut vm, me, i)) }
+            vm.new_array(values)
+        },
+        .Copy => {
+            if me.same(first) { return me }
+            struct_frozen(mut vm, me)?
+            if vm.class_of(me) != vm.class_of(first) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            for i in 0..names.len() { struct_store(mut vm, me, i, struct_slot(mut vm, first, i)) }
+            me
+        },
+        .Keys => {
+            let keys = if first is .Nil { names.clone() } else {
+                if !(vm.heap.body(first) is .Array(_)) { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.class_text(vm.class_of(first))} (expected Array or nil)") }
+                vm.list_items(first)
+            }
+            let out = vm.new_hash()
+            vm.root(out)
+            if keys.len() > names.len() { return out }
+            for key in keys { vm.root(key) }
+            for key in keys {
+                let .Some(i) = struct_position(mut vm, me, key, false)? else { break }
+                vm.hash_set(out, key, struct_slot(mut vm, me, i))?
+            }
+            out
+        },
+        .Equal | .Eql => {
+            if me.same(first) { return .True }
+            if vm.class_of(me) != vm.class_of(first) { return .False }
+            if !vm.start_visit(me, first)? { return .True }
+            let same = true
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() {
+                    let a = struct_slot(mut vm, me, i)
+                    let b = struct_slot(mut vm, first, i)
+                    if !(if f is .Equal { vm.equal(a, b)? } else { vm.eql(a, b)? }) { same = false; break }
+                }
+            }
+            vm.end_visit()
+            result?
+            Val.bool(same)
+        },
+        .Hash => {
+            if !vm.start_visit(me, me)? { return .Int(0) }
+            let code = vm.class_of(me).to_u64()
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() { code = code.wrapping_mul(31).wrapping_add(vm.hash_code(struct_slot(mut vm, me, i))?) }
+            }
+            vm.end_visit()
+            result?
+            .Int((code & 0x7fff_ffff_ffff_ffff).to_i64())
+        },
+        .Inspect => {
+            let class = vm.class_text(vm.class_of(me))
+            let out: Vec<u8> = b"#<struct"
+            let encoding: ruby.text.Encoding = .Binary
+            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding }) }
+            if !class.starts_with("#") { out.push_str(" $class") }
+            let result: Result<(), Unwind> = try {
+                for i in 0..names.len() {
+                    out.push_str(if i == 0 { " " } else { ", " })
+                    if names[i] is .Sym(id) {
+                        let text = vm.symbols.text(id)
+                        let key = inspect_key(std.bytes.of_str(text))
+                        let simple = !text.ends_with("?") && !text.ends_with("!") && key.len() == text.len() + 2 && key.view_of()[0..text.len()] == std.bytes.of_str(text).view_of()
+                        out.push_bytes(if simple { std.bytes.of_str(text) } else { inspect_symbol(std.bytes.of_str(text)) })
+                    }
+                    out.push('=')
+                    let value = struct_slot(mut vm, me, i)
+                    let rendered = vm.call(value, Id.INSPECT, [])?
+                    vm.root(rendered)
+                    let rendered = vm.to_s(rendered)?
+                    vm.root(rendered)
+                    if vm.heap.body(rendered) is .String(at) {
+                        encoding = ruby.text.join_encoding(out, encoding, vm.heap.strings[at].bytes, vm.heap.strings[at].encoding) catch { e => fail vm.ruby_error(e) }
+                        out.push_bytes(vm.heap.strings[at].bytes)
+                    }
+                }
+            }
+            vm.end_visit()
+            result?
+            out.push('>')
+            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding })
+        },
+        _ => .Nil,
+    }
+}
+
+/// Frozen errors use Struct's structural representation, including for subclasses overriding inspect.
+priv fn struct_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } {
+    if me is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
+    let at = vm.ex.stack.len()
+    vm.ex.stack.push(me)
+    let result: Result<Val, Unwind> = try StructFn.run(.Inspect, mut vm, Args { at, count: 0, keywords: false, block: .None })
+    vm.ex.stack.truncate(at)
+    let text = std.text.from_utf8_lossy(vm.bytes_of(result?))
+    let class = vm.class_text(vm.class_of(me))
+    let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
+    fail u
 }

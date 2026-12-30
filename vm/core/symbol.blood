@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum SymbolFn { Match, ToS, Name, Inspect, ToSym, ToProc, Length, Compare, Equal, Aref, Succ, Upcase, Downcase, Capitalize, IsEmpty, Hash, StartWith, EndWith }
+pub enum SymbolFn { Match, ToS, Name, Inspect, ToSym, ToProc, Length, Compare, Equal, Aref, Succ, Upcase, Downcase, Capitalize, IsEmpty, Hash, StartWith, EndWith, Swapcase, Casecmp, CaseEqual, Encoding, All, MatchM, IsMatch }
 
 pub fn SymbolFn.define(mut vm: Vm) {
     let c = Cls.SYMBOL
@@ -10,6 +10,7 @@ pub fn SymbolFn.define(mut vm: Vm) {
     vm.def(c, "id2name", .Symbol(.ToS), 0, 0)
     vm.def(c, "name", .Symbol(.Name), 0, 0)
     vm.def(c, "inspect", .Symbol(.Inspect), 0, 0)
+    vm.def(c, "intern", .Symbol(.ToSym), 0, 0)
     vm.def(c, "to_sym", .Symbol(.ToSym), 0, 0)
     vm.def(c, "to_proc", .Symbol(.ToProc), 0, 0)
     vm.def(c, "length", .Symbol(.Length), 0, 0)
@@ -19,45 +20,219 @@ pub fn SymbolFn.define(mut vm: Vm) {
     vm.def(c, "===", .Symbol(.Equal), 1, 1)
     vm.def(c, "=~", .Symbol(.Match), 1, 1)
     vm.def(c, "[]", .Symbol(.Aref), 1, 2)
+    vm.def(c, "slice", .Symbol(.Aref), 1, 2)
+    vm.def(c, "next", .Symbol(.Succ), 0, 0)
     vm.def(c, "succ", .Symbol(.Succ), 0, 0)
-    vm.def(c, "upcase", .Symbol(.Upcase), 0, 0)
-    vm.def(c, "downcase", .Symbol(.Downcase), 0, 0)
-    vm.def(c, "capitalize", .Symbol(.Capitalize), 0, 0)
+    vm.def(c, "upcase", .Symbol(.Upcase), 0, NONE)
+    vm.def(c, "downcase", .Symbol(.Downcase), 0, NONE)
+    vm.def(c, "capitalize", .Symbol(.Capitalize), 0, NONE)
+    vm.def(c, "swapcase", .Symbol(.Swapcase), 0, NONE)
+    vm.def(c, "casecmp", .Symbol(.Casecmp), 1, 1)
+    vm.def(c, "casecmp?", .Symbol(.CaseEqual), 1, 1)
+    vm.def(c, "encoding", .Symbol(.Encoding), 0, 0)
+    vm.def_primitive("symbol_all_symbols", .Symbol(.All))
+    vm.def(c, "match?", .Symbol(.IsMatch), 1, 2)
+    vm.def_primitive("symbol_match", .Symbol(.MatchM))
     vm.def(c, "empty?", .Symbol(.IsEmpty), 0, 0)
     vm.def(c, "hash", .Symbol(.Hash), 0, 0)
     vm.def(c, "start_with?", .Symbol(.StartWith), 0, NONE)
     vm.def(c, "end_with?", .Symbol(.EndWith), 0, NONE)
 }
 
-pub const SYMBOL_RUBY: str = ""
+pub const SYMBOL_RUBY: str = r##"
+class Symbol
+  def self.all_symbols
+    Primitive.symbol_all_symbols(self)
+  end
+
+  def match(pattern, offset = 0)
+    result = Primitive.symbol_match(self, pattern, offset)
+    result && block_given? ? yield(result) : result
+  end
+end
+"##
 
 pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let id = if me is .Sym(id) { id } else { 0 }
     let other = vm.arg(args, 0)
     match f {
-        .ToS | .Name => {
-            // Frozen since 4.1.
-            let s = vm.new_ascii(vm.symbols.name(id).to_vec())
-            vm.heap.freeze(s)
-            s
+        .ToS | .Name => symbol_string(mut vm, id)?,
+        .ToProc => symbol_proc(mut vm, id)?,
+        .Inspect => {
+            let name = vm.symbols.name(id).to_vec()
+            let encoding = if ruby.text.is_plain_symbol(name, symbol_encoding(name)) { symbol_encoding(name) } else { ruby.text.Encoding.Utf8 }
+            vm.heap.new_string(Cls.STRING, RString { bytes: inspect_symbol(name), encoding })
         },
-        .Inspect => vm.new_bytes(inspect_symbol(vm.symbols.name(id))),
+        .Encoding => vm.encoding_val(symbol_encoding(vm.symbols.name(id))),
+        .All => {
+            let out: Vec<Val> = []
+            for i in 0..vm.symbols.len() { out.push(.Sym(i.to_u32())) }
+            vm.new_array(out)
+        },
+        .Casecmp | .CaseEqual => {
+            let .Sym(o) = other else { return .Nil }
+            let left = vm.symbols.name(id).to_vec()
+            let right = vm.symbols.name(o).to_vec()
+            let enc = symbol_encoding(left)
+            let enc2 = symbol_encoding(right)
+            if f is .CaseEqual {
+                let equal = ruby.text.equal_ignoring_case(left, enc, right, enc2) catch { e => fail vm.ruby_error(e) }
+                return if equal is .Some(value) { Val.bool(value) } else { .Nil }
+            }
+            order_value(ruby.text.compare_ignoring_ascii_case(left, enc, right, enc2))
+        },
+        .Upcase | .Downcase | .Capitalize | .Swapcase => {
+            let method: ruby.text.CaseMethod = match f {
+                .Upcase => .Upcase,
+                .Downcase => .Downcase,
+                .Capitalize => .Capitalize,
+                _ => .Swapcase,
+            }
+            let names: Vec<Vec<u8>> = []
+            for value in vm.args_from(args, 0) {
+                names.push(if value is .Sym(option) { vm.symbols.name(option).to_vec() } else { [] })
+            }
+            let options = ruby.text.CaseOptions.parse(names, method) catch { e => fail vm.ruby_error(e) }
+            let name = vm.symbols.name(id).to_vec()
+            let mapped = ruby.text.map_case(name, symbol_encoding(name), method, options) catch { e => fail vm.ruby_error(e) }
+            if mapped is .Some(bytes) { .Sym(vm.symbols.intern(bytes)) } else { me }
+        },
+        .Match => {
+            if vm.heap.body(other) is .String(_) { fail vm.raise(Cls.TYPE_ERROR, "type mismatch: String given") }
+            let s = symbol_string(mut vm, id)?
+            return vm.then_call(args, other, Id.MATCH, [s], 0, .None)?
+        },
+        .Succ => {
+            let name = vm.symbols.name(id).to_vec()
+            .Sym(vm.symbols.intern(ruby.text.succ(name, symbol_encoding(name))))
+        },
+        .MatchM | .IsMatch => symbol_match(f, mut vm, id, args)?,
+        .Aref => {
+            let s = symbol_string(mut vm, id)?
+            vm.root(s)
+            if vm.is_regexp(other) {
+                let m = vm.search_match(other, vm.subject(s), 0, .Forward)?
+                if m is .Nil { return .Nil }
+                vm.root(m)
+                let capture = if args.count == 1 { Val.Int(0) } else { vm.arg(args, 1) }
+                let group: Option<u64> = if vm.heap.body(capture) is .String(_) || capture is .Sym(_) { match_index(mut vm, m, capture)? } else {
+                    let i = vm.to_i32(capture)?
+                    let negative = i < 0
+                    let count = vm.match_count(m).to_i64()
+                    if i < 0 { i += count }
+                    if i == 0 && negative { Option<u64>.None } else if i < 0 || i >= count { .None } else { .Some(i.to_u64()) }
+                }
+                return if group is .Some(i) { vm.match_text(m, i) } else { .Nil }
+            }
+            if args.count == 1 && vm.heap.body(other) is .String(at) {
+                let part = vm.heap.strings[at].bytes.clone()
+                let encoding = vm.heap.strings[at].encoding
+                let name = vm.symbols.name(id).to_vec()
+                let _ = ruby.text.join_encoding(name, symbol_encoding(name), part, encoding) catch { e => fail vm.ruby_error(e) }
+            }
+            vm.ex.stack[args.at] = s
+            let r = StringFn.Aref.run(mut vm, args)?
+            if vm.heap.body(r) is .String(at) {
+                if args.count == 1 && vm.heap.body(other) is .String(p) { vm.heap.strings[at].encoding = vm.heap.strings[p].encoding }
+                else { vm.heap.strings[at].encoding = symbol_encoding(vm.symbols.name(id)) }
+            }
+            r
+        },
+        .StartWith | .EndWith => {
+            let s = symbol_string(mut vm, id)?
+            vm.root(s)
+            for v in vm.args_from(args, 0) {
+                if f is .StartWith && vm.is_regexp(v) {
+                    if !(vm.search_match(v, vm.subject(s), 0, .Here)? is .Nil) { return .True }
+                } else {
+                    let text = vm.to_str(v)?
+                    let .String(at) = vm.heap.body(text) else { continue }
+                    let part = vm.heap.strings[at].bytes.clone()
+                    let encoding = vm.heap.strings[at].encoding
+                    let name = vm.symbols.name(id).to_vec()
+                    let _ = ruby.text.join_encoding(name, symbol_encoding(name), part, encoding) catch { e => fail vm.ruby_error(e) }
+                    if f is .StartWith {
+                        if std.bytes.starts_with(name, part) { return .True }
+                    } else if std.bytes.ends_with(name, part) { return .True }
+                }
+            }
+            .False
+        },
         .ToSym => me,
-        .ToProc => vm.block_val(vm.to_block(me)?),
         .Compare => if other is .Sym(o) { order_value(.Some(std.bytes.cmp(vm.symbols.name(id), vm.symbols.name(o)))) } else { .Nil },
         .Equal => Val.bool(me.same(other)),
         .Hash => .Int((symbol_code(id) >> 2).to_i64()),
-        .Match | .Length | .Aref | .Succ | .Upcase | .Downcase | .Capitalize | .IsEmpty | .StartWith | .EndWith => {
+        .Length | .IsEmpty => {
             // The same as for the string of the name.
-            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
+            let s = symbol_string(mut vm, id)?
             vm.ex.stack[args.at] = s
-            let same: StringFn = match f {
-                .Match => .Match, .Length => .Length, .Aref => .Aref, .Succ => .Succ, .Upcase => .Upcase, .Downcase => .Downcase, .Capitalize => .Capitalize,
-                .IsEmpty => .IsEmpty, .StartWith => .StartWith, _ => .EndWith,
-            }
-            let r = same.run(mut vm, args)?
-            if f is .Succ | .Upcase | .Downcase | .Capitalize { .Sym(vm.symbols.intern(vm.bytes_of(r))) } else { r }
+            let same: StringFn = if f is .Length { .Length } else { .IsEmpty }
+            same.run(mut vm, args)?
         },
     }
+}
+
+/// The cached proc for a symbol, shared with implicit `&symbol` conversion.
+pub fn symbol_proc(mut vm: Vm, id: u32) -> Val needs { Host } fails { Unwind } {
+    let key = vm.symbols.intern("__symbol_procs")
+    let table = vm.ivar_get(.Obj(Cls.SYMBOL), key)
+    if table is .Undef {
+        table = vm.new_hash()
+        vm.ivar_set(.Obj(Cls.SYMBOL), key, table)
+    }
+    let old = vm.hash_get(table, .Sym(id))?
+    if !(old is .Undef) { return old }
+    let value = vm.heap.new_proc(Cls.PROC, RProc { kind: .Symbol(id), self_val: .Nil, lambda: true, scope: NONE })
+    vm.root(value)
+    vm.hash_set(table, .Sym(id), value)?
+    value
+}
+
+priv fn symbol_string(mut vm: Vm, id: u32) -> Val needs { Host } fails { Unwind } {
+    let key = vm.symbols.intern("__symbol_names")
+    let table = vm.ivar_get(.Obj(Cls.SYMBOL), key)
+    if table is .Undef {
+        table = vm.new_hash()
+        vm.ivar_set(.Obj(Cls.SYMBOL), key, table)
+    }
+    let old = vm.hash_get(table, .Sym(id))?
+    if !(old is .Undef) { return old }
+    let bytes = vm.symbols.name(id).to_vec()
+    let value = vm.heap.new_string(Cls.STRING, RString { encoding: symbol_encoding(bytes), bytes })
+    vm.root(value)
+    vm.heap.freeze(value)
+    vm.hash_set(table, .Sym(id), value)?
+    value
+}
+
+priv fn symbol_match(f: SymbolFn, mut vm: Vm, id: u32, args: Args) -> Val needs { Host } fails { Unwind } {
+    let pattern = vm.arg(args, 0)
+    if !vm.is_regexp(pattern) {
+        let text = vm.string_or_undef(pattern)?
+        if text is .Undef {
+            let class = vm.type_text(pattern)
+            fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Regexp)")
+        }
+        let .String(at) = vm.heap.body(text) else { return .Nil }
+        let source = vm.heap.strings[at].bytes.clone()
+        let encoding = vm.heap.strings[at].encoding
+        pattern = vm.new_regexp(source, ruby.regex.Options {}, encoding)?
+        vm.root(pattern)
+    }
+    let position = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
+    let s = symbol_string(mut vm, id)?
+    vm.root(s)
+    let .String(at) = vm.heap.body(s) else { return .Nil }
+    let count = vm.heap.strings[at].char_count().to_i64()
+    if position < 0 { position += count }
+    if position > count && !(f is .IsMatch) { position = count }
+    if position < 0 || position > count {
+        if f is .IsMatch { return .False }
+        vm.set_match(.Nil)
+        return .Nil
+    }
+    let start = vm.heap.strings[at].byte_at(position.to_u64())
+    if f is .IsMatch { return Val.bool(vm.search(pattern, vm.subject(s), start, .Forward)?) }
+    vm.search_match(pattern, vm.subject(s), start, .Forward)?
 }
