@@ -3,7 +3,7 @@
 namespace ruby.vm
 
 /// Names without `.rb`, and the code. It is compiled like the prelude, so `Primitive` works.
-pub const LIBRARY: [(str, str); 2] = [("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY)]
+pub const LIBRARY: [(str, str); 5] = [("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY), ("tmpdir", TMPDIR_RUBY), ("tempfile", TEMPFILE_RUBY), ("weakref", WEAKREF_RUBY)]
 
 priv const MONITOR_RUBY: str = r##"
 class Monitor
@@ -177,5 +177,141 @@ module Timeout
 
   def timeout(...) = Timeout.timeout(...)
   private :timeout
+end
+"##
+
+priv const TMPDIR_RUBY: str = r##"
+class Dir
+  def self.tmpdir
+    [ENV["TMPDIR"], ENV["TMP"], ENV["TEMP"], "/tmp", "."].each do |dir|
+      next if dir.nil? || dir.empty?
+      dir = File.expand_path(dir)
+      return dir if File.directory?(dir) && File.writable?(dir)
+    end
+    raise ArgumentError, "could not find a temporary directory"
+  end
+
+  def self.mktmpdir(prefix = nil, dir = nil, **options)
+    prefix, suffix = prefix || "d"
+    path = Dir::Tmpname.create([prefix, suffix || ""], dir || tmpdir) { |name| mkdir(name, 0700) }
+    return path unless block_given?
+    begin
+      yield path.dup
+    ensure
+      __remove_tree(path)
+    end
+  end
+
+  def self.__remove_tree(path)
+    if File.directory?(path) && !File.symlink?(path)
+      children(path).each { |name| __remove_tree("#{path}/#{name}") }
+      rmdir(path)
+    elsif File.symlink?(path) || File.exist?(path)
+      File.unlink(path)
+    end
+  end
+
+  module Tmpname
+    def self.create(name, dir = nil, max_try: nil)
+      prefix, suffix = name
+      tries = 0
+      begin
+        path = "#{dir || Dir.tmpdir}/#{prefix}#{Time.now.to_i}-#{$$}-#{rand(0x100000000).to_s(36)}#{suffix}"
+        yield path
+        path
+      rescue Errno::EEXIST
+        tries += 1
+        retry if max_try.nil? || tries < max_try
+        raise
+      end
+    end
+  end
+end
+"##
+
+priv const TEMPFILE_RUBY: str = r##"
+require "tmpdir"
+
+class Tempfile < File
+  def self.new(name = "", dir = nil, mode: 0, **options)
+    file = nil
+    Dir::Tmpname.create(Array === name ? name : [name.to_s, ""], dir) do |path|
+      file = allocate
+      file.__send__(:initialize, path, File::RDWR | File::CREAT | File::EXCL | mode, 0600)
+    end
+    path = file.path
+    owner = $$
+    ObjectSpace.define_finalizer(file, proc { File.unlink(path) if $$ == owner && File.exist?(path) })
+    file
+  end
+
+  def self.open(*args, **options)
+    file = new(*args, **options)
+    return file unless block_given?
+    begin
+      yield file
+    ensure
+      file.close!
+    end
+  end
+
+  def self.create(name = "", dir = nil, mode: 0, **options)
+    file = nil
+    Dir::Tmpname.create(Array === name ? name : [name.to_s, ""], dir) { |path| file = File.open(path, File::RDWR | File::CREAT | File::EXCL | mode, 0600) }
+    return file unless block_given?
+    begin
+      yield file
+    ensure
+      file.close unless file.closed?
+      File.unlink(file.path) if File.exist?(file.path)
+    end
+  end
+
+  def path = @unlinked ? nil : super
+
+  def unlink
+    return if @unlinked
+    File.unlink(path) if File.exist?(path)
+    @unlinked = true
+    nil
+  end
+  alias delete unlink
+
+  def close(now = false)
+    super()
+    unlink if now
+    nil
+  end
+
+  def close! = close(true)
+  def length = closed? ? File.size(path) : size
+end
+"##
+
+priv const WEAKREF_RUBY: str = r##"
+class WeakRef < BasicObject
+  class RefError < ::StandardError
+  end
+
+  MAP = ::ObjectSpace::WeakMap.new
+
+  def initialize(object)
+    MAP[self] = object
+  end
+
+  def __getobj__
+    object = MAP[self]
+    ::Kernel.raise RefError, "Invalid Reference - probably recycled", ::Kernel.caller(2) if object.nil?
+    object
+  end
+
+  def weakref_alive? = MAP.key?(self)
+  def method_missing(name, ...) = __getobj__.__send__(name, ...)
+  def respond_to_missing?(name, all) = __getobj__.respond_to?(name, all)
+  def respond_to?(name, all = false) = %i[weakref_alive? __getobj__].include?(name) || __getobj__.respond_to?(name, all)
+  def ==(other) = __getobj__ == other
+  def inspect = __getobj__.inspect
+  def to_s = __getobj__.to_s
+  def class = ::WeakRef
 end
 "##

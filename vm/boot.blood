@@ -38,7 +38,10 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     for part in PRELUDE { if part.1 != "" { vm.load_prelude(part.0, part.1) } }
     vm.library = vm.const_of(Cls.OBJECT, "Library__")
     // `private_constant` in the prelude hides `Library__`.
-    let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(vm.symbols.intern("fatal"))
+    for name in ["fatal", "nowhere"] { let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(vm.symbols.intern(name)) }
+    let on = vm.ivar_get(.Obj(Cls.WARNING), vm.symbols.intern("on"))
+    let changed = if options.warnings == 0 { "experimental" } else if options.warnings > 1 { "deprecated" } else { "" }
+    if changed != "" { let _ = try vm.hash_set(on, vm.sym(changed), Val.bool(options.warnings > 1)) }
     // The program is a thread too, and its stack that of a fiber.
     if vm.const_of(Cls.OBJECT, "Fiber") is .Obj(class) { vm.fiber = vm.heap.new_object(class) }
     if vm.const_of(Cls.OBJECT, "Thread") is .Obj(class) { vm.thread = vm.heap.new_object(class) }
@@ -63,7 +66,7 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     vm.basics_changed = false
 }
 
-priv fn Vm.known_module(mut vm: Vm, name: str) -> u32 { if vm.const_of(Cls.OBJECT, name) is .Obj(id) { id } else { Cls.OBJECT } }
+pub fn Vm.known_module(mut vm: Vm, name: str) -> u32 { if vm.const_of(Cls.OBJECT, name) is .Obj(id) { id } else { Cls.OBJECT } }
 
 priv fn known_alloc(id: u32, classes: [ClassData], above: u32) -> Alloc {
     match id {
@@ -101,7 +104,16 @@ priv fn Vm.load_prelude(mut vm: Vm, name: str, code: str) needs { Host } {
         if unit != NONE { let _ = vm.run_top(unit)? }
     }
     if result is .Err(.Raise(e)) {
-        let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => [] }
+        // The Ruby code that puts a message together may not be there yet.
+        let text = std.bytes.of_str("blood-ruby: $name: ")
+        if vm.heap.body(e) is .Exception(x) {
+            text.push_bytes(vm.bytes_of(vm.heap.exceptions[x].message))
+            for line in vm.heap.exceptions[x].trace.clone() {
+                text.push(' ')
+                text.push_bytes(vm.trace_text(line))
+            }
+        }
+        text.push('\n')
         vm.write_err(text)
     }
 }

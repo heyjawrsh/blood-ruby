@@ -6,7 +6,7 @@ pub enum ObjectFn {
     Initialize, Hook, Same, NotEqual, Not, Send, PublicSend, InstanceEval, InstanceExec, MethodMissing, Id
     Class, SingletonClass, Freeze, IsFrozen, IsNil, CaseEqual, Compare, NoMatch, Hash, Inspect, ToS, IsA, InstanceOf, RespondTo
     RespondToMissing, Dup, Clone, InitializeCopy, InitializeDup, Extend, Method, Methods, SingletonMethods, IvarGet, IvarSet, IvarDefined
-    IvarNames, IvarRemove, DefineSingleton, Itself
+    IvarNames, IvarRemove, DefineSingleton, Itself, PrivateMethods, ProtectedMethods, SingletonMethod, PublicMethod
 }
 
 pub fn ObjectFn.define(mut vm: Vm) {
@@ -33,6 +33,9 @@ pub fn ObjectFn.define(mut vm: Vm) {
     vm.def(k, "singleton_class", .Object(.SingletonClass), 0, 0)
     vm.def(k, "freeze", .Object(.Freeze), 0, 0)
     vm.def(k, "frozen?", .Object(.IsFrozen), 0, 0)
+    vm.def(k, "private_methods", .Object(.PrivateMethods), 0, 1)
+    vm.def(k, "protected_methods", .Object(.ProtectedMethods), 0, 1)
+    vm.def(k, "singleton_method", .Object(.SingletonMethod), 1, 1)
     vm.def(k, "nil?", .Object(.IsNil), 0, 0)
     vm.def(k, "===", .Object(.CaseEqual), 1, 1)
     vm.def(k, "<=>", .Object(.Compare), 1, 1)
@@ -53,7 +56,7 @@ pub fn ObjectFn.define(mut vm: Vm) {
     vm.def_private(k, "initialize_clone", .Object(.InitializeDup), 1, 2)
     vm.def(k, "extend", .Object(.Extend), 1, NONE)
     vm.def(k, "method", .Object(.Method), 1, 1)
-    vm.def(k, "public_method", .Object(.Method), 1, 1)
+    vm.def(k, "public_method", .Object(.PublicMethod), 1, 1)
     vm.def(k, "methods", .Object(.Methods), 0, 1)
     vm.def(k, "public_methods", .Object(.Methods), 0, 1)
     vm.def(k, "singleton_methods", .Object(.SingletonMethods), 0, 1)
@@ -94,11 +97,11 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .InstanceEval | .InstanceExec => {
             if args.block is .None {
                 if f is .InstanceExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
-                return vm.then_eval_on(args, me, if vm.can_have_singleton(me) { vm.singleton_class(me) } else { vm.class_of(me) })?
+                return vm.then_eval_on(args, me, if vm.can_have_singleton(me) { vm.singleton_class(me) } else { Cls.NOWHERE })?
             }
             if f is .InstanceEval && args.count > 0 { fail vm.wrong_arguments(args.count, 0, 0) }
             let with: Vec<Val> = if f is .InstanceExec { vm.args_from(args, 0) } else { [me] }
-            let class = if vm.can_have_singleton(me) { vm.singleton_class(me) } else { vm.class_of(me) }
+            let class = if vm.can_have_singleton(me) { vm.singleton_class(me) } else { Cls.NOWHERE }
             let scope = vm.eval_scope(args.block, class)
             vm.then_block(args, args.block, with, false, .None, me, scope)?
         },
@@ -173,7 +176,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             me
         },
-        .Method => {
+        .Method | .PublicMethod => {
             let name = vm.to_name(first)?
             let class = vm.dispatch_class(me)
             let entry = vm.find_method(class, name)
@@ -181,17 +184,40 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 if vm.responds_to_missing(me, name, true)? {
                     return vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry: Entry.MISSING })
                 }
-                let method = vm.symbols.text(name)
-                let on = vm.receiver_text(me)
-                fail vm.name_error(Cls.NAME_ERROR, "undefined method '$method' for $on", name, me)
+                fail vm.undefined_method(vm.real_class(class), name)
             }
+            if f is .PublicMethod && !(entry.visibility is .Public) { fail vm.hidden_method(vm.real_class(class), name, entry.visibility) }
             vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry })
         },
+        .PrivateMethods | .ProtectedMethods => {
+            // Without the ancestors, those of the object itself and its class count.
+            let all = args.count == 0 || first.truthy()
+            let kind: MethodKind = if f is .PrivateMethods { .Private } else { .Protected }
+            let class = vm.dispatch_class(me)
+            let found = vm.method_names(class, all, kind)
+            if all || !(vm.heap.classes[vm.class_at(class)].kind is .Singleton) { return found }
+            vm.root(found)
+            let more = vm.method_names(vm.real_class(class), false, kind)
+            let names = vm.list_items(found)
+            for v in vm.list_items(more) { names.push(v) }
+            vm.new_array(names)
+        },
+        .SingletonMethod => {
+            let name = vm.to_name(first)?
+            if me is .Obj(id) && vm.heap.slots[id].flags & Flag.SINGLETON != 0 {
+                let class = vm.heap.slots[id].class
+                let entry = vm.find_method(class, name)
+                if entry.found() && vm.methods[entry.method].owner == class { return vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry }) }
+            }
+            let method = vm.symbols.text(name)
+            let on = std.text.from_utf8_lossy(vm.quick_inspect(me))
+            fail vm.name_error(Cls.NAME_ERROR, "undefined singleton method '$method' for '$on'", name, me)
+        },
         .Methods => {
-            if args.count > 0 && !first.truthy() { return singleton_methods(mut vm, me) }
+            if args.count > 0 && !first.truthy() { return singleton_methods(mut vm, me, false) }
             vm.method_names(vm.dispatch_class(me), true, .Callable)
         },
-        .SingletonMethods => singleton_methods(mut vm, me),
+        .SingletonMethods => singleton_methods(mut vm, me, args.count == 0 || first.truthy()),
         .IvarGet => vm.ivar_get(me, ivar_name(mut vm, first)?).or_nil(),
         .IvarSet => {
             let name = ivar_name(mut vm, first)?
@@ -324,18 +350,18 @@ priv fn copy_checked(mut vm: Vm, me: Val, from: Val) -> Val fails { Unwind } {
     me
 }
 
-priv fn singleton_methods(mut vm: Vm, me: Val) -> Val {
+priv fn singleton_methods(mut vm: Vm, me: Val, all: bool) -> Val {
     let names: Vec<Val> = []
     if me is .Obj(id) && vm.heap.slots[id].flags & Flag.SINGLETON != 0 {
         // Those of the superclasses' metaclasses count too.
         let class = vm.heap.slots[id].class
         for owner in vm.heap.classes[vm.class_at(class)].mro.clone() {
             let at = vm.class_at(owner)
-            if vm.heap.classes[at].kind is .Class { break }
+            if vm.heap.classes[at].kind is .Class || (!all && owner != class) { break }
             for i in 0..vm.heap.classes[at].methods.len() {
                 let name = vm.heap.classes[at].methods.keys_view()[i]
                 let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
-                if m.body is .Undefined || m.body is .Native(_) || m.visibility is .Private { continue }
+                if m.body is .Undefined || m.visibility is .Private { continue }
                 let known = false
                 for n in names { if n.same(.Sym(name)) { known = true } }
                 if !known { names.push(.Sym(name)) }

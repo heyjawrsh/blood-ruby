@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum MethodFn { Call, ToProc, Name, OriginalName, Owner, Receiver, Arity, Unbind, Bind, Inspect, Equal, Parameters, Hash }
+pub enum MethodFn { Call, ToProc, Name, OriginalName, Owner, Receiver, Arity, Unbind, Bind, Inspect, Equal, Parameters, Hash, SuperMethod, SourceLocation, Copy }
 
 pub fn MethodFn.define(mut vm: Vm) {
     let m = Cls.METHOD
@@ -11,6 +11,7 @@ pub fn MethodFn.define(mut vm: Vm) {
     vm.def(m, "receiver", .Method(.Receiver), 0, 0)
     vm.def(m, "unbind", .Method(.Unbind), 0, 0)
     vm.def(Cls.UNBOUND_METHOD, "bind", .Method(.Bind), 1, 1)
+    vm.def_primitive("copy_method", .Method(.Copy))
     for class in [m, Cls.UNBOUND_METHOD] {
         vm.def(class, "name", .Method(.Name), 0, 0)
         vm.def(class, "original_name", .Method(.OriginalName), 0, 0)
@@ -22,11 +23,22 @@ pub fn MethodFn.define(mut vm: Vm) {
         vm.def(class, "==", .Method(.Equal), 1, 1)
         vm.def(class, "eql?", .Method(.Equal), 1, 1)
         vm.def(class, "hash", .Method(.Hash), 0, 0)
+        vm.def(class, "super_method", .Method(.SuperMethod), 0, 0)
+        vm.def(class, "source_location", .Method(.SourceLocation), 0, 0)
     }
 }
 
 pub const METHOD_RUBY: str = r##"
+class UnboundMethod
+  def bind_call(object, ...) = bind(object).call(...)
+  def clone = dup
+  def dup = Primitive.copy_method(self)
+end
+
 class Method
+  def clone = dup
+  def dup = Primitive.copy_method(self)
+
   def curry(count = nil)
     to_proc.curry(count)
   end
@@ -52,13 +64,12 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if !m.entry.found() {
                 vm.ex.stack.push(.Sym(m.name))
                 for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
-                vm.dispatch(Id.METHOD_MISSING, at, args.count + 1, Call.OWN, args.block)?
+                vm.pass_result(try vm.dispatch(Id.METHOD_MISSING, at, args.count + 1, Call.OWN, args.block), at, args.at)?
             } else {
                 for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
                 if args.keywords { vm.ex.stack.push(vm.keywords(args)) }
-                vm.invoke(m.entry, at, args.count + (if args.keywords { 1u32 } else { 0 }), args.keywords, args.block)?
+                vm.pass_result(try vm.invoke(m.entry, at, args.count + (if args.keywords { 1u32 } else { 0 }), args.keywords, args.block), at, args.at)?
             }
-            vm.move_result(at, args.at)
             vm.passed_on(args)
         },
         .ToProc => vm.block_val(vm.to_block(me)?),
@@ -70,6 +81,18 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Receiver => method_of(vm, me).receiver,
         .Arity => .Int(vm.entry_arity(method_of(vm, me).entry)),
         .Parameters => vm.entry_parameters(method_of(vm, me).entry),
+        .Copy => vm.heap.new_method(vm.class_of(me), method_of(vm, me)),
+        .SuperMethod => {
+            let m = method_of(vm, me)
+            if !m.entry.found() { return .Nil }
+            let above = vm.search_method(m.class, vm.methods[m.entry.method].name, m.entry.pos + 1)
+            if !above.found() { return .Nil }
+            vm.heap.new_method(vm.class_of(me), RMethod { entry: above, ..m })
+        },
+        .SourceLocation => {
+            let m = method_of(vm, me)
+            if vm.method_code(m.entry) is .Some(code) && !vm.codes[code].internal { vm.code_place(code) } else { .Nil }
+        },
         .Unbind => {
             let m = method_of(vm, me)
             vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, ..m })
@@ -205,4 +228,10 @@ priv fn Vm.entry_parameters(mut vm: Vm, entry: Entry) -> Val {
     let list: Vec<Val> = []
     for _ in 0..n { list.push(vm.new_array([vm.sym("req")])) }
     vm.new_array(list)
+}
+
+/// `[file, line]` of code of the program's own.
+pub fn Vm.code_place(mut vm: Vm, code: u32) -> Val {
+    let file = vm.new_bytes(vm.files[vm.codes[code].file].clone())
+    vm.new_array([file, .Int(vm.codes[code].line.to_i64())])
 }

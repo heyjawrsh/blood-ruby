@@ -15,7 +15,8 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("proc", .Kernel(.Proc), 0, 0)
     vm.function("lambda", .Kernel(.Lambda), 0, 0)
     vm.function("throw", .Kernel(.Throw), 1, 2)
-    vm.function("caller", .Kernel(.Caller), 0, 2)
+    // Every line of the backtrace, that of the program's own call first.
+    vm.def_primitive("caller_lines", .Kernel(.Caller))
     vm.function("__method__", .Kernel(.MethodName), 0, 0)
     vm.function("__callee__", .Kernel(.CalledName), 0, 0)
     vm.function("eval", .Kernel(.Eval), 1, 4)
@@ -82,7 +83,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     let first = vm.arg(args, 0)
     match f {
         .Raise => raise(mut vm, args)?,
-        .BlockGiven => Val.bool(!(vm.method_block() is .None)),
+        .BlockGiven => Val.bool(!(vm.given_block() is .None)),
         .Proc | .Lambda => {
             if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
             let literal = args.block is .Lit { .. }
@@ -106,9 +107,9 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Caller => {
             let lines: Vec<Val> = []
-            let skip = if first is .Int(n) && n >= 0 { n.to_u64() } else { 1 }
             let trace = vm.trace_lines()
-            for i in skip + 1..trace.len() { lines.push(vm.new_bytes(vm.trace_text(trace[i]))) }
+            // The first is this function's own.
+            for i in 1..trace.len() { lines.push(vm.new_bytes(vm.trace_text(trace[i]))) }
             vm.new_array(lines)
         },
         .MethodName => {

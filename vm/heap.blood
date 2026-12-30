@@ -55,6 +55,8 @@ pub const Flag.SIDE_IVARS: u32 = 0x8
 pub const Flag.HAS_ID: u32 = 0x10
 /// Has finalizers, in `Heap.finalizers`.
 pub const Flag.FINALIZED: u32 = 0x40
+/// A hash of keywords that a method with `ruby2_keywords` collected.
+pub const Flag.RUBY2_KEYWORDS: u32 = 0x80
 /// A string literal's value without a magic comment.
 pub const Flag.LITERAL: u32 = 0x20
 
@@ -403,6 +405,9 @@ priv fn Heap.mark_fiber(mut h: Heap, f: u32) {
     h.mark(h.fibers[f].resumer)
     h.mark(h.fibers[f].resuming)
     h.mark(h.fibers[f].thread)
+    h.mark_id(h.fibers[f].home)
+    h.mark_id(h.fibers[f].last_match)
+    h.mark(h.fibers[f].last_line)
     if h.fibers[f].again is .Some(again) { h.mark_block(again.args.block) }
 }
 

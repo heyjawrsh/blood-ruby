@@ -26,6 +26,11 @@ pub struct RFiber {
     pub yielding: bool = false
     /// The thread it belongs to.
     pub thread: Val = .Nil
+    /// The scope around the method, body or program that its block is from. Its `$~` and `$_` are not the
+    /// fiber's: it has its own.
+    pub home: u32 = NONE
+    pub last_match: u32 = NONE
+    pub last_line: Val = .Nil
     /// A native that could not go on, to be run again.
     pub again: Option<Again> = .None
 }
@@ -42,6 +47,21 @@ pub fn Vm.fiber_at(vm: Vm, v: Val) -> u32 {
     let d = vm.data_at(v)
     if d == NONE { return NONE }
     match vm.heap.data[d] { .Fiber(f) => f, _ => NONE }
+}
+
+/// The fiber whose own `$~` and `$_` count in the scope `at`, an index in `heap.envs`, or `NONE`.
+pub fn Vm.fiber_of_match(vm: Vm, at: u32) -> u32 {
+    let f = vm.fiber_at(vm.fiber)
+    if f != NONE && vm.heap.fibers[f].home != NONE && vm.env_index(vm.heap.fibers[f].home) == at { f } else { NONE }
+}
+
+/// Notes which scope the block of a fiber is from.
+pub fn Vm.set_home(mut vm: Vm, fiber: Val, block: Val) {
+    let .Proc(p) = vm.heap.body(block) else { return }
+    let .Block { env, .. } = vm.heap.procs[p].kind else { return }
+    let at = env
+    while at != NONE && vm.heap.envs[vm.env_index(at)].parent != NONE { at = vm.heap.envs[vm.env_index(at)].parent }
+    vm.heap.fibers[vm.fiber_at(fiber)].home = at
 }
 
 /// Whether the running fiber can stop here.

@@ -168,7 +168,7 @@ pub fn ObjectSpaceFn.run(f: ObjectSpaceFn, mut vm: Vm, args: Args) -> Val needs 
             let out: Vec<Val> = []
             for i in 0..vm.heap.slots.len() {
                 let slot = vm.heap.slots[i]
-                if slot.class == NONE || slot.body is .Free || i == Cls.PRIMITIVE.to_u64() { continue }
+                if slot.class == NONE || slot.body is .Free || i == Cls.PRIMITIVE.to_u64() || i == Cls.NOWHERE.to_u64() { continue }
                 if slot.body is .Class(c) && vm.heap.classes[c].kind is .Singleton { continue }
                 let v: Val = .Obj(i.to_u32())
                 if v.same(vm.library) { continue }

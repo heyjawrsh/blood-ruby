@@ -56,7 +56,7 @@ pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     let argc = s.argc
     if s.flags & (Call.BLOCK_ARG | Call.SPLAT) != 0 {
         if s.flags & Call.BLOCK_ARG != 0 { block = vm.pop_block()? }
-        if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+        if s.flags & Call.SPLAT != 0 { { let (count, named) = vm.spread(s.flags & Call.KEYWORDS != 0); argc = count; if named { s.flags |= Call.KEYWORDS } } }
     }
     let at = vm.ex.stack.len() - argc.to_u64() - 1
     let me = vm.ex.stack[at]
@@ -157,7 +157,8 @@ pub fn Vm.to_block(mut vm: Vm, v: Val) -> Blk needs { Host } fails { Unwind } {
 
 /// Puts the elements of the argument array in its place. With `keywords`, a hash follows it. Gives
 /// the number of arguments, the hash included.
-priv fn Vm.spread(mut vm: Vm, keywords: bool) -> u32 {
+/// Gives the number of arguments, and whether the last one is keywords.
+priv fn Vm.spread(mut vm: Vm, keywords: bool) -> (u32, bool) {
     let hash: Val = if keywords { vm.pop() } else { .Nil }
     let list = vm.pop()
     let count: u64 = 0
@@ -168,8 +169,13 @@ priv fn Vm.spread(mut vm: Vm, keywords: bool) -> u32 {
     if keywords {
         vm.push(hash)
         count += 1
+    } else if count > 0 && vm.top() is .Obj(id) && vm.heap.slots[id].flags & Flag.RUBY2_KEYWORDS != 0 && vm.heap.slots[id].body is .Hash(h) {
+        // A method with `ruby2_keywords` got these as keywords, and passes them on as such.
+        let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
+        vm.set_top(copy)
+        return (count.to_u32(), true)
     }
-    count.to_u32()
+    (count.to_u32(), keywords)
 }
 
 /// Runs or starts a method. `keywords` says that the last argument is a hash of keywords.
@@ -178,6 +184,11 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
     match m.body {
         .Code { code, scope } => {
             let given = block
+            if m.keywords && keywords && vm.heap.body(vm.top()) is .Hash(h) && !vm.codes[code].params.takes_keywords() && !vm.is_empty_hash(vm.top()) {
+                let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
+                if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
+                vm.set_top(copy)
+            }
             if vm.codes[code].simple && !keywords {
                 if argc != vm.codes[code].params.required { fail vm.arity_error(code, entry.method, argc) }
             } else {
@@ -301,6 +312,24 @@ pub fn Vm.method_block(vm: Vm) -> Blk {
     vm.block_of(scope)
 }
 
+/// After a call at `at` whose value belongs at `ret`.
+pub fn Vm.pass_result(mut vm: Vm, started: Result<(), Unwind>, at: u64, ret: u64) fails { Unwind } {
+    if started is .Err(u) {
+        // A native that is run again later has to leave its value there too.
+        if u is .Wait && vm.again is .Some(again) { vm.again = .Some(Again { ret, ..again }) }
+        fail u
+    }
+    vm.move_result(at, ret)
+}
+
+/// The block that `yield` would run here. Unlike `method_block`, a method made with `define_method` has none
+/// of its own.
+pub fn Vm.given_block(vm: Vm) -> Blk {
+    let scope: Outer = .Frame(vm.ex.frames.len() - 1)
+    while vm.around(scope) is .Some(next) { scope = next }
+    vm.block_of(scope)
+}
+
 priv fn Vm.block_of(vm: Vm, scope: Outer) -> Blk {
     match scope {
         .Frame(i) => vm.ex.frames[i].block,
@@ -314,7 +343,7 @@ pub fn Vm.yield_site(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     let top = vm.ex.frames.len() - 1
     vm.ex.frames[top].pc = vm.pc
     let argc = s.argc
-    if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+    if s.flags & Call.SPLAT != 0 { { let (count, named) = vm.spread(s.flags & Call.KEYWORDS != 0); argc = count; if named { s.flags |= Call.KEYWORDS } } }
     let at = vm.ex.stack.len() - argc.to_u64() - 1
     let block = vm.block_of(vm.method_scope(s.up))
     if block is .None { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
@@ -361,15 +390,14 @@ pub fn Vm.enter_block(
                     if argc == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver given") }
                     // The first argument is the receiver.
                     let _ = vm.ex.stack.remove_copy(at) ?? Val.Nil
-                    vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg)?
-                    vm.move_result(at, ret)
+                    vm.pass_result(try vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg), at, ret)?
                     return
                 },
                 .Method(id) => {
                     let .Method(m) = vm.heap.slots[id].body else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type (expected Method)") }
                     vm.ex.stack[at] = vm.heap.methods[m].receiver
-                    vm.invoke(vm.heap.methods[m].entry, at, argc, keywords, block_arg)?
-                    vm.move_result(at, ret)
+                    let entry = vm.heap.methods[m].entry
+                    vm.pass_result(try vm.invoke(entry, at, argc, keywords, block_arg), at, ret)?
                     return
                 },
             }
@@ -402,7 +430,7 @@ pub fn Vm.enter_block(
 pub fn Vm.move_result(mut vm: Vm, at: u64, ret: u64) {
     if at == ret { return }
     let n = vm.ex.frames.len()
-    if n > 0 && vm.ex.frames[n - 1].ret.to_u64() == at && vm.ex.frames[n - 1].base.to_u64() == at + 1 {
+    if n > 0 && vm.ex.frames[n - 1].ret.to_u64() == at && vm.ex.frames[n - 1].base.to_u64() > at {
         vm.ex.frames[n - 1].ret = ret.to_u32()
         return
     }
@@ -420,7 +448,7 @@ pub fn Vm.call_super(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     let block: Blk = if s.block == NONE { .None } else { .Lit { code: s.block, frame: top.to_u32() } }
     if s.flags & Call.BLOCK_ARG != 0 { block = vm.pop_block()? }
     let argc = s.argc
-    if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+    if s.flags & Call.SPLAT != 0 { { let (count, named) = vm.spread(s.flags & Call.KEYWORDS != 0); argc = count; if named { s.flags |= Call.KEYWORDS } } }
     let at = vm.ex.stack.len() - argc.to_u64() - 1
     let f = vm.ex.frames[top]
     if f.method == NONE { fail vm.raise(Cls.RUNTIME_ERROR, "super called outside of method") }

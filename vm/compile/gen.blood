@@ -24,7 +24,12 @@ pub struct Gen {
     /// The `exits` of the class body just compiled.
     exits: Vec<Exit> = []
     matching: Matching = Matching {}
+    /// The line of a `yield` outside any method, 0 for none.
+    bad_yield: u32 = 0
 }
+
+/// `yield` where no method is around.
+pub struct BadYield { pub line: u32 }
 
 /// How the pattern being compiled is used.
 @derive(Copy)

@@ -182,7 +182,10 @@ pub fn Gen.yield_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ru
     g.push(.Nil)
     let (argc, flags) = g.arguments(mut vm, t, arguments)?
     g.at_node(t, id)
-    let site = g.site(mut vm, Site { name: Id.CALL, argc, flags, depth, up: g.method_level() })
+    let up = g.method_level()
+    // The parser finds this mistake itself, but not in text for `eval`.
+    if g.bad_yield == 0 && !(g.unit_at(up).kind is .Method) { g.bad_yield = std.num.max(g.line, 1) }
+    let site = g.site(mut vm, Site { name: Id.CALL, argc, flags, depth, up })
     g.emit(.Yield(site))
     g.unit.depth = depth + 1
     g.drop_unless(want)

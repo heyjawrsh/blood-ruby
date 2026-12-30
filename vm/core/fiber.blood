@@ -150,6 +150,7 @@ pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             let list = vm.new_array([])
             vm.root(list)
             let thread = vm.thread
+            vm.set_home(me, first)
             vm.prepare_fiber(me, thread, "run_fiber", [list, first])?
             // The first values it gets are the block's arguments.
             .Nil

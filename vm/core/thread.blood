@@ -594,6 +594,7 @@ pub fn ThreadFn.run(f: ThreadFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.make_fiber(first)
             vm.heap.threads[t].root = first
             vm.heap.threads[t].fiber = first
+            vm.set_home(first, vm.arg(args, 2))
             vm.prepare_fiber(first, me, "run_thread", [me, vm.arg(args, 1), vm.arg(args, 2)])?
             vm.threads.push(me)
             // The first turn of the program ends soon, and this thread has the next.
@@ -675,7 +676,7 @@ pub fn ThreadFn.run(f: ThreadFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 i -= 1
                 let pair = vm.list_items(items[i])
                 if pair.len() != 2 { continue }
-                let class = if vm.is_module(pair[0]) && pair[0] is .Obj(id) { id } else { continue }
+                let class = if vm.heap.body(pair[0]) is .Class(_) && pair[0] is .Obj(id) { id } else { continue }
                 let how: MaskKind = if pair[1].same(vm.sym("never")) { .Never } else if pair[1].same(vm.sym("on_blocking")) { .OnBlocking } else { .Immediate }
                 vm.heap.threads[t].masks.push(InterruptMask { class, when: how, level })
             }

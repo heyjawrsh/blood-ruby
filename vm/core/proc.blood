@@ -3,7 +3,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum ProcFn {
-    New, Call, ToProc, IsLambda, Arity, Equal, Hash, Inspect, Parameters, Curry
+    New, Call, ToProc, IsLambda, Arity, Equal, Hash, Inspect, Parameters, SourceLocation
 }
 
 pub fn ProcFn.define(mut vm: Vm) {
@@ -18,11 +18,14 @@ pub fn ProcFn.define(mut vm: Vm) {
     vm.def(c, "hash", .Proc(.Hash), 0, 0)
     vm.def(c, "inspect", .Proc(.Inspect), 0, 0)
     vm.def(c, "to_s", .Proc(.Inspect), 0, 0)
+    vm.def(c, "source_location", .Proc(.SourceLocation), 0, 0)
     vm.def_keywords(c, "parameters", .Proc(.Parameters), 0, 0)
 }
 
 pub const PROC_RUBY: str = r##"
 class Proc
+  def ruby2_keywords = self
+
   def curry(count = nil)
     if lambda?
       wanted = arity < 0 ? -arity - 1 : arity
@@ -63,6 +66,9 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
     let id = if me is .Obj(id) { id } else { NONE }
     let first = vm.arg(args, 0)
     match f {
+        .SourceLocation => {
+            if vm.heap.body(me) is .Proc(p) && vm.heap.procs[p].kind is .Block { code, .. } && !vm.codes[code].internal { vm.code_place(code) } else { .Nil }
+        },
         .New => {
             if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
             let literal = args.block is .Lit { .. }
@@ -139,7 +145,6 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
                 _ => vm.new_array([vm.new_array([vm.sym("req")]), vm.new_array([vm.sym("rest")])]),
             }
         },
-        .Curry => me,
     }
 }
 

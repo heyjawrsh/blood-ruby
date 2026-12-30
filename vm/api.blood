@@ -155,12 +155,7 @@ pub fn Vm.then_call(mut vm: Vm, args: Args, on: Val, name: u32, with: [Val], fla
     let at = vm.ex.stack.len()
     vm.ex.stack.push(on)
     for a in with { vm.ex.stack.push(a) }
-    if (try vm.dispatch(name, at, with.len().to_u32(), flags, block)) is .Err(u) {
-        // Run again later, it has to leave its value where this native's goes.
-        if u is .Wait && vm.again is .Some(again) { vm.again = .Some(Again { ret: args.at, ..again }) }
-        fail u
-    }
-    vm.move_result(at, args.at)
+    vm.pass_result(try vm.dispatch(name, at, with.len().to_u32(), flags, block), at, args.at)?
     vm.passed_on(args)
 }
 
@@ -582,12 +577,22 @@ pub fn Vm.receiver_text(mut vm: Vm, me: Val) -> str {
 pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } {
     if vm.verbose is .Nil { return }
     let (file, line) = vm.place()
-    vm.warn_at(file, line, message)
+    vm.write_err(warning_text(vm, file, line, message))
 }
 
-/// A warning about another place than where the program is.
-pub fn Vm.warn_at(mut vm: Vm, file: u32, line: u32, message: str) needs { Host } {
-    if vm.verbose is .Nil { return }
+/// The text of a warning about a place in the program.
+pub fn warning_text(vm: Vm, file: u32, line: u32, message: str) -> str {
     let where = if file == NONE { "" } else { "${std.text.from_utf8_lossy(vm.files[file])}:$line: " }
-    vm.write_err("${where}warning: $message\n")
+    "${where}warning: $message\n"
+}
+
+/// Prints a warning by way of `Warning.warn`, which the program can have changed.
+pub fn Vm.send_warning(mut vm: Vm, text: str) needs { Host } fails { Unwind } {
+    let name = vm.symbols.intern("warn")
+    let entry = vm.find_method(vm.dispatch_class(.Obj(Cls.WARNING)), name)
+    if entry.found() && vm.methods[entry.method].body is .Code { code, .. } && !vm.codes[code].internal {
+        let _ = vm.call(.Obj(Cls.WARNING), name, [vm.new_str(text)])?
+        return
+    }
+    vm.write_to(Id.STDERR, text)?
 }

@@ -90,7 +90,7 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
         .Run => {
             let settings = ruby.vm.Options {
                 gc_stress: command.gc_stress, warnings: command.warnings, program_name: options.path.clone(), args: command.args.clone(),
-                environment: command.environment.clone(), load_path: command.load_path.clone(), libraries: command.libraries.clone(),
+                environment: command.environment.clone(), frozen_strings: command.frozen_strings, load_path: command.load_path.clone(), libraries: command.libraries.clone(),
                 split: command.split, chomp: command.chomp, prints: command.prints, globals, in_place: command.in_place.clone(),
                 record_end: command.record_end.clone(), field_end: command.field_end.clone(),
             }

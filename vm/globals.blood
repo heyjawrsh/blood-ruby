@@ -171,7 +171,9 @@ pub fn Vm.global_names(mut vm: Vm) -> Vec<u32> {
 // that a frame gets when its variables are captured.
 
 pub fn Vm.last_line(vm: Vm) -> Val {
-    if vm.match_scope() is .Some(.Env(at)) { vm.heap.envs[at].last_line } else { .Nil }
+    let .Some(.Env(at)) = vm.match_scope() else { return .Nil }
+    let f = vm.fiber_of_match(at)
+    if f != NONE { vm.heap.fibers[f].last_line } else { vm.heap.envs[at].last_line }
 }
 
 pub fn Vm.set_last_line(mut vm: Vm, v: Val) {
@@ -180,5 +182,8 @@ pub fn Vm.set_last_line(mut vm: Vm, v: Val) {
         if v is .Nil { return }
         scope = .Some(.Env(vm.env_index(vm.capture(i))))
     }
-    if scope is .Some(.Env(at)) { vm.heap.envs[at].last_line = v }
+    if scope is .Some(.Env(at)) {
+        let f = vm.fiber_of_match(at)
+        if f != NONE { vm.heap.fibers[f].last_line = v } else { vm.heap.envs[at].last_line = v }
+    }
 }

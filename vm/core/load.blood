@@ -127,6 +127,12 @@ end
 
 # What the interpreter and other parts of the prelude call.
 module Library__
+  # Loads the file that has to define a constant. Without it, the name is free again.
+  def self.load_constant(mod, name, path)
+    require(path)
+    Primitive.load_forget(mod, name)
+  end
+
   # The value of a constant that a file has to define first.
   def self.autoload(mod, name, path)
     require(path)
@@ -372,7 +378,7 @@ priv fn Vm.load_error(mut vm: Vm, e: OsError, path: [u8]) -> Unwind {
 
 /// Compiles the text of a file.
 pub fn Vm.compile_file(mut vm: Vm, source: [u8], path: [u8], label: u32) -> u32 needs { Host } fails { Unwind } {
-    let parsed = vm.parse_source(source, ruby.syntax.ParseOptions { path: path.to_vec() })?
+    let parsed = vm.parse_source(source, ruby.syntax.ParseOptions { path: path.to_vec(), frozen_string_literal: vm.frozen_strings })?
     vm.files.push(path.to_vec())
     let file = vm.files.len().to_u32() - 1
     match try vm.real_path(path, [], false) { .Ok(real) => vm.real_files.insert(file, real), .Err(_) => {} }
@@ -408,4 +414,17 @@ pub fn Vm.settled(mut vm: Vm, c: Option<Const>) -> Option<Const> needs { Host } 
     let full = vm.bytes_of(path)
     for l in vm.loading { if std.bytes.eq(l.path, full) && l.thread.same(vm.thread) { return .None } }
     c
+}
+
+/// The constant `name` of `module` for `class` or `module`, which define it when it is not there. Loads
+/// the file for it first if there is one.
+pub fn Vm.const_to_open(mut vm: Vm, module: u32, name: u32) -> Option<Const> needs { Host } fails { Unwind } {
+    let inherit = module == Cls.OBJECT
+    let found = vm.settled(if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) })?
+    let .Some(c) = found else { return .None }
+    if !(c.val is .Undef) { return found }
+    let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
+    vm.root(path)
+    let _ = vm.call(vm.library, vm.symbols.intern("load_constant"), [.Obj(module), .Sym(name), path])?
+    if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) }
 }

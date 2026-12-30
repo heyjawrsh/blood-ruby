@@ -197,6 +197,11 @@ class << (ARGF = Object.new)
   def binmode? = false
   def external_encoding = Encoding.default_external
   def internal_encoding = nil
+
+  def set_encoding(*encodings)
+    file.set_encoding(*encodings)
+    self
+  end
   def write(*parts) = $stdout.write(*parts)
   def print(*parts) = $stdout.print(*parts)
   def puts(*parts) = $stdout.puts(*parts)

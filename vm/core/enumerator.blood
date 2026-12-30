@@ -1,12 +1,16 @@
-/// `Enumerator` with its nested classes `Lazy`, `Chain`, `ArithmeticSequence`, `Product`, `Yielder` and
-/// `Generator`, and `to_enum`.
+/// `Enumerator` with its nested classes `Lazy`, `Chain`, `ArithmeticSequence`, `Product`, `Producer`,
+/// `Yielder` and `Generator`, and `to_enum`. All in Ruby: `next` runs the iteration in a fiber of its own.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum EnumeratorFn { Todo }
+pub enum EnumeratorFn { StopResult, AllocatePlain }
 
-pub fn EnumeratorFn.define(mut vm: Vm) {}
+pub fn EnumeratorFn.define(mut vm: Vm) {
+    // `StopIteration#result`
+    vm.def_primitive("stop_result", .Enumerator(.StopResult))
+    // An object of a class that has no `allocate`.
+    vm.def_primitive("allocate_plain", .Enumerator(.AllocatePlain))
+}
 
 pub const ENUMERATOR_RUBY: str = r##"
 module Kernel
@@ -19,94 +23,208 @@ module Kernel
   alias enum_for to_enum
 end
 
+module Enumerable
+  def lazy = Library__.make_lazy(self, nil, [], -> { Library__.size_of(self) }) { ->(out, *values) { out.yield(*values) } }
+  def chain(*others) = Enumerator::Chain.new(self, *others)
+end
+
 class Enumerator
+  include Enumerable
+
   def initialize(size = nil, &block)
-    raise ArgumentError, "no block given" unless block
-    setup(Generator.new(block), :each, [], size)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    size = Primitive.to_long(size) unless size.nil? || size.respond_to?(:call) || Float === size && size.infinite?
+    setup(Generator.new(&block), :each, [], size)
+  end
+
+  def initialize_copy(other)
+    raise TypeError, "can't copy execution context" if Primitive.hidden_get(other, :fiber)
+    super
+    @look = @stop = nil
+    self
   end
 
   def setup(object, method, args, size, options = {})
+    Primitive.check_frozen(self)
+    @ready = true
     @object = object
     @method = method
     @args = args
-    @size = size
     @options = options
+    @size = size
     self
   end
   private :setup
 
   def each(*more, &block)
+    raise ArgumentError, "uninitialized enumerator" unless @ready
+    unless more.empty?
+      copy = self.class.allocate
+      copy.__send__(:setup, @object, @method, @args + more, nil, @options)
+      return block ? copy.each(&block) : copy
+    end
     return self unless block
-    @object.__send__(@method, *@args, *more, **@options, &block)
+    @object.__send__(@method, *@args, **@options, &block)
   end
 
   def size
-    Proc === @size ? @object.instance_exec(&@size) : @size
+    raise ArgumentError, "uninitialized enumerator" unless @ready
+    return @object.size if Generator === @object && @size.nil? && @object.respond_to?(:size)
+    @size.respond_to?(:call) ? @size.call(*@args) : @size
   end
 
-  def with_index(offset = 0)
-    return to_enum(:with_index, offset) unless block_given?
-    at = (offset || 0) - 1
-    each { |*item| yield((item.size == 1 ? item[0] : item), at += 1) }
+  def with_index(offset = 0, &block)
+    offset = offset.nil? ? 0 : Primitive.to_long(offset)
+    unless block
+      return to_enum(:with_index, offset) { size }
+    end
+    at = offset - 1
+    each { |*item| yield((item.size > 1 ? item : item[0]), at += 1) }
   end
 
   def each_with_index(&block)
-    return to_enum(:each_with_index) unless block
+    return to_enum(:each_with_index) { size } unless block
     with_index(0, &block)
   end
 
   def with_object(memo)
-    return to_enum(:with_object, memo) unless block_given?
-    each { |*item| yield((item.size == 1 ? item[0] : item), memo) }
+    return to_enum(:with_object, memo) { size } unless block_given?
+    each { |*item| yield((item.size > 1 ? item : item[0]), memo) }
     memo
   end
+  alias each_with_object with_object
 
   def next
-    @buffer ||= to_a
-    @at ||= 0
-    raise StopIteration, "iteration reached an end" if @at >= @buffer.size
-    @at += 1
-    @buffer[@at - 1]
+    values = next_values
+    values.size > 1 ? values : values[0]
+  end
+
+  def next_values
+    values = peek_values
+    @look = nil
+    values
   end
 
   def peek
-    @buffer ||= to_a
-    raise StopIteration, "iteration reached an end" if (@at || 0) >= @buffer.size
-    @buffer[@at || 0]
+    values = peek_values
+    values.size > 1 ? values : values[0]
+  end
+
+  def peek_values
+    raise ArgumentError, "uninitialized enumerator" unless @ready
+    Primitive.check_frozen(self)
+    return @look if @look
+    raise @stop if @stop
+    unless @fiber&.alive?
+      @feed = nil
+      @fiber = Fiber.new(blocking: Fiber.current.blocking?) do
+        result = each do |*values|
+          Fiber.yield(values)
+          fed = @feed
+          @feed = nil
+          fed ? fed[0] : nil
+        end
+        @stop = StopIteration.new("iteration reached an end")
+        Primitive.stop_result(@stop, result)
+        nil
+      end
+    end
+    values = @fiber.resume
+    if @stop
+      @fiber = nil
+      raise @stop
+    end
+    @look = values
+  end
+
+  def feed(value)
+    Primitive.check_frozen(self)
+    raise TypeError, "feed value already set" if @feed
+    @feed = [value]
+    nil
   end
 
   def rewind
-    @buffer = @at = nil
+    Primitive.check_frozen(self)
+    @object.rewind if @object.respond_to?(:rewind)
+    @look = @stop = @fiber = @feed = nil
     self
   end
 
+  def +(other) = Chain.new(self, other)
+
   def inspect
-    text = @args.empty? ? "" : "(#{@args.map(&:inspect).join(", ")})"
-    "#<Enumerator: #{@object.inspect}:#{@method}#{text}>"
+    return "#<#{self.class}: uninitialized>" unless @ready
+    return "#<#{self.class}: ...>" unless Primitive.start_visit(self, self)
+    begin
+      words = @args.map(&:inspect)
+      @options&.each { |key, value| words << (Symbol === key ? "#{key}: #{value.inspect}" : "#{key.inspect}=>#{value.inspect}") }
+      "#<#{self.class}: #{Generator === @object ? Primitive.default_inspect(@object) : @object.inspect}:#{@method}#{words.empty? ? "" : "(#{words.join(", ")})"}>"
+    ensure
+      Primitive.end_visit(nil)
+    end
+  end
+  alias to_s inspect
+
+  def self.produce(*initial, size: Float::INFINITY, &block)
+    raise ArgumentError, "wrong number of arguments (given #{initial.size}, expected 0..1)" if initial.size > 1
+    raise ArgumentError, "no block given" unless block
+    enum = allocate
+    enum.__send__(:setup, Producer.new(initial, block), :each, [], size)
+    enum
+  end
+
+  def self.product(*lists, **options, &block)
+    raise ArgumentError, "unknown keywords: #{options.keys.map(&:inspect).join(", ")}" unless options.empty?
+    all = Product.new(*lists)
+    return all unless block
+    all.each(&block)
+    nil
   end
 
   class Generator
-    def initialize(block)
+    include Enumerable
+
+    def initialize(object = nil, &block)
+      raise ArgumentError, "no block given" unless block || object
+      @block = block || object
+    end
+
+    def each(*args, &block) = @block.call(Yielder.new(&block), *args)
+    def inspect = Primitive.default_inspect(self)
+  end
+
+  class Producer
+    include Enumerable
+
+    def initialize(initial, block)
+      @initial = initial
       @block = block
     end
 
-    def each(*args, &block)
-      @block.call(Yielder.new(block), *args)
+    def each
+      return self unless block_given?
+      begin
+        value = @initial.empty? ? @block.call : @initial[0]
+        while true
+          yield value
+          value = @block.call(value)
+        end
+      rescue StopIteration
+        self
+      end
     end
 
-    def inspect
-      Primitive.default_inspect(self)
-    end
+    def inspect = Primitive.default_inspect(self)
   end
 
   class Yielder
-    def initialize(block)
+    def initialize(&block)
+      raise LocalJumpError, "no block given" unless block
       @block = block
     end
 
-    def yield(*args)
-      @block.call(*args)
-    end
+    def yield(*args) = @block.call(*args)
 
     def <<(value)
       @block.call(value)
@@ -114,14 +232,605 @@ class Enumerator
     end
 
     def to_proc
-      method(:yield).to_proc
+      out = self
+      lambda { |*args| out.yield(*args) }
     end
+  end
+
+  class Chain < Enumerator
+    def initialize(*lists)
+      @lists = lists.freeze
+      @at = -1
+      @ready = true
+    end
+
+    def initialize_copy(other)
+      @lists = Primitive.hidden_get(other, :lists)
+      @at = -1
+      self
+    end
+
+    def each(*args, &block)
+      return to_enum(:each, *args) { size } unless block
+      @lists.each_with_index do |list, i|
+        @at = i
+        list.each(*args, &block)
+      end
+      self
+    end
+
+    def size
+      total = 0
+      @lists.each do |list|
+        part = Library__.size_of(list)
+        return part if part.nil? || (Float === part && part.infinite?)
+        return nil unless Integer === part
+        total += part
+      end
+      total
+    end
+
+    def rewind
+      while @at >= 0
+        list = @lists[@at]
+        list.rewind if list.respond_to?(:rewind)
+        @at -= 1
+      end
+      self
+    end
+
+    def +(other) = Chain.new(self, other)
+
+    def inspect
+      return "#<#{self.class}: uninitialized>" unless @lists
+      return "#<#{self.class}: ...>" unless Primitive.start_visit(self, self)
+      begin
+        "#<#{self.class}: [#{@lists.map(&:inspect).join(", ")}]>"
+      ensure
+        Primitive.end_visit(nil)
+      end
+    end
+    alias to_s inspect
+
+    undef_method :with_object, :with_index, :each_with_object, :next, :next_values, :peek, :peek_values, :feed
+    %i[with_index with_object].each do |name|
+      define_method(name) { |*args, &block| to_enum(:each).__send__(name, *args, &block) }
+    end
+    define_method(:each_with_object) { |memo, &block| to_enum(:each).with_object(memo, &block) }
+  end
+
+  class Product < Enumerator
+    def initialize(*lists, **options)
+      raise ArgumentError, "unknown keywords: #{options.keys.map(&:inspect).join(", ")}" unless options.empty?
+      @lists = lists.freeze
+      @ready = true
+    end
+
+    def initialize_copy(other)
+      @lists = Primitive.hidden_get(other, :lists)
+      self
+    end
+
+    def each(&block)
+      return self unless block
+      step(0, [], block)
+      self
+    end
+
+    def step(at, chosen, block)
+      return block.call(chosen.dup) if at == @lists.size
+      @lists[at].each_entry do |value|
+        chosen[at] = value
+        step(at + 1, chosen, block)
+      end
+    end
+    private :step
+
+    def size
+      total = 1
+      @lists.each do |list|
+        return nil unless list.respond_to?(:size)
+        part = list.size
+        return part if part.nil?
+        raise TypeError, "can't convert #{part.class} into Integer" unless Integer === part || Float === part && part.infinite?
+        total *= part
+      end
+      total
+    end
+
+    def rewind
+      @lists.reverse_each { |list| list.rewind if list.respond_to?(:rewind) }
+      self
+    end
+
+    def inspect
+      return "#<#{self.class}: uninitialized>" unless @lists
+      "#<#{self.class}: [#{@lists.map(&:inspect).join(", ")}]>"
+    end
+    alias to_s inspect
+  end
+
+  class ArithmeticSequence < Enumerator
+    class << self
+      undef_method :new, :allocate
+    end
+
+    def begin = @first
+    def end = @last
+    def step = @step
+    def exclude_end? = @exclude
+
+    def first(count = (none = true; nil))
+      if none
+        return nil unless @last.nil? || (@step > 0 ? (@exclude ? @first < @last : @first <= @last) : (@exclude ? @first > @last : @first >= @last))
+        return Library__.float_sequence?(@first, @last, @step) ? @first.to_f : @first
+      end
+      count = Primitive.to_long(count)
+      raise ArgumentError, "attempt to take negative size" if count < 0
+      out = []
+      return out if count == 0
+      each do |value|
+        out << value
+        break if out.size == count
+      end
+      out
+    end
+
+    def last(count = (none = true; nil))
+      raise RangeError, "cannot get the last element of endless arithmetic sequence" if @last.nil?
+      return to_a.last if none && Library__.float_sequence?(@first, @last, @step)
+      steps = size
+      if none
+        return nil if steps == 0
+        return @first + (steps - 1) * @step
+      end
+      count = Primitive.to_long(count)
+      raise ArgumentError, "negative array size" if count < 0
+      return to_a.last(count) if Library__.float_sequence?(@first, @last, @step)
+      count = steps if count > steps
+      Array.new(count) { |i| @first + (steps - count + i) * @step }
+    end
+
+    def size
+      if Library__.float_sequence?(@first, @last, @step)
+        return Float::INFINITY if @last.nil?
+        return Library__.float_steps(@first.to_f, @last.to_f, @step.to_f, @exclude)
+      end
+      return Float::INFINITY if @last.nil? || @step == 0
+      gap = @last - @first
+      return 0 if @step > 0 ? gap < 0 : gap > 0
+      steps = gap.div(@step)
+      steps -= 1 if @exclude && @first + steps * @step == @last
+      steps + 1
+    end
+
+    def each
+      return self unless block_given?
+      if Library__.float_sequence?(@first, @last, @step)
+        first = @first.to_f
+        step = @step.to_f
+        if @last.nil?
+          i = 0
+          while true
+            yield first + i * step
+            i += 1
+          end
+        end
+        last = @last.to_f
+        steps = Library__.float_steps(first, last, step, @exclude)
+        if step.infinite?
+          yield first if steps > 0
+        elsif step == 0
+          yield first while true
+        else
+          i = 0
+          while i < steps
+            value = i * step + first
+            value = last if !@exclude && (step >= 0 ? last < value : last > value)
+            yield value
+            i += 1
+          end
+        end
+        return self
+      end
+      value = @first
+      if @last.nil?
+        while true
+          yield value
+          value += @step
+        end
+      end
+      i = 0
+      steps = size
+      while i < steps
+        yield value
+        value += @step
+        i += 1
+      end
+      self
+    end
+
+    def ==(other)
+      ArithmeticSequence === other && @first == other.begin && @last == other.end && @step == other.step && @exclude == other.exclude_end?
+    end
+    alias === ==
+    alias eql? ==
+
+    def hash = [ArithmeticSequence, @first, @last, @step, @exclude].hash
+    def rewind = super
+
+    def inspect
+      from = Range === @receiver ? "(#{@receiver.inspect})" : @receiver.inspect
+      "(#{from}.#{@name}#{@words.empty? ? "" : "(#{@words.map { |word| Hash === word ? word.map { |key, value| "#{key}: #{value.inspect}" }.join(", ") : word.inspect }.join(", ")})"})"
+    end
+    alias to_s inspect
+  end
+
+  class Lazy < Enumerator
+    def initialize(source, size = nil, &block)
+      raise ArgumentError, "tried to call lazy new without a block" unless block
+      size = Primitive.to_long(size) unless size.nil? || size.respond_to?(:call) || Float === size
+      lazy_setup(source, nil, [], size, -> { block })
+    end
+
+    # `maker` gives the block for one run through the source, which can keep count of something.
+    def lazy_setup(source, name, words, size, maker)
+      @ready = true
+      @source = source
+      @name = name
+      @words = words
+      @size = size
+      @maker = maker
+      # What `next` and the like go through.
+      @object = self
+      @method = :each
+      @args = []
+      @options = {}
+      self
+    end
+    private :lazy_setup
+
+    def each(*args, &block)
+      return self unless block
+      step = @maker.call
+      return self if step.nil?
+      out = Yielder.new(&block)
+      @source.each(*args) { |*values| break self if step.call(out, *values).equal?(Library__::STOP) }
+    end
+
+    def size = @size.respond_to?(:call) ? @size.call : @size
+    def lazy = self
+    def force(*args) = to_a(*args)
+    def first(*args) = args.empty? ? each { |*values| break values.size > 1 ? values : values[0] }.then { |found| found.equal?(self) ? nil : found } : take(*args).to_a
+
+    def eager
+      enum = Enumerator.allocate
+      enum.__send__(:setup, self, :each, [], -> { size })
+      enum
+    end
+
+    def rewind
+      @source.rewind if @source.respond_to?(:rewind)
+      @look = @stop = @fiber = @feed = nil
+      self
+    end
+
+    def to_enum(method = :each, *args, **options, &size)
+      source = self
+      Library__.make_lazy(Library__.plain_enum(source, method, args, options), nil, [], size) { ->(out, *values) { out.yield(*values) } }.then do |made|
+        Primitive.hidden_set(made, :shown, [source, method, args])
+        made
+      end
+    end
+    alias enum_for to_enum
+
+    def inspect
+      return "#<#{self.class}: uninitialized>" unless @ready
+      if @shown
+        words = @shown[2].empty? ? "" : "(#{@shown[2].map(&:inspect).join(", ")})"
+        return "#<#{self.class}: #{@shown[0].inspect}:#{@shown[1]}#{words}>"
+      end
+      return "#<#{self.class}: #{@source.inspect}>" unless @name
+      "#<#{self.class}: #{@source.inspect}:#{@name}#{@words.empty? ? "" : "(#{@words.map(&:inspect).join(", ")})"}>"
+    end
+    alias to_s inspect
+
+    def __block(name, block) = block || raise(ArgumentError, "tried to call lazy #{name} without a block")
+    private :__block
+
+    def map(&block)
+      __block(:map, block)
+      Library__.make_lazy(self, :map, [], -> { size }) { ->(out, *values) { out << block.call(*values) } }
+    end
+
+    def collect(&block)
+      __block(:map, block)
+      Library__.make_lazy(self, :collect, [], -> { size }) { ->(out, *values) { out << block.call(*values) } }
+    end
+
+    def flat_map(&block)
+      __block(:flat_map, block)
+      Library__.make_lazy(self, :flat_map, [], nil) do
+        lambda do |out, *values|
+          found = block.call(*values)
+          if Array === found
+            found.each { |value| out << value }
+          elsif found.respond_to?(:force) && found.respond_to?(:each)
+            found.each { |value| out << value }
+          elsif (list = Array.try_convert(found))
+            list.each { |value| out << value }
+          else
+            out << found
+          end
+        end
+      end
+    end
+    alias collect_concat flat_map
+
+    def select(&block)
+      __block(:select, block)
+      Library__.make_lazy(self, :select, [], nil) do
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          out << value if block.call(value)
+        end
+      end
+    end
+
+    def filter(&block)
+      __block(:select, block)
+      made = select(&block)
+      Primitive.hidden_set(made, :name, :filter)
+      made
+    end
+
+    def find_all(&block)
+      __block(:select, block)
+      made = select(&block)
+      Primitive.hidden_set(made, :name, :find_all)
+      made
+    end
+
+    def reject(&block)
+      __block(:reject, block)
+      Library__.make_lazy(self, :reject, [], nil) do
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          out << value unless block.call(value)
+        end
+      end
+    end
+
+    def filter_map(&block)
+      __block(:filter_map, block)
+      Library__.make_lazy(self, :filter_map, [], nil) do
+        lambda do |out, *values|
+          found = block.call(*values)
+          out << found if found
+        end
+      end
+    end
+
+    def grep(pattern, &block)
+      Library__.make_lazy(self, :grep, [pattern], nil) do
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          out << (block ? block.call(value) : value) if pattern === value
+        end
+      end
+    end
+
+    def grep_v(pattern, &block)
+      Library__.make_lazy(self, :grep_v, [pattern], nil) do
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          out << (block ? block.call(value) : value) unless pattern === value
+        end
+      end
+    end
+
+    def compact
+      Library__.make_lazy(self, :compact, [], nil) do
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          out << value unless value.nil?
+        end
+      end
+    end
+
+    def take(count)
+      count = Primitive.to_long(count)
+      raise ArgumentError, "attempt to take negative size" if count < 0
+      total = lambda do
+        all = size
+        all.nil? ? nil : all < count ? all : count
+      end
+      Library__.make_lazy(self, :take, [count], total) do
+        left = count
+        next nil if left == 0
+        lambda do |out, *values|
+          left -= 1
+          out.yield(*values)
+          Library__::STOP if left == 0
+        end
+      end
+    end
+
+    def take_while(&block)
+      __block(:take_while, block)
+      Library__.make_lazy(self, :take_while, [], nil) do
+        lambda do |out, *values|
+          next Library__::STOP unless block.call(*values)
+          out.yield(*values)
+        end
+      end
+    end
+
+    def drop(count)
+      count = Primitive.to_long(count)
+      raise ArgumentError, "attempt to drop negative size" if count < 0
+      total = lambda do
+        all = size
+        all.nil? ? nil : all > count ? all - count : 0
+      end
+      Library__.make_lazy(self, :drop, [count], total) do
+        left = count
+        lambda do |out, *values|
+          if left > 0
+            left -= 1
+          else
+            out.yield(*values)
+          end
+        end
+      end
+    end
+
+    def drop_while(&block)
+      __block(:drop_while, block)
+      Library__.make_lazy(self, :drop_while, [], nil) do
+        dropping = true
+        lambda do |out, *values|
+          dropping &&= block.call(*values)
+          out.yield(*values) unless dropping
+        end
+      end
+    end
+
+    def with_index(offset = 0, &block)
+      offset = offset.nil? ? 0 : Primitive.to_long(offset)
+      Library__.make_lazy(self, :with_index, offset == 0 ? [] : [offset], -> { size }) do
+        at = offset - 1
+        lambda do |out, *values|
+          at += 1
+          value = values.size > 1 ? values : values[0]
+          if block
+            block.call(value, at)
+            out.yield(*values)
+          else
+            out << [value, at]
+          end
+        end
+      end
+    end
+
+    def each_with_index(&block)
+      made = with_index(0, &block)
+      Primitive.hidden_set(made, :name, :each_with_index)
+      made
+    end
+
+    def zip(*others, &block)
+      return super if block
+      others.each { |other| raise TypeError, "wrong argument type #{other.class} (must respond to :each)" unless other.respond_to?(:each) }
+      arrays = others.all? { |other| Array === other }
+      Library__.make_lazy(self, :zip, others, -> { size }) do
+        at = -1
+        others_now = arrays ? others : others.map { |other| other.to_enum(:each) }
+        lambda do |out, *values|
+          at += 1
+          value = values.size > 1 ? values : values[0]
+          rest = others_now.map do |other|
+            next other[at] if arrays
+            begin
+              other.next
+            rescue StopIteration
+              nil
+            end
+          end
+          out << [value, *rest]
+        end
+      end
+    end
+
+    def uniq(&block)
+      Library__.make_lazy(self, :uniq, [], nil) do
+        seen = {}
+        lambda do |out, *values|
+          value = values.size > 1 ? values : values[0]
+          key = block ? block.call(value) : value
+          next if seen.key?(key)
+          seen[key] = true
+          out << value
+        end
+      end
+    end
+
+    def tap_each(&block)
+      __block(:tap_each, block)
+      Library__.make_lazy(self, :tap_each, [], -> { size }) do
+        lambda do |out, *values|
+          block.call(*values)
+          out.yield(*values)
+        end
+      end
+    end
+
+    %i[chunk slice_before slice_after slice_when chunk_while].each do |name|
+      define_method(name) do |*args, &block|
+        found = Enumerable.instance_method(name).bind_call(self, *args, &block)
+        Library__.make_lazy(found, nil, [], nil) { ->(out, *values) { out.yield(*values) } }
+      end
+    end
+  end
+end
+
+module Library__
+  # What the block of a lazy step gives to end the whole run.
+  STOP = Object.new
+
+  def self.make_lazy(source, name, words, size, &maker)
+    made = Enumerator::Lazy.allocate
+    made.__send__(:lazy_setup, source, name, words, size, maker)
+  end
+
+  def self.plain_enum(object, method, args, options)
+    enum = Enumerator.allocate
+    enum.__send__(:setup, object, method, args, nil, options)
+    enum
+  end
+
+  def self.size_of(object) = object.respond_to?(:size) ? object.size : nil
+
+  # For `Numeric#step`, `Range#step` and `Range#%`: `(receiver.name(*words))` counts from `first` to `last`.
+  # Keyword arguments are a hash in `words`.
+  def self.arithmetic_sequence(receiver, name, words, first, last, step, exclude)
+    made = Primitive.allocate_plain(Enumerator::ArithmeticSequence)
+    { receiver: receiver, name: name, words: words, first: first, last: last, step: step, exclude: exclude, ready: true, object: made, method: :each, args: [], options: {} }.each do |key, value|
+      Primitive.hidden_set(made, key, value)
+    end
+    made
+  end
+
+  def self.float_sequence?(first, last, step) = Float === first || Float === last || Float === step
+
+  # How many values a sequence of floats has, allowing for rounding.
+  def self.float_steps(first, last, step, exclude)
+    return Float::INFINITY if step == 0
+    n = (last - first) / step
+    return step > 0 ? (first <= last ? 1 : 0) : (first >= last ? 1 : 0) if step.infinite?
+    slack = (first.abs + last.abs + (last - first).abs) / step.abs * Float::EPSILON
+    slack = 0.5 if slack > 0.5
+    return n if n.infinite? && n > 0
+    if exclude
+      return 0 if n <= 0
+      steps = n < 1 ? 0 : (n - slack).floor
+      value = steps * step + first
+      steps += 1 if first < last ? value < last : first > last && value > last
+      return steps
+    end
+    return 0 if n < 0
+    (n + slack).floor + 1
   end
 end
 "##
 
-pub fn EnumeratorFn.run(f: EnumeratorFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+pub fn EnumeratorFn.run(f: EnumeratorFn, mut vm: Vm, args: Args) -> Val {
+    let me = vm.recv(args)
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .StopResult => {
+            if vm.heap.body(me) is .Exception(x) { vm.heap.exceptions[x].detail = vm.arg(args, 0) }
+            me
+        },
+        .AllocatePlain => if me is .Obj(class) { vm.heap.new_object(class) } else { .Nil },
     }
 }

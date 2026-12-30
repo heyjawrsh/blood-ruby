@@ -329,6 +329,15 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     if !(vm.literals[literal] is .Undef) {
                         vm.push(vm.literals[literal])
                         pc = to
+                    } else if vm.threads.len() > 1 && !vm.may_begin(literal, vm.ex.frames[top].serial) {
+                        // Another thread is at it. Look again later.
+                        vm.ex.frames[top].pc = pc - 1
+                        vm.pc = pc - 1
+                        if vm.can_switch() {
+                            vm.wait_as(Wait { until: vm.now() + 1_000_000, how: .Nothing })
+                            vm.schedule(vm.ex.stack.len())?
+                        } else { vm.wait_here(Wait { until: vm.now() + 1_000_000 })? }
+                        break
                     }
                 },
 

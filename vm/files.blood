@@ -33,7 +33,6 @@ pub struct RFile {
 }
 
 priv const CHUNK: u64 = 16_384
-priv const PIPE_CHUNK: u64 = 512
 priv const OUTPUT_CHUNK: u64 = 65_536
 
 /// The exception for a failed call to the system. `detail` comes after its text, as in
@@ -113,7 +112,6 @@ pub fn Vm.wait_for(mut vm: Vm, fd: i32, write: bool) needs { Host } fails { Unwi
         let files: Vec<FileWait> = [FileWait { fd, write }]
         let n = Host.wait_files(mut files, 0) catch { OsError { .. } => return }
         if n > 0 { return }
-        // Writing is not something to start over.
         if write { vm.wait_here(Wait { fd, write })? } else { vm.wait_again(Wait { fd })? }
         return
     }
@@ -264,15 +262,25 @@ pub fn Vm.flush_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     if vm.heap.files[f].output.is_empty() { return }
     let bytes = std.mem.take(mut vm.heap.files[f].output)
     let at: u64 = 0
-    // A pipe can be full until another thread reads from it. This much always fits when it is ready.
-    while vm.threads.len() > 1 && vm.heap.files[f].waits && at < bytes.len() {
-        if (try vm.wait_for(fd, true)) is .Err(u) {
+    // A pipe can be full until another thread reads from it. So take what fits, and then wait.
+    if vm.threads.len() > 1 && vm.heap.files[f].waits {
+        let flags = Host.file_control(fd, 3, 0) catch { OsError { .. } => 0 }
+        let _ = Host.file_control(fd, 4, flags | 4) catch { OsError { .. } => 0 }
+        let problem: Option<Unwind> = .None
+        while at < bytes.len() && problem is .None {
+            match try Host.write_file(fd, bytes.view_of()[at..std.num.min(at + OUTPUT_CHUNK, bytes.len())]) {
+                .Ok(n) => at += n,
+                .Err(e) => if e.code == 35 {
+                    if (try vm.wait_here(Wait { fd, write: true })) is .Err(u) { problem = .Some(u) }
+                } else if e.code != 4 { problem = .Some(vm.os_error(e, vm.heap.files[f].path.clone())) },
+            }
+        }
+        let _ = Host.file_control(fd, 4, flags) catch { OsError { .. } => 0 }
+        if problem is .Some(u) {
             vm.heap.files[f].output = bytes.view_of()[at..].to_vec()
             fail u
         }
-        let end = std.num.min(at + PIPE_CHUNK, bytes.len())
-        if vm.push_out(fd, bytes.view_of()[at..end]) is .Some(e) { fail vm.os_error(e, vm.heap.files[f].path.clone()) }
-        at = end
+        return
     }
     if vm.push_out(fd, bytes.view_of()[at..]) is .Some(e) {
         let path = vm.heap.files[f].path.clone()

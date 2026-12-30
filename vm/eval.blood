@@ -37,10 +37,28 @@ pub fn Vm.main_frame(vm: Vm) -> Option<u64> {
 
 /// The scope of the program code that called the native.
 pub fn Vm.caller_place(mut vm: Vm) -> EvalPlace {
-    let .Some(i) = vm.caller_frame() else { return EvalPlace { env: NONE, self_val: vm.main, scope: 0 } }
+    let .Some(i) = vm.caller_frame() else { return EvalPlace { env: vm.empty_env(), self_val: vm.main, scope: vm.top_scope() } }
     let env = vm.capture(i)
     let f = vm.ex.frames[i]
     EvalPlace { env, self_val: vm.ex.stack[f.base.to_u64() - 1], scope: f.scope }
+}
+
+/// Variables for text that no program code runs: the first call in a fiber can be a native.
+priv fn Vm.empty_env(mut vm: Vm) -> u32 {
+    let empty = vm.ops.len().to_u32()
+    vm.codes.push(Code { name: vm.symbols.intern("<main>"), kind: .Program, start: empty, end: empty, params: Params {}, simple: true, parent: NONE, file: 0, line: 1 })
+    let made = vm.heap.new_env(REnv {
+        vals: [], code: vm.codes.len().to_u32() - 1, parent: NONE, self_val: vm.main, block: .None, serial: 0, flags: FrameFlag.METHOD | FrameFlag.TOP, method: NONE,
+        pos: 0, scope: 0, last_match: NONE, last_line: .Nil,
+    })
+    vm.root(made)
+    if made is .Obj(id) { id } else { NONE }
+}
+
+/// A new scope like that of a program.
+priv fn Vm.top_scope(mut vm: Vm) -> u32 {
+    vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: .Private, module_function: false })
+    vm.scopes.len().to_u32() - 1
 }
 
 /// The scopes around `env`, innermost first, as indices in `heap.envs`.
@@ -66,7 +84,7 @@ priv fn Vm.is_variable(vm: Vm, name: u32) -> bool {
 pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> u32 needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(text) else { return NONE }
     let chain = vm.env_chain(env)
-    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: encoding_name(vm.heap.strings[s].encoding) }
+    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: encoding_name(vm.heap.strings[s].encoding), frozen_string_literal: vm.frozen_strings }
     let i = chain.len()
     while i > 0 {
         i -= 1
@@ -87,7 +105,17 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> 
     let source = vm.parse_source(vm.heap.strings[s].bytes.clone(), options)?
     vm.files.push(path.to_vec())
     let file = vm.files.len().to_u32() - 1
-    vm.compile_eval(source, file, chain) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+    let code = vm.compile_eval(source, file, chain) catch {
+        TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
+        BadYield { line } => {
+            let text = path.to_vec()
+            text.push_str(":$line: Invalid yield")
+            let u = vm.raise_bytes(Cls.SYNTAX_ERROR, text)
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
+            fail u
+        },
+    }
+    code
 }
 
 /// Parses text of the program's own. Raises `SyntaxError` with every mistake in it.
@@ -98,20 +126,7 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
         .Err(_) => fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory"),
     }
     if result.errors.is_empty() { return result }
-    let out: Vec<u8> = []
-    for e in result.errors {
-        if !out.is_empty() { out.push('\n') }
-        out.push_bytes(options.path)
-        out.push(':')
-        out.push_i64(result.lines.line(e.loc.start()))
-        out.push_str(": ")
-        out.push_bytes(e.message)
-    }
-    let class = match result.errors[0].level {
-        .Argument => Cls.ARGUMENT_ERROR,
-        .Load => Cls.LOAD_ERROR,
-        _ => Cls.SYNTAX_ERROR,
-    }
+    let (out, class) = syntax_report(source, options.path, result)
     let u = vm.raise_bytes(class, out)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(options.path.clone()) }
     fail u

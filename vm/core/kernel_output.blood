@@ -8,7 +8,8 @@ pub fn KernelOutputFn.define(mut vm: Vm) {
     vm.function("print", .KernelOutput(.Print), 0, NONE)
     vm.function("puts", .KernelOutput(.Puts), 0, NONE)
     vm.function("p", .KernelOutput(.P), 0, NONE)
-    vm.function_keywords("warn", .KernelOutput(.Warn), 0, NONE)
+    // The lines that `puts` would print.
+    vm.def_primitive("output_lines", .KernelOutput(.Warn))
 }
 
 pub const KERNEL_OUTPUT_RUBY: str = r##"
@@ -30,13 +31,61 @@ module Kernel
     values.size > 1 ? values : values[0]
   end
 
-  module_function :printf, :putc
+  def warn(*messages, uplevel: nil, category: nil)
+    unless category.nil?
+      category = Primitive.to_symbol(category)
+      raise ArgumentError, "unknown category: #{category}" unless Warning.categories.include?(category)
+      return nil unless Warning[category]
+    end
+    return nil if $VERBOSE.nil? || messages.empty?
+    text = Primitive.output_lines(messages)
+    unless uplevel.nil?
+      level = Primitive.to_long(uplevel)
+      raise ArgumentError, "negative level (#{level})" if level < 0
+      place = Library__.caller_part(Primitive.caller_lines(nil), level, 1, false)&.first
+      text = "#{place ? "#{place[0, place.index(":in ") || place.size]}: " : ""}warning: #{text}"
+    end
+    category ? Warning.warn(text, category: category) : Warning.warn(text)
+    nil
+  end
+
+  module_function :printf, :putc, :warn
   private :pp
 
   def display(out = $stdout)
     out.write(self)
     nil
   end
+end
+
+module Warning
+  @on = { deprecated: false, experimental: true, performance: false, strict_unused_block: false }
+
+  class << self
+    def categories = @on.keys
+
+    def [](category)
+      raise TypeError, "wrong argument type #{Primitive.type_name(category)} (expected Symbol)" unless Symbol === category
+      @on.fetch(category) { raise ArgumentError, "unknown category: #{category}" }
+    end
+
+    def []=(category, on)
+      self[category]
+      @on[category] = on ? true : false
+    end
+  end
+
+  def warn(message, category: nil)
+    raise TypeError, "wrong argument type #{Primitive.type_name(message)} (expected String)" unless String === message
+    unless category.nil?
+      raise ArgumentError, "unknown category: #{category}" unless Warning.categories.include?(category)
+      return nil unless Warning[category]
+    end
+    $stderr.write(message)
+    nil
+  end
+
+  extend self
 end
 
 class IO
@@ -79,11 +128,9 @@ pub fn KernelOutputFn.run(f: KernelOutputFn, mut vm: Vm, args: Args) -> Val need
             match args.count { 0 => .Nil, 1 => first, _ => vm.new_array(vm.args_from(args, 0)) }
         },
         .Warn => {
-            if vm.verbose is .Nil { return .Nil }
             let out: Vec<u8> = []
-            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
-            vm.write_to(Id.STDERR, out)?
-            .Nil
+            for v in vm.list_items(vm.recv(args)) { put_line(mut vm, v, mut out)? }
+            vm.new_bytes(out)
         },
     }
 }

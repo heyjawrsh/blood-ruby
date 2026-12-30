@@ -5,7 +5,7 @@ namespace ruby.vm
 pub enum ExceptionFn {
     Initialize, MakeException, Exception, Message, ToS, Inspect, FullMessage, Detailed, Backtrace, SetTrace, Cause, Equal
     InitName, InitKey, InitStop, InitExit, InitFrozen, InitNoMatch
-    Name, Key, Receiver, Result, Reason, ExitValue, Status, IsSuccess, Tag, Value
+    SyntaxPath, Name, Key, Receiver, Result, Reason, ExitValue, Status, IsSuccess, Tag, Value
 }
 
 pub fn ExceptionFn.define(mut vm: Vm) {
@@ -14,10 +14,12 @@ pub fn ExceptionFn.define(mut vm: Vm) {
     vm.def_keywords(vm.singleton_class(.Obj(c)), "exception", .Exception(.MakeException), 0, NONE)
     vm.def(c, "exception", .Exception(.Exception), 0, 1)
     vm.def(c, "message", .Exception(.Message), 0, 0)
-    vm.def_keywords(c, "detailed_message", .Exception(.Detailed), 0, 0)
     vm.def(c, "to_s", .Exception(.ToS), 0, 0)
     vm.def(c, "inspect", .Exception(.Inspect), 0, 0)
-    vm.def_keywords(c, "full_message", .Exception(.FullMessage), 0, 0)
+    // Whether the backtrace is the one from when it was raised.
+    vm.def_primitive("own_backtrace", .Exception(.Detailed))
+    vm.def_primitive("program_place", .Exception(.FullMessage))
+    vm.def_primitive("syntax_path", .Exception(.SyntaxPath))
     vm.def(c, "backtrace", .Exception(.Backtrace), 0, 0)
     vm.def(c, "set_backtrace", .Exception(.SetTrace), 1, 1)
     vm.def(c, "cause", .Exception(.Cause), 0, 0)
@@ -50,11 +52,181 @@ priv fn init_keywords(mut vm: Vm, class: u32, f: ExceptionFn, max: u32) {
     })
 }
 
-pub const EXCEPTION_RUBY: str = ""
+pub const EXCEPTION_RUBY: str = r##"
+class Exception
+  def self.to_tty? = $stderr.tty?
+
+  def detailed_message(highlight: false, **options)
+    raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}" unless highlight.nil? || highlight == true || highlight == false
+    Library__.decorate(message.to_s, self.class, highlight)
+  end
+
+  def full_message(highlight: Exception.to_tty?, order: :top, **options)
+    raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}" unless highlight.nil? || highlight == true || highlight == false
+    order = :top if order.nil?
+    order = Primitive.to_symbol(order)
+    raise ArgumentError, "expected :top or :bottom as order: #{order.inspect}" unless order == :top || order == :bottom
+    place = Primitive.program_place(nil)
+    Library__.error_text(self, highlight, order == :bottom, options, place && "#{place}:in 'full_message'")
+  end
+
+  def backtrace_locations
+    return @places if @places
+    return nil unless Primitive.own_backtrace(self)
+    backtrace&.map { |line| Library__::Location.new(line) }
+  end
+end
+
+class NoMethodError
+  def args = @args || []
+end
+
+class SyntaxError
+  def path = Primitive.syntax_path(self)
+end
+
+module Kernel
+  def caller(start = 1, length = (all = true; nil)) = Library__.caller_part(Primitive.caller_lines(nil), start, length, all)
+
+  def caller_locations(start = 1, length = (all = true; nil))
+    Library__.caller_part(Primitive.caller_lines(nil), start, length, all)&.map { |line| Library__::Location.new(line) }
+  end
+
+  module_function :caller, :caller_locations
+end
+
+class Thread
+  module Backtrace
+    # A line of a backtrace, taken apart again.
+    class Location
+      def initialize(line)
+        @line = line
+        cut = line.index(":in '")
+        place = cut ? line[0, cut] : line
+        @label = cut ? line[cut + 5, line.size - cut - 6] : nil
+        colon = place.rindex(":")
+        @path = colon ? place[0, colon] : place
+        @lineno = colon ? place[colon + 1, place.size].to_i : 0
+      end
+
+      def path = @path
+      def lineno = @lineno
+      def label = @label
+
+      def base_label
+        return nil unless @label
+        name = @label
+        at = name.rindex(" in ")
+        name = name[at + 4, name.size] if at
+        return name if name.start_with?("<")
+        at = name.index("#") || name.rindex(".")
+        at ? name[at + 1, name.size] : name
+      end
+
+      def absolute_path
+        return nil if @path.start_with?("(eval at ") || @path == "-e"
+        File.exist?(@path) ? File.realpath(@path) : nil
+      end
+
+      def to_s = @line
+      def inspect = @line.inspect
+    end
+
+    def self.limit = -1
+  end
+end
+
+module Library__
+  Location = Thread::Backtrace::Location
+
+  def self.caller_part(lines, start, length, all)
+    return lines[start] if Range === start
+    start = Primitive.to_long(start)
+    raise ArgumentError, "negative level (#{start})" if start < 0
+    unless length.nil?
+      length = Primitive.to_long(length)
+      raise ArgumentError, "negative size (#{length})" if length < 0
+    end
+    length.nil? ? lines[start, lines.size] : lines[start, length]
+  end
+
+  # `message (Class)`, with the class at the end of the first line.
+  def self.decorate(message, type, highlight)
+    name = type.to_s
+    if message.empty?
+      name = "unhandled exception" if type == RuntimeError
+      return highlight ? "\e[1;4m#{name}\e[m" : name
+    end
+    cut = message.index("\n")
+    first = cut ? message[0, cut] : message
+    rest = cut ? message[cut + 1, message.size] : ""
+    unless highlight
+      return rest.empty? ? "#{first} (#{name})" : "#{first} (#{name})\n#{rest}"
+    end
+    out = +"\e[1m#{first} (\e[1;4m#{name}\e[m\e[1m)\e[m"
+    until rest.empty?
+      cut = rest.index("\n")
+      line = cut ? rest[0, cut] : rest
+      out << "\n"
+      out << "\e[1m#{line}\e[m" unless line.empty?
+      break unless cut
+      rest = rest[cut + 1, rest.size]
+      out << "\n" if rest.empty?
+    end
+    out
+  end
+
+  # The message with the backtrace, and the same for the causes.
+  def self.error_text(error, highlight = false, bottom = false, options = {}, place = nil)
+    out = +""
+    out << (highlight ? "\e[1mTraceback\e[m (most recent call last):\n" : "Traceback (most recent call last):\n") if bottom
+    all = []
+    while error && !all.any? { |known| known.equal?(error) }
+      all << error
+      error = error.cause
+    end
+    all.reverse! if bottom
+    all.each do |known|
+      lines = known.backtrace
+      lines = nil unless Array === lines
+      at = lines ? lines[0] : place || $0
+      text = known.detailed_message(highlight: highlight || false, **options)
+      text = known.class.to_s unless String === text
+      head = at.nil? || at.empty? ? text : "#{at}: #{text}"
+      from = lines ? lines.drop(1) : []
+      if bottom
+        width = from.size.to_s.size
+        i = from.size
+        while i > 0
+          number = i.to_s
+          out << "\t" << " " * (width - number.size) << number << ": from " << from[i - 1] << "\n"
+          i -= 1
+        end
+      end
+      out << head << "\n"
+      next if bottom
+      if SystemStackError === known && from.size > 18
+        from[0, 8].each { |line| out << "\tfrom " << line << "\n" }
+        out << "\t ... #{from.size - 12} levels...\n"
+        from = from[-4, 4]
+      end
+      from.each { |line| out << "\tfrom " << line << "\n" }
+    end
+    out
+  end
+end
+"##
 
 pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
+    if f is .FullMessage {
+        let (file, line) = vm.place()
+        if file == NONE { return .Nil }
+        let text = vm.files[file].clone()
+        text.push_str(":$line")
+        return vm.new_bytes(text)
+    }
     if f is .MakeException {
         // `Class.exception` is `new`.
         let with = vm.args_from(args, 0)
@@ -63,7 +235,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
     }
     let x = match vm.heap.body(me) { .Exception(x) => x, _ => fail vm.raise(Cls.TYPE_ERROR, "not an exception") }
     match f {
-        .MakeException => .Nil,
+        .FullMessage | .MakeException => .Nil,
         .Initialize => {
             vm.heap.exceptions[x].message = if args.count == 0 { .Undef } else { first }
             .Nil
@@ -73,6 +245,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
             if args.count > 1 { vm.heap.exceptions[x].detail = vm.arg(args, 1) }
             let options = vm.keywords(args)
             vm.heap.exceptions[x].receiver = vm.symbol_key(options, if f is .InitNoMatch { vm.symbols.intern("matchee") } else { Id.RECEIVER })
+            if args.count > 2 { vm.ivar_set(me, vm.symbols.intern("args"), vm.arg(args, 2)) }
             if f is .InitKey | .InitNoMatch { vm.heap.exceptions[x].detail = vm.symbol_key(options, Id.KEY) }
             .Nil
         },
@@ -99,7 +272,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
             if vm.heap.body(m) is .String(_) { m } else { vm.to_s(m)? }
         },
         .Message => vm.to_s(vm.call(me, Id.TO_S, [])?)?,
-        .Detailed => vm.new_bytes(vm.detailed_message(me)?),
+        .Detailed => Val.bool(vm.heap.exceptions[x].backtrace is .Undef || !vm.heap.exceptions[x].trace.is_empty()),
         .Inspect => {
             let class = vm.class_name(vm.class_of(me))
             let text = vm.bytes_of(vm.to_s(me)?)
@@ -112,13 +285,29 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
             out.push('>')
             vm.new_bytes(out)
         },
-        .FullMessage => vm.new_bytes(vm.full_message(me)?),
         .Backtrace => vm.backtrace_of(me),
         .SetTrace => {
             let list = if vm.heap.body(first) is .String(_) { vm.new_array([first]) } else { first }
+            let good = list is .Nil || vm.heap.body(list) is .Array(_)
+            let location = vm.const_of(vm.known_module("Library__"), "Location")
+            let places = false
+            for v in vm.list_items(list) {
+                if location is .Obj(class) && vm.is_a(v, class) { places = true } else if !(vm.heap.body(v) is .String(_)) { good = false }
+            }
+            if !good { fail vm.raise(Cls.TYPE_ERROR, "backtrace must be an Array of String or an Array of Thread::Backtrace::Location") }
+            vm.heap.exceptions[x].trace = []
+            if places {
+                // The places stay what `backtrace_locations` gives.
+                vm.ivar_set(me, vm.symbols.intern("places"), list)
+                let lines: Vec<Val> = []
+                for v in vm.list_items(list) { lines.push(vm.to_s(v)?) }
+                vm.heap.exceptions[x].backtrace = vm.new_array(lines)
+                return list
+            }
             vm.heap.exceptions[x].backtrace = list
             list
         },
+        .SyntaxPath => vm.heap.exceptions[x].detail.or_nil(),
         .Cause => vm.heap.exceptions[x].cause,
         .Equal => {
             if me.same(first) { return .True }
@@ -156,42 +345,9 @@ pub fn Vm.backtrace_of(mut vm: Vm, e: Val) -> Val {
     list
 }
 
-/// `message (Class)`
-priv fn Vm.detailed_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unwind } {
-    let message = vm.bytes_of(vm.to_s(vm.call(e, Id.MESSAGE, [])?)?)
-    let class = vm.class_name(vm.class_of(e))
-    if message.is_empty() { return class }
-    // The class goes at the end of the first line.
-    let end = find_bytes(message, b"\n", 0) ?? message.len()
-    let out = message.view_of()[0..end].to_vec()
-    out.push_str(" (")
-    out.push_bytes(class)
-    out.push(')')
-    out.push_bytes(message.view_of()[end..])
-    out
-}
-
 /// What CRuby prints for an exception that nothing rescues.
 pub fn Vm.full_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unwind } {
     vm.root(e)
-    let lines: Vec<Vec<u8>> = []
-    for v in vm.list_items(vm.backtrace_of(e)) { lines.push(vm.bytes_of(v)) }
-    let out: Vec<u8> = []
-    if lines.len() > 0 { out.push_bytes(lines[0]) } else { out.push_bytes(vm.bytes_of(vm.get_global(Id.PROGRAM_NAME))) }
-    out.push_str(": ")
-    out.push_bytes(vm.detailed_message(e)?)
-    for i in 1..std.num.max(lines.len(), 1) {
-        out.push_str("\n\tfrom ")
-        out.push_bytes(lines[i])
-    }
-    out.push('\n')
-    if vm.heap.body(e) is .Exception(x) {
-        let cause = vm.heap.exceptions[x].cause
-        if !(cause is .Nil) && vm.start_visit(e, e)? {
-            let text = vm.full_message(cause) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => [] }
-            vm.end_visit()
-            out.push_bytes(text)
-        }
-    }
-    out
+    let text = vm.call(vm.library, vm.symbols.intern("error_text"), [e])?
+    vm.bytes_of(text)
 }

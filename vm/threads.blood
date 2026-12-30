@@ -346,3 +346,16 @@ pub fn Vm.keep_one_thread(mut vm: Vm) {
     vm.threads = [me]
     vm.main_thread = me
 }
+
+/// Whether the running thread is to work out the literal of `Op.Once`: not while another one does.
+pub fn Vm.may_begin(mut vm: Vm, literal: u32, serial: u64) -> bool {
+    if vm.beginners.get_cloned(literal) is .Some((owner, frame)) && !owner.same(vm.thread) {
+        let t = vm.thread_at(owner)
+        if t != NONE && !(vm.heap.threads[t].state is .Dead) {
+            let f = vm.fiber_at(vm.heap.threads[t].fiber)
+            for x in vm.heap.fibers[f].ex.frames { if x.serial == frame { return false } }
+        }
+    }
+    vm.beginners.insert(literal, (vm.thread, serial))
+    true
+}

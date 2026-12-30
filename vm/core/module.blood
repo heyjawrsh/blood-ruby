@@ -8,7 +8,7 @@ pub enum ModuleFn {
     RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, ProtectedInstanceMethods, UndefinedInstanceMethods, InstanceMethod, IsDefined, IsPublic
     IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
     Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
-    ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants
+    ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants, PublicInstanceMethod, RemoveCvar, SetTemporaryName, IsSingletonClass, ConstPlace, Ruby2Keywords, ConstantsHere
 }
 
 pub fn ModuleFn.define(mut vm: Vm) {
@@ -40,6 +40,12 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def(m, "attr_accessor", .Module(.AttrAccessor), 0, NONE)
     vm.def(m, "define_method", .Module(.DefineMethod), 1, 2)
     vm.def(m, "alias_method", .Module(.AliasMethod), 2, 2)
+    vm.def(m, "remove_class_variable", .Module(.RemoveCvar), 1, 1)
+    vm.def(m, "set_temporary_name", .Module(.SetTemporaryName), 1, 1)
+    vm.def(m, "singleton_class?", .Module(.IsSingletonClass), 0, 0)
+    vm.def(m, "const_source_location", .Module(.ConstPlace), 1, 2)
+    vm.def_private(m, "ruby2_keywords", .Module(.Ruby2Keywords), 1, NONE)
+    vm.def_single(m, "constants", .Module(.ConstantsHere), 0, 1)
     vm.def(m, "remove_method", .Module(.RemoveMethod), 0, NONE)
     vm.def(m, "undef_method", .Module(.UndefMethod), 0, NONE)
     vm.def(m, "instance_methods", .Module(.InstanceMethods), 0, 1)
@@ -48,7 +54,7 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def(m, "protected_instance_methods", .Module(.ProtectedInstanceMethods), 0, 1)
     vm.def(m, "undefined_instance_methods", .Module(.UndefinedInstanceMethods), 0, 0)
     vm.def(m, "instance_method", .Module(.InstanceMethod), 1, 1)
-    vm.def(m, "public_instance_method", .Module(.InstanceMethod), 1, 1)
+    vm.def(m, "public_instance_method", .Module(.PublicInstanceMethod), 1, 1)
     vm.def(m, "method_defined?", .Module(.IsDefined), 1, 2)
     vm.def(m, "public_method_defined?", .Module(.IsPublic), 1, 2)
     vm.def(m, "private_method_defined?", .Module(.IsPrivate), 1, 2)
@@ -62,6 +68,7 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def(m, "const_get", .Module(.ConstGet), 1, 2)
     vm.def(m, "const_set", .Module(.ConstSet), 2, 2)
     vm.def(m, "const_defined?", .Module(.IsConstDefined), 1, 2)
+    vm.def_private(m, "__constants", .Module(.Constants), 0, 1)
     vm.def(m, "constants", .Module(.Constants), 0, 1)
     vm.def_private(m, "remove_const", .Module(.RemoveConst), 1, 1)
     vm.def(m, "const_missing", .Module(.ConstMissing), 1, 1)
@@ -181,11 +188,84 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.alias_method(class, new_name, vm.to_name(vm.arg(args, 1))?)?
             .Sym(new_name)
         },
+        .RemoveCvar => {
+            let name = cvar_name(mut vm, first)?
+            vm.check_frozen(me)?
+            let .Some(old) = vm.heap.classes[at].cvars.shift_remove(name) else {
+                let variable = vm.symbols.text(name)
+                let on = vm.class_text(class)
+                if vm.cvar_owner(class, name) is .Some(_) { fail vm.name_error(Cls.NAME_ERROR, "cannot remove $variable for $on", name, me) }
+                fail vm.name_error(Cls.NAME_ERROR, "class variable $variable not defined for $on", name, me)
+            }
+            old
+        },
+        .SetTemporaryName => {
+            let named = !vm.heap.classes[at].name.is_empty() && !vm.heap.classes[at].temporary
+            if named { fail vm.raise(Cls.RUNTIME_ERROR, "can't change permanent name") }
+            if first is .Nil {
+                vm.heap.classes[at].name = []
+                vm.heap.classes[at].temporary = false
+                return me
+            }
+            let name = vm.bytes_of(vm.to_str(first)?)
+            if name.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "empty class/module name") }
+            if is_constant_path(name) { fail vm.raise(Cls.ARGUMENT_ERROR, "the temporary name must not be a constant path to avoid confusion") }
+            vm.heap.classes[at].name = name
+            vm.heap.classes[at].temporary = true
+            me
+        },
+        .IsSingletonClass => Val.bool(vm.heap.classes[at].kind is .Singleton),
+        .ConstPlace => {
+            let inherit = args.count < 2 || vm.arg(args, 1).truthy()
+            let text = vm.symbols.text(const_path_name(mut vm, first)?)
+            let c = class
+            let place: Option<Const> = .None
+            for part in text.split("::") {
+                if part.is_empty() { continue }
+                place = vm.find_const(c, vm.symbols.intern(part), inherit)
+                let .Some(k) = place else { return .Nil }
+                if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
+            }
+            let .Some(k) = place else { return .Nil }
+            if k.file == NONE { return vm.new_array([]) }
+            let file = vm.new_bytes(vm.files[k.file].clone())
+            vm.new_array([file, .Int(k.line.to_i64())])
+        },
+        .Ruby2Keywords => {
+            for v in vm.args_from(args, 0) {
+                let name = vm.to_name(v)?
+                let .Some(m) = vm.heap.classes[at].methods.get_cloned(name) else { fail vm.undefined_method(class, name) }
+                if vm.methods[m].body is .Code { .. } { vm.methods[m].keywords = true }
+            }
+            .Nil
+        },
+        .ConstantsHere => {
+            // Without arguments, those that the caller sees.
+            if args.count > 0 || class != Cls.MODULE { return vm.call(me, vm.symbols.intern("__constants"), vm.args_from(args, 0))? }
+            let names: Vec<Val> = []
+            let seen: Set<u32> = Set.new()
+            let s = vm.ex.frames[vm.ex.frames.len() - 1].scope
+            let modules: Vec<u32> = []
+            while s != NONE {
+                if !vm.scopes[s].eval { modules.push(vm.scopes[s].module) }
+                s = vm.scopes[s].parent
+            }
+            modules.push(Cls.OBJECT)
+            for module in modules {
+                let o = vm.class_at(module)
+                for i in 0..vm.heap.classes[o].consts.len() {
+                    let name = vm.heap.classes[o].consts.keys_view()[i]
+                    if !vm.heap.classes[o].consts.values_view()[i].private && seen.insert(name) { names.push(.Sym(name)) }
+                }
+            }
+            vm.new_array(names)
+        },
         .RemoveMethod => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 vm.check_frozen(me)?
-                if !vm.heap.classes[at].methods.contains(name) {
+                let gone = vm.heap.classes[at].methods.get_cloned(name) is .Some(m) && vm.methods[m].body is .Undefined
+                if gone || !vm.heap.classes[at].methods.contains(name) {
                     let method = vm.symbols.text(name)
                     let owner = vm.class_text(class)
                     fail vm.name_error(Cls.NAME_ERROR, "method '$method' not defined in $owner", name, me)
@@ -217,10 +297,11 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             vm.new_array(names)
         },
-        .InstanceMethod => {
+        .InstanceMethod | .PublicInstanceMethod => {
             let name = vm.to_name(first)?
             let entry = vm.find_method(class, name)
             if !entry.found() { fail vm.undefined_method(class, name) }
+            if f is .PublicInstanceMethod && !(entry.visibility is .Public) { fail vm.hidden_method(class, name, entry.visibility) }
             vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, class, name, entry })
         },
         .IsDefined | .IsPublic | .IsPrivate | .IsProtected => {
@@ -500,6 +581,28 @@ priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
 /// The name of a constant, or a path such as `A::B`.
 priv fn const_path_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } { vm.to_name(if v is .Sym(_) { v } else { vm.to_str(v)? })? }
 
+/// Whether text could name a constant, as in `A::B`.
+priv fn is_constant_path(name: [u8]) -> bool {
+    let start = true
+    for i in 0..name.len() {
+        let b = name[i]
+        if start {
+            if b < 'A' || b > 'Z' { return false }
+            start = false
+            continue
+        }
+        if b == ':' {
+            if i + 1 < name.len() && name[i + 1] == ':' { continue }
+            if name[i - 1] != ':' { return false }
+            start = true
+            continue
+        }
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+        if !letter { return false }
+    }
+    !start
+}
+
 priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { Host } fails { Unwind } {
     let text = vm.symbols.text(const_path_name(mut vm, v)?)
     let on = class
@@ -576,6 +679,7 @@ pub fn Vm.copy_class(mut vm: Vm, class: u32) -> Val {
     let copy = if is_module { vm.new_module() } else { vm.new_class(vm.heap.classes[at].superclass) }
     vm.copy_class_tables(class, copy)
     let to = vm.class_at(copy)
+    vm.heap.classes[to].alloc = vm.heap.classes[at].alloc
     vm.heap.classes[to].consts = vm.heap.classes[at].consts.clone()
     vm.heap.classes[to].cvars = vm.heap.classes[at].cvars.clone()
     if vm.heap.slots[class].flags & Flag.SINGLETON != 0 {

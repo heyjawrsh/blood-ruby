@@ -16,6 +16,8 @@ pub struct ClassData {
     /// Name to number in `Vm.methods`, in order of definition.
     pub methods: Map<u32, u32> = Map.new()
     pub consts: Map<u32, Const> = Map.new()
+    /// `name` is from `set_temporary_name`, and gives way to a constant's.
+    pub temporary: bool = false
     pub cvars: Map<u32, Val> = Map.new()
     /// This class's own part of its ancestry: prepended modules, itself, included modules.
     pub chain: Vec<u32> = []
@@ -493,8 +495,9 @@ pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     let (file, line) = vm.place()
     vm.heap.classes[at].consts.insert(name, Const { val, private, file, line })
     if vm.heap.body(val) is .Class(named) {
-        if vm.heap.classes[named].name.is_empty() && !(vm.heap.classes[named].kind is .Singleton) {
+        if (vm.heap.classes[named].name.is_empty() || vm.heap.classes[named].temporary) && !(vm.heap.classes[named].kind is .Singleton) {
             vm.heap.classes[named].name = vm.const_path(class, name)
+            vm.heap.classes[named].temporary = false
         }
     }
 }
@@ -550,7 +553,7 @@ pub fn Vm.cvar_base(vm: Vm, scope: u32) -> u32 {
         let here = vm.scopes[s]
         if !here.eval && here.parent != NONE {
             let at = vm.class_at(here.module)
-            if !(vm.heap.classes[at].kind is .Singleton) { return here.module }
+            if !(vm.heap.classes[at].kind is .Singleton) && here.module != Cls.NOWHERE { return here.module }
             if vm.heap.classes[at].attached is .Obj(id) && vm.heap.slots[id].body is .Class(_) { return id }
         }
         s = here.parent

@@ -237,7 +237,10 @@ pub fn Vm.set_match(mut vm: Vm, m: Val) {
     let id = if m is .Obj(id) { id } else { NONE }
     match vm.match_scope() {
         .Some(.Frame(i)) => vm.ex.frames[i].last_match = id,
-        .Some(.Env(at)) => vm.heap.envs[at].last_match = id,
+        .Some(.Env(at)) => {
+            let f = vm.fiber_of_match(at)
+            if f != NONE { vm.heap.fibers[f].last_match = id } else { vm.heap.envs[at].last_match = id }
+        },
         .None => {},
     }
 }
@@ -246,7 +249,10 @@ pub fn Vm.set_match(mut vm: Vm, m: Val) {
 pub fn Vm.last_match(vm: Vm) -> Val {
     let id = match vm.match_scope() {
         .Some(.Frame(i)) => vm.ex.frames[i].last_match,
-        .Some(.Env(at)) => vm.heap.envs[at].last_match,
+        .Some(.Env(at)) => {
+            let f = vm.fiber_of_match(at)
+            if f != NONE { vm.heap.fibers[f].last_match } else { vm.heap.envs[at].last_match }
+        },
         .None => NONE,
     }
     if id == NONE { .Nil } else { .Obj(id) }

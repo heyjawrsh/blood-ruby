@@ -21,7 +21,7 @@ pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, intern
 
 /// Compiles text for `eval`, as a block in the scopes `chain`: indices in `heap.envs`, innermost
 /// first.
-pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, chain: [u32]) -> u32 fails { TooDeep } {
+pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, chain: [u32]) -> u32 fails { TooDeep, BadYield } {
     let names: Vec<u32> = []
     for i in 0..source.tree.constant_count() {
         if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern(source.tree.constant(id))) }
@@ -44,6 +44,7 @@ pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, c
     g.run_first(mut vm, source, n.statements)?
     g.expr(mut vm, source, n.statements, true)?
     g.emit(.Ret)
+    if g.bad_yield != 0 { fail BadYield { line: g.bad_yield } }
     g.finish(mut vm)
 }
 
@@ -142,9 +143,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.drop_unless(want)
         },
         .SourceFileNode(n) => if want {
-            let path = vm.heap.new_string(Cls.STRING, RString.new(t.tree.text(n.filepath).to_vec()))
-            vm.literals.push(path)
-            g.push(.Str(vm.literals.len().to_u32() - 1))
+            g.string(mut vm, t, id, n.filepath)
         },
         .SourceLineNode => {
             g.at_node(t, id)

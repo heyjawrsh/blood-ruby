@@ -78,6 +78,8 @@ pub struct Vm {
     pub turn_end: i64
     /// Added to the clock, see `Vm.now`.
     pub skew: i64
+    /// Literals with `o` that a thread is working out: the thread and the frame it does that in.
+    pub beginners: Map<u32, (Val, u64)>
     /// The native that stopped with `Unwind.Wait`.
     pub again: Option<Again>
     /// How the program ended while a native of another thread was still waiting.
@@ -96,6 +98,8 @@ pub struct Vm {
     priv finalizer_values: Vec<Val>
     /// This process began as a `fork` of another.
     pub forked: bool
+    /// `--enable-frozen-string-literal`, for files and text that the program runs.
+    pub frozen_strings: Option<bool>
     /// From `-r`
     pub libraries: Vec<Vec<u8>>
 }
@@ -114,6 +118,7 @@ pub struct Options {
     pub args: Vec<Vec<u8>> = []
     /// `ENV`, as `NAME=value`.
     pub environment: Vec<Vec<u8>> = []
+    pub frozen_strings: Option<bool> = .None
     /// `$LOAD_PATH`
     pub load_path: Vec<Vec<u8>> = []
     /// `$-a`, `$-l` and `$-p`
@@ -142,8 +147,8 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
-        fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, again: .None, outcome: .None,
-        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(),
+        fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, outcome: .None,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
     vm
@@ -331,6 +336,7 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(vm.thread)
     vm.heap.mark(vm.main_thread)
     vm.heap.mark_all(vm.threads)
+    for (owner, _) in vm.beginners.values_view() { vm.heap.mark(owner) }
     if vm.outcome is .Some(.Ok(v)) { vm.heap.mark(v) }
     if vm.outcome is .Some(.Err(u)) { vm.heap.mark_unwind(u) }
     vm.heap.mark_all(vm.literals)

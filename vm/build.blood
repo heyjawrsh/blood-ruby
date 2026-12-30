@@ -91,7 +91,10 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
                 vm.set_top(re)
             }
         },
-        .KeepOnce(literal) => vm.literals[literal] = vm.top(),
+        .KeepOnce(literal) => {
+            vm.literals[literal] = vm.top()
+            if !vm.beginners.is_empty() { let _ = vm.beginners.shift_remove(literal) }
+        },
         .LastGroup(i) => {
             let m = vm.last_match()
             let v = vm.match_text(m, i.to_u64())

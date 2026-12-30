@@ -1,0 +1,202 @@
+/// The text of a `SyntaxError`: the lines with mistakes, a mark under each and what is wrong there. A
+/// port of `prism/errors_format.c`.
+namespace ruby.vm
+
+/// A line longer than this is cut, with so many bytes left around the mistakes.
+priv const KEPT: u64 = 30
+priv const WINDOW: u64 = 80
+
+/// One mistake. The line counts from 0, columns are bytes.
+priv struct Mark { index: u64, start: u64, line: u64, from: u64, to: u64 }
+
+/// What `Exception#message` gives, and the class of the exception. `errors` must not be empty.
+pub fn syntax_report(source: [u8], path: [u8], parsed: ruby.syntax.ParseResult) -> (Vec<u8>, u32) {
+    let starts: Vec<u64> = [0]
+    for i in 0..source.len() { if source[i] == '\n' { starts.push(i + 1) } }
+    let first_line = parsed.lines.line(0)
+    let marks: Vec<Mark> = []
+    let first = 0u64
+    let encoding: Option<u64> = .None
+    let out: Vec<u8> = []
+    for i in 0..parsed.errors.len() {
+        let start = std.num.min(parsed.errors[i].loc.start().to_u64(), source.len())
+        let end = std.num.min(parsed.errors[i].loc.end().to_u64(), source.len())
+        let m = mark(starts, i, start, end)
+        match parsed.errors[i].level {
+            .Syntax => {
+                if marks.is_empty() { first = m.line }
+                // In the order of the source, and the newest first where several begin.
+                let at = marks.len()
+                while at > 0 && marks[at - 1].start >= start { at -= 1 }
+                marks.insert(at, m) ?? ()
+            },
+            .Load => return (parsed.errors[i].message.clone(), Cls.LOAD_ERROR),
+            .Argument | .Stack => {
+                summary(mut out, path, first_line, m.line, parsed.errors[i].message)
+                if is_text(source, starts, m.line) {
+                    out.push('\n')
+                    snippets(mut out, source, starts, first_line, [m], parsed, false)
+                }
+                return (out, if parsed.errors[i].level is .Argument { Cls.ARGUMENT_ERROR } else { Cls.SYSTEM_STACK_ERROR })
+            },
+            .EncodingCompatibility => if encoding is .None { encoding = .Some(i) },
+        }
+    }
+    if marks.is_empty() { return (parsed.errors[encoding ?? 0].message.clone(), Cls.COMPATIBILITY_ERROR) }
+    let all_text = true
+    for m in marks { if !is_text(source, starts, m.line) { all_text = false } }
+    summary(mut out, path, first_line, first, std.bytes.of_str("syntax error${if marks.len() > 1 { "s" } else { "" }} found\n"))
+    if all_text { snippets(mut out, source, starts, first_line, marks, parsed, true) } else {
+        for i in 0..marks.len() {
+            if i > 0 { out.push('\n') }
+            summary(mut out, path, first_line, marks[i].line, parsed.errors[marks[i].index].message)
+        }
+    }
+    (out, Cls.SYNTAX_ERROR)
+}
+
+priv fn summary(mut out: Vec<u8>, path: [u8], first_line: i64, line: u64, message: [u8]) {
+    out.push_bytes(path)
+    out.push(':')
+    out.push_i64(first_line + line.to_i64())
+    out.push_str(": ")
+    out.push_bytes(message)
+}
+
+priv fn line_of(starts: [u64], offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if starts[middle] <= offset { low = middle + 1 } else { high = middle }
+    }
+    low - 1
+}
+
+priv fn mark(starts: [u64], index: u64, start: u64, end: u64) -> Mark {
+    let line = line_of(starts, start)
+    let from = start - starts[line]
+    let to = if line_of(starts, end) == line { end - starts[line] } else { starts[line + 1] - starts[line] - 1 }
+    Mark { index, start, line, from, to: if to == from { to + 1 } else { to } }
+}
+
+/// The last line that can be shown: not the empty one after the end.
+priv fn final_line(source: [u8], starts: [u64]) -> u64 {
+    let last = starts.len() - 1
+    if last > 0 && starts[last] == source.len() { last - 1 } else { last }
+}
+
+/// Whether a line and those around it are UTF-8.
+priv fn is_text(source: [u8], starts: [u64], line: u64) -> bool {
+    let from = starts[line.saturating_sub(2)]
+    let end = if line + 3 < starts.len() { starts[line + 3] } else { source.len() }
+    (try std.text.from_utf8(source[from..end].to_vec())) is .Ok(_)
+}
+
+/// Moves `column` on by characters until it reaches `limit`, and counts them.
+priv fn advance(source: [u8], start: u64, mut column: u64, limit: u64) -> u64 {
+    let count: u64 = 0
+    while column < limit {
+        column += 1
+        while start + column < source.len() && source[start + column] & 0xc0 == 0x80 { column += 1 }
+        count += 1
+    }
+    count
+}
+
+priv fn repeat(mut out: Vec<u8>, b: u8, n: u64) { for _ in 0..n { out.push(b) } }
+
+priv fn snippets(mut out: Vec<u8>, source: [u8], starts: [u64], first_line: i64, marks: [Mark], parsed: ruby.syntax.ParseResult, messages: bool) {
+    let last = final_line(source, starts)
+    let shown_first = marks[0].line.saturating_sub(2)
+    let shown_last = std.num.max(std.num.min(marks[marks.len() - 1].line + 2, last), marks[marks.len() - 1].line)
+    let width = std.num.max("${first_line + shown_first.to_i64()}".len(), "${first_line + shown_last.to_i64()}".len())
+    let place = Page { first_line, width }
+    let last_line: u64 = 0
+    let window_from: u64 = 0
+    let window_to: u64 = 0
+    let window_end: u64 = 0
+    for i in 0..marks.len() {
+        let m = marks[i]
+        let context = m.line.saturating_sub(2)
+        if i > 0 {
+            if m.line > last_line && m.line - last_line > 3 {
+                out.push_str("  ")
+                repeat(mut out, '~', width + 4)
+                out.push('\n')
+            }
+            if last_line >= m.line { context = m.line } else if context <= last_line { context = last_line + 1 }
+        }
+        for line in context..m.line { place.context(mut out, source, starts, line) }
+        if i == window_end {
+            out.push_str("> ")
+            window_from = if m.from >= KEPT { m.from } else { 0 }
+            let limit = window_from + WINDOW
+            window_to = m.to
+            window_end = i + 1
+            while window_end < marks.len() && marks[window_end].line == m.line && marks[window_end].from < limit {
+                window_to = std.num.max(window_to, marks[window_end].to)
+                window_end += 1
+            }
+            window_to = std.num.min(window_to, limit)
+            place.line(mut out, source, starts, m.line, m.from, window_to)
+        }
+        let start = starts[m.line]
+        if start == source.len() { out.push('\n') }
+        out.push_str("  ")
+        repeat(mut out, ' ', width + 1)
+        out.push_str("| ")
+        let column: u64 = 0
+        if window_from > 0 {
+            out.push_str("    ")
+            column = window_from
+        }
+        repeat(mut out, ' ', advance(source, start, mut column, m.from))
+        out.push('^')
+        let _ = advance(source, start, mut column, column + 1)
+        repeat(mut out, '~', advance(source, start, mut column, std.num.min(m.to, window_to)))
+        if messages {
+            out.push(' ')
+            out.push_bytes(parsed.errors[m.index].message)
+        }
+        out.push('\n')
+        last_line = m.line
+        let last_context = if i + 1 < marks.len() { if marks[i + 1].line > last_line { marks[i + 1].line - 1 } else { last_line } } else { last }
+        for _ in 0..2u64 {
+            if last_line < last_context {
+                last_line += 1
+                place.context(mut out, source, starts, last_line)
+            }
+        }
+    }
+}
+
+/// How lines are numbered.
+@derive(Copy)
+priv struct Page { first_line: i64, width: u64 }
+
+priv fn Page.context(p: Page, mut out: Vec<u8>, source: [u8], starts: [u64], line: u64) {
+    out.push_str("  ")
+    p.line(mut out, source, starts, line, 0, WINDOW)
+}
+
+/// A line with its number, cut to what is around the bytes `from` to `to`.
+priv fn Page.line(p: Page, mut out: Vec<u8>, source: [u8], starts: [u64], line: u64, from: u64, to: u64) {
+    let number = "${p.first_line + line.to_i64()}"
+    repeat(mut out, ' ', p.width - number.len())
+    out.push_str(number)
+    out.push_str(" | ")
+    let start = starts[line]
+    let end = if line + 1 < starts.len() { starts[line + 1] } else { source.len() }
+    let cut_start = from >= KEPT
+    let shown = if cut_start { std.num.min(start + from, end) } else { start }
+    let cut_end = false
+    if to != 0 && end - start >= to + KEPT {
+        end = start + to + KEPT
+        while end > shown && end < source.len() && source[end] & 0xc0 == 0x80 { end -= 1 }
+        cut_end = true
+    }
+    if cut_start { out.push_str("... ") }
+    out.push_bytes(source[shown..end])
+    if cut_end { out.push_str(" ...\n") } else if end == source.len() && end > 0 && source[end - 1] != '\n' { out.push('\n') }
+}
