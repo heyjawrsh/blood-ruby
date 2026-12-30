@@ -8,7 +8,7 @@
 #   BITS  the 16 hex digits of an IEEE-754 double, big-endian
 #   INT   a decimal integer of any size
 # Strings are UTF-8 unless an ENC field (utf8, ascii, binary) says otherwise. A raised exception
-# prints `E` and its class. A Rational or Complex prints `R` and the HEX of its inspect. An unknown
+# prints `E` and its class. A Rational or Complex prints `R`, a space and the HEX of its inspect. An unknown
 # operation or a line that breaks the rules above prints `?`.
 #
 #   ftos BITS                x.to_s              itos INT RADIX        n.to_s(radix)
@@ -80,7 +80,7 @@ def show(value)
   when true, false then value.to_s
   when nil then "nil"
   when Array then value.map { show(_1) }.join(" ")
-  else "R#{hex(value.inspect)}"
+  else "R #{hex(value.inspect)}"
   end
 end
 

@@ -183,7 +183,7 @@ priv fn push_num(mut output: std.bytes.Bytes, x: ruby.num.Num) {
             text.push_byte('/')
             push_decimal(mut text, den)
             text.push_byte(')')
-            output.push_byte('R')
+            output.push_str("R ")
             push_hex(mut output, text)
         },
         .Complex { re, im } => {
@@ -193,7 +193,7 @@ priv fn push_num(mut output: std.bytes.Bytes, x: ruby.num.Num) {
             ruby.text.push_float(mut text, im.abs())
             if im.is_nan() || im.is_infinite() { text.push_byte('*') }
             text.push_str("i)")
-            output.push_byte('R')
+            output.push_str("R ")
             push_hex(mut output, text)
         },
     }

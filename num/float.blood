@@ -207,12 +207,16 @@ pub fn float_mod(x: f64, y: f64) -> f64 fails { RubyError } {
     rest
 }
 
+/// C `pow`. CRuby calls the platform's C library, whose last bit differs from this one in about 0.2% of
+/// cases. Every Float power goes through here, so this is the one place to swap.
+pub fn libm_pow(x: f64, y: f64) -> f64 { x.pow(y) }
+
 /// `Float#**`, also `Integer ** Float` after [[Int.to_f]]. A negative base with a fractional
 /// exponent gives a Complex.
 pub fn float_pow(x: f64, y: f64) -> Num {
     if y == 2.0 { return .Float(x * x) }
-    if x < 0.0 && y != y.round() { return polar_pi((-x).pow(y), y) }
-    .Float(x.pow(y))
+    if x < 0.0 && y != y.round() { return polar_pi(libm_pow(-x, y), y) }
+    .Float(libm_pow(x, y))
 }
 
 /// `radius * e**(i * pi * angle)`, exact on the axes. CRuby's `rb_dbl_complex_new_polar_pi`.
