@@ -1,9 +1,8 @@
-/// `MatchData`. Its layout and how to make one are in `vm/regexp.blood`. The basics are here, the rest
-/// of the class is still to be written.
+/// `MatchData`: captures, byte and character positions, and named group access.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum MatchDataFn { Aref, Size, ToS, ToA, Captures, Names, PreMatch, PostMatch, Begin, End, Str, Regexp, Inspect }
+pub enum MatchDataFn { Aref, Size, ToS, ToA, Captures, Names, PreMatch, PostMatch, Begin, End, Str, Regexp, Inspect, Offset, ByteOffset, ByteBegin, ByteEnd, Match, MatchLength, NamedCaptures, Keys, Values, IntegerAt, Equal, Hash, Copy }
 
 pub fn MatchDataFn.define(mut vm: Vm) {
     let c = Cls.MATCH_DATA
@@ -22,9 +21,30 @@ pub fn MatchDataFn.define(mut vm: Vm) {
     vm.def(c, "string", .MatchData(.Str), 0, 0)
     vm.def(c, "regexp", .MatchData(.Regexp), 0, 0)
     vm.def(c, "inspect", .MatchData(.Inspect), 0, 0)
+    vm.def(c, "offset", .MatchData(.Offset), 1, 1)
+    vm.def(c, "byteoffset", .MatchData(.ByteOffset), 1, 1)
+    vm.def(c, "bytebegin", .MatchData(.ByteBegin), 1, 1)
+    vm.def(c, "byteend", .MatchData(.ByteEnd), 1, 1)
+    vm.def(c, "match", .MatchData(.Match), 1, 1)
+    vm.def(c, "match_length", .MatchData(.MatchLength), 1, 1)
+    vm.def_keywords(c, "named_captures", .MatchData(.NamedCaptures), 0, 0)
+    vm.def(c, "deconstruct_keys", .MatchData(.Keys), 1, 1)
+    vm.def(c, "values_at", .MatchData(.Values), 0, NONE)
+    vm.def(c, "integer_at", .MatchData(.IntegerAt), 1, 2)
+    vm.def(c, "==", .MatchData(.Equal), 1, 1)
+    vm.def(c, "eql?", .MatchData(.Equal), 1, 1)
+    vm.def(c, "hash", .MatchData(.Hash), 0, 0)
+    vm.def_private(c, "initialize_copy", .MatchData(.Copy), 1, 1)
 }
 
-pub const MATCH_DATA_RUBY: str = ""
+pub const MATCH_DATA_RUBY: str = r##"
+class MatchData
+  class << self
+    undef new
+    undef allocate
+  end
+end
+"##
 
 pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -32,11 +52,14 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
     let count = vm.match_count(me)
     match f {
         .Aref => {
-            if args.count == 1 && !(vm.heap.body(first) is .Range(_)) {
+            if (args.count == 1 || vm.arg(args, 1) is .Nil) && !(vm.heap.body(first) is .Range(_)) {
                 let i = match_index(mut vm, me, first)?
                 return if i is .Some(n) { vm.match_text(me, n) } else { .Nil }
             }
-            let .Some((start, n)) = vm.span(args, count)? else { return .Nil }
+            let span = if vm.arg(args, 1) is .Nil && vm.heap.body(first) is .Range(r) {
+                vm.range_span(vm.heap.ranges[r], count)?
+            } else { vm.span(args, count)? }
+            let .Some((start, n)) = span else { return .Nil }
             match_list(mut vm, me, start, start + n)
         },
         .Size => .Int(count.to_i64()),
@@ -48,7 +71,8 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
             let re = vm.data_at(vm.match_regexp(me))
             if re != NONE && vm.heap.data[re] is .Regexp(r) { for n in r.names { names.push(n.name.clone()) } }
             let out: Vec<Val> = []
-            for n in names { out.push(vm.new_bytes(n.clone())) }
+            let encoding = match_encoding(mut vm, vm.match_regexp(me))
+            for n in names { out.push(vm.heap.new_string(Cls.STRING, RString { bytes: n.clone(), encoding })) }
             vm.new_array(out)
         },
         .PreMatch | .PostMatch => {
@@ -58,16 +82,142 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
             let end = vm.heap.strings[s].bytes.len()
             if f is .PreMatch { vm.byte_slice(str, 0, from) } else { vm.byte_slice(str, to, end) }
         },
-        .Begin | .End => {
-            // Unlike `[]`, these do not count from the end.
-            let i = if first is .Int(n) && n < 0 { Option<u64>.None } else { match_index(mut vm, me, first)? }
-            if i is .None {
-                let n = vm.to_i64(first)?
-                fail vm.raise(Cls.INDEX_ERROR, "index $n out of matches")
+        .Begin | .End | .Offset | .ByteBegin | .ByteEnd | .ByteOffset | .Match | .MatchLength => {
+            let i = match_position_index(mut vm, me, first)?
+            let pair = f is .Offset | .ByteOffset
+            let .Some((from, to)) = vm.match_group(me, i) else {
+                return if pair { vm.new_array([.Nil, .Nil]) } else { .Nil }
             }
-            let .Some((from, to)) = vm.match_group(me, i ?? 0) else { return .Nil }
+            if f is .Match { return vm.match_text(me, i) }
             let .String(s) = vm.heap.body(vm.match_string(me)) else { return .Nil }
-            .Int(vm.heap.strings[s].chars_before(if f is .Begin { from } else { to }).to_i64())
+            let bytes = f is .ByteBegin | .ByteEnd | .ByteOffset
+            let start = if bytes { from } else { vm.heap.strings[s].chars_before(from) }
+            let end = if bytes { to } else { vm.heap.strings[s].chars_before(to) }
+            if pair { return vm.new_array([.Int(start.to_i64()), .Int(end.to_i64())]) }
+            .Int((if f is .MatchLength { end - start } else if f is .End | .ByteEnd { end } else { start }).to_i64())
+        },
+        .IntegerAt => {
+            // Only immediate integers and actual names are accepted by this method.
+            let i = if first is .Int(_) || first is .Sym(_) || vm.heap.body(first) is .String(_) {
+                match_index(mut vm, me, first)?
+            } else {
+                let text = vm.to_s(first)?
+                let name = std.text.from_utf8_lossy(vm.bytes_of(text))
+                fail vm.raise(Cls.INDEX_ERROR, "undefined group name reference: $name")
+            }
+            let base = if args.count > 1 { vm.to_i32(vm.arg(args, 1))? } else { 10 }
+            if base < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid radix $base") }
+            let .Some(n) = i else { return .Nil }
+            let .Some((from, to)) = vm.match_group(me, n) else { return .Nil }
+            let .String(s) = vm.heap.body(vm.match_string(me)) else { return .Nil }
+            let number = ruby.text.string_to_i(vm.heap.strings[s].bytes.view_of()[from..to], base.to_i32()) catch { e => fail vm.ruby_error(e) }
+            vm.int_val(number)
+        },
+        .NamedCaptures | .Keys => {
+            let symbolize = if f is .NamedCaptures {
+                let keywords = vm.named(args, ["symbolize_names"])?
+                !(keywords[0] is .Undef) && keywords[0].truthy()
+            } else { true }
+            let names = match_names(mut vm, me)
+            let out = vm.new_hash()
+            vm.root(out)
+            if f is .Keys && !(first is .Nil) {
+                let .Array(a) = vm.heap.body(first) else {
+                    let class = vm.type_text(first)
+                    fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Array)")
+                }
+                if names.len() < vm.heap.arrays[a].len() { return out }
+                for key in vm.list_items(first) {
+                    let .Sym(id) = key else {
+                        let class = vm.type_text(key)
+                        fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Symbol)")
+                    }
+                    let .Some(i) = vm.named_group(me, vm.symbols.name(id).to_vec()) else { return out }
+                    let value = vm.match_text(me, i)
+                    vm.root(value)
+                    vm.hash_set(out, key, value)?
+                }
+            } else {
+                let re = vm.match_regexp(me)
+                let encoding = match_encoding(mut vm, re)
+                for name in names {
+                    let key: Val = if symbolize { .Sym(vm.symbols.intern(name)) } else {
+                        vm.heap.new_string(Cls.STRING, RString { bytes: name.clone(), encoding })
+                    }
+                    vm.heap.freeze(key)
+                    vm.root(key)
+                    let i = vm.named_group(me, name) ?? 0
+                    let value = vm.match_text(me, i)
+                    vm.root(value)
+                    vm.hash_set(out, key, value)?
+                }
+            }
+            out
+        },
+        .Values => {
+            let out = vm.new_array([])
+            vm.root(out)
+            for arg in vm.args_from(args, 0) {
+                if vm.heap.body(arg) is .Range(r) {
+                    let (start, n) = match_range_bounds(mut vm, arg, vm.heap.ranges[r], count)?
+                    if n > RArray.MAX_LEN { fail vm.raise(Cls.ARGUMENT_ERROR, "array size too big") }
+                    let .Array(a) = vm.heap.body(out) else { return .Nil }
+                    if n > RArray.MAX_LEN - vm.heap.arrays[a].len() { fail vm.raise(Cls.ARGUMENT_ERROR, "array size too big") }
+                    for j in 0..n {
+                        let value = vm.match_text(me, start + j)
+                        vm.heap.arrays[a].push(value)
+                    }
+                } else {
+                    let i = match_index(mut vm, me, arg)?
+                    let value: Val = if i is .Some(n) { vm.match_text(me, n) } else { .Nil }
+                    if vm.heap.body(out) is .Array(a) { vm.heap.arrays[a].push(value) }
+                }
+            }
+            out
+        },
+        .Equal => {
+            if me.same(first) { return .True }
+            if vm.match_count(first) != count || count == 0 { return .False }
+            for i in 0..count { if vm.match_group(me, i) != vm.match_group(first, i) { return .False } }
+            let str = vm.match_string(me)
+            let other = vm.match_string(first)
+            if !vm.equal(str, other)? { return .False }
+            let re = vm.match_regexp(me)
+            let other_re = vm.match_regexp(first)
+            Val.bool(vm.equal(re, other_re)?)
+        },
+        .Hash => {
+            let items: Vec<Val> = [vm.match_string(me), vm.match_regexp(me)]
+            for i in 0..count {
+                if vm.match_group(me, i) is .Some((from, to)) {
+                    items.push(.Int(from.to_i64()))
+                    items.push(.Int(to.to_i64()))
+                } else {
+                    items.push(.Nil)
+                    items.push(.Nil)
+                }
+            }
+            let list = vm.new_array(items)
+            vm.root(list)
+            let code = vm.hash_code(list)?
+            .Int((code >> 2).to_i64())
+        },
+        .Copy => {
+            if me.same(first) { return me }
+            if vm.heap.is_frozen(me) {
+                let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+                let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen MatchData: $text")
+                if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
+                fail u
+            }
+            if vm.class_of(me) != vm.class_of(first) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            let at = vm.data_at(first)
+            if at != NONE { vm.set_data(me, vm.heap.data[at].clone()) }
+            let str = vm.match_string(first)
+            let re = vm.match_regexp(first)
+            vm.ivar_set(me, vm.symbols.intern("string"), str)
+            vm.ivar_set(me, vm.symbols.intern("regexp"), re)
+            me
         },
         .Str => vm.match_string(me),
         .Regexp => vm.match_regexp(me),
@@ -89,7 +239,7 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
                 out.push_bytes(vm.simple_inspect(vm.match_text(me, i)) ?? [])
             }
             out.push('>')
-            vm.new_bytes(out)
+            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: if ruby.text.is_ascii(out) { .Binary } else { .Utf8 } })
         },
     }
 }
@@ -101,7 +251,10 @@ pub fn match_index(mut vm: Vm, m: Val, v: Val) -> Option<u64> needs { Host } fai
     if v is .Sym(s) { name = vm.symbols.name(s).to_vec() } else if vm.heap.body(v) is .String(s) { name = vm.heap.strings[s].bytes.clone() } else {
         let i = vm.to_i32(v)?
         let count = vm.match_count(m).to_i64()
-        if i < 0 { i += count }
+        if i < 0 {
+            i += count
+            if i == 0 { return .None }
+        }
         return if i < 0 || i >= count { .None } else { .Some(i.to_u64()) }
     }
     if vm.named_group(m, name) is .Some(i) { return .Some(i) }
@@ -114,4 +267,41 @@ priv fn match_list(mut vm: Vm, m: Val, from: u64, to: u64) -> Val {
     let out: Vec<Val> = []
     for i in from..std.num.max(from, to) { out.push(vm.match_text(m, i)) }
     vm.new_array(out)
+}
+
+/// Positions reject negative indexes rather than counting back through captures.
+priv fn match_position_index(mut vm: Vm, m: Val, v: Val) -> u64 needs { Host } fails { Unwind } {
+    if v is .Sym(_) || vm.heap.body(v) is .String(_) { return match_index(mut vm, m, v)? ?? 0 }
+    let n = vm.to_i32(v)?
+    if n < 0 || n.to_u64() >= vm.match_count(m) { fail vm.raise(Cls.INDEX_ERROR, "index $n out of matches") }
+    n.to_u64()
+}
+
+priv fn match_names(mut vm: Vm, m: Val) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let re = vm.data_at(vm.match_regexp(m))
+    if re != NONE && vm.heap.data[re] is .Regexp(r) { for n in r.names { out.push(n.name.clone()) } }
+    out
+}
+
+priv fn match_encoding(mut vm: Vm, re: Val) -> ruby.text.Encoding {
+    let at = vm.data_at(re)
+    if at != NONE && vm.heap.data[at] is .Regexp(r) { return text_encoding(r.encoding) }
+    .Utf8
+}
+
+/// A range in `values_at` may pad beyond the captures. Compare before subtracting so even
+/// opposite signed-long endpoints cannot overflow.
+priv fn match_range_bounds(mut vm: Vm, value: Val, range: RRange, count: u64) -> (u64, u64) needs { Host } fails { Unwind } {
+    let size = count.to_i64()
+    let start = if range.first is .Nil { 0 } else { vm.to_i64(range.first)? }
+    let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
+    if start < 0 { start += size }
+    if start < 0 {
+        let text = std.text.from_utf8_lossy(vm.inspect(value)?)
+        fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
+    }
+    if end < 0 { end += size }
+    if !range.exclusive || range.last is .Nil { end = end.saturating_add(1) }
+    (start.to_u64(), if end <= start { 0 } else { (end - start).to_u64() })
 }
