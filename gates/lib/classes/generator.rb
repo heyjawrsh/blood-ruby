@@ -26,7 +26,7 @@ class Generator
 
   def initialize(spec, seed, count)
     @spec, @seed, @count = spec, seed, count
-    @sources = Pools::HELPERS.merge(spec.sources)
+    @sources = Pools::HELPERS.merge(spec.sources).transform_values { Pools.named(it) }
   end
   attr_reader :sources
 

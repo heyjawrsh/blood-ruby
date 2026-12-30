@@ -12,7 +12,7 @@ ClassSpec.define 'Marshal' do
   helper 'Mod', 'module Mod; end'
   kind('plain') do
     pick(['nil', 'true', 'false', '0', '1', '-1', '122', '123', '-123', '-124', '255', '256', '65536', '-65537', '2**30 - 1', '2**30', '-2**30', '-2**30 - 1', '2**31', '2**62', '2**64', '-2**70', '1.5', '-0.0', '1e100', '0.1', 'Float::NAN', 'Float::INFINITY', '-Float::INFINITY',
-          '1.0', '123456789.123', '"abc"', '""', '"\u00e9"', '"\xff".b', '"abc".encode("US-ASCII")', ':a', ':"\u00e9"', ':"a b"', '3r', '2i', '(1..3)', '(1...3)', '("a".."c")', '(1..)', '/ab+/i', '/\u00e9/', 'String', 'Comparable', 'Math', 'Pt3.new(1, "a")', 'Ivars.new(1, [2])', 'Dumper.new(3)',
+          '1.0', '123456789.123', '"abc"', '""', '"\u00e9"', '"\xff".b', '"abc".dup.force_encoding("US-ASCII")', ':a', ':"\u00e9"', ':"a b"', '3r', '2i', '(1..3)', '(1...3)', '("a".."c")', '(1..)', '/ab+/i', '/\u00e9/', 'String', 'Comparable', 'Math', 'Pt3.new(1, "a")', 'Ivars.new(1, [2])', 'Dumper.new(3)',
           'OldDumper.new("q")', 'Ivars.new(:a, :a)', 'Str.new("x")', 'Ary[1, 2]', 'Hsh[a: 1]', 'Hash.new(5).merge!({a: 1})', 'Set[1, 2]', 'Rec3.new([1])', '{"a" => 1}.compare_by_identity', k_int, k_float, k_text, k_word])
   end
   kind('object') { chance(0.55) ? value('plain') : pick(["[#{Array.new(rng.rand(0..4)) { value('plain') }.join(', ')}]", "{#{Array.new(rng.rand(0..3)) { "#{k_elem} => #{value('plain')}" }.join(', ')}}", "[[#{value('plain')}], {a: #{value('plain')}}]", "Ivars.new(#{value('plain')}, #{value('plain')})", "Pt3.new(#{value('plain')}, nil)", '(s = "x"; [s, s, :k, :k])', '(a = [1]; a << a; a)', '(h = {}; h[:h] = h; h)']) }
