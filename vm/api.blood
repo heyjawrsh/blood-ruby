@@ -155,7 +155,11 @@ pub fn Vm.then_call(mut vm: Vm, args: Args, on: Val, name: u32, with: [Val], fla
     let at = vm.ex.stack.len()
     vm.ex.stack.push(on)
     for a in with { vm.ex.stack.push(a) }
-    vm.dispatch(name, at, with.len().to_u32(), flags, block)?
+    if (try vm.dispatch(name, at, with.len().to_u32(), flags, block)) is .Err(u) {
+        // Run again later, it has to leave its value where this native's goes.
+        if u is .Wait && vm.again is .Some(again) { vm.again = .Some(Again { ret: args.at, ..again }) }
+        fail u
+    }
     vm.move_result(at, args.at)
     vm.passed_on(args)
 }

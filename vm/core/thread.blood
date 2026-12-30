@@ -1,0 +1,720 @@
+/// `Thread`, `Mutex`, `Queue`, `SizedQueue`, `ConditionVariable` and `ThreadGroup`. How threads take turns is in
+/// `vm/threads.blood`. Code here runs in one piece up to `Primitive.thread_block`, so nothing can happen
+/// between a look at a queue and waiting for it.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ThreadFn { Create, Current, Main, List, Block, Wake, Pass, Finish, Interrupt, Kill, State, PushMask, PopMask, HasPending, Check, InTrap, Trace, CurrentFiber, HiddenGet, HiddenSet }
+
+pub fn ThreadFn.define(mut vm: Vm) {
+    vm.def_primitive("thread_create", .Thread(.Create))
+    vm.def_primitive("thread_current", .Thread(.Current))
+    vm.def_primitive("thread_main", .Thread(.Main))
+    vm.def_primitive("thread_list", .Thread(.List))
+    // `Primitive.thread_block(nanoseconds or nil, hopeless)`: true when woken, false when the time was up.
+    vm.def_primitive("thread_block", .Thread(.Block))
+    vm.def_primitive("thread_wake", .Thread(.Wake))
+    vm.def_primitive("thread_pass", .Thread(.Pass))
+    vm.def_primitive("thread_finish", .Thread(.Finish))
+    vm.def_primitive("thread_interrupt", .Thread(.Interrupt))
+    vm.def_primitive("thread_kill", .Thread(.Kill))
+    // `run`, `sleep`, `sleep_forever` or `dead`
+    vm.def_primitive("thread_state", .Thread(.State))
+    vm.def_primitive("thread_push_mask", .Thread(.PushMask))
+    vm.def_primitive("thread_pop_mask", .Thread(.PopMask))
+    vm.def_primitive("thread_pending", .Thread(.HasPending))
+    vm.def_primitive("thread_check", .Thread(.Check))
+    vm.def_primitive("in_trap", .Thread(.InTrap))
+    vm.def_primitive("thread_trace", .Thread(.Trace))
+    vm.def_primitive("thread_fiber", .Thread(.CurrentFiber))
+    // Hidden instance variables of any object: `Primitive.hidden_get(object, :name)`.
+    vm.def_primitive("hidden_get", .Thread(.HiddenGet))
+    vm.def_primitive("hidden_set", .Thread(.HiddenSet))
+}
+
+pub const THREAD_RUBY: str = r##"
+class ThreadGroup
+  def initialize
+    @enclosed = false
+  end
+
+  def list = Thread.list.select { |thread| Primitive.hidden_get(thread, :group).equal?(self) }
+
+  def add(thread)
+    raise ThreadError, "can't move to the frozen thread group" if frozen?
+    raise ThreadError, "can't move to the enclosed thread group" if @enclosed
+    from = Primitive.hidden_get(thread, :group)
+    return nil unless from
+    raise ThreadError, "can't move from the frozen thread group" if from.frozen?
+    raise ThreadError, "can't move from the enclosed thread group" if from.enclosed?
+    Primitive.hidden_set(thread, :group, self)
+    self
+  end
+
+  def enclose
+    @enclosed = true
+    self
+  end
+
+  def enclosed? = @enclosed || false
+  Default = new
+end
+
+class Thread
+  @abort = false
+  @report = true
+  @ignore = false
+
+  class << self
+    def new(*args, **options, &block)
+      thread = allocate
+      thread.__send__(:initialize, *args, **options, &block)
+      raise ThreadError, "uninitialized thread - check '#{self}#initialize'" unless Primitive.hidden_get(thread, :made)
+      thread
+    end
+
+    def start(*args, **options, &block)
+      raise ArgumentError, "tried to create Proc object without a block" unless block
+      thread = allocate
+      Library__.setup_thread(thread, args, options, block)
+      thread
+    end
+    alias fork start
+
+    def current = Primitive.thread_current(nil)
+    def main = Primitive.thread_main(nil)
+    def list = Primitive.thread_list(nil)
+    def pass = Primitive.thread_pass(nil)
+    def exit = current.kill
+    def kill(thread) = thread.kill
+
+    def stop
+      Primitive.thread_block(nil, true)
+      nil
+    end
+
+    def abort_on_exception = @abort
+    def abort_on_exception=(on)
+      @abort = on ? true : false
+    end
+    def report_on_exception = @report
+    def report_on_exception=(on)
+      @report = on ? true : false
+    end
+    def ignore_deadlock = @ignore
+    def ignore_deadlock=(on)
+      @ignore = on ? true : false
+    end
+
+    def pending_interrupt?(error = nil) = current.pending_interrupt?(error)
+
+    def handle_interrupt(masks)
+      raise ArgumentError, "block is needed." unless block_given?
+      Primitive.to_hash(masks).each_value do |timing|
+        raise ArgumentError, "unknown mask signature" unless %i[immediate on_blocking never].include?(timing)
+      end
+      level = Primitive.thread_push_mask(masks.to_a)
+      begin
+        Primitive.thread_check(nil)
+        yield
+      ensure
+        Primitive.thread_pop_mask(level)
+        Primitive.thread_check(nil)
+      end
+    end
+
+    def each_caller_location(...)
+      raise LocalJumpError, "no block given" unless block_given?
+      caller_locations(2).each { |place| yield place }
+      nil
+    end
+  end
+
+  def initialize(*args, **options, &block)
+    Kernel.raise ThreadError, "must be called with a block" unless block
+    Kernel.raise ThreadError, "already initialized thread" if @made
+    Library__.setup_thread(self, args, options, block)
+  end
+
+  def join(limit = nil)
+    Kernel.raise TypeError, "can't convert #{limit.class} into Float" unless limit.nil? || Numeric === limit
+    Kernel.raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
+    Kernel.raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
+    finish = limit && Primitive.process_clock(6) + (limit * 1_000_000_000).to_i
+    until @over
+      left = finish && finish - Primitive.process_clock(6)
+      return nil if left && left <= 0
+      (@joiners ||= []) << Thread.current
+      begin
+        Primitive.thread_block(left, true)
+      ensure
+        @joiners&.delete(Thread.current)
+      end
+    end
+    Kernel.raise @error if @error
+    self
+  end
+
+  def value
+    join
+    @value
+  end
+
+  def alive? = !@over && Primitive.thread_state(self) != :dead
+
+  def status
+    return @error ? nil : false if @over
+    case Primitive.thread_state(self)
+    when :run then "run"
+    when :dead then false
+    when :aborting then "aborting"
+    else "sleep"
+    end
+  end
+
+  def stop? = @over || (Primitive.thread_state(self) != :run && Primitive.thread_state(self) != :aborting)
+
+  def raise(*args, **options)
+    return nil if @over
+    error = Primitive.make_exception(args, options)
+    Kernel.raise error if equal?(Thread.current)
+    Primitive.thread_interrupt(self, error)
+    nil
+  end
+
+  def kill
+    return self if @over
+    Kernel.exit(0) if equal?(Thread.current) && equal?(Thread.main)
+    equal?(Thread.current) ? Primitive.thread_kill(self) : Primitive.thread_interrupt(self, true)
+    self
+  end
+  alias terminate kill
+  alias exit kill
+
+  def wakeup
+    Kernel.raise ThreadError, "killed thread" if @over
+    Primitive.thread_wake(self)
+    self
+  end
+
+  def run
+    wakeup
+    Thread.pass
+    self
+  end
+
+  def [](name) = (Primitive.hidden_get(Primitive.thread_fiber(self), :locals) || {})[Primitive.to_symbol(name)]
+
+  def []=(name, value)
+    Kernel.raise FrozenError, "can't modify frozen thread locals" if frozen?
+    name = Primitive.to_symbol(name)
+    locals = (Primitive.hidden_get(Primitive.thread_fiber(self), :locals) || Primitive.hidden_set(Primitive.thread_fiber(self), :locals, {}))
+    value.nil? ? locals.delete(name) : locals[name] = value
+    value
+  end
+
+  def key?(name) = (Primitive.hidden_get(Primitive.thread_fiber(self), :locals) || {}).key?(Primitive.to_symbol(name))
+  def keys = (Primitive.hidden_get(Primitive.thread_fiber(self), :locals) || {}).keys
+
+  def fetch(name, *default)
+    key = Primitive.to_symbol(name)
+    locals = Primitive.hidden_get(Primitive.thread_fiber(self), :locals) || {}
+    return locals[key] if locals.key?(key)
+    return yield(name) if block_given?
+    return default[0] unless default.empty?
+    Kernel.raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key)
+  end
+
+  def thread_variable_get(name) = @variables && @variables[Primitive.to_symbol(name)]
+
+  def thread_variable_set(name, value)
+    Kernel.raise FrozenError, "can't modify frozen thread locals" if frozen?
+    @variables ||= {}
+    name = Primitive.to_symbol(name)
+    value.nil? ? @variables.delete(name) : @variables[name] = value
+    value
+  end
+
+  def thread_variable?(name) = @variables ? @variables.key?(Primitive.to_symbol(name)) : false
+  def thread_variables = @variables ? @variables.keys : []
+
+  def name = @name
+
+  def name=(text)
+    @name = text.nil? ? nil : Primitive.to_string(text).dup.freeze
+  end
+
+  def priority = @priority || 0
+
+  def priority=(number)
+    @priority = Primitive.to_int(number).clamp(-3, 3)
+  end
+
+  def group = @over ? nil : @group
+  def abort_on_exception = @abort || false
+
+  def abort_on_exception=(on)
+    @abort = on ? true : false
+  end
+
+  def report_on_exception = @report || false
+
+  def report_on_exception=(on)
+    @report = on ? true : false
+  end
+
+  def pending_interrupt?(error = nil)
+    Kernel.raise TypeError, "class or module required for rescue clause" unless error.nil? || Module === error
+    Primitive.thread_pending(self, error)
+  end
+
+  def backtrace(*range)
+    return nil if @over
+    lines = Primitive.thread_trace(self)
+    range.empty? ? lines : lines[*range]
+  end
+
+  def backtrace_locations(*range) = backtrace(*range)
+  def native_thread_id = Process.pid
+  def set_trace_func(block) = block
+  def add_trace_func(block) = block
+
+  def inspect
+    state = @over ? "dead" : Primitive.thread_state(self).to_s
+    name = @name ? "@#{@name}" : ""
+    place = @place ? " #{@place}" : ""
+    "#{Primitive.default_inspect(self).chop}#{name}#{place} #{state}>"
+  end
+  alias to_s inspect
+
+  class Mutex
+    def locked? = @owner ? true : false
+    def owned? = @owner ? @owner.equal?(Fiber.current) : false
+
+    def try_lock
+      return false if @owner
+      @owner = Fiber.current
+      @thread = Thread.current
+      (Primitive.hidden_get(@thread, :mutexes) || Primitive.hidden_set(@thread, :mutexes, [])) << self
+      true
+    end
+
+    def lock
+      raise ThreadError, "can't be called from trap context" if Primitive.in_trap(nil)
+      raise ThreadError, "deadlock; recursive locking" if @owner.equal?(Fiber.current)
+      until try_lock
+        raise ThreadError, "deadlock; lock already owned by another fiber belonging to the same thread" if @thread.equal?(Thread.current)
+        me = Thread.current
+        (@waiting ||= []) << me
+        begin
+          Primitive.thread_block(nil, true)
+        ensure
+          @waiting.delete(me)
+        end
+      end
+      self
+    end
+
+    def unlock
+      raise ThreadError, "Attempt to unlock a mutex which is not locked" unless @owner
+      raise ThreadError, "Attempt to unlock a mutex which is locked by another thread/fiber" unless @owner.equal?(Fiber.current)
+      Library__.release(self)
+      self
+    end
+
+    def synchronize
+      raise ThreadError, "must be called with a block" unless block_given?
+      lock
+      begin
+        yield
+      ensure
+        unlock if owned?
+      end
+    end
+
+    def sleep(limit = nil)
+      unlock
+      start = Primitive.process_clock(6)
+      woken = nil
+      begin
+        woken = Primitive.thread_block(limit && (limit * 1_000_000_000).to_i, limit.nil?)
+      ensure
+        lock
+      end
+      return nil unless woken || limit.nil?
+      ((Primitive.process_clock(6) - start) / 1_000_000_000.0).round
+    end
+  end
+
+  class ConditionVariable
+    def wait(mutex, limit = nil)
+      me = Thread.current
+      (@waiting ||= []) << me
+      begin
+        mutex.sleep(limit)
+      ensure
+        @waiting.delete(me)
+      end
+    end
+
+    def signal
+      thread = @waiting&.shift
+      Primitive.thread_wake(thread) if thread
+      self
+    end
+
+    def broadcast
+      threads = @waiting || []
+      @waiting = []
+      threads.each { |thread| Primitive.thread_wake(thread) }
+      self
+    end
+
+    def marshal_dump = raise(TypeError, "can't dump #{self.class}")
+  end
+
+  class Queue
+    def initialize(items = (none = true; nil))
+      @items = []
+      @waiting = []
+      return if none
+      unless items.respond_to?(:to_a)
+        raise TypeError, "can't convert #{Primitive.type_name(items) =~ /\A[a-z]/ ? items.class : Primitive.type_name(items)} into Array"
+      end
+      list = items.to_a
+      raise TypeError, "can't convert #{items.class} to Array (#{items.class}#to_a gives #{list.class})" unless Array === list
+      @items = list.dup
+    end
+
+    def push(item)
+      raise ClosedQueueError, "queue closed" if @closed
+      @items << item
+      thread = @waiting.shift
+      Primitive.thread_wake(thread) if thread
+      self
+    end
+    alias << push
+    alias enq push
+
+    def pop(non_block = false, timeout: nil)
+      raise ArgumentError, "can't set a timeout if non_block is enabled" if non_block && timeout
+      if @items.empty?
+        raise ThreadError, "queue empty" if non_block
+        finish = timeout && Primitive.process_clock(6) + (timeout * 1_000_000_000).to_i
+        while @items.empty?
+          return nil if @closed
+          left = finish && finish - Primitive.process_clock(6)
+          return nil if left && left <= 0
+          me = Thread.current
+          @waiting << me
+          begin
+            Primitive.thread_block(left, true)
+          ensure
+            @waiting.delete(me)
+          end
+        end
+      end
+      item = @items.shift
+      __taken
+      item
+    end
+    alias shift pop
+    alias deq pop
+
+    def __taken
+    end
+    private :__taken
+
+    def close
+      @closed = true
+      @waiting.each { |thread| Primitive.thread_wake(thread) }
+      self
+    end
+
+    def closed? = @closed || false
+    def empty? = @items.empty?
+    def size = @items.size
+    alias length size
+    def num_waiting = @waiting.size
+
+    def clear
+      @items.clear
+      self
+    end
+
+    def freeze = raise(TypeError, "cannot freeze #{inspect}")
+    def marshal_dump = raise(TypeError, "can't dump #{self.class}")
+  end
+
+  class SizedQueue < Queue
+    def initialize(max)
+      max = Primitive.to_long(max)
+      raise ArgumentError, "queue size must be positive" unless max > 0
+      super()
+      @max = max
+      @pushing = []
+    end
+
+    def max = @max
+
+    def max=(max)
+      max = Primitive.to_long(max)
+      raise ArgumentError, "queue size must be positive" unless max > 0
+      @max = max
+      @pushing.each { |thread| Primitive.thread_wake(thread) }
+    end
+
+    def push(item, non_block = false, timeout: nil)
+      raise ArgumentError, "can't set a timeout if non_block is enabled" if non_block && timeout
+      raise ClosedQueueError, "queue closed" if @closed
+      if @items.size >= @max
+        raise ThreadError, "queue full" if non_block
+        finish = timeout && Primitive.process_clock(6) + (timeout * 1_000_000_000).to_i
+        while @items.size >= @max
+          left = finish && finish - Primitive.process_clock(6)
+          return nil if left && left <= 0
+          me = Thread.current
+          @pushing << me
+          begin
+            Primitive.thread_block(left, true)
+          ensure
+            @pushing.delete(me)
+          end
+          raise ClosedQueueError, "queue closed" if @closed
+        end
+      end
+      super(item)
+    end
+    alias << push
+    alias enq push
+
+    def __taken
+      thread = @pushing.shift
+      Primitive.thread_wake(thread) if thread
+    end
+    private :__taken
+
+    def close
+      super
+      @pushing.each { |thread| Primitive.thread_wake(thread) }
+      self
+    end
+
+    def clear
+      super
+      @pushing.each { |thread| Primitive.thread_wake(thread) }
+      self
+    end
+
+    def num_waiting = @waiting.size + @pushing.size
+  end
+end
+
+Mutex = Thread::Mutex
+Queue = Thread::Queue
+SizedQueue = Thread::SizedQueue
+ConditionVariable = Thread::ConditionVariable
+
+module Library__
+  def self.setup_thread(thread, args, options, block)
+    args << options unless options.empty?
+    current = Thread.current
+    group = Primitive.hidden_get(current, :group)
+    raise ThreadError, "can't start a new thread (frozen ThreadGroup)" if group.frozen?
+    Primitive.hidden_set(thread, :made, true)
+    Primitive.hidden_set(thread, :group, group)
+    Primitive.hidden_set(thread, :priority, current.priority)
+    Primitive.hidden_set(thread, :report, Thread.report_on_exception)
+    Primitive.hidden_set(thread, :place, Primitive.proc_place(block))
+    fiber = Fiber.allocate
+    Primitive.hidden_set(fiber, :blocking, true)
+    Primitive.hidden_set(fiber, :storage, Primitive.hidden_get(Fiber.current, :storage)&.dup)
+    Primitive.thread_create(thread, fiber, args, block)
+  end
+
+  def self.run_thread(thread, args, block)
+    begin_thread(thread, args, block)
+    end_thread(thread)
+    Primitive.thread_finish(thread)
+  end
+
+  # `kill` returns from here.
+  def self.begin_thread(thread, args, block)
+    Primitive.hidden_set(thread, :value, block.call(*args))
+  rescue Exception => e
+    raise e if thread.equal?(Thread.main)
+    Primitive.hidden_set(thread, :error, e)
+    if SystemExit === e || SignalException === e
+      Primitive.thread_interrupt(Thread.main, e)
+    else
+      if thread.report_on_exception
+        $stderr.write("#{thread.inspect} terminated with exception (report_on_exception is true):\n#{e.full_message(highlight: false)}")
+      end
+      Primitive.thread_interrupt(Thread.main, e) if thread.abort_on_exception || Thread.abort_on_exception || $DEBUG
+    end
+  end
+
+  def self.end_thread(thread)
+    # A `fork` in a thread makes it the main one of the new process.
+    raise SystemExit if thread.equal?(Thread.main)
+    Primitive.hidden_get(thread, :mutexes)&.dup&.each { |mutex| release(mutex) }
+    Primitive.hidden_set(thread, :over, true)
+    Primitive.hidden_get(thread, :joiners)&.each { |waiting| Primitive.thread_wake(waiting) }
+  end
+
+  def self.release(mutex)
+    Primitive.hidden_get(Primitive.hidden_get(mutex, :thread), :mutexes)&.delete(mutex)
+    Primitive.hidden_set(mutex, :owner, nil)
+    Primitive.hidden_set(mutex, :thread, nil)
+    waiting = Primitive.hidden_get(mutex, :waiting)&.first
+    Primitive.thread_wake(waiting) if waiting
+  end
+
+  # At the end of the program.
+  def self.finish_threads
+    others = Thread.list - [Thread.current]
+    others.each { |thread| Primitive.thread_interrupt(thread, true) }
+    others.each do |thread|
+      Primitive.thread_block(1_000_000, false) until Primitive.hidden_get(thread, :over) || Primitive.thread_state(thread) == :dead
+    end
+  rescue Exception
+    retry
+  end
+end
+"##
+
+pub fn ThreadFn.run(f: ThreadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Create => {
+            // `me` is the thread, `first` its first fiber.
+            let t = vm.heap.new_thread()
+            vm.set_data(me, .Thread(t))
+            vm.make_fiber(first)
+            vm.heap.threads[t].root = first
+            vm.heap.threads[t].fiber = first
+            vm.prepare_fiber(first, me, "run_thread", [me, vm.arg(args, 1), vm.arg(args, 2)])?
+            vm.threads.push(me)
+            // The first turn of the program ends soon, and this thread has the next.
+            if vm.threads.len() == 2 { vm.turn_end = vm.now() + TURN }
+            me
+        },
+        .Current => vm.thread,
+        .Main => vm.main_thread,
+        .List => {
+            let list: Vec<Val> = []
+            for v in vm.threads { list.push(v) }
+            vm.new_array(list)
+        },
+        .Block => {
+            let until: i64 = if me is .Nil { -1 } else { vm.now() + std.num.max(vm.to_i64(me)?, 0) }
+            if !vm.can_switch() || vm.thread_at(vm.thread) == NONE {
+                vm.wait_here(Wait { until, hopeless: first.truthy() && until < 0 })?
+                return .True
+            }
+            vm.wait_as(Wait { until, hopeless: first.truthy() && until < 0, how: .Value })
+            vm.schedule(args.at)?
+            .Undef
+        },
+        .Wake => {
+            let t = vm.thread_at(me)
+            if t != NONE && vm.heap.threads[t].state is .Waiting { vm.heap.threads[t].woken = true }
+            .Nil
+        },
+        .Pass => {
+            if vm.threads.len() < 2 { return .Nil }
+            if !vm.can_switch() {
+                vm.wait_here(Wait { until: 0 })?
+                return .Nil
+            }
+            vm.wait_as(Wait { until: 0, how: .Value })
+            vm.schedule(args.at)?
+            // `Thread.pass` gives `nil`, but nobody looks.
+            .Undef
+        },
+        .Finish => {
+            let t = vm.thread_at(me)
+            vm.heap.threads[t].state = .Dead
+            let rest: Vec<Val> = []
+            for v in vm.threads { if !v.same(me) { rest.push(v) } }
+            vm.threads = rest
+            vm.schedule(args.at)?
+            .Undef
+        },
+        .Interrupt => {
+            let t = vm.thread_at(me)
+            if t == NONE || vm.heap.threads[t].state is .Dead { return .Nil }
+            vm.heap.threads[t].pending.push(first)
+            if me.same(vm.thread) { vm.check_pending(false)? }
+            .Nil
+        },
+        .Kill => {
+            let t = vm.thread_at(me)
+            vm.heap.threads[t].killed = true
+            fail vm.kill_unwind()
+        },
+        .State => {
+            let t = vm.thread_at(me)
+            if t == NONE { return vm.sym("dead") }
+            let hurried = vm.heap.threads[t].killed
+            for v in vm.heap.threads[t].pending { if v is .True { hurried = true } }
+            let w = vm.heap.threads[t].wait
+            vm.sym(match vm.heap.threads[t].state {
+                .Dead => "dead",
+                .Ready => if hurried { "aborting" } else { "run" },
+                .Waiting => if w.how is .Nothing || w.until == 0 || vm.heap.threads[t].woken { "run" } else if hurried { "aborting" } else if w.until < 0 && w.hopeless { "sleep_forever" } else { "sleep" },
+            })
+        },
+        .PushMask => {
+            let t = vm.thread_at(vm.thread)
+            let level = vm.heap.threads[t].masks.len().to_u32()
+            let items = vm.list_items(me)
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                let pair = vm.list_items(items[i])
+                if pair.len() != 2 { continue }
+                let class = if vm.is_module(pair[0]) && pair[0] is .Obj(id) { id } else { continue }
+                let how: MaskKind = if pair[1].same(vm.sym("never")) { .Never } else if pair[1].same(vm.sym("on_blocking")) { .OnBlocking } else { .Immediate }
+                vm.heap.threads[t].masks.push(InterruptMask { class, when: how, level })
+            }
+            .Int(level.to_i64())
+        },
+        .PopMask => {
+            let t = vm.thread_at(vm.thread)
+            if me is .Int(n) { vm.heap.threads[t].masks.truncate(n.to_u64()) }
+            .Nil
+        },
+        .HasPending => {
+            let t = vm.thread_at(me)
+            if t == NONE { return .False }
+            for i in 0..vm.heap.threads[t].pending.len() {
+                let v = vm.heap.threads[t].pending[i]
+                if first is .Obj(class) { if vm.is_a(v, class) { return .True } } else { return .True }
+            }
+            .False
+        },
+        .Check => {
+            vm.check_pending(false)?
+            .Nil
+        },
+        .InTrap => Val.bool(vm.handling),
+        .Trace => {
+            let t = vm.thread_at(me)
+            if t == NONE { return .Nil }
+            let fiber = if me.same(vm.thread) { vm.fiber } else { vm.heap.threads[t].fiber }
+            vm.fiber_trace(fiber)
+        },
+        .CurrentFiber => {
+            let t = vm.thread_at(me)
+            if me.same(vm.thread) || t == NONE { vm.fiber } else { vm.heap.threads[t].fiber }
+        },
+        .HiddenGet => if first is .Sym(name) { vm.ivar_get(me, name).or_nil() } else { .Nil },
+        .HiddenSet => {
+            let v = vm.arg(args, 1)
+            if first is .Sym(name) { vm.ivar_set(me, name, v) }
+            v
+        },
+    }
+}

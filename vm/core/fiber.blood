@@ -1,0 +1,362 @@
+/// `Fiber`. The switching itself is in `vm/contexts.blood`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum FiberFn { Setup, Resume, Transfer, Yield, Finish, Fail, Throw, Kill, Current, State, Trace, Place }
+
+pub fn FiberFn.define(mut vm: Vm) {
+    vm.def_primitive("fiber_setup", .Fiber(.Setup))
+    vm.def_primitive("fiber_resume", .Fiber(.Resume))
+    vm.def_primitive("fiber_transfer", .Fiber(.Transfer))
+    vm.def_primitive("fiber_yield", .Fiber(.Yield))
+    vm.def_primitive("fiber_finish", .Fiber(.Finish))
+    vm.def_primitive("fiber_fail", .Fiber(.Fail))
+    vm.def_primitive("fiber_throw", .Fiber(.Throw))
+    vm.def_primitive("fiber_kill", .Fiber(.Kill))
+    vm.def_primitive("fiber_current", .Fiber(.Current))
+    // `created`, `resumed`, `suspended` or `terminated`
+    vm.def_primitive("fiber_state", .Fiber(.State))
+    vm.def_primitive("fiber_trace", .Fiber(.Trace))
+    // The file and line of a block.
+    vm.def_primitive("proc_place", .Fiber(.Place))
+}
+
+pub const FIBER_RUBY: str = r##"
+class Fiber
+  def self.new(*args, **options, &block)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    super
+  end
+
+  def initialize(blocking: false, storage: true, &block)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    Library__.check_storage(storage) unless storage == true || storage.nil?
+    @blocking = blocking ? true : false
+    @storage = storage == true ? Primitive.hidden_get(Fiber.current, :storage)&.dup : storage&.dup
+    @place = Primitive.proc_place(block)
+    Primitive.fiber_setup(self, block)
+  end
+
+  def resume(*args, **options)
+    args << options unless options.empty?
+    Primitive.fiber_resume(self, args)
+  end
+
+  def transfer(*args, **options)
+    args << options unless options.empty?
+    Primitive.fiber_transfer(self, args)
+  end
+
+  def raise(*args, **options)
+    Primitive.fiber_throw(self, Primitive.make_exception(args, options))
+  end
+
+  def kill
+    Primitive.fiber_kill(self, nil)
+    self
+  end
+
+  def alive? = Primitive.fiber_state(self) != :terminated
+  def blocking? = @blocking || false
+
+  def storage
+    Kernel.raise ArgumentError, "Fiber storage can only be accessed from the Fiber it belongs to" unless equal?(Fiber.current)
+    @storage&.dup
+  end
+
+  def storage=(hash)
+    Kernel.raise ArgumentError, "Fiber storage can only be accessed from the Fiber it belongs to" unless equal?(Fiber.current)
+    Library__.check_storage(hash) unless hash.nil?
+    @storage = hash&.dup
+  end
+
+  def backtrace(*range)
+    lines = Primitive.fiber_trace(self)
+    range.empty? ? lines : lines[*range]
+  end
+
+  def backtrace_locations(*range)
+    lines = Primitive.fiber_trace(self)
+    range.empty? ? lines : lines[*range]
+  end
+
+  def inspect
+    place = @place ? " #{@place}" : ""
+    "#{Primitive.default_inspect(self).chop}#{place} (#{Primitive.fiber_state(self)})>"
+  end
+  alias to_s inspect
+
+  class << self
+    def yield(*args) = Primitive.fiber_yield(args)
+    def current = Primitive.fiber_current(nil)
+    def blocking? = current.blocking? ? 1 : false
+
+    def blocking
+      fiber = current
+      before = fiber.blocking?
+      Primitive.hidden_set(fiber, :blocking, true)
+      begin
+        yield fiber
+      ensure
+        Primitive.hidden_set(fiber, :blocking, before)
+      end
+    end
+
+    def [](key) = Primitive.hidden_get(current, :storage)&.[](Primitive.to_symbol(key))
+    def []=(key, value)
+      key = Primitive.to_symbol(key)
+      storage = Primitive.hidden_get(current, :storage) || Primitive.hidden_set(current, :storage, {})
+      value.nil? ? storage.delete(key) : storage[key] = value
+    end
+
+    def scheduler = nil
+    def current_scheduler = nil
+
+    def set_scheduler(scheduler)
+      Kernel.raise NotImplementedError, "Fiber.set_scheduler() function is unimplemented on this machine" if scheduler
+    end
+
+    def schedule(...) = Kernel.raise(RuntimeError, "No scheduler is available!")
+  end
+end
+
+module Library__
+  def self.check_storage(storage)
+    raise TypeError, "wrong argument type #{Primitive.type_name(storage)} (expected Hash)" unless Hash === storage
+    raise FrozenError, "storage must not be frozen" if storage.frozen?
+    storage.each_key { |key| raise TypeError, "wrong argument type #{Primitive.type_name(key)} (expected Symbol)" unless Symbol === key }
+  end
+
+  def self.run_fiber(args, block)
+    value = begin_fiber(args, block)
+    Primitive.fiber_finish(value)
+  end
+
+  # `kill` returns from here.
+  def self.begin_fiber(args, block)
+    block.call(*args)
+  rescue Exception => e
+    Primitive.fiber_fail(e)
+  end
+end
+"##
+
+pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Setup => {
+            vm.make_fiber(me)
+            let list = vm.new_array([])
+            vm.root(list)
+            let thread = vm.thread
+            vm.prepare_fiber(me, thread, "run_fiber", [list, first])?
+            // The first values it gets are the block's arguments.
+            .Nil
+        },
+        .Current => vm.fiber,
+        .State => {
+            let at = checked(mut vm, me)?
+            vm.sym(match vm.heap.fibers[at].state { .Created => "created", .Running => "resumed", .Suspended => "suspended", .Terminated => "terminated" })
+        },
+        .Resume => {
+            let at = checked(mut vm, me)?
+            check_resume(mut vm, me, at)?
+            start(mut vm, args, me, first, true)?
+        },
+        .Transfer => {
+            let at = checked(mut vm, me)?
+            check_transfer(mut vm, me, at)?
+            if me.same(vm.fiber) { return passed(mut vm, first) }
+            start(mut vm, args, me, first, false)?
+        },
+        .Yield => {
+            let from = vm.fiber_at(vm.fiber)
+            let to = vm.heap.fibers[from].resumer
+            if to is .Nil { fail vm.raise(Cls.FIBER_ERROR, "attempt to yield on a not resumed fiber") }
+            if !vm.can_switch() { fail vm.raise(Cls.FIBER_ERROR, "can't yield while a native method waits for a value") }
+            let v = passed(mut vm, me)
+            vm.root(v)
+            vm.heap.fibers[from].yielding = true
+            vm.heap.fibers[from].state = .Suspended
+            leave(mut vm, to, args.at)
+            vm.give(v)
+            .Undef
+        },
+        .Finish | .Fail => {
+            let from = vm.fiber_at(vm.fiber)
+            let to = vm.heap.fibers[from].resumer
+            let thread = vm.thread
+            if to is .Nil { to = vm.root_fiber(thread) }
+            leave(mut vm, to, args.at)
+            vm.heap.fibers[from] = RFiber { state: .Terminated, thread: vm.thread }
+            let t = vm.thread_at(vm.thread)
+            if t != NONE && vm.heap.threads[t].killed {
+                vm.give(.Nil)
+                fail vm.kill_unwind()
+            }
+            if f is .Fail {
+                vm.give(.Nil)
+                fail Unwind.Raise(me)
+            }
+            vm.give(me)
+            .Undef
+        },
+        .Throw => {
+            // `me` is the fiber, `first` the exception.
+            let at = checked(mut vm, me)?
+            while !(vm.heap.fibers[at].resuming is .Nil) {
+                me = vm.heap.fibers[at].resuming
+                at = vm.fiber_at(me)
+            }
+            if me.same(vm.fiber) {
+                vm.set_trace(first)
+                fail Unwind.Raise(first)
+            }
+            if vm.heap.fibers[at].state is .Created { fail vm.raise(Cls.FIBER_ERROR, "cannot raise exception on unborn fiber") }
+            enter(mut vm, args, me, at)?
+            vm.set_trace(first)
+            fail Unwind.Raise(first)
+        },
+        .Kill => {
+            let at = checked(mut vm, me)?
+            while !(vm.heap.fibers[at].resuming is .Nil) {
+                me = vm.heap.fibers[at].resuming
+                at = vm.fiber_at(me)
+            }
+            match vm.heap.fibers[at].state {
+                .Terminated => return .Nil,
+                .Created => {
+                    vm.heap.fibers[at] = RFiber { state: .Terminated, thread: vm.heap.fibers[at].thread }
+                    return .Nil
+                },
+                _ => {},
+            }
+            if !me.same(vm.fiber) { enter(mut vm, args, me, at)? }
+            if vm.ex.frames.len() < 2 { return .Nil }
+            fail Unwind.Return { serial: vm.ex.frames[1].serial, val: .Nil }
+        },
+        .Trace => {
+            let _ = checked(mut vm, me)?
+            vm.fiber_trace(me)
+        },
+        .Place => {
+            if vm.heap.body(me) is .Proc(p) && vm.heap.procs[p].kind is .Block { code, .. } {
+                let text = vm.files[vm.codes[code].file].clone()
+                text.push(':')
+                text.push_i64(vm.codes[code].line.to_i64())
+                vm.new_bytes(text)
+            } else { .Nil }
+        },
+    }
+}
+
+/// Where a fiber is, as an array of lines.
+pub fn Vm.fiber_trace(mut vm: Vm, fiber: Val) -> Val {
+    let at = vm.fiber_at(fiber)
+    if at == NONE { return .Nil }
+    let trace = if fiber.same(vm.fiber) { vm.trace_lines() } else {
+        let running = std.mem.replace(mut vm.ex, std.mem.replace(mut vm.heap.fibers[at].ex, Exec { stack: [], frames: [] }))
+        let pc = vm.pc
+        let native = vm.native
+        vm.native = NONE
+        let n = vm.ex.frames.len()
+        if n > 0 { vm.pc = vm.ex.frames[n - 1].pc }
+        let found = vm.trace_lines()
+        vm.pc = pc
+        vm.native = native
+        vm.heap.fibers[at].ex = std.mem.replace(mut vm.ex, running)
+        found
+    }
+    let lines: Vec<Val> = []
+    for line in trace { lines.push(vm.new_bytes(vm.trace_text(line))) }
+    vm.new_array(lines)
+}
+
+priv fn checked(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
+    let at = vm.fiber_at(v)
+    if at == NONE { fail vm.raise(Cls.FIBER_ERROR, "uninitialized fiber") }
+    at
+}
+
+/// Several values are passed on as one array, and none as `nil`.
+priv fn passed(mut vm: Vm, list: Val) -> Val {
+    let .Array(a) = vm.heap.body(list) else { return .Nil }
+    match vm.heap.arrays[a].len() {
+        0 | 1 => vm.heap.arrays[a].get(0),
+        _ => list,
+    }
+}
+
+priv fn check_resume(mut vm: Vm, fiber: Val, at: u32) fails { Unwind } {
+    let f = vm.heap.fibers[at].state
+    let problem = ""
+    if f is .Terminated { problem = "attempt to resume a terminated fiber" } else if fiber.same(vm.fiber) {
+        problem = "attempt to resume the current fiber"
+    } else if !vm.heap.fibers[at].thread.same(vm.thread) { problem = "fiber called across threads" } else if !(vm.heap.fibers[at].resumer is .Nil) {
+        problem = "attempt to resume a resumed fiber (double resume)"
+    } else if !(vm.heap.fibers[at].resuming is .Nil) { problem = "attempt to resume a resuming fiber" } else if !(f is .Created) && !vm.heap.fibers[at].yielding {
+        problem = "attempt to resume a transferring fiber"
+    }
+    if problem != "" { fail vm.raise(Cls.FIBER_ERROR, problem) }
+}
+
+priv fn check_transfer(mut vm: Vm, fiber: Val, at: u32) fails { Unwind } {
+    let problem = ""
+    if !(vm.heap.fibers[at].resuming is .Nil) { problem = "attempt to transfer to a resuming fiber" } else if vm.heap.fibers[at].yielding {
+        problem = "attempt to transfer to a yielding fiber"
+    } else if vm.heap.fibers[at].state is .Terminated { problem = "dead fiber called" } else if !vm.heap.fibers[at].thread.same(vm.thread) {
+        problem = "fiber called across threads"
+    } else if !fiber.same(vm.fiber) && (!vm.can_switch() || (vm.heap.fibers[at].entry != vm.heap.fibers[at].depth && vm.heap.fibers[at].depth != vm.nesting)) {
+        problem = "can't transfer while a native method waits for a value"
+    }
+    if problem != "" { fail vm.raise(Cls.FIBER_ERROR, problem) }
+}
+
+/// Goes back to `to`, which waits for this fiber or gets control as the root.
+priv fn leave(mut vm: Vm, to: Val, at: u64) {
+    let from = vm.fiber_at(vm.fiber)
+    vm.heap.fibers[from].resumer = .Nil
+    let t = vm.fiber_at(to)
+    if t != NONE { vm.heap.fibers[t].resuming = .Nil }
+    vm.switch_to(to, at)
+}
+
+/// Resumes a fiber or transfers to it, with the values in `list`.
+priv fn start(mut vm: Vm, args: Args, fiber: Val, list: Val, resumed: bool) -> Val needs { Host } fails { Unwind } {
+    let at = vm.fiber_at(fiber)
+    let fresh = vm.heap.fibers[at].state is .Created
+    let from = vm.fiber_at(vm.fiber)
+    if resumed {
+        vm.heap.fibers[at].resumer = vm.fiber
+        vm.heap.fibers[from].resuming = fiber
+    }
+    vm.heap.fibers[from].state = if resumed { .Running } else { .Suspended }
+    vm.heap.fibers[at].yielding = false
+    let v = passed(mut vm, list)
+    vm.root(v)
+    vm.switch_to(fiber, args.at)
+    if fresh {
+        // The block's arguments are the first variable of the frame that calls it.
+        let base = vm.ex.frames[0].base.to_u64()
+        vm.ex.stack[base] = list
+        return .Undef
+    }
+    vm.give(v)
+    .Undef
+}
+
+/// Goes to a fiber that waits, to raise something there.
+priv fn enter(mut vm: Vm, args: Args, fiber: Val, at: u32) fails { Unwind } {
+    let resumed = vm.heap.fibers[at].yielding
+    if resumed || vm.heap.fibers[at].state is .Terminated { check_resume(mut vm, fiber, at)? } else { check_transfer(mut vm, fiber, at)? }
+    let from = vm.fiber_at(vm.fiber)
+    if resumed {
+        vm.heap.fibers[at].resumer = vm.fiber
+        vm.heap.fibers[from].resuming = fiber
+    }
+    vm.heap.fibers[from].state = if resumed { .Running } else { .Suspended }
+    vm.heap.fibers[at].yielding = false
+    vm.switch_to(fiber, args.at)
+    vm.give(.Nil)
+}

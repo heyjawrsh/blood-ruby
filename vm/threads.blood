@@ -1,0 +1,348 @@
+/// Threads. All of them run in the one interpreter loop, in turn: a thread gives way when it waits for
+/// something, and now and then between two instructions of the program's own code. Never inside the core
+/// library, so what is written there in Ruby happens in one piece unless it waits itself.
+namespace ruby.vm
+
+/// What a `Thread` object has.
+pub struct RThread {
+    /// The fiber to go on with, and the one it began with.
+    pub fiber: Val = .Nil
+    pub root: Val = .Nil
+    pub state: ThreadState = .Ready
+    pub wait: Wait = Wait {}
+    /// `wakeup` was called, or something else that it waits for has happened.
+    pub woken: bool = false
+    /// Exceptions that others have raised in it. `true` stands for `kill`.
+    pub pending: Vec<Val> = []
+    /// From `Thread.handle_interrupt`, innermost last: a class and what to do with its exceptions.
+    pub masks: Vec<InterruptMask> = []
+    /// `kill` is on its way through the fibers.
+    pub killed: bool = false
+    /// `$?`
+    pub child_status: Val = .Nil
+}
+
+@derive(Copy, Eq)
+pub enum ThreadState { Ready, Waiting, Dead }
+
+/// What a thread waits for. Whatever comes first ends it.
+@derive(Copy)
+pub struct Wait {
+    /// A time on the clock of `Vm.now`, -1 for none.
+    pub until: i64 = -1
+    /// A descriptor to read from or write to, -1 for none.
+    pub fd: i32 = -1
+    pub write: bool = false
+    /// Only another thread can end it, so when all wait like this none ever will.
+    pub hopeless: bool = false
+    /// What to do then.
+    pub how: Waiting = .Again
+}
+
+@derive(Copy, Eq)
+pub enum Waiting {
+    /// Nothing: it was only its turn to give way.
+    Nothing
+    /// The primitive gives `true` when it was woken and `false` when the time was up.
+    Value
+    /// Run the native again.
+    Again
+    /// Go back to the native that is waiting on the native stack.
+    Native
+    /// The program itself is over, and only waits for natives of other threads to get out of the way.
+    Over
+}
+
+@derive(Copy)
+pub struct InterruptMask { pub class: u32, pub when: MaskKind, pub level: u32 }
+
+@derive(Copy, Eq)
+pub enum MaskKind { Immediate, OnBlocking, Never }
+
+/// How long a thread may run while others wait, in nanoseconds.
+priv const TURN: i64 = 10_000_000
+
+pub fn Vm.thread_at(vm: Vm, v: Val) -> u32 {
+    let d = vm.data_at(v)
+    if d == NONE { return NONE }
+    match vm.heap.data[d] { .Thread(t) => t, _ => NONE }
+}
+
+pub fn Vm.root_fiber(vm: Vm, thread: Val) -> Val {
+    let t = vm.thread_at(thread)
+    if t == NONE { vm.fiber } else { vm.heap.threads[t].root }
+}
+
+/// Nanoseconds on a clock that is never set back. Under a clock that stands still, as in tests, waiting
+/// moves it.
+pub fn Vm.now(vm: Vm) -> i64 needs { Host } { Host.ticks() + vm.skew }
+
+/// The unwind that ends the running fiber: a return from the call that runs its block.
+pub fn Vm.kill_unwind(vm: Vm) -> Unwind {
+    let n = vm.ex.frames.len()
+    .Return { serial: if n > 1 { vm.ex.frames[1].serial } else { 0 }, val: .Nil }
+}
+
+/// The exception to raise now in thread `t`, taken out of those that others have raised there.
+priv fn Vm.take_pending(mut vm: Vm, t: u32, blocking: bool) -> Option<Val> {
+    for i in 0..vm.heap.threads[t].pending.len() {
+        let v = vm.heap.threads[t].pending[i]
+        let how: MaskKind = .Immediate
+        let j = vm.heap.threads[t].masks.len()
+        while j > 0 {
+            j -= 1
+            let m = vm.heap.threads[t].masks[j]
+            if (v is .True && m.class == Cls.OBJECT) || (v is .Obj(_) && vm.is_a(v, m.class)) {
+                how = m.when
+                break
+            }
+        }
+        if how is .Never || (how is .OnBlocking && !blocking) { continue }
+        let rest: Vec<Val> = []
+        for k in 0..vm.heap.threads[t].pending.len() { if k != i { rest.push(vm.heap.threads[t].pending[k]) } }
+        vm.heap.threads[t].pending = rest
+        return .Some(v)
+    }
+    .None
+}
+
+/// Raises what others have raised in the running thread.
+pub fn Vm.check_pending(mut vm: Vm, blocking: bool) fails { Unwind } {
+    let t = vm.thread_at(vm.thread)
+    if t == NONE || vm.heap.threads[t].pending.is_empty() { return }
+    // `kill` returns from the bottom of the stack, which has to be this fiber's own.
+    if vm.take_pending(t, blocking) is .Some(v) {
+        if v is .True {
+            if vm.thread.same(vm.main_thread) { fail vm.exit_error(0) }
+            vm.heap.threads[t].killed = true
+            fail vm.kill_unwind()
+        }
+        vm.set_trace(v)
+        fail Unwind.Raise(v)
+    }
+}
+
+/// Between two instructions: signals, exceptions from other threads, and other threads' turns.
+pub fn Vm.take_turns(mut vm: Vm) needs { Host } fails { Unwind } {
+    vm.check_pending(false)?
+    if vm.threads.len() < 2 { return }
+    let top = vm.ex.frames.len()
+    if top == 0 || vm.codes[vm.ex.frames[top - 1].code].internal || !vm.can_switch() || vm.now() < vm.turn_end { return }
+    vm.wait_as(Wait { until: 0, how: .Nothing })
+    vm.schedule(vm.ex.stack.len())?
+}
+
+/// The running thread stops for this. `schedule` has to follow.
+pub fn Vm.wait_as(mut vm: Vm, w: Wait) {
+    let t = vm.thread_at(vm.thread)
+    if t == NONE { return }
+    vm.heap.threads[t].state = .Waiting
+    vm.heap.threads[t].wait = w
+    vm.heap.threads[t].fiber = vm.fiber
+    vm.heap.threads[t].child_status = vm.child_status
+}
+
+/// Waits inside a native, which starts over when the time has come. So a native has to wait before it
+/// changes anything. Only fails.
+pub fn Vm.wait_again(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
+    if vm.can_switch() {
+        vm.wait_as(Wait { how: .Again, ..w })
+        fail Unwind.Wait
+    }
+    vm.wait_here(w)?
+}
+
+/// Waits inside a native that something further down on the native stack depends on: others run from
+/// here until the time has come.
+pub fn Vm.wait_here(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
+    let me = vm.thread
+    let pc = vm.pc
+    let native = vm.native
+    vm.nesting += 1
+    vm.wait_as(Wait { how: .Native, ..w })
+    let held = vm.held.len()
+    let result: Result<(), Unwind> = try vm.schedule(vm.ex.stack.len())
+    loop {
+        if result is .Err(.Back) { result = .Ok(()) }
+        if vm.thread.same(me) || result is .Err(.Fatal(_)) { break }
+        let u: Result<Val, Unwind> = if result is .Err(u) { .Err(u) } else { vm.run_frames(held) }
+        if u is .Err(.Back) || u is .Err(.Fatal(_)) {
+            result = if u is .Err(e) { .Err(e) } else { .Ok(()) }
+            continue
+        }
+        // The program itself is over, but this native is not. So its thread has to end first.
+        vm.outcome = .Some(u)
+        vm.wait_as(Wait { how: .Over })
+        vm.heap.threads[vm.thread_at(me)].pending.push(.True)
+        result = try vm.schedule(0)
+    }
+    vm.nesting -= 1
+    vm.native = native
+    vm.pc = pc
+    result?
+}
+
+/// Whether thread `t` can go on now, apart from its descriptor.
+priv fn Vm.is_ready(vm: Vm, t: u32, now: i64) -> bool {
+    match vm.heap.threads[t].state {
+        .Dead => return false,
+        .Ready => {},
+        .Waiting => {
+            let w = vm.heap.threads[t].wait
+            if w.how is .Over { return vm.nesting == 0 }
+            let due = w.until >= 0 && now >= w.until
+            let called = !vm.arrived.is_empty() && !vm.handling && vm.thread_at(vm.main_thread) == t
+            if !due && !called && !vm.heap.threads[t].woken && vm.heap.threads[t].pending.is_empty() { return false }
+        },
+    }
+    // With natives waiting on the native stack it can only go on from right there.
+    let f = vm.fiber_at(vm.heap.threads[t].fiber)
+    let suspended = !vm.heap.threads[t].fiber.same(vm.fiber)
+    if !suspended { return true }
+    vm.heap.fibers[f].depth == vm.heap.fibers[f].entry || vm.heap.fibers[f].depth == vm.nesting
+}
+
+/// Picks the next thread and goes on with it. The running one has said with `wait_as` what it waits for,
+/// and gets a value at `at` if it waits for one. Comes back at once: the interpreter loop goes on with the
+/// other thread. Fails with what is to be raised in the thread that runs then.
+pub fn Vm.schedule(mut vm: Vm, at: u64) needs { Host } fails { Unwind } {
+    let running = vm.fiber_at(vm.fiber)
+    if running != NONE { vm.heap.fibers[running].at = at.to_u32() }
+    loop {
+        if vm.signals >= 0 { for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) } }
+        let next = vm.next_thread()?
+        let t = vm.thread_at(next)
+        let w = vm.heap.threads[t].wait
+        let was = vm.heap.threads[t].state
+        vm.child_status = vm.heap.threads[t].child_status
+        vm.thread = next
+        vm.switch_to(vm.heap.threads[t].fiber, vm.heap.fibers[vm.fiber_at(vm.fiber)].at.to_u64())
+        vm.heap.threads[t].state = .Ready
+        vm.turn_end = vm.now() + TURN
+        if was is .Ready { return }
+        let woken = vm.heap.threads[t].woken
+        vm.heap.threads[t].woken = false
+        // Handlers of signals run in the main thread, and then it goes on waiting.
+        if !vm.arrived.is_empty() && next.same(vm.main_thread) { vm.run_handlers()? }
+        vm.check_pending(!(w.how is .Nothing))?
+        let due = w.until >= 0 && vm.now() >= w.until
+        match w.how {
+            .Nothing => return,
+            .Native => if woken || due || w.fd >= 0 { fail Unwind.Back },
+            .Over => fail Unwind.Back,
+            .Value => {
+                if woken || due {
+                    vm.give(Val.bool(woken))
+                    return
+                }
+            },
+            .Again => {
+                if vm.run_again()? { return }
+                w = vm.heap.threads[t].wait
+            },
+        }
+        // Not yet.
+        vm.wait_as(w)
+    }
+}
+
+/// Runs the native that could not go on. False when it still cannot.
+priv fn Vm.run_again(mut vm: Vm) -> bool needs { Host } fails { Unwind } {
+    let f = vm.fiber_at(vm.fiber)
+    let .Some(again) = vm.heap.fibers[f].again else { return true }
+    vm.native = again.method
+    let held = vm.held.len()
+    if again.args.block is .Obj(p) { vm.root(.Obj(p)) }
+    let result = try again.native.run(mut vm, again.args)
+    vm.held.truncate(held)
+    if result is .Err(.Wait) { return false }
+    vm.heap.fibers[f].again = .None
+    let v = result?
+    vm.native = NONE
+    if v is .Undef { vm.move_result(again.args.at, again.ret) } else {
+        vm.ex.stack.truncate(again.ret)
+        vm.push(v)
+    }
+    true
+}
+
+/// The next thread that can go on, after the running one. Waits when there is none.
+priv fn Vm.next_thread(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
+    loop {
+        let start: u64 = 0
+        for i in 0..vm.threads.len() { if vm.threads[i].same(vm.thread) { start = i + 1 } }
+        let now = vm.now()
+        // Descriptors first, for those that wait for one.
+        let files: Vec<FileWait> = []
+        let owners: Vec<u32> = []
+        let soonest: i64 = -1
+        let hope = false
+        for v in vm.threads {
+            let t = vm.thread_at(v)
+            if !(vm.heap.threads[t].state is .Waiting) { continue }
+            let w = vm.heap.threads[t].wait
+            if !w.hopeless { hope = true }
+            if w.fd >= 0 {
+                files.push(FileWait { fd: w.fd, write: w.write })
+                owners.push(t)
+            }
+            if w.until >= 0 && (soonest < 0 || w.until < soonest) { soonest = w.until }
+        }
+        if !files.is_empty() {
+            let _ = Host.wait_files(mut files, 0) catch { OsError { .. } => 0 }
+            for i in 0..owners.len() { if files[i].ready { vm.heap.threads[owners[i]].woken = true } }
+        }
+        let n = vm.threads.len()
+        for k in 0..n {
+            let v = vm.threads[(start + k) % n]
+            if vm.is_ready(vm.thread_at(v), now) { return v }
+        }
+        if !hope && n > 0 {
+            vm.deadlock()
+            continue
+        }
+        let left = if soonest < 0 { 100_000_000 } else { std.num.max(soonest - now, 0) }
+        // A signal ends the wait too.
+        if vm.signals >= 0 { files.push(FileWait { fd: vm.signals, write: false }) }
+        let before = Host.ticks()
+        if left < 1_000_000 || files.is_empty() { Host.sleep(std.num.min(left, 1_000_000)) } else {
+            let _ = Host.wait_files(mut files, (std.num.min(left, 1_000_000_000) / 1_000_000).to_i32()) catch { OsError { .. } => 0 }
+        }
+        if Host.ticks() == before { vm.skew += std.num.max(left, 1_000_000) }
+        if vm.signals >= 0 { for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) } }
+    }
+}
+
+/// Every thread waits for another. The main thread hears of it.
+priv fn Vm.deadlock(mut vm: Vm) needs { Host } {
+    let n = vm.threads.len()
+    let text = std.bytes.of_str("No live threads left. Deadlock?\n$n threads, $n sleeps current:0x0 main thread:0x0\n")
+    for v in vm.threads.clone() {
+        text.push_str("* ")
+        let shown = try vm.call(v, Id.INSPECT, [])
+        if shown is .Ok(s) { text.push_bytes(vm.bytes_of(s)) }
+        text.push_str("\n   rb_thread_t:0x0 native:0x0 int:0\n   ")
+        for line in vm.list_items(vm.fiber_trace(vm.heap.threads[vm.thread_at(v)].fiber)) {
+            text.push_bytes(vm.bytes_of(line))
+            text.push_str("\n   ")
+        }
+        text.push('\n')
+    }
+    let u = vm.raise_bytes(Cls.FATAL, text)
+    if u is .Raise(e) {
+        let main = vm.thread_at(vm.main_thread)
+        vm.heap.threads[main].masks.clear()
+        vm.heap.threads[main].pending.push(e)
+    }
+}
+
+/// After `fork`, the thread that called it is alone in the new process.
+pub fn Vm.keep_one_thread(mut vm: Vm) {
+    for v in vm.threads {
+        let t = vm.thread_at(v)
+        if !v.same(vm.thread) { vm.heap.threads[t].state = .Dead }
+    }
+    let me = vm.thread
+    vm.threads = [me]
+    vm.main_thread = me
+}

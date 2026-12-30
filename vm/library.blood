@@ -1,0 +1,181 @@
+/// Standard libraries that come with the interpreter, for `require`. A file of the same name in
+/// `$LOAD_PATH` wins.
+namespace ruby.vm
+
+/// Names without `.rb`, and the code. It is compiled like the prelude, so `Primitive` works.
+pub const LIBRARY: [(str, str); 2] = [("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY)]
+
+priv const MONITOR_RUBY: str = r##"
+class Monitor
+  def try_enter
+    unless @owner.equal?(Fiber.current)
+      return false unless __mutex.try_lock
+      @owner = Fiber.current
+      @count = 0
+    end
+    @count += 1
+    true
+  end
+  alias try_mon_enter try_enter
+  alias mon_try_enter try_enter
+
+  def enter
+    unless @owner.equal?(Fiber.current)
+      __mutex.lock
+      @owner = Fiber.current
+      @count = 0
+    end
+    @count += 1
+    nil
+  end
+  alias mon_enter enter
+
+  def exit
+    mon_check_owner
+    @count -= 1
+    if @count == 0
+      @owner = nil
+      __mutex.unlock
+    end
+    nil
+  end
+  alias mon_exit exit
+
+  def synchronize
+    enter
+    begin
+      yield
+    ensure
+      self.exit if @owner.equal?(Fiber.current)
+    end
+  end
+  alias mon_synchronize synchronize
+
+  def mon_locked? = __mutex.locked?
+  def mon_owned? = __mutex.locked? && @owner.equal?(Fiber.current)
+
+  def mon_check_owner
+    raise ThreadError, "current fiber not owner" unless @owner.equal?(Fiber.current)
+    nil
+  end
+
+  def new_cond = MonitorMixin::ConditionVariable.new(self)
+
+  def wait_for_cond(cond, timeout)
+    count = @count
+    owner = @owner
+    @owner = nil
+    @count = 0
+    begin
+      cond.wait(__mutex, timeout)
+    ensure
+      @owner = owner
+      @count = count
+    end
+    true
+  end
+
+  def __mutex = @mutex ||= Thread::Mutex.new
+  private :__mutex
+end
+
+module MonitorMixin
+  class ConditionVariable
+    def initialize(monitor)
+      @monitor = monitor
+      @cond = Thread::ConditionVariable.new
+    end
+
+    def wait(timeout = nil)
+      @monitor.mon_check_owner
+      @monitor.wait_for_cond(@cond, timeout)
+    end
+
+    def wait_while
+      wait while yield
+    end
+
+    def wait_until
+      wait until yield
+    end
+
+    def signal
+      @monitor.mon_check_owner
+      @cond.signal
+    end
+
+    def broadcast
+      @monitor.mon_check_owner
+      @cond.broadcast
+    end
+  end
+
+  def self.extend_object(object)
+    super(object)
+    object.__send__(:mon_initialize)
+  end
+
+  def mon_try_enter = @monitor.try_enter
+  alias try_mon_enter mon_try_enter
+  def mon_enter = @monitor.enter
+  def mon_exit = @monitor.exit
+  def mon_locked? = @monitor.mon_locked?
+  def mon_owned? = @monitor.mon_owned?
+  def mon_synchronize(&block) = @monitor.synchronize(&block)
+  alias synchronize mon_synchronize
+  def new_cond = ConditionVariable.new(@monitor)
+
+  def initialize(...)
+    super
+    mon_initialize
+  end
+
+  def mon_initialize
+    @monitor = ::Monitor.new
+  end
+  private :mon_initialize
+end
+"##
+
+priv const TIMEOUT_RUBY: str = r##"
+module Timeout
+  VERSION = "0.6.0"
+
+  # Not a `StandardError`, so that the block does not rescue it by accident.
+  class ExitException < Exception
+    def exception(*) = self
+  end
+
+  class Error < RuntimeError
+    def self.handle_timeout(message) = raise(self, message)
+  end
+
+  def self.timeout(seconds, klass = nil, message = nil, &block)
+    return yield(seconds) if seconds.nil? || seconds == 0
+    raise ArgumentError, "Timeout sec must be a non-negative number" if seconds < 0
+    message ||= "execution expired"
+    current = Thread.current
+    finished = false
+    error = klass ? klass.new(message) : ExitException.new(message)
+    watcher = Thread.new do
+      sleep(seconds)
+      current.raise(error) unless finished
+    end
+    watcher.report_on_exception = false
+    begin
+      begin
+        yield(seconds)
+      ensure
+        finished = true
+        watcher.kill
+      end
+    rescue ExitException => e
+      raise unless e.equal?(error)
+      raise Error, message
+    end
+  end
+
+  def timeout(...) = Timeout.timeout(...)
+  private :timeout
+end
+"##

@@ -36,9 +36,25 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     vm.set_constants()
     vm.set_globals(options)
     for part in PRELUDE { if part.1 != "" { vm.load_prelude(part.0, part.1) } }
-    let library = vm.symbols.intern("Library__")
     vm.library = vm.const_of(Cls.OBJECT, "Library__")
-    let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(library)
+    // `private_constant` in the prelude hides `Library__`.
+    let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(vm.symbols.intern("fatal"))
+    // The program is a thread too, and its stack that of a fiber.
+    if vm.const_of(Cls.OBJECT, "Fiber") is .Obj(class) { vm.fiber = vm.heap.new_object(class) }
+    if vm.const_of(Cls.OBJECT, "Thread") is .Obj(class) { vm.thread = vm.heap.new_object(class) }
+    vm.make_fiber(vm.fiber)
+    let t = vm.heap.new_thread()
+    vm.set_data(vm.thread, .Thread(t))
+    vm.heap.fibers[vm.fiber_at(vm.fiber)].state = .Running
+    vm.heap.fibers[vm.fiber_at(vm.fiber)].thread = vm.thread
+    vm.heap.threads[t].root = vm.fiber
+    vm.heap.threads[t].fiber = vm.fiber
+    vm.main_thread = vm.thread
+    vm.threads.push(vm.thread)
+    vm.ivar_set(vm.fiber, vm.symbols.intern("blocking"), .True)
+    for (name, v) in [("made", Val.True), ("report", .True), ("group", vm.const_of(vm.known_module("ThreadGroup"), "Default"))] {
+        vm.ivar_set(vm.thread, vm.symbols.intern(name), v)
+    }
     if options.in_place is .Some(extension) {
         let v = vm.new_bytes(extension.clone())
         vm.ivar_set(vm.const_of(Cls.OBJECT, "ARGF"), vm.symbols.intern("inplace"), v)
@@ -46,6 +62,8 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     vm.booted = true
     vm.basics_changed = false
 }
+
+priv fn Vm.known_module(mut vm: Vm, name: str) -> u32 { if vm.const_of(Cls.OBJECT, name) is .Obj(id) { id } else { Cls.OBJECT } }
 
 priv fn known_alloc(id: u32, classes: [ClassData], above: u32) -> Alloc {
     match id {
@@ -83,7 +101,7 @@ priv fn Vm.load_prelude(mut vm: Vm, name: str, code: str) needs { Host } {
         if unit != NONE { let _ = vm.run_top(unit)? }
     }
     if result is .Err(.Raise(e)) {
-        let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => [] }
+        let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => [] }
         vm.write_err(text)
     }
 }

@@ -203,7 +203,14 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
             vm.native = entry.method
             let held = vm.held.len()
             if block is .Obj(p) { vm.root(.Obj(p)) }
-            let r = native.run(mut vm, Args { at, count, keywords: own, block })?
+            let given = Args { at, count, keywords: own, block }
+            let r = match try native.run(mut vm, given) {
+                .Ok(v) => v,
+                .Err(u) => {
+                    if u is .Wait { vm.again = .Some(Again { native, args: given, method: entry.method, ret: at }) }
+                    fail u
+                },
+            }
             vm.held.truncate(held)
             vm.native = NONE
             if !(r is .Undef) {
@@ -237,7 +244,14 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
 pub fn Vm.call_primitive(mut vm: Vm, native: Native, argc: u32) needs { Host } fails { Unwind } {
     let at = vm.ex.stack.len() - argc.to_u64() - 1
     let held = vm.held.len()
-    let r = native.run(mut vm, Args { at, count: argc, keywords: false, block: .None })?
+    let given = Args { at, count: argc, keywords: false, block: .None }
+    let r = match try native.run(mut vm, given) {
+        .Ok(v) => v,
+        .Err(u) => {
+            if u is .Wait { vm.again = .Some(Again { native, args: given, method: NONE, ret: at }) }
+            fail u
+        },
+    }
     vm.held.truncate(held)
     if !(r is .Undef) {
         vm.ex.stack.truncate(at)

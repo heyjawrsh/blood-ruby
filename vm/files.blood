@@ -33,6 +33,7 @@ pub struct RFile {
 }
 
 priv const CHUNK: u64 = 16_384
+priv const PIPE_CHUNK: u64 = 512
 priv const OUTPUT_CHUNK: u64 = 65_536
 
 /// The exception for a failed call to the system. `detail` comes after its text, as in
@@ -108,6 +109,14 @@ pub fn Vm.drop_input(mut vm: Vm, f: u32) needs { Host } {
 
 /// Waits until a descriptor can be read from or written to. Signals are dealt with meanwhile.
 pub fn Vm.wait_for(mut vm: Vm, fd: i32, write: bool) needs { Host } fails { Unwind } {
+    if vm.threads.len() > 1 {
+        let files: Vec<FileWait> = [FileWait { fd, write }]
+        let n = Host.wait_files(mut files, 0) catch { OsError { .. } => return }
+        if n > 0 { return }
+        // Writing is not something to start over.
+        if write { vm.wait_here(Wait { fd, write })? } else { vm.wait_again(Wait { fd })? }
+        return
+    }
     loop {
         let files: Vec<FileWait> = [FileWait { fd, write }]
         let n = Host.wait_files(mut files, 20) catch {
@@ -254,7 +263,18 @@ pub fn Vm.flush_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     if fd == 1 { vm.flush() }
     if vm.heap.files[f].output.is_empty() { return }
     let bytes = std.mem.take(mut vm.heap.files[f].output)
-    if vm.push_out(fd, bytes) is .Some(e) {
+    let at: u64 = 0
+    // A pipe can be full until another thread reads from it. This much always fits when it is ready.
+    while vm.threads.len() > 1 && vm.heap.files[f].waits && at < bytes.len() {
+        if (try vm.wait_for(fd, true)) is .Err(u) {
+            vm.heap.files[f].output = bytes.view_of()[at..].to_vec()
+            fail u
+        }
+        let end = std.num.min(at + PIPE_CHUNK, bytes.len())
+        if vm.push_out(fd, bytes.view_of()[at..end]) is .Some(e) { fail vm.os_error(e, vm.heap.files[f].path.clone()) }
+        at = end
+    }
+    if vm.push_out(fd, bytes.view_of()[at..]) is .Some(e) {
         let path = vm.heap.files[f].path.clone()
         fail vm.os_error(e, path)
     }
@@ -314,7 +334,7 @@ pub fn Vm.flush_all(mut vm: Vm) needs { Host } {
     for i in 0..vm.heap.files.len() {
         if vm.heap.files[i].target() >= 0 && !vm.heap.files[i].output.is_empty() {
             // The program is over: nobody is left to tell.
-            let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => vm.heap.files[i].output.clear() }
+            let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.heap.files[i].output.clear() }
         }
     }
 }

@@ -395,11 +395,13 @@ pub const Cls.FILE: u32 = 95
 pub const Cls.FILE_STAT: u32 = 96
 pub const Cls.FILE_TEST: u32 = 97
 pub const Cls.DIR: u32 = 98
+/// Has no constant.
+pub const Cls.FATAL: u32 = 99
 
 /// `within` is the class or module that has the constant.
 pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false, within: u32 = Cls.OBJECT }
 
-priv const KNOWN_CLASSES: [KnownClass; 99] = [
+priv const KNOWN_CLASSES: [KnownClass; 100] = [
     KnownClass { name: "BasicObject" },
     KnownClass { name: "Object", superclass: Cls.BASIC_OBJECT },
     KnownClass { name: "Module", superclass: Cls.OBJECT },
@@ -499,4 +501,5 @@ priv const KNOWN_CLASSES: [KnownClass; 99] = [
     KnownClass { name: "Stat", superclass: Cls.OBJECT, within: Cls.FILE },
     KnownClass { name: "FileTest", module: true },
     KnownClass { name: "Dir", superclass: Cls.OBJECT },
+    KnownClass { name: "fatal", superclass: Cls.EXCEPTION },
 ]

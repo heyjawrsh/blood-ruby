@@ -188,7 +188,7 @@ pub fn Vm.full_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unw
     if vm.heap.body(e) is .Exception(x) {
         let cause = vm.heap.exceptions[x].cause
         if !(cause is .Nil) && vm.start_visit(e, e)? {
-            let text = vm.full_message(cause) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => [] }
+            let text = vm.full_message(cause) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => [] }
             vm.end_visit()
             out.push_bytes(text)
         }

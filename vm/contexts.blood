@@ -1,0 +1,106 @@
+/// Fibers and threads as the interpreter sees them: value stacks with frames, of which one runs.
+///
+/// A switch puts `Vm.ex` away and takes another one out. The interpreter loop looks up its frame after
+/// every call, so it goes on in the new one without knowing. That only works where no native waits for
+/// a value further down on the native stack, and `can_switch` tells. So only primitives switch, and
+/// natives that have to wait stop with `Unwind.Wait` and are run again later.
+namespace ruby.vm
+
+/// What a `Fiber` object has. The main program and every thread have one too, their root fiber.
+pub struct RFiber {
+    /// Its stack while something else runs.
+    pub ex: Exec = Exec { stack: [], frames: [] }
+    pub visiting: Vec<(u32, u32)> = []
+    pub state: FiberState = .Created
+    /// Where on the stack the value goes that the fiber waits for.
+    pub at: u32 = 0
+    /// `Vm.nesting` when it began to run: with more, natives of its own are waiting.
+    pub entry: u32 = 0
+    /// `Vm.nesting` when it stopped.
+    pub depth: u32 = 0
+    /// The fiber that gets the next value from `Fiber.yield`, `nil` for none.
+    pub resumer: Val = .Nil
+    /// The fiber that this one has resumed and waits for.
+    pub resuming: Val = .Nil
+    /// It stopped with `Fiber.yield`, not with `transfer`.
+    pub yielding: bool = false
+    /// The thread it belongs to.
+    pub thread: Val = .Nil
+    /// A native that could not go on, to be run again.
+    pub again: Option<Again> = .None
+}
+
+@derive(Copy, Eq)
+pub enum FiberState { Created, Running, Suspended, Terminated }
+
+/// A native call that is to be repeated. Its receiver and arguments are still on the stack.
+@derive(Copy)
+pub struct Again { pub native: Native, pub args: Args, pub method: u32, pub ret: u64 }
+
+/// The place of a fiber's data in `heap.fibers`, or `NONE`.
+pub fn Vm.fiber_at(vm: Vm, v: Val) -> u32 {
+    let d = vm.data_at(v)
+    if d == NONE { return NONE }
+    match vm.heap.data[d] { .Fiber(f) => f, _ => NONE }
+}
+
+/// Whether the running fiber can stop here.
+pub fn Vm.can_switch(vm: Vm) -> bool {
+    let f = vm.fiber_at(vm.fiber)
+    f != NONE && vm.heap.fibers[f].entry == vm.nesting
+}
+
+/// Makes `to` the running fiber. The one that runs now gets its next value at `at`.
+pub fn Vm.switch_to(mut vm: Vm, to: Val, at: u64) {
+    let a = vm.fiber_at(vm.fiber)
+    let b = vm.fiber_at(to)
+    if a == b || b == NONE { return }
+    if a != NONE {
+        vm.heap.fibers[a].at = at.to_u32()
+        vm.heap.fibers[a].depth = vm.nesting
+        vm.heap.fibers[a].ex = std.mem.replace(mut vm.ex, Exec { stack: [], frames: [] })
+        vm.heap.fibers[a].visiting = std.mem.take(mut vm.visiting)
+    }
+    vm.ex = std.mem.replace(mut vm.heap.fibers[b].ex, Exec { stack: [], frames: [] })
+    vm.visiting = std.mem.take(mut vm.heap.fibers[b].visiting)
+    // One without waiting natives can go on at any depth.
+    if vm.heap.fibers[b].depth == vm.heap.fibers[b].entry { vm.heap.fibers[b].entry = vm.nesting }
+    vm.heap.fibers[b].state = .Running
+    vm.fiber = to
+    vm.native = NONE
+    let n = vm.ex.frames.len()
+    if n > 0 { vm.pc = vm.ex.frames[n - 1].pc }
+}
+
+/// The value for the fiber that runs since `switch_to`.
+pub fn Vm.give(mut vm: Vm, v: Val) {
+    let f = vm.fiber_at(vm.fiber)
+    vm.ex.stack.truncate(vm.heap.fibers[f].at.to_u64())
+    vm.push(v)
+}
+
+/// A new fiber that will call `name` of the prelude's own module with these values.
+pub fn Vm.prepare_fiber(mut vm: Vm, fiber: Val, thread: Val, name: str, with: [Val]) needs { Host } fails { Unwind } {
+    let f = vm.fiber_at(fiber)
+    let running = std.mem.replace(mut vm.ex, Exec { stack: [vm.library], frames: [] })
+    for v in with { vm.ex.stack.push(v) }
+    let pc = vm.pc
+    let native = vm.native
+    vm.native = NONE
+    let started: Result<(), Unwind> = try { vm.dispatch(vm.symbols.intern(name), 0, with.len().to_u32(), Call.OWN, .None)? }
+    // `exit!` ends the loop from in there too.
+    if vm.ex.frames.len() > 0 { vm.ex.frames[0].flags |= FrameFlag.LAST }
+    vm.pc = pc
+    vm.native = native
+    vm.heap.fibers[f].ex = std.mem.replace(mut vm.ex, running)
+    vm.heap.fibers[f].thread = thread
+    vm.heap.fibers[f].depth = 0
+    vm.heap.fibers[f].entry = 0
+    started?
+}
+
+/// Gives an object the data of a fiber.
+pub fn Vm.make_fiber(mut vm: Vm, v: Val) {
+    let f = vm.heap.new_fiber()
+    vm.set_data(v, .Fiber(f))
+}

@@ -5,7 +5,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum KernelFn {
-    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Eval, LocalVariables
+    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Eval, LocalVariables, MakeException
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
@@ -19,6 +19,8 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("__method__", .Kernel(.MethodName), 0, 0)
     vm.function("__callee__", .Kernel(.CalledName), 0, 0)
     vm.function("eval", .Kernel(.Eval), 1, 4)
+    // `Primitive.make_exception(args, keywords)`: what `raise` would raise, but not where it is raised.
+    vm.def_primitive("make_exception", .Kernel(.MakeException))
     vm.function("local_variables", .Kernel(.LocalVariables), 0, 0)
 }
 
@@ -126,6 +128,13 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let (path, line) = vm.eval_origin(args, 2)?
             vm.then_eval(args, text, path, line, place, binding)?
         },
+        .MakeException => {
+            let list = vm.list_items(vm.recv(args))
+            if list.is_empty() { return vm.heap.new_exception(Cls.RUNTIME_ERROR, RException.new(vm.new_str(""))) }
+            let e = vm.exception_from(list, first)?
+            if vm.heap.body(e) is .Exception(x) && list.len() < 3 { vm.heap.exceptions[x].trace = [] }
+            e
+        },
         .LocalVariables => {
             let place = vm.caller_place()
             let names: Vec<Val> = []
@@ -152,8 +161,13 @@ priv fn catch_frame(vm: Vm, tag: Val) -> Option<u64> {
 
 /// `raise` in all its forms.
 priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let e = vm.exception_from(vm.args_from(args, 0), vm.keywords(args))?
+    fail Unwind.Raise(e)
+}
+
+/// The exception that the arguments of `raise` make.
+pub fn Vm.exception_from(mut vm: Vm, args: [Val], options: Val) -> Val needs { Host } fails { Unwind } {
     let cause: Val = .Undef
-    let options = vm.keywords(args)
     let rest: Val = .Undef
     if !(options is .Nil) {
         cause = vm.symbol_key(options, vm.symbols.intern("cause"))
@@ -165,25 +179,25 @@ priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
             if !(cause is .Undef) { let _ = vm.hash_delete(rest, vm.sym("cause"))? }
         }
     }
-    let first = vm.arg(args, 0)
-    let e: Val = .Nil
-    if args.count == 0 {
+    if args.is_empty() {
         if !(cause is .Undef) { fail vm.raise(Cls.ARGUMENT_ERROR, "only cause is given with no arguments") }
         let current = vm.current_error()
-        if !(current is .Nil) { fail Unwind.Raise(current) }
+        if !(current is .Nil) { return current }
         fail vm.raise(Cls.RUNTIME_ERROR, "unhandled exception")
     }
-    if vm.heap.body(first) is .String(_) && args.count == 1 {
+    let first = args[0]
+    let e: Val = .Nil
+    if vm.heap.body(first) is .String(_) && args.len() == 1 {
         e = vm.call(.Obj(Cls.RUNTIME_ERROR), Id.NEW, [first])?
     } else if vm.responds(first, Id.EXCEPTION)? {
-        let with: Vec<Val> = if args.count > 1 { [vm.arg(args, 1)] } else { [] }
+        let with: Vec<Val> = if args.len() > 1 { [args[1]] } else { [] }
         if !(rest is .Undef) { with.push(rest) }
         e = vm.call(first, Id.EXCEPTION, with)?
         if !(vm.heap.body(e) is .Exception(_)) { fail vm.raise(Cls.TYPE_ERROR, "exception object expected") }
     } else {
         fail vm.raise(Cls.TYPE_ERROR, "exception class/object expected")
     }
-    if args.count > 2 && vm.heap.body(e) is .Exception(x) && !(vm.arg(args, 2) is .Nil) { vm.heap.exceptions[x].backtrace = vm.arg(args, 2) }
+    if args.len() > 2 && vm.heap.body(e) is .Exception(x) && !(args[2] is .Nil) { vm.heap.exceptions[x].backtrace = args[2] }
     if !(cause is .Undef) {
         if vm.heap.body(e) is .Exception(x) {
             vm.heap.exceptions[x].cause = cause
@@ -192,5 +206,5 @@ priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     } else {
         vm.set_trace(e)
     }
-    fail Unwind.Raise(e)
+    e
 }

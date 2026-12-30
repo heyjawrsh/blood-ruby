@@ -19,6 +19,7 @@ pub enum Native {
     Env(EnvFn)
     Errno(ErrnoFn)
     Exception(ExceptionFn)
+    Fiber(FiberFn)
     File(FileFn)
     Float(FloatFn)
     Gc(GcFn)
@@ -51,6 +52,7 @@ pub enum Native {
     String(StringFn)
     Struct(StructFn)
     Symbol(SymbolFn)
+    Thread(ThreadFn)
     Time(TimeFn)
 }
 
@@ -71,6 +73,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Env(f) => f.run(mut vm, args)?,
         .Errno(f) => f.run(mut vm, args)?,
         .Exception(f) => f.run(mut vm, args)?,
+        .Fiber(f) => f.run(mut vm, args)?,
         .File(f) => f.run(mut vm, args)?,
         .Float(f) => f.run(mut vm, args)?,
         .Gc(f) => f.run(mut vm, args),
@@ -103,6 +106,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .String(f) => f.run(mut vm, args)?,
         .Struct(f) => f.run(mut vm, args)?,
         .Symbol(f) => f.run(mut vm, args)?,
+        .Thread(f) => f.run(mut vm, args)?,
         .Time(f) => f.run(mut vm, args)?,
     }
 }
@@ -139,6 +143,8 @@ priv fn define_natives(mut vm: Vm) {
     DirFn.define(mut vm)
     ArgfFn.define(mut vm)
     LoadFn.define(mut vm)
+    FiberFn.define(mut vm)
+    ThreadFn.define(mut vm)
     MarshalFn.define(mut vm)
     MatchDataFn.define(mut vm)
     MathFn.define(mut vm)
@@ -159,7 +165,7 @@ priv fn define_natives(mut vm: Vm) {
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
-priv const PRELUDE: [(str, str); 46] = [
+priv const PRELUDE: [(str, str); 48] = [
     ("<internal:kernel>", KERNEL_RUBY),
     ("<internal:kernel_convert>", KERNEL_CONVERT_RUBY),
     ("<internal:kernel_output>", KERNEL_OUTPUT_RUBY),
@@ -186,6 +192,8 @@ priv const PRELUDE: [(str, str); 46] = [
     ("<internal:dir>", DIR_RUBY),
     ("<internal:argf>", ARGF_RUBY),
     ("<internal:load>", LOAD_RUBY),
+    ("<internal:fiber>", FIBER_RUBY),
+    ("<internal:thread>", THREAD_RUBY),
     ("<internal:marshal>", MARSHAL_RUBY),
     ("<internal:match_data>", MATCH_DATA_RUBY),
     ("<internal:math>", MATH_RUBY),

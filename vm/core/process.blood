@@ -15,7 +15,6 @@ pub fn ProcessFn.define(mut vm: Vm) {
     vm.function("exit!", .Process(.ExitNow), 0, 1)
     vm.function("abort", .Process(.Abort), 0, 1)
     vm.function("at_exit", .Process(.AtExit), 0, 0)
-    vm.function("sleep", .Process(.Sleep), 0, 1)
     let p = Cls.PROCESS
     vm.def_function(p, "exit", .Process(.Exit), 0, 1)
     vm.def_function(p, "exit!", .Process(.ExitNow), 0, 1)
@@ -26,6 +25,8 @@ pub fn ProcessFn.define(mut vm: Vm) {
     ]
     for (name, kind) in ids { vm.def_function(p, name, .Process(.ProcessId(kind)), 0, 0) }
     vm.def_function(p, "last_status", .Process(.LastStatus), 0, 0)
+    // The nanoseconds for `sleep`, `nil` for ever.
+    vm.def_primitive("sleep_time", .Process(.Sleep))
     vm.def_primitive("process_fork", .Process(.Fork))
     vm.def_primitive("process_exec", .Process(.Exec))
     vm.def_primitive("process_wait", .Process(.Wait))
@@ -89,7 +90,17 @@ module Process
   Tms = nil
 
   class << self
-    def wait(pid = -1, flags = 0) = Primitive.process_wait(Primitive.to_int(pid), flags || 0)
+    def wait(pid = -1, flags = 0)
+      pid = Primitive.to_int(pid)
+      flags ||= 0
+      nap = 100_000
+      until (done = Primitive.process_wait(pid, flags | 1))
+        return nil if flags & 1 != 0
+        Primitive.thread_block(nap, false)
+        nap = nap * 2 if nap < 4_000_000
+      end
+      done
+    end
     alias waitpid wait
 
     def wait2(pid = -1, flags = 0)
@@ -253,6 +264,13 @@ module Process
 end
 
 module Kernel
+  def sleep(duration = nil)
+    time = Primitive.sleep_time(duration)
+    start = Primitive.process_clock(6)
+    Primitive.thread_block(time, false)
+    (Primitive.process_clock(6) - start + 500_000_000) / 1_000_000_000
+  end
+
   def fork
     Primitive.process_flush(nil)
     pid = Primitive.process_fork(nil)
@@ -298,7 +316,7 @@ module Kernel
     text
   end
 
-  module_function :fork, :exec, :spawn, :system, :`
+  module_function :sleep, :fork, :exec, :spawn, :system, :`
 end
 
 class IO
@@ -388,18 +406,15 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
             p
         },
         .Sleep => {
-            let start = Host.ticks()
-            if args.count == 0 || first is .Nil { vm.pause(-1)? } else {
-                if !vm.is_real(first) {
-                    let class = vm.class_text(vm.class_of(first))
-                    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
-                }
-                let seconds = vm.real_to_float(first)
-                if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
-                if !(seconds < 9.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
-                vm.pause((seconds * 1.0e9).to_i64())?
+            if me is .Nil { return .Nil }
+            if !vm.is_real(me) {
+                let class = vm.class_text(vm.class_of(me))
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
             }
-            .Int((Host.ticks() - start + 500_000_000) / 1_000_000_000)
+            let seconds = vm.real_to_float(me)
+            if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
+            if !(seconds < 9.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
+            .Int((seconds * 1.0e9).to_i64())
         },
         .ProcessId(kind) => .Int(Host.process_id(kind)),
         .LastStatus => vm.child_status,
@@ -418,6 +433,7 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
             let pid = Host.fork(vm.caught_signals()) catch { e => fail vm.path_error(e, "fork(2)", []) }
             if pid == 0 {
                 vm.forked = true
+                vm.keep_one_thread()
                 vm.watch_signals()
             }
             .Int(pid)
@@ -458,7 +474,7 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
         },
         .Clock => match vm.to_i64(me)? {
             0 => .Int(Host.now()),
-            4 | 6 | 8 | 5 | 9 => .Int(Host.ticks()),
+            4 | 6 | 8 | 5 | 9 => .Int(vm.now()),
             12 | 16 => .Int(Host.cpu_time()),
             _ => fail vm.path_error(OsError { code: 22 }, "clock_gettime", []),
         },

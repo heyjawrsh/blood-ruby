@@ -69,12 +69,25 @@ pub struct Vm {
     pub child_status: Val
     /// `$.`
     pub last_line_number: i64
+    /// The fiber and the thread that run, and all threads that are not over.
+    pub fiber: Val
+    pub thread: Val
+    pub main_thread: Val
+    pub threads: Vec<Val>
+    /// When the running thread has to let others run.
+    pub turn_end: i64
+    /// Added to the clock, see `Vm.now`.
+    pub skew: i64
+    /// The native that stopped with `Unwind.Wait`.
+    pub again: Option<Again>
+    /// How the program ended while a native of another thread was still waiting.
+    pub outcome: Option<Result<Val, Unwind>>
     /// The module with the prelude functions that the interpreter calls.
     pub library: Val
     /// What `trace_var` added, newest first, by the name of the variable.
     pub traces: Map<u32, Val>
     /// Files that `require` is in the middle of.
-    pub loading: Vec<Vec<u8>>
+    pub loading: Vec<Loading>
     /// The paths of loaded files without symbolic links, by their index in `files`.
     pub real_files: Map<u32, Vec<u8>>
     /// `GC.start` was called, so collect even when that is disabled.
@@ -129,6 +142,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
+        fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, again: .None, outcome: .None,
         library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(),
     }
     vm.boot(options)
@@ -202,6 +216,13 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         vm.native = NONE
         vm.nesting = 0
         if vm.at_exit.is_empty() {
+            if vm.threads.len() > 1 {
+                let ended: Result<(), Unwind> = try {
+                    vm.start_library("finish_threads", [])?
+                    let _ = vm.run()?
+                }
+                if ended is .Err(.Fatal(status)) { return status }
+            }
             vm.finish_objects()
             break
         }
@@ -210,7 +231,11 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         vm.ex.stack.push(block)
         let result: Result<(), Unwind> = try {
             let id = if block is .Obj(id) { id } else { NONE }
-            let _ = vm.call_block(.Obj(id), [.Int(0)])?
+            vm.ex.stack.push(.Nil)
+            vm.ex.stack.push(.Int(0))
+            vm.enter_block(.Obj(id), 1, 1, 1, false, .None, BlockCall {})?
+            // Not a call from a native: other threads have their turns meanwhile.
+            if !vm.ex.frames.is_empty() { let _ = vm.run()? }
         }
         // Another exception takes the place of the one before.
         if result is .Err(_) { last = result }
@@ -220,7 +245,7 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         .Err(.Raise(e)) => vm.report_uncaught(e),
         .Err(.Fatal(status)) => status,
         // A jump whose target has gone would have been raised as an error.
-        .Err(.Break { .. }) | .Err(.Return { .. }) => 0,
+        .Err(.Break { .. }) | .Err(.Return { .. }) | .Err(.Wait) | .Err(.Back) => 0,
     }
 }
 
@@ -239,7 +264,7 @@ priv fn Vm.report_uncaught(mut vm: Vm, e: Val) -> u8 needs { Host } {
         }
     }
     vm.ex.stack.push(e)
-    let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) => vm.class_name(vm.class_of(e)) }
+    let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.class_name(vm.class_of(e)) }
     let stderr = vm.get_global(Id.STDERR)
     let s = vm.heap.new_string(Cls.STRING, RString.new(text))
     vm.ex.stack.push(s)
@@ -300,15 +325,14 @@ pub fn Vm.request_collection(mut vm: Vm) { vm.heap.debt = std.num.max(vm.heap.de
 priv fn Vm.collect(mut vm: Vm) {
     if vm.heap.paused && !vm.collect_now { return }
     vm.collect_now = false
-    vm.heap.mark_all(vm.ex.stack)
+    vm.heap.mark_exec(vm.ex)
     vm.heap.mark_all(vm.held)
-    for f in vm.ex.frames {
-        vm.heap.mark_id(f.env)
-        if f.flags & FrameFlag.PARENT_ENV != 0 { vm.heap.mark_id(f.parent) }
-        vm.heap.mark_block(f.block)
-        vm.heap.mark(f.err)
-        vm.heap.mark_id(f.last_match)
-    }
+    vm.heap.mark(vm.fiber)
+    vm.heap.mark(vm.thread)
+    vm.heap.mark(vm.main_thread)
+    vm.heap.mark_all(vm.threads)
+    if vm.outcome is .Some(.Ok(v)) { vm.heap.mark(v) }
+    if vm.outcome is .Some(.Err(u)) { vm.heap.mark_unwind(u) }
     vm.heap.mark_all(vm.literals)
     vm.heap.mark_all(vm.at_exit)
     vm.heap.mark_all(vm.encodings)
@@ -317,6 +341,7 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(vm.child_status)
     vm.heap.mark(vm.library)
     for v in vm.traces.values_view() { vm.heap.mark(v) }
+    for l in vm.loading { vm.heap.mark(l.thread) }
     for v in vm.traps.values_view() { vm.heap.mark(v) }
     let (a, b) = vm.mismatch.values()
     vm.heap.mark(a)

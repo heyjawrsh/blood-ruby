@@ -141,7 +141,17 @@ class IO
       raise ArgumentError, "time interval must not be negative" if timeout < 0
     end
     lists = [reads, writes, errors].map { |list| list.nil? ? [] : Primitive.to_array(list) }
-    ready = Primitive.io_select(lists[0].map { |io| __io(io) }, lists[1].map { |io| __io(io) }, timeout.nil? ? nil : timeout.to_f)
+    reads = lists[0].map { |io| __io(io) }
+    writes = lists[1].map { |io| __io(io) }
+    if Primitive.thread_list(nil).size == 1
+      ready = Primitive.io_select(reads, writes, timeout.nil? ? nil : timeout.to_f)
+    else
+      finish = timeout && Primitive.process_clock(6) + (timeout * 1_000_000_000).to_i
+      until (ready = Primitive.io_select(reads, writes, 0.0))
+        break if finish && Primitive.process_clock(6) >= finish
+        Primitive.thread_block(1_000_000, false)
+      end
+    end
     return nil if ready.nil?
     [lists[0].values_at(*ready[0]), lists[1].values_at(*ready[1]), []]
   end

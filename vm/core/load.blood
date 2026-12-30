@@ -29,7 +29,15 @@ module Kernel
     found = Primitive.load_find(path)
     raise LoadError.__missing(path) if found.nil?
     return false unless found
-    return false unless Primitive.load_start(found)
+    case state = Primitive.load_start(found)
+    when true then nil
+    when false then return false
+    else
+      # Another thread is in the middle of it.
+      Primitive.thread_block(1_000_000, false) while Primitive.load_start(found) == state
+      Primitive.load_end(found)
+      return require(path)
+    end
     begin
       Primitive.load_run(found, nil)
       $" << found.freeze
@@ -117,7 +125,7 @@ class Module
   end
 end
 
-# What the interpreter itself calls. The name of this module goes away once the prelude is loaded.
+# What the interpreter and other parts of the prelude call.
 module Library__
   # The value of a constant that a file has to define first.
   def self.autoload(mod, name, path)
@@ -139,6 +147,7 @@ module Library__
     end
   end
 end
+Object.private_constant :Library__
 "##
 
 pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
@@ -172,14 +181,14 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         },
         .StartLoading => {
             let path = vm.bytes_of(me)
-            for p in vm.loading { if std.bytes.eq(p, path) { return .False } }
-            vm.loading.push(path)
+            for l in vm.loading { if std.bytes.eq(l.path, path) { return if l.thread.same(vm.thread) { .False } else { l.thread } } }
+            vm.loading.push(Loading { path, thread: vm.thread })
             .True
         },
         .EndLoading => {
             let path = vm.bytes_of(me)
-            let rest: Vec<Vec<u8>> = []
-            for p in vm.loading { if !std.bytes.eq(p, path) { rest.push(p.clone()) } }
+            let rest: Vec<Loading> = []
+            for l in vm.loading { if !std.bytes.eq(l.path, path) { rest.push(Loading { path: l.path.clone(), thread: l.thread }) } }
             vm.loading = rest
             .Nil
         },
@@ -225,6 +234,9 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
     }
 }
 
+/// A file that `require` is in the middle of, and the thread that does it.
+pub struct Loading { pub path: Vec<u8>, pub thread: Val }
+
 /// Core features that other implementations load from a file.
 priv const BUILT_IN: [str; 7] = ["thread", "rational", "complex", "enumerator", "fiber", "set", "pathname"]
 
@@ -250,7 +262,10 @@ priv fn find_feature(mut vm: Vm, path: [u8]) -> Val needs { Host } fails { Unwin
         for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, full) { return .False } }
     }
     let found = vm.find_in_load_path(path, true)?
-    if found is .Nil { return .Nil }
+    if found is .Nil {
+        for (name, _) in LIBRARY { if std.bytes.eq(std.bytes.of_str(name), plain) { return vm.new_str("$name.rb") } }
+        return .Nil
+    }
     let real = vm.bytes_of(found)
     for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, real) { return .False } }
     found
@@ -288,8 +303,16 @@ pub fn Vm.find_in_load_path(mut vm: Vm, path: [u8], ruby: bool) -> Val needs { H
 
 /// Ends a native by running a file at the top level, or inside the module `around`.
 priv fn run_file(mut vm: Vm, args: Args, path: [u8], around: Val) -> Val needs { Host } fails { Unwind } {
-    let source = vm.read_whole(path)?
-    let code = vm.compile_file(source, path, vm.symbols.intern("<top (required)>"))?
+    let label = vm.symbols.intern("<top (required)>")
+    let code = NONE
+    for (name, text) in LIBRARY {
+        if std.bytes.eq(std.bytes.of_str("$name.rb"), path) {
+            let parsed = vm.parse_source(text, ruby.syntax.ParseOptions { path: path.to_vec() })?
+            vm.files.push(std.bytes.of_str("<internal:$name>"))
+            code = vm.compile(parsed, vm.files.len().to_u32() - 1, true) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+        }
+    }
+    if code == NONE { code = vm.compile_file(vm.read_whole(path)?, path, label)? }
     let self_val = vm.main
     let module = Cls.OBJECT
     let parent = NONE
@@ -383,6 +406,6 @@ pub fn Vm.settled(mut vm: Vm, c: Option<Const>) -> Option<Const> needs { Host } 
     let path = vm.find_in_load_path(vm.symbols.name(found.autoload).to_vec(), true)?
     if path is .Nil { return c }
     let full = vm.bytes_of(path)
-    for p in vm.loading { if std.bytes.eq(p, full) { return .None } }
+    for l in vm.loading { if std.bytes.eq(l.path, full) && l.thread.same(vm.thread) { return .None } }
     c
 }

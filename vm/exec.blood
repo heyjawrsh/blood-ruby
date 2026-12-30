@@ -76,13 +76,30 @@ pub fn Vm.run(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
     }
 }
 
-priv fn Vm.run_frames(mut vm: Vm, held: u64) -> Result<Val, Unwind> needs { Host } {
+pub fn Vm.run_frames(mut vm: Vm, held: u64) -> Result<Val, Unwind> needs { Host } {
     while true {
         let u: Unwind = match try vm.interpret(held) {
             .Ok(v) => return .Ok(v),
             .Err(u) => u,
         }
         vm.held.truncate(held)
+        if u is .Wait {
+            // The native is run again when its thread goes on. Others run meanwhile.
+            let f = vm.fiber_at(vm.fiber)
+            vm.heap.fibers[f].again = vm.again
+            match try vm.schedule(if vm.again is .Some(again) { again.ret } else { 0 }) {
+                .Ok(_) => continue,
+                .Err(problem) => u = problem,
+            }
+            vm.heap.fibers[vm.fiber_at(vm.fiber)].again = .None
+        }
+        if u is .Back {
+            if vm.nesting == 0 && vm.outcome is .Some(result) {
+                vm.outcome = .None
+                return result
+            }
+            return .Err(.Back)
+        }
         // Either finds a handler and goes on there, or ends this loop.
         match vm.unwind(u) {
             .Resume => {},
@@ -135,7 +152,9 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
         vm.countdown -= 1
         if vm.countdown == 0 {
             vm.pc = pc
-            vm.interrupts()?
+            vm.look_around()?
+            // Another thread may have its turn now.
+            continue
         }
         let base = vm.ex.frames[top].base.to_u64()
         // Index in `heap.envs` of the local variables, or `NONE` while they are on the stack.
@@ -218,7 +237,8 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 .GetIvar(site) => {
                     let me = vm.ex.stack[base - 1]
                     let s = vm.ivar_sites[site]
-                    let v: Val = if vm.heap.body(me) is .Object(o) && vm.heap.objects[o].shape == s.shape {
+                    // A site that also writes knows shapes that do not have the variable yet.
+                    let v: Val = if s.at != NONE && vm.heap.body(me) is .Object(o) && vm.heap.objects[o].shape == s.shape {
                         vm.heap.objects[o].vals[s.at]
                     } else {
                         vm.ivar_get_slow(site, me)
@@ -301,7 +321,8 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     vm.countdown -= 1
                     if vm.countdown == 0 {
                         vm.ex.frames[top].pc = pc
-                        vm.interrupts()?
+                        vm.look_around()?
+                        break
                     }
                 },
                 .Once { literal, to } => {

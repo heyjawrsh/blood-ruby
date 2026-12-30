@@ -17,13 +17,27 @@ pub const RAISED_SIGNALS: [i32; 7] = [1, 2, 3, 14, 15, 30, 31]
 /// Safepoints between two looks at what else is going on.
 pub const PATIENCE: u32 = 2_000
 
-/// Runs the handlers of signals that have arrived. Raises what they raise.
+/// Between two instructions: looks at everything else that goes on. Raises what comes of it. The running
+/// thread can be another one afterwards.
+pub fn Vm.look_around(mut vm: Vm) needs { Host } fails { Unwind } {
+    vm.interrupts()?
+    vm.take_turns()?
+}
+
+/// The same without other threads: natives that wait call this now and then.
 pub fn Vm.interrupts(mut vm: Vm) needs { Host } fails { Unwind } {
     vm.countdown = PATIENCE
     if !vm.heap.finished.is_empty() { vm.run_finalizers() }
+    if vm.signals >= 0 { for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) } }
+    if !vm.arrived.is_empty() && !vm.handling {
+        if vm.thread.same(vm.main_thread) { vm.run_handlers()? } else { vm.turn_end = 0 }
+    }
+}
+
+/// Runs the handlers of signals that have arrived. Raises what they raise.
+pub fn Vm.run_handlers(mut vm: Vm) needs { Host } fails { Unwind } {
     // Not while a handler runs: it would find itself on top of itself.
-    if vm.handling || vm.signals < 0 { return }
-    for signal in Host.next_signals(vm.signals) { vm.arrived.push(signal) }
+    if vm.handling { return }
     while vm.arrived.len() > 0 {
         // Lowest number first, as the system would.
         vm.arrived.sort()
@@ -80,6 +94,10 @@ pub fn Vm.exit_error(mut vm: Vm, status: i64) -> Unwind {
 
 /// Waits so many nanoseconds, for ever when that is negative.
 pub fn Vm.pause(mut vm: Vm, nanoseconds: i64) needs { Host } fails { Unwind } {
+    if vm.threads.len() > 1 {
+        vm.wait_here(Wait { until: if nanoseconds < 0 { -1 } else { vm.now() + nanoseconds } })?
+        return
+    }
     let start = Host.ticks()
     loop {
         vm.interrupts()?
@@ -111,8 +129,10 @@ pub fn Vm.wait_any(mut vm: Vm, pid: i64, flags: i32) -> Result<(i64, i32), OsErr
             },
             .Err(e) => { if e.code != 4 { return .Err(e) } },
         }
-        vm.interrupts()?
-        Host.sleep(nap)
+        if vm.threads.len() > 1 { vm.wait_here(Wait { until: vm.now() + nap })? } else {
+            vm.interrupts()?
+            Host.sleep(nap)
+        }
         nap = std.num.min(nap * 2, 5_000_000)
     }
 }

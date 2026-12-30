@@ -11,6 +11,9 @@ pub enum RData {
     Regexp(ruby.regex.Regex)
     Match(RMatch)
     Stat(FileInfo)
+    /// Places in `heap.fibers` and `heap.threads`. The collector knows those.
+    Fiber(u32)
+    Thread(u32)
     /// The one exception: this holds values, and the collector takes them out.
     Weak(RWeak)
 }

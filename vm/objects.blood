@@ -331,4 +331,8 @@ pub enum Unwind {
     Return { serial: u64, val: Val }
     /// The program ends without running anything more: `exit!`.
     Fatal(u8)
+    /// Not an end at all: the native has to wait, and is run again later. See `Vm.wait_again`.
+    Wait
+    /// The loop gives control back to a native that waited in `Vm.wait_here`.
+    Back
 }

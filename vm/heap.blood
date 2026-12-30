@@ -86,6 +86,9 @@ pub struct Heap {
     pub files: Vec<RFile>
     /// Files whose objects are gone, still to be closed: see `Vm.close_lost`.
     pub lost_files: Vec<RFile>
+    /// See `vm/contexts.blood` and `vm/threads.blood`.
+    pub fibers: Vec<RFiber>
+    pub threads: Vec<RThread>
     pub data: Vec<RData>
     pub side_ivars: Map<u32, RObject>
     pub object_ids: Map<u32, i64>
@@ -125,6 +128,8 @@ pub struct FreeLists {
     methods: Vec<u32> = []
     pendings: Vec<u32> = []
     files: Vec<u32> = []
+    fibers: Vec<u32> = []
+    threads: Vec<u32> = []
     data: Vec<u32> = []
 }
 
@@ -133,7 +138,7 @@ priv const FIRST_LIMIT: u64 = 100_000
 pub fn Heap.new(stress: bool) -> Heap {
     Heap {
         slots: [], objects: [], classes: [], strings: [], arrays: [], hashes: [], ranges: [], procs: [], envs: [],
-        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], files: [], lost_files: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
+        exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], files: [], lost_files: [], fibers: [], threads: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
         next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, paused: false, runs: 0, finalizers: Map.new(), finished: [],
     }
 }
@@ -240,6 +245,11 @@ pub fn Heap.new_file(mut h: Heap, class: u32, move f: RFile) -> Val {
     h.add(class, 0, .File(at))
 }
 
+/// Data for `RData.Fiber` and `RData.Thread`.
+pub fn Heap.new_fiber(mut h: Heap) -> u32 { place(mut h.fibers, mut h.free.fibers, RFiber {}) }
+
+pub fn Heap.new_thread(mut h: Heap) -> u32 { place(mut h.threads, mut h.free.threads, RThread {}) }
+
 /// A place for `RObject.data`. Use `Vm.set_data`.
 pub fn Heap.new_data(mut h: Heap) -> u32 { place(mut h.data, mut h.free.data, .None) }
 
@@ -290,7 +300,7 @@ pub fn Heap.mark_block(mut h: Heap, b: Blk) { if b is .Obj(id) { h.mark_id(id) }
 pub fn Heap.mark_unwind(mut h: Heap, u: Unwind) {
     match u {
         .Raise(v) | .Break { val: v, .. } | .Return { val: v, .. } => h.mark(v),
-        .Fatal(_) => {},
+        .Fatal(_) | .Wait | .Back => {},
     }
 }
 
@@ -313,6 +323,8 @@ pub fn Heap.trace(mut h: Heap) {
                 if data != NONE && h.data[data] is .Weak(w) && !w.by_identity {
                     for list in w.buckets.values_view() { for p in list { reach(mut h.slots, mut h.gray, p.second) } }
                 }
+                if data != NONE && h.data[data] is .Fiber(f) { h.mark_fiber(f) }
+                if data != NONE && h.data[data] is .Thread(t) { h.mark_thread(t) }
             },
             .Class(at) => {
                 reach_id(mut h.slots, mut h.gray, h.classes[at].superclass)
@@ -372,6 +384,36 @@ pub fn Heap.trace(mut h: Heap) {
     }
 }
 
+/// A stack with its frames.
+pub fn Heap.mark_exec(mut h: Heap, ex: Exec) {
+    h.mark_all(ex.stack)
+    for f in ex.frames {
+        h.mark_id(f.env)
+        if f.flags & FrameFlag.PARENT_ENV != 0 { h.mark_id(f.parent) }
+        h.mark_block(f.block)
+        h.mark(f.err)
+        h.mark_id(f.last_match)
+    }
+}
+
+priv fn Heap.mark_fiber(mut h: Heap, f: u32) {
+    let ex = std.mem.replace(mut h.fibers[f].ex, Exec { stack: [], frames: [] })
+    h.mark_exec(ex)
+    h.fibers[f].ex = ex
+    h.mark(h.fibers[f].resumer)
+    h.mark(h.fibers[f].resuming)
+    h.mark(h.fibers[f].thread)
+    if h.fibers[f].again is .Some(again) { h.mark_block(again.args.block) }
+}
+
+priv fn Heap.mark_thread(mut h: Heap, t: u32) {
+    h.mark(h.threads[t].fiber)
+    h.mark(h.threads[t].root)
+    h.mark(h.threads[t].child_status)
+    for i in 0..h.threads[t].pending.len() { h.mark(h.threads[t].pending[i]) }
+    for i in 0..h.threads[t].masks.len() { h.mark_id(h.threads[t].masks[i].class) }
+}
+
 /// `GC.stress=`
 pub fn Heap.set_stress(mut h: Heap, on: bool) {
     h.stress = on
@@ -413,6 +455,14 @@ priv fn Heap.release(mut h: Heap, id: u32, slot: Slot) {
         .Object(at) => {
             let data = h.objects[at].data
             if data != NONE {
+                if h.data[data] is .Fiber(f) {
+                    h.fibers[f] = RFiber {}
+                    h.free.fibers.push(f)
+                }
+                if h.data[data] is .Thread(t) {
+                    h.threads[t] = RThread {}
+                    h.free.threads.push(t)
+                }
                 h.data[data] = .None
                 h.free.data.push(data)
             }
