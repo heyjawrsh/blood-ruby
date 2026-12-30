@@ -1,3 +1,44 @@
-/// Tests for `vm/core/math.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Math conformance cases, checked against CRuby 4.1.0.
 namespace ruby.cli
+
+test "math functions and module visibility" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Math::PI, Math::E, Math::DomainError.superclass].inspect", "[3.141592653589793, 2.718281828459045, StandardError]"),
+            ("class M; include Math; def result; [sqrt(4), respond_to?(:sqrt,true), respond_to?(:sqrt)]; end; end; print M.new.result.inspect", "[2.0, true, false]"),
+            ("print [Math.acos(1), Math.asin(0), Math.atan(1), Math.atan2(-0.0,-0.0), Math.acosh(1), Math.asinh(-1), Math.atanh(1)].inspect", "[0.0, 0.0, 0.7853981633974483, -3.141592653589793, 0.0, -0.881373587019543, Infinity]"),
+            ("print [Math.cos(1), Math.sin(1), Math.tan(1), Math.cosh(1), Math.sinh(1), Math.tanh(1), Math.exp(1), Math.expm1(0.00001), Math.erf(1), Math.erfc(1)].inspect", "[0.5403023058681398, 0.8414709848078965, 1.557407724654902, 1.5430806348152437, 1.1752011936438014, 0.7615941559557649, 2.718281828459045, 1.0000050000166668e-05, 0.8427007929497148, 0.15729920705028516]"),
+            ("print [Math.sqrt(-0.0), Math.cbrt(-0.0), Math.cbrt(-27), Math.hypot(3,4), Math.sqrt(Complex(-4,-0.0))].inspect", "[0.0, -0.0, -3.0, 5.0, (0.0-2.0i)]"),
+        ])?
+    }
+}
+
+test "math binary exponents and gamma edges" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[-0.0, 0.0, 1.0, -3.0, Float::MIN, 5e-324, Float::MAX, Float::INFINITY, Float::NAN].each { |x| print Math.frexp(x).inspect, \";\" }", "[-0.0, 0];[0.0, 0];[0.5, 1];[-0.75, 2];[0.5, -1021];[0.5, -1073];[0.9999999999999999, 1024];[Infinity, 0];[NaN, 0];"),
+            ("[-2147483648,-1075,-1074,-1073,-1023,0,1023,1024,2147483647].each { |n| print Math.ldexp(1.0,n).inspect, \";\" }", "0.0;0.0;5.0e-324;1.0e-323;1.1125369292536007e-308;1.0;8.98846567431158e+307;Infinity;Infinity;"),
+            ("[-0.0, 0.0, 1, 2, 4, 23, 24, 170, 172, -0.5, -1.5, -180.5, Float::INFINITY, Float::NAN].each { |x| print Math.gamma(x).inspect, \";\" }", "-Infinity;Infinity;1.0;1.0;6.0;1.1240007277776077e+21;2.585201673888498e+22;4.269068009004705e+304;Infinity;-3.5449077018110318;2.363271801207355;-0.0;Infinity;NaN;"),
+            ("[-0.0, 0.0, -1, -2, -3.5, -2.5, -1.5, -0.5, 0.5, 3, 200, Float::INFINITY, Float::NAN].each { |x| print Math.lgamma(x).inspect, \";\" }", "[Infinity, -1];[Infinity, 1];[Infinity, 1];[Infinity, 1];[-1.3090066849930422, 1];[-0.05624371649767412, -1];[0.860047015376481, 1];[1.2655121234846454, -1];[0.5723649429247, 1];[0.6931471805599454, 1];[857.9336698258574, 1];[Infinity, 1];[NaN, 1];"),
+            ("print [Math.sqrt(2**10000), Math.cbrt(2**10000), Math.log(2**10000), Math.log2(2**10000), Math.log10(2**10000), Math.log1p(2**10000-1)].inspect", "[Infinity, Infinity, 6931.471805599453, 10000.0, 3010.299956639812, 6931.471805599453]"),
+            ("print [Math.log(0),Math.log(-0.0),Math.log(0,0),Math.log(0,0.5),Math.log(2,0),Math.log(1,1),Math.log(2,1),Math.log(2**2000,2**1000),Math.log1p(-1)].inspect", "[-Infinity, -Infinity, NaN, -Infinity, -0.0, NaN, Infinity, 2.0, -Infinity]"),
+        ])?
+    }
+}
+
+test "math conversion and domain errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Rational; def to_f; 0.25; end; end; print Math.sqrt(Rational(9,1)).inspect", "0.5"),
+            ("class Integer; def to_f; 0.25; end; end; print [Math.sqrt(9),Math.log(9),Math.cbrt(9)].inspect", "[0.5, -1.3862943611198906, 0.6299605249474366]"),
+            ("[nil,true,false,\"1\",:x,[],Object.new,Numeric.new].each { |x| begin; Math.sqrt(x); rescue => e; print [e.class,e.message].inspect, \";\"; end }", "[TypeError, \"can't convert nil into Float\"];[TypeError, \"can't convert true into Float\"];[TypeError, \"can't convert false into Float\"];[TypeError, \"can't convert String into Float\"];[TypeError, \"can't convert Symbol into Float\"];[TypeError, \"can't convert Array into Float\"];[TypeError, \"can't convert Object into Float\"];[TypeError, \"can't convert Numeric into Float\"];"),
+            ("class N < Numeric; def to_f; 0.5; end; end; print [Math.sqrt(N.new),Math.sin(Rational(1,2)),Math.ldexp(Rational(1,2),Rational(3,1))].inspect", "[0.7071067811865476, 0.479425538604203, 4.0]"),
+            ("class N < Numeric; def to_f; \"bad\"; end; end; begin; Math.sin(N.new); rescue => e; print [e.class,e.message].inspect; end", "[TypeError, \"can't convert N into Float (N#to_f gives String)\"]"),
+            ("class F; def to_f; 1.0; end; end; begin; Math.cos(F.new); rescue => e; print [e.class,e.message].inspect; end", "[TypeError, \"can't convert F into Float\"]"),
+            ("[:acos,:asin,:atanh,:acosh,:sqrt,:log,:log2,:log10,:log1p,:gamma,:lgamma].each { |m| begin; Math.send(m,-Float::INFINITY); rescue => e; print [e.class,e.message].inspect, \";\"; end }", "[Math::DomainError, \"Numerical argument is out of domain - acos\"];[Math::DomainError, \"Numerical argument is out of domain - asin\"];[Math::DomainError, \"Numerical argument is out of domain - atanh\"];[Math::DomainError, \"Numerical argument is out of domain - acosh\"];[Math::DomainError, \"Numerical argument is out of domain - sqrt\"];[Math::DomainError, \"Numerical argument is out of domain - log\"];[Math::DomainError, \"Numerical argument is out of domain - log2\"];[Math::DomainError, \"Numerical argument is out of domain - log10\"];[Math::DomainError, \"Numerical argument is out of domain - log1p\"];[Math::DomainError, \"Numerical argument is out of domain - gamma\"];[Math::DomainError, \"Numerical argument is out of domain - lgamma\"];"),
+            ("[:sin,:atan2,:ldexp,:log].each { |m| begin; Math.send(m); rescue => e; print [e.class,e.message].inspect, \";\"; end }", "[ArgumentError, \"wrong number of arguments (given 0, expected 1)\"];[ArgumentError, \"wrong number of arguments (given 0, expected 2)\"];[ArgumentError, \"wrong number of arguments (given 0, expected 2)\"];[ArgumentError, \"wrong number of arguments (given 0, expected 1..2)\"];"),
+            ("[nil,\"2\",2**100,2147483648,-2147483649,Float::INFINITY,Float::NAN].each { |n| begin; Math.ldexp(1,n); rescue => e; print [e.class,e.message].inspect, \";\"; end }", "[TypeError, \"no implicit conversion of nil into Integer\"];[TypeError, \"no implicit conversion of String into Integer\"];[RangeError, \"bignum too big to convert into 'long'\"];[RangeError, \"integer 2147483648 too big to convert to 'int'\"];[RangeError, \"integer -2147483649 too small to convert to 'int'\"];[RangeError, \"float Inf out of range of integer\"];[RangeError, \"float NaN out of range of integer\"];"),
+            ("class X < Numeric; def to_f; a = [1,2,3]; a.inspect; 0.5; end; end; print [Math.hypot(X.new,X.new),Math.log(X.new,X.new),Math.atan2(X.new,X.new)].inspect", "[0.7071067811865476, 1.0, 0.7853981633974483]"),
+        ])?
+    }
+}
