@@ -1,9 +1,16 @@
 # Generates ucd/*.blood from CRuby's Unicode headers.
-#   ruby regex/tools/gen_ucd.rb PATH_TO_RUBY_SOURCE
+#   ruby regex/tools/gen_ucd.rb PATH_TO_RUBY_SOURCE [--check]
+# With --check nothing is written; it fails when a committed table differs from a fresh one.
 # The tables keep CRuby's own order and numbering, so a property number here is the
 # "ctype" number CRuby uses.
 src = File.join(ARGV.fetch(0), "enc/unicode/18.0.0")
 out = File.expand_path("../ucd", __dir__)
+CHECK = ARGV.include?("--check")
+STALE = []
+def save(path, text)
+  return File.write(path, text) unless CHECK
+  STALE << File.basename(path) unless File.exist?(path) && File.binread(path) == text.b
+end
 n2c = File.read(File.join(src, "name2ctype.h"))
 cf  = File.read(File.join(src, "casefold.h"))
 
@@ -36,7 +43,7 @@ index = order.map do |name|
   at[name] ||= [flat.size / 2, tables.fetch(name).size / 2].tap { flat.concat(tables.fetch(name)) }
 end
 
-File.write("#{out}/ranges.blood", HEAD +
+save("#{out}/ranges.blood", HEAD +
   array("UCD_RANGES", flat, "Every property's sorted inclusive ranges, as `from, to` pairs.") + "\n" +
   array("UCD_CTYPE_AT", index.map(&:first), "First pair of each property in `UCD_RANGES`.") + "\n" +
   array("UCD_CTYPE_LEN", index.map(&:last), "Number of pairs of each property."))
@@ -56,7 +63,7 @@ sorted = names.sort
 blob = sorted.map(&:first).join
 offs = [0]
 sorted.each { |n, _| offs << offs.last + n.size }
-File.write("#{out}/names.blood", HEAD +
+save("#{out}/names.blood", HEAD +
   "/// Property names, lower case without space, `-` or `_`, sorted and joined.\n" +
   "priv const UCD_NAMES: str = \"#{blob}\"\n\n" +
   array("UCD_NAME_AT", offs, "Where each name starts in `UCD_NAMES`, plus the end.") + "\n" +
@@ -105,10 +112,14 @@ emit.("UCD_UNFOLD2", u2 + u2_l, 2)
 emit.("UCD_UNFOLD3", u3, 3)
 idx = (u1 + u1_l).each_with_index.sort_by { |(f, _), _| f[0] }.map(&:last)
 s += array("UCD_UNFOLD1_SORTED", idx, "Rows of `UCD_UNFOLD1_FROM` in code point order.")
-File.write("#{out}/fold.blood", s)
+save("#{out}/fold.blood", s)
 uni = File.read(File.join(ARGV[0], "enc/unicode.c"))
 latin1 = uni[/EncUNICODE_ISO_8859_1_CtypeTable\[256\] = \{(.*?)\};/m, 1].scan(/0x\h+/).map(&:hex)
 raise unless latin1.size == 256
-File.write("#{out}/latin1.blood", HEAD +
+save("#{out}/latin1.blood", HEAD +
   array("UCD_LATIN1_CTYPE", latin1, "One bit per standard property (`1 << number`) for code points below 256."))
 puts "ranges #{flat.size / 2}, ctypes #{index.size}, names #{names.size}, unfold1 sorted already: #{idx == idx.sort}"
+if CHECK
+  abort "differs: #{STALE.join(', ')}" unless STALE.empty?
+  puts "tables are up to date"
+end

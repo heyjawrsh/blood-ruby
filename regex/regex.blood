@@ -117,7 +117,7 @@ pub fn Regex.group_numbers(re: Regex, name: [u8]) -> Option<Vec<u32>> {
 /// Fresh working memory with the default step budget.
 pub fn Scratch.new() -> Scratch {
     Scratch {
-        budget: DEFAULT_BUDGET, steps: 0, stack: [], start: [], end: [], loops: [], spans: [], memo: new_memo(),
+        budget: DEFAULT_BUDGET, stack_limit: MAX_STACK, steps: 0, stack: [], start: [], end: [], loops: [], spans: [], memo: new_memo(),
     }
 }
 

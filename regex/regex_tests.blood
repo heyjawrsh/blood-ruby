@@ -15,7 +15,7 @@ priv fn run_bytes(pat: [u8], options: Options, sub: [u8], budget: u64) -> str {
     let sc: Scratch = Scratch.new()
     sc.budget = budget
     let hit: bool = re.search(sub, .Utf8, Encoding.code_range(.Utf8, sub), 0, mut sc) catch {
-        MatchError.OutOfSteps => return "B",
+        MatchError.OutOfSteps | MatchError.StackFull => return "B",
         MatchError.Internal => return "bug",
         MatchError.BrokenSubject | MatchError.IncompatibleEncoding | MatchError.SubjectTooLong => return "X",
         MatchError.BadPattern(_) => return "X",
@@ -194,6 +194,37 @@ test "running out of steps is not a mismatch" {
     assert run_bytes(pat, Options {}, as_, 100_000) == "B"
     // The match cache makes this one linear.
     assert run_bytes(std.bytes.of_str(r"(a|a)*b"), Options {}, repeated("a", 5000), 1_000_000) == "N"
+}
+
+test "a full stack is not a mismatch" {
+    let text: Vec<u8> = repeated("a", 5000)
+    for pat in ["(a)*b?", ".*", "(?:a\\g<0>?|b)", "(?:a|b)*?\\z", "(?:aa?){2,}\\z"] {
+        let re: Regex = Regex.compile(std.bytes.of_str(pat), Options {}, .Utf8)?
+        let sc: Scratch = Scratch.new()
+        sc.stack_limit = 1000
+        let why: Option<MatchError> = try {
+            let _ = re.search(text, .Utf8, .Ascii, 0, mut sc)?
+            .None
+        } catch { w => .Some(w) }
+        assert why == .Some(.StackFull)
+        sc.stack_limit = MAX_STACK
+        assert re.search(text, .Utf8, .Ascii, 0, mut sc)?
+        assert sc.span(0) == .Some((0, 5000))
+    }
+}
+
+test "nesting stops where Ruby stops it" {
+    // Measured: CRuby 4.1.0 takes 4095 open groups and refuses 4096.
+    for n in [4095u64, 4096] {
+        let pat: Vec<u8> = repeated("(", n)
+        pat.push('a')
+        pat.push_bytes(repeated(")", n))
+        let why: Option<Refusal> = try {
+            let _ = Regex.compile(pat, Options {}, .Utf8)?
+            .None
+        } catch { e => .Some(e.why) }
+        assert why == (if n == 4095 { .None } else { .Some(.ParseDepthLimitOver) })
+    }
 }
 
 test "hostile patterns end in an answer" {

@@ -1,5 +1,5 @@
 /// Reads `PATTERN FLAGS SUBJECT` lines, strings in hex, and prints what matching gives: `E` for a
-/// refused pattern, `N`, `X` for an error while matching, `B` when the steps ran out, or `M` with
+/// refused pattern, `N`, `X` for an error while matching, `B` when the steps or the stack ran out, or `M` with
 /// the byte offsets of every group.
 ///
 /// With `--messages`, `E` is followed by the message in hex. With `--modes`, lines go on with the
@@ -101,7 +101,7 @@ priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes
             _ => re.search(subject, to, range, place, mut sc)?,
         }
     } catch {
-        ruby.regex.MatchError.OutOfSteps => {
+        ruby.regex.MatchError.OutOfSteps | ruby.regex.MatchError.StackFull => {
             out.push_str("B\n")
             return
         },

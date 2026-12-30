@@ -13,6 +13,8 @@ pub enum MatchError {
     BadPattern(Refusal)
     /// The search used up its steps. This is not a "no match".
     OutOfSteps
+    /// The backtrack stack reached its limit. This is not a "no match" either.
+    StackFull
     /// The subject is longer than `MAX_SUBJECT` bytes.
     SubjectTooLong
     /// A bug in this engine.
@@ -65,6 +67,9 @@ priv struct Frame {
 pub struct Scratch {
     /// Steps a search may take. When they run out the search fails with `OutOfSteps`.
     pub budget: u64
+    /// Entries of 24 bytes the backtrack stack may hold, at most `MAX_STACK`. Past that the
+    /// search fails with `StackFull`.
+    pub stack_limit: u64
     priv steps: u64
     priv stack: Vec<Frame>
     /// Start and end of each group: a stack index when the group is backtracked, else a position.
@@ -77,8 +82,8 @@ pub struct Scratch {
     priv memo: Memo
 }
 
-/// Entries allowed on the backtrack stack.
-priv const MAX_STACK: u64 = 1u64 << 26
+/// The most backtrack entries a search may be allowed.
+pub const MAX_STACK: u64 = 1u64 << 26
 
 @inline
 priv fn push_frame(mut sc: Scratch, kind: FrameKind, a: i32, s: i32, sprev: i32, keep: i32) {
@@ -432,6 +437,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
     let keep: i32 = at
     let pc: u64 = 0
     let left: u64 = sc.steps
+    let roof: u64 = std.num.min(sc.stack_limit, MAX_STACK)
     for i in 0..sc.start.len() {
         sc.start[i] = -1
         sc.end[i] = -1
@@ -440,6 +446,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
     push_frame(mut sc, .Alt, -1, 0, 0, 0)
     while true {
         if left == 0 { fail .OutOfSteps }
+        if sc.stack.len() > roof { fail .StackFull }
         left -= 1
         let ok: bool = match p.ops[pc] {
             .End => {
@@ -542,6 +549,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
                 let next: i32 = pc.to_i32() + 1
                 let good: bool = true
                 while s < end {
+                    if sc.stack.len() > roof { fail .StackFull }
                     if sc.memo.on {
                         let r: i32 = memo_check(mut sc, p, pc, s, false)
                         if r != MEMO_GO {
@@ -568,6 +576,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
                 let good: bool = true
                 let from: i32 = s
                 while s < end {
+                    if sc.stack.len() > roof { fail .StackFull }
                     if sc.memo.on {
                         let r: i32 = memo_check(mut sc, p, pc, s, false)
                         if r != MEMO_GO {
@@ -774,7 +783,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
                 if i < 0 { fail .Internal }
                 if nested { left = left.saturating_sub((sc.stack.len() - i.to_u64()) / 8) }
                 let k: u64 = i.to_u64()
-                let count: i32 = sc.stack[k].sprev + 1
+                let count: i32 = sc.stack[k].sprev.saturating_add(1)
                 sc.stack[k].sprev = count
                 let r: Bounds = p.ranges[id.to_u64()]
                 let next: i32 = pc.to_i32() + 1
@@ -801,7 +810,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
                 if i < 0 { fail .Internal }
                 if nested { left = left.saturating_sub((sc.stack.len() - i.to_u64()) / 8) }
                 let k: u64 = i.to_u64()
-                let count: i32 = sc.stack[k].sprev + 1
+                let count: i32 = sc.stack[k].sprev.saturating_add(1)
                 sc.stack[k].sprev = count
                 let r: Bounds = p.ranges[id.to_u64()]
                 let body: i32 = sc.stack[k].s
@@ -949,7 +958,6 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
         s = f.s
         sprev = f.sprev
         keep = f.keep
-        if sc.stack.len() > MAX_STACK { fail .OutOfSteps }
     }
     false
 }
