@@ -13,3 +13,33 @@ test "a seed gives the numbers CRuby gives" {
         ])?
     }
 }
+
+test "random state, formatting, ranges and conversion errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("r = Random.new(42); print r.bytes(1).bytes, r.bytes(3).bytes, r.bytes(9).bytes, r.rand, r.bytes(0).encoding, r.bytes(0).frozen?", "[102][179, 61, 234][92, 3, 98, 243, 14, 149, 245, 46, 106]0.7796910002727693ASCII-8BITfalse"),
+            ("r = Random.new(1); print r.rand(1.0..1.0), r.rand; r = Random.new(1); print r.rand(Rational(1,2)..Rational(7,2)), r.rand", "1.00.4170220047025743/20.9971848109388686"),
+            ("r = Random.new(-1); print r == Random.new(1); a = Random.new(3); 700.times { a.rand }; b = Random.new(0); print b.send(:initialize_copy, a).equal?(b), a == b, a.bytes(20) == b.bytes(20), a.rand == b.rand", "falsetruetruetruetrue"),
+            ("r = Random.new(5); r.rand; d = r.send(:marshal_dump); c = Random.new(0); print c.send(:marshal_load, d).equal?(c), c == r, c.rand == r.rand; print Random.new(1).send(:left); r = Random.new(1); r.bytes(4); print r.send(:left)", "truetruetrue1624"),
+            ("print Random.ancestors, Random::Base.instance_methods(false).sort, Random::Formatter.instance_methods(false).sort, Random.private_instance_methods(false).sort", "[Random, Random::Base, Random::Formatter, Object, Kernel, BasicObject][:bytes, :rand, :seed][:rand, :random_number][:initialize_copy, :left, :marshal_dump, :marshal_load, :state]"),
+            ("[nil, 0, -2, -1.5, (3..1), (1...1)].each { |v| print Random.new(42).random_number(v), \";\" }; [\"7\", false].each { |v| begin; Random.new(1).random_number(v); rescue => e; print e.class, \":\", e.message, \";\"; end }", "0.3745401188473625;0.3745401188473625;0.3745401188473625;0.3745401188473625;0.3745401188473625;0.3745401188473625;ArgumentError:invalid argument - 7;ArgumentError:invalid argument - false;"),
+            ("[:bytes, :rand].each { |m| [nil, \"7\", Float::NAN, Float::INFINITY, -1].each { |v| begin; Random.new(1).send(m, v); rescue => e; print e.class, \":\", e.message, \";\"; end } }", "TypeError:no implicit conversion of nil into Integer;TypeError:no implicit conversion of String into Integer;FloatDomainError:NaN;FloatDomainError:Infinity;ArgumentError:negative string size (or size too big);ArgumentError:invalid argument - ;TypeError:no implicit conversion of String into Integer;Errno::EDOM:Numerical argument out of domain;Errno::EDOM:Numerical argument out of domain;ArgumentError:invalid argument - -1;"),
+            ("print Random.urandom(0).bytes, Random.urandom(2).encoding, Random.urandom(2).frozen?, Random.new_seed.class; r = Random.new(1).freeze; print r.rand(10), r.bytes(3).bytes, r.seed", "[]ASCII-8BITfalseInteger5[235, 128, 71]1"),
+            ("class Feed; include Random::Formatter; def bytes(n); (0...n).map { |i| (i + 1).chr }.join; end; end; r = Feed.new; print r.rand, \";\", r.rand(100), \";\", r.rand(2**48), \";\", r.rand(2**100)", "0.015670895810106167;1;6618611909121;81712533500872816521223540237"),
+            ("class BadInt; def to_int; \"x\"; end; def to_s; \"bad\"; end; end; [:rand, :random_number].each { |m| begin; Random.new(1).send(m, BadInt.new); rescue => e; print e.class, \":\", e.message, \";\"; end }", "TypeError:can't convert BadInt into Integer (BadInt#to_int gives String);ArgumentError:invalid argument - bad;"),
+            ("r = Random.new(2**100 + 5); print [r.rand(2**64), r.rand(-2**100..2**100), r.rand(-Float::MAX..Float::MAX), r.rand(1.5...9.5)]", "[12974523434974102783, -323610484863126476651055532833, -1.3634618406178678e+307, 4.879536152225493]"),
+            ("[:bytes, :urandom].each { |m| [1e100, Float::NAN].each { |v| begin; Random.send(m,v); rescue => e; print e.class, \":\", e.message, \";\"; end } }", "RangeError:bignum too big to convert into 'long';FloatDomainError:NaN;RangeError:float 1e+100 out of range of integer;RangeError:float NaN out of range of integer;"),
+            ("[[0,0], [0,-1], [0,625], [0,2**100], [0,nil], [0,Float::NAN], nil, [0,1,nil]].each { |d| r=Random.new(1); begin; r.send(:marshal_load,d); rescue => e; print e.class, \":\", e.message, \";\"; end; print [r.send(:left),r.seed,r.send(:state)==0] }", "ArgumentError:wrong value;[1, 1, true]ArgumentError:wrong value;[1, 1, true]ArgumentError:wrong value;[1, 1, true]RangeError:bignum too big to convert into 'unsigned long';[1, 1, true]TypeError:no implicit conversion of nil into Integer;[1, 1, true]RangeError:float NaN out of range of integer;[1, 1, true]TypeError:wrong argument type nil (expected Array);[1, 1, false]TypeError:no implicit conversion of nil into Integer;[1, 1, true]"),
+            ("begin; rand(\"a\"..\"z\"); rescue => e; print e.class, \":\", e.message; end; r=Random.allocate; print r==r", "TypeError:no implicit conversion of Range into Integertrue"),
+        ])?
+    }
+}
+
+test "random entry points and keyword argument checks" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print Random.singleton_methods(false).sort", "[:bytes, :new_seed, :rand, :seed, :srand, :urandom]"),
+            ("begin; Random.new(2**64, zork: 1); rescue => e; print e.class, \":\", e.message, \";\"; end; begin; Random.new(zork: 1); rescue => e; print e.class, \":\", e.message, \";\"; end; r = Random.new(7); begin; r.send(:initialize, 2, zork: 1); rescue => e; print e.class, \":\", e.message, \";\"; end; print r.seed", "ArgumentError:wrong number of arguments (given 2, expected 0..1);TypeError:no implicit conversion of Hash into Integer;ArgumentError:wrong number of arguments (given 2, expected 0..1);7"),
+        ])?
+    }
+}

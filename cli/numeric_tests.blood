@@ -1,3 +1,203 @@
-/// Tests for `vm/core/numeric.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Numeric conformance cases, checked against CRuby 4.1.0.
 namespace ruby.cli
+
+test "numeric conformance 1" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Numeric.instance_methods(false).sort, Numeric.private_instance_methods(false).reject { |m| m.to_s.start_with?(\"__\") }, Numeric.constants(false)].inspect", "[[:%, :+@, :-@, :<=>, :abs, :abs2, :angle, :arg, :ceil, :clone, :coerce, :conj, :conjugate, :denominator, :div, :divmod, :dup, :eql?, :fdiv, :finite?, :floor, :i, :imag, :imaginary, :infinite?, :integer?, :magnitude, :modulo, :negative?, :nonzero?, :numerator, :phase, :polar, :positive?, :quo, :real, :real?, :rect, :rectangular, :remainder, :round, :singleton_method_added, :step, :to_c, :to_int, :truncate, :zero?], [], []]"),
+        ])?
+    }
+}
+
+test "numeric conformance 2" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("n=Numeric.new; print [n.dup.equal?(n), n.clone.equal?(n), n.frozen?, n.integer?, n.real?, n.real.equal?(n), n.finite?, n.infinite?, n.imag, n.conj.equal?(n), n.rect[0].equal?(n)].inspect", "[true, true, false, false, true, true, true, nil, 0, true, true]"),
+        ])?
+    }
+}
+
+test "numeric conformance 3" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[false,true,nil,1,:x].each { |v| begin; n=Numeric.new; print n.clone(freeze:v).equal?(n); rescue => e; print [e.class,e.message].inspect; end; print \";\" }", "[ArgumentError, \"can't unfreeze Numeric\"];true;true;[ArgumentError, \"unexpected value for freeze: Integer\"];[ArgumentError, \"unexpected value for freeze: Symbol\"];"),
+        ])?
+    }
+}
+
+test "numeric conformance 4" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def to_f; -2.5; end; end; n=N.new; print [n.floor,n.ceil,n.round,n.truncate,n.floor(2),n.round(0,half: :even)].inspect", "[-3, -2, -3, -2, -2.5, -2]"),
+        ])?
+    }
+}
+
+test "numeric conformance 5" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def initialize(v); @v=v; end; def <(o); @v<o; end; def >(o); @v>o; end; def ==(o); @v==o; end; def -@; -@v; end; def to_f; @v.to_f; end; def *(o); @v*Float(o); end; end; n=N.new(-3); print [n.abs,n.magnitude,n.arg,n.abs2,n.zero?,n.nonzero?.equal?(n),n.positive?,n.negative?].inspect", "[3, 3, 3.141592653589793, 9.0, false, true, false, true]"),
+        ])?
+    }
+}
+
+test "numeric conformance 6" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def /(o); 7.5/o; end; def -(o); 7.5-o; end; end; n=N.new; print [n.div(2),n.divmod(-2),n.modulo(2),n%(-2)].inspect", "[3, [-4, -0.5], 1.5, -0.5]"),
+        ])?
+    }
+}
+
+test "numeric conformance 7" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def to_r; Rational(7,3); end; end; n=N.new; print [n.numerator,n.denominator,n.quo(2)].inspect", "[7, 3, (7/6)]"),
+        ])?
+    }
+}
+
+test "numeric conformance 8" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; end; n=N.new; [:to_int,:numerator,:denominator].each { |m| begin; n.send(m); rescue => e; print [e.class,e.message].inspect,\";\"; end }", "[NoMethodError, \"undefined method 'to_i' for an instance of N\"];[NoMethodError, \"undefined method 'to_r' for an instance of N\"];[NoMethodError, \"undefined method 'to_r' for an instance of N\"];"),
+        ])?
+    }
+}
+
+test "numeric conformance 9" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def to_f; 2.5; end; end; n=N.new; print [n.coerce(2),n.coerce(n)[0].equal?(n)].inspect", "[[2.0, 2.5], true]"),
+        ])?
+    }
+}
+
+test "numeric conformance 10" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [1.step(5).to_a,5.step(1,-2).to_a,1.step(to:5,by:2).size,1.step(5).first(2),1.step(5).last(2)].inspect", "[[1, 2, 3, 4, 5], [5, 3, 1], 3, [1, 2], [4, 5]]"),
+        ])?
+    }
+}
+
+test "numeric conformance 11" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [1.0.step(2.0,0.1).to_a,0.0.step(0.3,0.1).to_a,0.step(1,Float::INFINITY).to_a].inspect", "[[1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9000000000000001, 2.0], [0.0, 0.1, 0.2, 0.3], [0.0]]"),
+        ])?
+    }
+}
+
+test "numeric conformance 12" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [1.step.inspect,1.step(to:3).inspect,1.step(3,2).inspect,1.step(by:2,to:5).inspect,1.step(3)==1.step(to:3)].inspect", "[\"(1.step)\", \"(1.step(to: 3))\", \"(1.step(3, 2))\", \"(1.step(by: 2, to: 5))\", true]"),
+        ])?
+    }
+}
+
+test "numeric conformance 13" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a=[]; r=1.step { |x| a<<x; break :done if a.length==3 }; print [a,r].inspect", "[[1, 2, 3], :done]"),
+        ])?
+    }
+}
+
+test "numeric conformance 14" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[[[2,nil],{}],[[2,0],{}],[[2],{to:3}],[[2,1],{by:2}],[[],{wat:1}]].each { |a,k| begin; 1.step(*a,**k) { break }; rescue => e; print [e.class,e.message].inspect,\";\"; end }", "[TypeError, \"step must be numeric\"];[ArgumentError, \"step can't be 0\"];[ArgumentError, \"to is given twice\"];[ArgumentError, \"step is given twice\"];[ArgumentError, \"unknown keyword: :wat\"];"),
+        ])?
+    }
+}
+
+test "numeric conformance 15" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [(-2**63).abs2, (2**63-2).step(2**63+2,2).to_a].inspect", "[85070591730234615865843651857942052864, [9223372036854775806, 9223372036854775808, 9223372036854775810]]"),
+        ])?
+    }
+}
+
+test "numeric conformance 16" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; end; n=N.new; c=n.to_c; i=n.i; print [c.real.equal?(n),c.imaginary,i.real,i.imaginary.equal?(n),c.frozen?,i.frozen?].inspect", "[true, 0, 0, true, true, true]"),
+        ])?
+    }
+}
+
+test "numeric conformance 17" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def ==(o); :yes; end; def <(o); :yes; end; def >(o); :yes; end; end; n=N.new; print [n.zero?,n.negative?,n.positive?].inspect", "[true, true, :yes]"),
+        ])?
+    }
+}
+
+test "numeric conformance 18" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("n=Numeric.new; print [n<=>n,n<=>Numeric.new,n.eql?(n),n.eql?(Object.new)].inspect", "[0, nil, true, false]"),
+        ])?
+    }
+}
+
+test "numeric conformance 19" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [1.0.step(Float::NAN).first(3),1.step(Float::INFINITY,Float::INFINITY).size].inspect", "[[1.0, 2.0, 3.0], 1]"),
+        ])?
+    }
+}
+
+test "numeric conformance 20" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; end; begin; N.new.remainder(:x); rescue => e; print [e.class,e.message].inspect; end", "[TypeError, \":x can't be coerced into N\"]"),
+        ])?
+    }
+}
+
+
+test "numeric coercion uses actual classes and validates conversions" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def class; Integer; end; def to_f; 2.5; end; end; n=N.new; print [n.coerce(3),n.coerce(\"3.5\"),n.coerce(n)[0].equal?(n)].inspect", "[[3.0, 2.5], [3.5, 2.5], true]"),
+        ])?
+    }
+}
+
+test "numeric rounding bypasses Float method overrides" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def to_f; 2.5; end; end; class Float; def floor(*a); :bad; end; def ceil(*a); :bad; end; def round(*a,**k); :bad; end; def truncate(*a); :bad; end; end; n=N.new; print [n.floor,n.ceil,n.truncate,n.round,n.round(0,half: :even)].inspect", "[2, 3, 2, 3, 2]"),
+        ])?
+    }
+}
+
+test "numeric conversion bypasses Kernel Float and checks return types" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N < Numeric; def to_f; 2.5; end; def Float(*a); raise \"override\"; end; end; print N.new.fdiv(2); class Bad < Numeric; def to_f; :bad; end; end; [:floor,:ceil,:round,:truncate,:coerce,:fdiv].each { |m| begin; Bad.new.send(m,*([:coerce,:fdiv].include?(m) ? [2] : [])); rescue => e; print [e.class,e.message].inspect; end }", "1.25[TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"][TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"][TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"][TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"][TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"][TypeError, \"can't convert Bad into Float (Bad#to_f gives Symbol)\"]"),
+        ])?
+    }
+}
+
+test "numeric step last uses the quotient without endpoint tolerance" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [0.0.step(0.3,0.1).size,0.0.step(0.3,0.1).last,0.0.step(0.3,0.1).last(2)].inspect", "[4, 0.2, [0.1, 0.2]]"),
+        ])?
+    }
+}
+
+test "numeric step first and last reject unordered and infinite quotients" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[[:first,Float::NAN],[:last,1]].each { |m,s| begin; e=m==:first ? 1.step(5,s) : 1.0.step(Float::INFINITY,s); e.send(m); rescue => ex; print [ex.class,ex.message].inspect; end }", "[ArgumentError, \"comparison of Float with 0 failed: comparator returned nil\"][FloatDomainError, \"Infinity\"]"),
+        ])?
+    }
+}

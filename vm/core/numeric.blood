@@ -2,13 +2,24 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum NumericFn { Plus, Negate, ToC }
+pub enum NumericFn { Plus, Negate, ToC, Imaginary, Compare, Eql, FloatStep, Double, Float, Coerce, Round(ruby.num.Rounding) }
 
 pub fn NumericFn.define(mut vm: Vm) {
+    vm.def_primitive("numeric_float_step", .Numeric(.FloatStep))
+    vm.def_primitive("numeric_double", .Numeric(.Double))
+    vm.def_primitive("numeric_float", .Numeric(.Float))
     let c = Cls.NUMERIC
+    vm.def(c, "coerce", .Numeric(.Coerce), 1, 1)
+    vm.def(c, "floor", .Numeric(.Round(.Floor)), 0, NONE)
+    vm.def(c, "ceil", .Numeric(.Round(.Ceil)), 0, NONE)
+    vm.def_keywords(c, "round", .Numeric(.Round(.Round(.Up))), 0, NONE)
+    vm.def(c, "truncate", .Numeric(.Round(.Truncate)), 0, NONE)
     vm.def(c, "+@", .Numeric(.Plus), 0, 0)
     vm.def(c, "-@", .Numeric(.Negate), 0, 0)
     vm.def(c, "to_c", .Numeric(.ToC), 0, 0)
+    vm.def(c, "i", .Numeric(.Imaginary), 0, 0)
+    vm.def(c, "<=>", .Numeric(.Compare), 1, 1)
+    vm.def(c, "eql?", .Numeric(.Eql), 1, 1)
 }
 
 pub const NUMERIC_RUBY: str = r##"
@@ -22,7 +33,7 @@ class Numeric
   end
 
   def zero?
-    self == 0
+    !!(self == 0)
   end
 
   def positive?
@@ -30,48 +41,437 @@ class Numeric
   end
 
   def negative?
-    self < 0
+    !!(self < 0)
   end
 
   def nonzero?
     zero? ? nil : self
   end
 
-  def coerce(other)
-    return [other, self] if other.class == self.class
-    [Float(other), Float(self)]
+  def dup
+    self
   end
 
-  def step(limit = nil, step = nil, by: nil, to: nil)
-    limit = to unless to.nil?
-    step = by unless by.nil?
-    step = 1 if step.nil?
-    raise ArgumentError, "step can't be 0" if step == 0
-    return to_enum(:step, limit, step) unless block_given?
-    if Float === self || Float === limit || Float === step
-      n = ((limit - self) / step.to_f + 1e-9).floor
-      i = 0
-      while i <= n
-        yield self + i * step.to_f
-        i += 1
+  def clone(freeze: nil)
+    unless freeze.equal?(nil) || freeze.equal?(true) || freeze.equal?(false)
+      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
+    end
+    raise ArgumentError, "can't unfreeze #{self.class}" if freeze.equal?(false)
+    self
+  end
+
+  def singleton_method_added(name)
+    name = Primitive.to_symbol(name)
+    Primitive.check_frozen(self) if Rational === self || Complex === self
+    singleton_class.__send__(:remove_method, name)
+    raise TypeError, "can't define singleton method \"#{name}\" for #{self.class}"
+  end
+
+  def real?
+    true
+  end
+
+  def real
+    self
+  end
+
+  def finite?
+    true
+  end
+
+  def infinite?
+    nil
+  end
+
+  def imaginary
+    0
+  end
+  alias imag imaginary
+
+  def conjugate
+    self
+  end
+  alias conj conjugate
+
+  def abs
+    self < 0 ? -self : self
+  end
+  alias magnitude abs
+
+  def abs2
+    self * self
+  end
+
+  def arg
+    self < 0 ? Math::PI : 0
+  end
+  alias angle arg
+  alias phase arg
+
+  def rectangular
+    [self, 0]
+  end
+  alias rect rectangular
+
+  def polar
+    [abs, arg]
+  end
+
+  def fdiv(other)
+    Primitive.numeric_float(self) / other
+  end
+
+  def div(other)
+    raise ZeroDivisionError, "divided by 0" if 0 == other
+    (self / other).floor
+  end
+
+  def modulo(other)
+    self - other * div(other)
+  end
+  alias % modulo
+
+  def divmod(other)
+    raise ZeroDivisionError, "divided by 0" if 0 == other
+    quotient = (self / other).floor
+    [quotient, self - other * div(other)]
+  end
+
+  def remainder(other)
+    x = self
+    unless Numeric === other
+      unless other.respond_to?(:coerce, true)
+        raise TypeError, "#{Symbol === other ? other.inspect : Primitive.type_name(other)} can't be coerced into #{self.class}"
+      end
+      pair = other.coerce(self)
+      unless Array === pair && pair.length == 2
+        raise TypeError, "coerce must return [x, y]"
+      end
+      x, other = pair
+    end
+    rest = x % other
+    if !(rest == 0) && ((x < 0 && other > 0) || (x > 0 && other < 0))
+      return x if Float === other && other.infinite?
+      rest -= other
+    end
+    rest
+  end
+
+  def numerator
+    self.to_r.numerator
+  end
+
+  def denominator
+    self.to_r.denominator
+  end
+
+  def quo(other)
+    return fdiv(other) if Float === other
+    unless respond_to?(:to_r, true)
+      raise TypeError, "can't convert #{self.class} into Rational"
+    end
+    r = to_r
+    unless Rational === r
+      raise TypeError, "can't convert #{self.class} into Rational (#{self.class}#to_r gives #{Primitive.type_name(r)})"
+    end
+    r / other
+  end
+
+  def step(*pos, **kw)
+    raise ArgumentError, "wrong number of arguments (given #{pos.length}, expected 0..2)" if pos.length > 2
+    unknown = kw.keys - [:to, :by]
+    unless unknown.empty?
+      raise ArgumentError, "unknown keyword#{unknown.length > 1 ? 's' : ''}: #{unknown.map(&:inspect).join(', ')}"
+    end
+    missing_limit = pos.length == 0
+    missing_step = pos.length < 2
+    missing_to = !kw.key?(:to)
+    missing_by = !kw.key?(:by)
+    limit, increment = pos
+    to, by = kw[:to], kw[:by]
+    raise ArgumentError, "to is given twice" unless missing_limit || missing_to
+    raise ArgumentError, "step is given twice" unless missing_step || missing_by
+    limit = to unless missing_to
+    increment = by unless missing_by
+    if block_given? && missing_by && !missing_step && increment.nil?
+      raise TypeError, "step must be numeric"
+    end
+    raise ArgumentError, "step can't be 0" if increment == 0
+    increment = 1 if increment.nil?
+    unless block_given?
+      unless (limit.nil? || Numeric === limit) && Numeric === increment
+        return to_enum(:step, limit, increment) { __numeric_step_size(limit, increment) }
+      end
+      sequence = Enumerator::ArithmeticSequence.allocate
+      sequence.__send__(:__numeric_setup, self, limit, increment, pos, kw)
+      return sequence
+    end
+    unless increment.respond_to?(:>, true)
+      raise TypeError, "0 can't be coerced into #{increment.class}"
+    end
+    descending = !(increment > 0)
+    endless = limit.nil? || (Float === limit && limit.infinite? && (descending ? limit < 0 : limit > 0))
+    limit = descending ? -Float::INFINITY : Float::INFINITY if limit.nil?
+    if Integer === self && self >= -(2**62) && self < 2**62 && Integer === increment && (endless || Integer === limit)
+      value = self
+      while endless || (descending ? value >= limit : value <= limit)
+        yield value
+        value += increment
+      end
+    elsif Float === self || Float === limit || Float === increment
+      unit = Primitive.numeric_double(increment)
+      start = Primitive.numeric_double(self)
+      stop = limit.nil? ? (descending ? -Float::INFINITY : Float::INFINITY) : Primitive.numeric_double(limit)
+      count = __numeric_float_count(start, stop, unit)
+      if unit.infinite?
+        yield start if count > 0
+      else
+        i = 0
+        while i < count
+          value = Primitive.numeric_float_step(start, i, unit)
+          value = stop if unit >= 0 ? stop < value : value < stop
+          yield value
+          i += 1
+        end
       end
     else
-      i = self
-      while limit.nil? || (step > 0 ? i <= limit : i >= limit)
-        yield i
-        i += step
+      value = self
+      while endless || !(descending ? value < limit : value > limit)
+        yield value
+        value += increment
       end
     end
     self
   end
+
+  private
+  def __numeric_step_size(limit, increment)
+    unless increment.respond_to?(:>, true)
+      raise TypeError, "0 can't be coerced into #{increment.class}"
+    end
+    descending = !(increment > 0)
+    limit = descending ? -Float::INFINITY : Float::INFINITY if limit.nil?
+    if Float === self || Float === limit || Float === increment
+      return __numeric_float_count(Primitive.numeric_double(self), Primitive.numeric_double(limit), Primitive.numeric_double(increment))
+    end
+    return 0 if descending ? self < limit : self > limit
+    (limit - self).div(increment) + 1
+  end
+
+  def __numeric_float_count(start, stop, unit)
+    return unit > 0 ? (start <= stop ? 1 : 0) : (start >= stop ? 1 : 0) if unit.infinite?
+    n = (stop - start) / unit
+    return 0 if n.nan? || n < 0
+    return Float::INFINITY if n.infinite?
+    error = (start.abs + stop.abs + (stop - start).abs) / unit.abs * Float::EPSILON
+    error = 0.5 if error > 0.5
+    n = (n + error).floor.to_f
+    following = Primitive.numeric_float_step(start, n + 1.0, unit)
+    n += 1 if start < stop ? following <= stop : (start > stop && following >= stop)
+    (n + 1.0).floor
+  end
+
 end
+class Enumerator::ArithmeticSequence
+  def __numeric_setup(first, last, increment, pos, kw)
+    @numeric_pos = pos
+    @numeric_kw = kw
+    @numeric_first = first
+    @numeric_last = last
+    @numeric_increment = increment
+    self
+  end
+  private :__numeric_setup
+
+  def begin
+    @numeric_first
+  end
+
+  def end
+    @numeric_last
+  end
+
+  def step
+    @numeric_increment
+  end
+
+  def exclude_end?
+    false
+  end
+
+  def each
+    return self unless block_given?
+    if @numeric_last.nil? && !(Float === @numeric_first || Float === @numeric_increment)
+      value = @numeric_first
+      loop do
+        yield value
+        if Integer === value
+          value += @numeric_increment
+        else
+          left, right = @numeric_increment.coerce(value)
+          value = left + right
+        end
+      end
+    end
+    @numeric_first.step(@numeric_last, @numeric_increment) { |v| yield v }
+    self
+  end
+
+  def size
+    a = @numeric_first
+    b = @numeric_last
+    d = @numeric_increment
+    if Float === a || Float === b || Float === d
+      raise FloatDomainError, "NaN" if (Float === a && a.nan?) || (Float === b && b.nan?) || (Float === d && d.nan?)
+      stop = b.nil? ? (d < 0 ? -Float::INFINITY : Float::INFINITY) : Primitive.numeric_double(b)
+      return a.__send__(:__numeric_float_count, Primitive.numeric_double(a), stop, Primitive.numeric_double(d))
+    end
+    return Float::INFINITY if b.nil?
+    return 0 if d > 0 ? a > b : a < b
+    (b - a).div(d) + 1
+  end
+
+  def first(count = (missing = true; nil))
+    if missing
+      unless @numeric_last.nil?
+        direction = Primitive.order(@numeric_increment <=> 0, @numeric_increment, 0)
+        return nil if direction > 0 && @numeric_first > @numeric_last
+        return nil if direction < 0 && @numeric_first < @numeric_last
+      end
+      return @numeric_first
+    end
+    count = Primitive.to_long(count)
+    raise ArgumentError, "attempt to take negative size" if count < 0
+    out = []
+    return out if count == 0
+    if Float === @numeric_first || Float === @numeric_last || Float === @numeric_increment
+      unit = Primitive.numeric_double(@numeric_increment)
+      start = Primitive.numeric_double(@numeric_first)
+      stop = @numeric_last.nil? ? (unit < 0 ? -Float::INFINITY : Float::INFINITY) : Primitive.numeric_double(@numeric_last)
+      unless start.nan? || stop.nan? || unit.nan?
+        length = @numeric_first.__send__(:__numeric_float_count, start, stop, unit)
+        count = length if length < count
+      end
+      if unit.infinite?
+        return count > 0 ? [start] : []
+      end
+      i = 0
+      while i < count
+        value = Primitive.numeric_float_step(start, i, unit)
+        value = stop if unit >= 0 ? stop < value : value < stop
+        out << value
+        i += 1
+      end
+      return out
+    end
+    each { |v| out << v; break if out.length >= count }
+    out
+  end
+
+  def last(count = (missing = true; nil))
+    raise RangeError, "cannot get the last element of endless arithmetic sequence" if @numeric_last.nil?
+    difference = @numeric_last - @numeric_first
+    quotient = if Float === difference || Rational === difference
+      difference / @numeric_increment
+    else
+      difference.div(@numeric_increment)
+    end
+    quotient = quotient.floor unless Integer === quotient
+    return missing ? nil : [] if quotient < 0
+    last = @numeric_first + @numeric_increment * quotient
+    return last if missing
+    count = Primitive.to_long(count)
+    raise ArgumentError, "negative array size" if count < 0
+    count = quotient + 1 if count > quotient + 1
+    out = []
+    value = last - @numeric_increment * count
+    while count > 0
+      value += @numeric_increment
+      out << value
+      count -= 1
+    end
+    out
+  end
+
+  def ==(other)
+    Enumerator::ArithmeticSequence === other && self.begin == other.begin && self.end == other.end && step == other.step && exclude_end? == other.exclude_end?
+  end
+  alias eql? ==
+
+  def inspect
+    parts = @numeric_pos.map(&:inspect)
+    @numeric_kw.each { |k, v| parts << "#{k}: #{v}" }
+    text = "(#{@numeric_first}.step"
+    text += "(#{parts.join(', ')})" unless parts.empty?
+    (text + ")").force_encoding("ASCII-8BIT")
+  end
+end
+
 "##
 
 pub fn NumericFn.run(f: NumericFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     match f {
+        .Float => numeric_float(mut vm, me)?,
+        .Coerce => {
+            let other = vm.arg(args, 0)
+            if vm.dispatch_class(me) == vm.dispatch_class(other) { return vm.new_array([other, me]) }
+            let first = numeric_float(mut vm, me)?
+            vm.root(first)
+            vm.new_array([numeric_float(mut vm, other)?, first])
+        },
+        .Round(how) => {
+            let value = numeric_float(mut vm, me)?
+            let x = if value is .Flo(x) { x } else { 0.0 }
+            if args.count > 1 { fail vm.wrong_arguments(args.count, 0, 1) }
+            let (digits, way) = vm.rounding(args, how)?
+            let result = ruby.num.float_round_to(x, digits, way) catch { e => fail vm.ruby_error(e) }
+            vm.num_val(result)
+        },
+        .FloatStep => {
+            let start = if me is .Flo(x) { x } else { 0.0 }
+            let i = if vm.arg(args, 0) is .Flo(x) { x } else { vm.int_to_float(vm.arg(args, 0)) }
+            let unit = if vm.arg(args, 1) is .Flo(x) { x } else { 0.0 }
+            .Flo(std.f64.fma(i, unit, start))
+        },
+        .Double => {
+            if me is .Flo(_) { return me }
+            if vm.is_real(me) { return .Flo(vm.real_to_float(me)) }
+            if !(vm.heap.body(me) is .String(_)) && vm.check_call(me, Id.TO_F)? is .Some(v) {
+                if v is .Flo(_) { return v }
+                fail vm.wrong_conversion(me, Id.TO_F, "Float", v)
+            }
+            let kind = vm.type_text(me)
+            fail vm.raise(Cls.TYPE_ERROR, "${if me is .Nil { "no implicit conversion to float from nil" } else if me is .Sym(_) | .True | .False || vm.heap.body(me) is .String(_) { "no implicit conversion of $kind into Float" } else { "can't convert $kind into Float" }}")
+        },
         .Plus => me,
         .Negate => vm.coerced(.Int(0), me, Id.SUB, true)?,
-        .ToC => vm.heap.new_complex(me, .Int(0)),
+        .ToC => if vm.heap.body(me) is .Complex(_) { me } else { vm.heap.new_complex(me, .Int(0)) },
+        .Imaginary => vm.heap.new_complex(.Int(0), me),
+        .Compare => if me.same(vm.arg(args, 0)) { .Int(0) } else { .Nil },
+        .Eql => {
+            let other = vm.arg(args, 0)
+            let same_kind = if me is .Obj(_) && other is .Obj(_) {
+                (vm.heap.body(me) is .Object(_)) == (vm.heap.body(other) is .Object(_)) &&
+                (vm.heap.body(me) is .Big(_)) == (vm.heap.body(other) is .Big(_)) &&
+                (vm.heap.body(me) is .Rational(_)) == (vm.heap.body(other) is .Rational(_)) &&
+                (vm.heap.body(me) is .Complex(_)) == (vm.heap.body(other) is .Complex(_))
+            } else { vm.class_of(me) == vm.class_of(other) }
+            Val.bool(same_kind && vm.equal(me, other)?)
+        },
     }
+}
+
+// Numeric conversion must bypass a program's redefinition of Kernel.Float.
+priv fn numeric_float(mut vm: Vm, value: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.is_real(value) { return .Flo(vm.real_to_float(value)) }
+    if vm.heap.body(value) is .String(s) {
+        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
+    }
+    if vm.check_call(value, Id.TO_F)? is .Some(result) {
+        if result is .Flo(_) { return result }
+        fail vm.wrong_conversion(value, Id.TO_F, "Float", result)
+    }
+    let kind = vm.type_text(value)
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $kind into Float")
 }

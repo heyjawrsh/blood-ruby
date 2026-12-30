@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum ComplexFn { Add, Sub, Mul, Div, Negate, Equal, Hash, ToS, Inspect, Real, Imaginary, Coerce, Make }
+pub enum ComplexFn { Add, Sub, Mul, Div, Equal, ToS, Inspect, Real, Imaginary, Coerce, Make, Rect, Polar, Abs, Arg, Fdiv, Finite, Infinite, RealP, RetryPow, Numerator, Denominator }
 
 pub fn ComplexFn.define(mut vm: Vm) {
     let c = Cls.COMPLEX
@@ -10,29 +10,196 @@ pub fn ComplexFn.define(mut vm: Vm) {
     vm.def(c, "-", .Complex(.Sub), 1, 1)
     vm.def(c, "*", .Complex(.Mul), 1, 1)
     vm.def(c, "/", .Complex(.Div), 1, 1)
-    vm.def(c, "-@", .Complex(.Negate), 0, 0)
     vm.def(c, "==", .Complex(.Equal), 1, 1)
-    vm.def(c, "hash", .Complex(.Hash), 0, 0)
     vm.def(c, "to_s", .Complex(.ToS), 0, 0)
     vm.def(c, "inspect", .Complex(.Inspect), 0, 0)
     vm.def(c, "real", .Complex(.Real), 0, 0)
     vm.def(c, "imaginary", .Complex(.Imaginary), 0, 0)
     vm.def(c, "imag", .Complex(.Imaginary), 0, 0)
     vm.def(c, "coerce", .Complex(.Coerce), 1, 1)
+    vm.def_primitive("complex_rect", .Complex(.Rect))
+    vm.def_primitive("complex_polar", .Complex(.Polar))
+    vm.def_primitive("complex_real", .Complex(.RealP))
+    vm.def_primitive("complex_pow_coerce", .Complex(.RetryPow))
+    vm.def(c, "quo", .Complex(.Div), 1, 1)
+    vm.def(c, "fdiv", .Complex(.Fdiv), 1, 1)
+    vm.def(c, "finite?", .Complex(.Finite), 0, 0)
+    vm.def(c, "infinite?", .Complex(.Infinite), 0, 0)
+    vm.def(c, "abs", .Complex(.Abs), 0, 0)
+    vm.def(c, "magnitude", .Complex(.Abs), 0, 0)
+    vm.def(c, "arg", .Complex(.Arg), 0, 0)
+    vm.def(c, "angle", .Complex(.Arg), 0, 0)
+    vm.def(c, "phase", .Complex(.Arg), 0, 0)
+    vm.def(c, "numerator", .Complex(.Numerator), 0, 0)
+    vm.def(c, "denominator", .Complex(.Denominator), 0, 0)
+    vm.set_const(c, vm.symbols.intern("I"), vm.heap.new_complex(.Int(0), .Int(1)))
     vm.function("Complex", .Complex(.Make), 1, 2)
 }
 
 pub const COMPLEX_RUBY: str = r##"
 class Complex
+  undef <, <=, >, >=, between?, clamp, step
+  def self.rect(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+    args.size == 1 ? Primitive.complex_rect(self, args[0]) : Primitive.complex_rect(self, args[0], args[1])
+  end
+  class << self
+    alias rectangular rect
+    undef allocate
+    private
+    def convert(*args)
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+      Complex(*args)
+    end
+  end
+  def self.polar(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+    args.size == 1 ? Primitive.complex_polar(self, args[0]) : Primitive.complex_polar(self, args[0], args[1])
+  end
   def to_i
-    raise RangeError, "can't convert #{self} into Integer" unless imaginary.eql?(0)
+    raise RangeError, "can't convert #{self} into Integer" if imaginary.is_a?(Float) || imaginary != 0
     real.to_i
   end
-
   def to_f
-    raise RangeError, "can't convert #{self} into Float" unless imaginary.eql?(0)
+    raise RangeError, "can't convert #{self} into Float" if imaginary.is_a?(Float) || imaginary != 0
     real.to_f
   end
+  def to_r
+    unless imaginary == 0
+      return real.to_r if imaginary.to_r == 0
+      raise RangeError, "can't convert #{self} into Rational"
+    end
+    real.to_r
+  end
+  def rationalize(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    raise RangeError, "can't convert #{self} into Rational" if imaginary.is_a?(Float) || imaginary != 0
+    real.rationalize(*args)
+  end
+  def to_c
+    self
+  end
+  def real?
+    false
+  end
+  def rect
+    [real, imaginary]
+  end
+  alias rectangular rect
+  def polar
+    [abs, arg]
+  end
+  def conj
+    Complex.rect(real, -imaginary)
+  end
+  alias conjugate conj
+  def -@
+    Complex.rect(-real, -imaginary)
+  end
+  def abs2
+    real * real + imaginary * imaginary
+  end
+  def hash
+    [real.hash, imaginary.hash].hash
+  end
+  def eql?(other)
+    other.is_a?(Complex) && real.class == other.real.class && imaginary.class == other.imaginary.class && self == other
+  end
+  def <=>(other)
+    unless other.is_a?(Numeric)
+      return nil unless other.respond_to?(:coerce)
+      pair = other.coerce(self)
+      raise TypeError, "coerce must return [x, y]" unless pair.is_a?(Array) && pair.size == 2
+      return pair[0] <=> pair[1]
+    end
+    return nil unless imaginary == 0
+    if other.is_a?(Complex)
+      return nil unless other.imaginary == 0
+      real <=> other.real
+    else
+      real <=> other
+    end
+  end
+  def **(other)
+    return Complex.rect(1, 0) if other.is_a?(Numeric) && !other.is_a?(Float) && other == 0
+    other = other.numerator if other.is_a?(Rational) && other.denominator == 1
+    other = other.real if other.is_a?(Complex) && !other.imaginary.is_a?(Float) && other.imaginary == 0
+    return Complex.rect(real, imaginary) if other.eql?(1)
+    if other.is_a?(Integer)
+      x = nil
+      direction = 0
+      if imaginary == 0
+        x = real
+      elsif real == 0
+        x = imaginary
+        direction = 2
+      elsif real == imaginary
+        x = real
+        direction = 1
+      elsif real == -imaginary
+        x = imaginary
+        direction = 3
+      end
+      unless x.nil?
+        if x < 0
+          x = -x
+          direction += 4
+        end
+        z = if direction % 2 == 0
+          x ** other
+        else
+          v = (2 * x * x) ** (other / 2)
+          other.odd? ? v * x : v
+        end
+        zero = z.is_a?(Float) ? 0.0 : (z.is_a?(Rational) ? Rational(0, 1) : 0)
+        case (direction * other) % 8
+        when 0 then return Complex.rect(z, zero)
+        when 1 then return Complex.rect(z, z)
+        when 2 then return Complex.rect(zero, z)
+        when 3 then return Complex.rect(-z, z)
+        when 4 then return Complex.rect(-z, zero)
+        when 5 then return Complex.rect(-z, -z)
+        when 6 then return Complex.rect(zero, -z)
+        when 7 then return Complex.rect(z, -z)
+        end
+      end
+      if other < -(1 << 62) || other >= (1 << 62)
+        return Complex.polar(abs ** other, arg * other)
+      end
+      base = self
+      n = other
+      if n < 0
+        base = Complex.rect(1, 0) / base
+        n = -n
+      end
+      xr, xi = base.rect
+      zr, zi = xr, xi
+      n -= 1
+      while n > 0
+        while n.even?
+          xr, xi = xr * xr - xi * xi, 2 * xr * xi
+          n /= 2
+        end
+        v = Complex.rect(zr, zi) * Complex.rect(xr, xi)
+        zr, zi = v.rect
+        n -= 1
+      end
+      return Complex.rect(zr, zi)
+    end
+    if other.is_a?(Complex)
+      r = abs
+      theta = arg
+      logarithm = Math.log(r)
+      return Complex.polar(Math.exp(other.real * logarithm - other.imaginary * theta), theta * other.real + other.imaginary * logarithm)
+    end
+    return Complex.polar(abs ** other, arg * other) if Primitive.complex_real(other)
+    Primitive.complex_pow_coerce(self, other)
+  end
+  private
+  def marshal_dump
+    rect
+  end
+
 end
 "##
 
@@ -41,39 +208,117 @@ pub fn ComplexFn.run(f: ComplexFn, mut vm: Vm, args: Args) -> Val needs { Host }
     let other = vm.arg(args, 0)
     let a = parts(vm, me)
     let b = parts(vm, other)
-    let fits = vm.is_real(other) || vm.heap.body(other) is .Complex(_)
+    let fits = if f is .Add | .Sub | .Mul | .Div | .Fdiv | .Equal | .Coerce { complex_real_p(mut vm, other)? || vm.heap.body(other) is .Complex(_) } else { false }
     match f {
+        .Numerator | .Denominator => {
+            let x = complex_fraction(mut vm, a.first)?
+            vm.root(x.first)
+            vm.root(x.second)
+            let y = complex_fraction(mut vm, a.second)?
+            vm.root(y.first)
+            vm.root(y.second)
+            let common = vm.int_of(x.second).lcm(vm.int_of(y.second)) catch { e => fail vm.ruby_error(e) }
+            let d = vm.int_val(common)
+            if f is .Denominator { return d }
+            vm.root(d)
+            let xs = vm.int_arith(.Div, d, x.second)?
+            vm.root(xs)
+            let ys = vm.int_arith(.Div, d, y.second)?
+            vm.root(ys)
+            let real = complex_arith(mut vm, .Mul, x.first, xs, Id.MUL)?
+            vm.root(real)
+            let imag = complex_arith(mut vm, .Mul, y.first, ys, Id.MUL)?
+            vm.heap.new_complex(real, imag)
+        },
         .Add | .Sub => {
             let op: Arith = if f is .Add { .Add } else { .Sub }
             let name = if f is .Add { Id.ADD } else { Id.SUB }
             if !fits { return vm.coerced(me, other, name, true)? }
-            let real = vm.number_arith(op, a.first, b.first, name)?
+            let real = complex_arith(mut vm, op, a.first, b.first, name)?
             vm.root(real)
-            vm.heap.new_complex(real, vm.number_arith(op, a.second, b.second, name)?)
+            vm.heap.new_complex(real, if vm.heap.body(other) is .Complex(_) { complex_arith(mut vm, op, a.second, b.second, name)? } else { a.second })
         },
         .Mul => {
             if !fits { return vm.coerced(me, other, Id.MUL, true)? }
+            if complex_real_p(mut vm, other)? {
+                let real = complex_arith(mut vm, .Mul, a.first, other, Id.MUL)?
+                vm.root(real)
+                return vm.heap.new_complex(real, complex_arith(mut vm, .Mul, a.second, other, Id.MUL)?)
+            }
             multiply(mut vm, a, b)?
         },
-        .Div => {
-            if !fits { return vm.coerced(me, other, Id.DIV, true)? }
-            // Times the conjugate, over the square of the size.
-            let conjugate = RPair { first: b.first, second: vm.number_arith(.Sub, .Int(0), b.second, Id.SUB)? }
-            let top = parts(vm, multiply(mut vm, a, conjugate)?)
-            let size = vm.number_arith(
-                .Add, vm.number_arith(.Mul, b.first, b.first, Id.MUL)?, vm.number_arith(.Mul, b.second, b.second, Id.MUL)?, Id.ADD,
-            )?
-            let real = quotient(mut vm, top.first, size)?
-            vm.heap.new_complex(real, quotient(mut vm, top.second, size)?)
+        .Div | .Fdiv => {
+            let name = vm.symbols.intern(if f is .Fdiv { "fdiv" } else { "quo" })
+            if !fits { return vm.coerced(me, other, name, true)? }
+            let floating = f is .Fdiv
+            if !(vm.heap.body(other) is .Complex(_)) {
+                let x = complex_quotient(mut vm, a.first, other, floating)?
+                vm.root(x)
+                let y = complex_quotient(mut vm, a.second, other, floating)?
+                return vm.heap.new_complex(canonical(vm, x), canonical(vm, y))
+            }
+            let c = b.first
+            let d = b.second
+            let ac = vm.call(c, vm.symbols.intern("abs"), [])?
+            vm.root(ac)
+            let ad = vm.call(d, vm.symbols.intern("abs"), [])?
+            vm.root(ad)
+            let greater = vm.call(ac, Id.GT, [ad])?.truthy()
+            let r = complex_quotient(mut vm, if greater { d } else { c }, if greater { c } else { d }, floating)?
+            vm.root(r)
+            let square = complex_arith(mut vm, .Mul, r, r, Id.MUL)?
+            vm.root(square)
+            let plus = complex_arith(mut vm, .Add, .Int(1), square, Id.ADD)?
+            vm.root(plus)
+            let n = complex_arith(mut vm, .Mul, if greater { c } else { d }, plus, Id.MUL)?
+            vm.root(n)
+            let ar = complex_arith(mut vm, .Mul, a.first, r, Id.MUL)?
+            vm.root(ar)
+            let br = complex_arith(mut vm, .Mul, a.second, r, Id.MUL)?
+            vm.root(br)
+            let topx = complex_arith(mut vm, .Add, if greater { a.first } else { ar }, if greater { br } else { a.second }, Id.ADD)?
+            vm.root(topx)
+            let topy = complex_arith(mut vm, .Sub, if greater { a.second } else { br }, if greater { ar } else { a.first }, Id.SUB)?
+            vm.root(topy)
+            let x = complex_quotient(mut vm, topx, n, floating)?
+            vm.root(x)
+            let y = complex_quotient(mut vm, topy, n, floating)?
+            if a.first is .Flo(_) || a.second is .Flo(_) || c is .Flo(_) || d is .Flo(_) { return vm.heap.new_complex(x, y) }
+            vm.heap.new_complex(canonical(vm, x), canonical(vm, y))
         },
-        .Negate => vm.heap.new_complex(vm.number_arith(.Sub, .Int(0), a.first, Id.SUB)?, vm.number_arith(.Sub, .Int(0), a.second, Id.SUB)?),
-        .Equal => Val.bool(fits && vm.real_compare(a.first, b.first)? is .Some(.Equal) && vm.real_compare(a.second, b.second)? is .Some(.Equal)),
-        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
-        .ToS => vm.new_str(complex_text(vm, a)),
-        .Inspect => vm.new_str("(${complex_text(vm, a)})"),
+        .Equal => if fits { Val.bool(vm.equal(a.first, b.first)? && vm.equal(a.second, b.second)?) } else { vm.call(other, Id.EQ, [me])? },
+        .ToS => vm.new_ascii(std.bytes.of_str(complex_text(mut vm, a, false)?)),
+        .Inspect => vm.new_ascii(std.bytes.of_str("(${complex_text(mut vm, a, true)?})")),
         .Real => a.first,
         .Imaginary => a.second,
-        .Coerce => vm.new_array([if vm.is_real(other) { vm.heap.new_complex(other, .Int(0)) } else { other }, me]),
+        .Coerce => {
+            if !fits { fail vm.raise(Cls.TYPE_ERROR, "${vm.class_text(vm.class_of(other))} can't be coerced into Complex") }
+            vm.new_array([if complex_real_p(mut vm, other)? { vm.heap.new_complex(other, .Int(0)) } else { other }, me])
+        },
+        .Finite => Val.bool(complex_finite(mut vm, a.first, false)? && complex_finite(mut vm, a.second, false)?),
+        .Infinite => if complex_finite(mut vm, a.first, true)? || complex_finite(mut vm, a.second, true)? { .Int(1) } else { .Nil },
+        .RealP => Val.bool(complex_real_p(mut vm, me)?),
+        .RetryPow => vm.coerced(me, other, vm.symbols.intern("**"), true)?,
+        .Rect | .Polar => {
+            if args.count < 1 || args.count > 2 { fail vm.wrong_arguments(args.count, 1, 2) }
+            let real = complex_real(mut vm, other)?
+            vm.root(real)
+            let imag = if args.count > 1 { complex_real(mut vm, vm.arg(args, 1))? } else { Val.Int(0) }
+            if f is .Rect { return vm.heap.new_complex(real, imag) }
+            complex_polar(mut vm, real, imag)?
+        },
+        .Abs => {
+            if vm.equal(a.first, .Int(0))? {
+                if a.first is .Flo(_) { return .Flo(vm.real_to_float(a.second).abs()) }
+                return vm.call(a.second, vm.symbols.intern("abs"), [])?
+            }
+            if vm.equal(a.second, .Int(0))? {
+                if a.second is .Flo(_) { return .Flo(vm.real_to_float(a.first).abs()) }
+                return vm.call(a.first, vm.symbols.intern("abs"), [])?
+            }
+            vm.call(.Obj(Cls.MATH), vm.symbols.intern("hypot"), [a.first, a.second])?
+        },
+        .Arg => vm.call(.Obj(Cls.MATH), vm.symbols.intern("atan2"), [a.second, a.first])?,
         .Make => vm.heap.new_complex(other, if args.count > 1 { vm.arg(args, 1) } else { .Int(0) }),
     }
 }
@@ -82,28 +327,134 @@ priv fn parts(vm: Vm, v: Val) -> RPair {
     if vm.heap.body(v) is .Complex(p) { vm.heap.pairs[p] } else { RPair { first: v, second: .Int(0) } }
 }
 
+// Complex reads built-in components directly, without dispatching numerator/denominator.
+priv fn complex_fraction(mut vm: Vm, v: Val) -> RPair fails { Unwind } {
+    if vm.heap.body(v) is .Rational(p) { return vm.heap.pairs[p] }
+    if v is .Flo(x) && x.is_finite() {
+        let bits = x.to_bits()
+        let exponent = ((bits >> 52) & 2047).to_i64()
+        let fraction = bits & 0xfffffffffffff
+        let mantissa = ruby.num.Int.from_u64(if exponent == 0 { fraction } else { fraction | (1 << 52) })
+        if bits >> 63 != 0 { mantissa = mantissa.neg() }
+        let shift = if exponent == 0 { -1074 } else { exponent - 1075 }
+        let n = mantissa.shl(.Small(std.num.max(shift, 0))) catch { e => fail vm.ruby_error(e) }
+        let d = ruby.num.Int.shl(.Small(1), .Small(std.num.max(-shift, 0))) catch { e => fail vm.ruby_error(e) }
+        let value = vm.reduced_rational(vm.int_val(n), vm.int_val(d))
+        let (top, bottom) = vm.ratio(value)
+        return RPair { first: top, second: bottom }
+    }
+    RPair { first: v, second: .Int(1) }
+}
+
 priv fn multiply(mut vm: Vm, a: RPair, b: RPair) -> Val needs { Host } fails { Unwind } {
-    let real = vm.number_arith(.Sub, vm.number_arith(.Mul, a.first, b.first, Id.MUL)?, vm.number_arith(.Mul, a.second, b.second, Id.MUL)?, Id.SUB)?
-    let imaginary = vm.number_arith(.Add, vm.number_arith(.Mul, a.first, b.second, Id.MUL)?, vm.number_arith(.Mul, a.second, b.first, Id.MUL)?, Id.ADD)?
+    let arbr = complex_safe_mul(mut vm, a.first, b.first)?
+    vm.root(arbr)
+    let aibi = complex_safe_mul(mut vm, a.second, b.second)?
+    vm.root(aibi)
+    let real = complex_arith(mut vm, .Sub, arbr, aibi, Id.SUB)?
+    vm.root(real)
+    let arbi = complex_safe_mul(mut vm, a.first, b.second)?
+    vm.root(arbi)
+    let aibr = complex_safe_mul(mut vm, a.second, b.first)?
+    vm.root(aibr)
+    let imaginary = complex_arith(mut vm, .Add, arbi, aibr, Id.ADD)?
     vm.heap.new_complex(real, imaginary)
 }
 
 /// `a / b` without rounding.
-priv fn quotient(mut vm: Vm, a: Val, b: Val) -> Val fails { Unwind } {
-    if a is .Flo(_) || b is .Flo(_) { return .Flo(vm.real_to_float(a) / vm.real_to_float(b)) }
-    vm.ratio_arith(.Div, a, b)?
+priv fn complex_quotient(mut vm: Vm, a: Val, b: Val, floating: bool) -> Val needs { Host } fails { Unwind } {
+    if vm.is_integer(a) && vm.is_integer(b) && floating { return .Flo(vm.int_of(a).fdiv(vm.int_of(b))) }
+    if vm.is_integer(a) && b is .Flo(y) { return .Flo(vm.int_of(a).fdiv_f(y)) }
+    if floating && (vm.heap.body(a) is .Rational(_) || vm.heap.body(b) is .Rational(_)) && !(a is .Flo(_)) && !(b is .Flo(_)) && vm.is_real(a) && vm.is_real(b) && !vm.equal(b, .Int(0))? {
+        return .Flo(vm.real_to_float(vm.ratio_arith(.Div, a, b)?))
+    }
+    if (floating || a is .Flo(_) || b is .Flo(_)) && vm.is_real(a) && vm.is_real(b) { return .Flo(ruby.num.float_div(vm.real_to_float(a), vm.real_to_float(b))) }
+    if vm.is_real(a) && vm.is_real(b) { return vm.ratio_arith(.Div, a, b)? }
+    vm.call(a, vm.symbols.intern(if floating { "fdiv" } else { "quo" }), [b])?
 }
 
-priv fn complex_text(vm: Vm, p: RPair) -> str {
-    let real = real_text(vm, p.first)
-    let imaginary = real_text(vm, p.second)
+priv fn canonical(vm: Vm, v: Val) -> Val {
+    if vm.heap.body(v) is .Rational(p) && vm.heap.pairs[p].second is .Int(1) { return vm.heap.pairs[p].first }
+    v
+}
+
+priv fn complex_real_p(mut vm: Vm, v: Val) -> bool needs { Host } fails { Unwind } {
+    if vm.is_real(v) { return true }
+    if vm.heap.body(v) is .Complex(_) || !vm.is_a(v, Cls.NUMERIC) { return false }
+    let name = vm.symbols.intern("real?")
+    if !vm.responds(v, name)? { return true }
+    vm.call(v, name, [])?.truthy()
+}
+
+priv fn complex_text(mut vm: Vm, p: RPair, inspect: bool) -> str needs { Host } fails { Unwind } {
+    let real = real_text(mut vm, p.first, inspect)?
+    let imaginary = real_text(mut vm, p.second, inspect)?
+    let negative = (vm.heap.body(p.second) is .Rational(r) && vm.is_negative(vm.heap.pairs[r].first)) || vm.is_negative(p.second) || (p.second is .Flo(f) && !f.is_nan() && f.to_bits() >> 63 != 0)
+    if negative && inspect && vm.heap.body(p.second) is .Rational(_) {
+        imaginary = imaginary.replace("-", "")
+        return "$real-$imaginary*i"
+    }
     let sign = if imaginary.starts_with("-") { "" } else { "+" }
-    let star = if p.second is .Flo(f) && !f.is_finite() { "*" } else { "" }
+    let star = if (p.second is .Flo(f) && !f.is_finite()) || (inspect && vm.heap.body(p.second) is .Rational(_)) { "*" } else { "" }
     "$real$sign$imaginary${star}i"
 }
 
-priv fn real_text(vm: Vm, v: Val) -> str {
+priv fn real_text(mut vm: Vm, v: Val, inspect: bool) -> str needs { Host } fails { Unwind } {
     if v is .Flo(f) { return std.text.from_utf8_lossy(ruby.text.float_to_s(f)) }
-    if vm.heap.body(v) is .Rational(p) { return "${vm.int_text(vm.heap.pairs[p].first, 10)}/${vm.int_text(vm.heap.pairs[p].second, 10)}" }
-    vm.int_text(v, 10)
+    if vm.heap.body(v) is .Rational(p) {
+        let text = "${vm.int_text(vm.heap.pairs[p].first, 10)}/${vm.int_text(vm.heap.pairs[p].second, 10)}"
+        return if inspect { "($text)" } else { text }
+    }
+    if vm.is_integer(v) { return vm.int_text(v, 10) }
+    if inspect { return std.text.from_utf8_lossy(vm.inspect(v)?) }
+    let text = vm.to_s(v)?
+    std.text.from_utf8_lossy(vm.bytes_of(text))
+}
+
+priv fn complex_real(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.is_real(v) { return v }
+    if vm.heap.body(v) is .Complex(p) && vm.equal(vm.heap.pairs[p].second, .Int(0))? { return vm.heap.pairs[p].first }
+    if complex_real_p(mut vm, v)? { return v }
+    fail vm.raise(Cls.TYPE_ERROR, "not a real")
+}
+
+priv fn complex_polar(mut vm: Vm, radius: Val, angle: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.equal(radius, .Int(0))? || vm.equal(angle, .Int(0))? { return vm.heap.new_complex(radius, .Flo(0.0)) }
+    if angle is .Flo(y) {
+        if y == std.f64.PI { return vm.heap.new_complex(vm.call(radius, vm.symbols.intern("-@"), [])?, .Flo(0.0)) }
+        if y == std.f64.PI / 2.0 { return vm.heap.new_complex(.Flo(0.0), radius) }
+        if y == std.f64.PI / 2.0 + std.f64.PI { return vm.heap.new_complex(.Flo(0.0), vm.call(radius, vm.symbols.intern("-@"), [])?) }
+    }
+    let x = vm.real_to_float(radius)
+    let y = vm.real_to_float(angle)
+    vm.heap.new_complex(.Flo(x * Host.math(.Cos, y, 0.0)), .Flo(x * Host.math(.Sin, y, 0.0)))
+}
+
+priv fn complex_safe_mul(mut vm: Vm, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
+    let az = vm.equal(a, .Int(0))?
+    let bz = vm.equal(b, .Int(0))?
+    let x = a
+    let y = b
+    if !az && bz && a is .Flo(f) && !f.is_nan() { x = .Flo(if f.to_bits() >> 63 != 0 { -1.0 } else { 1.0 }) }
+    if !bz && az && b is .Flo(f) && !f.is_nan() { y = .Flo(if f.to_bits() >> 63 != 0 { -1.0 } else { 1.0 }) }
+    complex_arith(mut vm, .Mul, x, y, Id.MUL)?
+}
+
+// CRuby preserves the other operand when an exact integer zero is added or subtracted.
+priv fn complex_arith(mut vm: Vm, op: Arith, a: Val, b: Val, name: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.is_real(a) && b is .Int(0) && (op is .Add | .Sub) { return a }
+    if a is .Int(0) && op is .Add { return b }
+    if op is .Mul {
+        if vm.is_integer(a) && b is .Int(0) { return .Int(0) }
+        if a is .Int(1) { return b }
+        if vm.is_real(a) && b is .Int(1) { return a }
+    }
+    if !vm.is_real(a) { return vm.call(a, name, [b])? }
+    vm.number_arith(op, a, b, name)?
+}
+
+priv fn complex_finite(mut vm: Vm, v: Val, infinite: bool) -> bool needs { Host } fails { Unwind } {
+    if v is .Flo(x) { return if infinite { x.is_infinite() } else { x.is_finite() } }
+    if vm.is_real(v) { return !infinite }
+    vm.call(v, vm.symbols.intern(if infinite { "infinite?" } else { "finite?" }), [])?.truthy()
 }
