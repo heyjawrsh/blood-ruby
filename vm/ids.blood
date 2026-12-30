@@ -1,0 +1,425 @@
+/// Names and classes the interpreter knows from the start, by fixed number. `Symbols.new` interns
+/// `KNOWN_NAMES` first, and `boot` makes `KNOWN_CLASSES` first, both in this order.
+namespace ruby.vm
+
+/// Numbers of symbols, such as `Id.TO_S`.
+@derive(Copy)
+pub struct Id {}
+
+pub const Id.INITIALIZE: u32 = 0
+pub const Id.METHOD_MISSING: u32 = 1
+pub const Id.RESPOND_TO_P: u32 = 2
+pub const Id.RESPOND_TO_MISSING_P: u32 = 3
+pub const Id.TO_S: u32 = 4
+pub const Id.INSPECT: u32 = 5
+pub const Id.TO_STR: u32 = 6
+pub const Id.TO_ARY: u32 = 7
+pub const Id.TO_A: u32 = 8
+pub const Id.TO_PROC: u32 = 9
+pub const Id.TO_HASH: u32 = 10
+pub const Id.TO_H: u32 = 11
+pub const Id.TO_I: u32 = 12
+pub const Id.TO_INT: u32 = 13
+pub const Id.TO_F: u32 = 14
+pub const Id.TO_R: u32 = 15
+pub const Id.TO_C: u32 = 16
+pub const Id.TO_SYM: u32 = 17
+pub const Id.HASH: u32 = 18
+pub const Id.EQL_P: u32 = 19
+pub const Id.EQUAL_P: u32 = 20
+pub const Id.CALL: u32 = 21
+pub const Id.EACH: u32 = 22
+pub const Id.NEW: u32 = 23
+pub const Id.ALLOCATE: u32 = 24
+pub const Id.INHERITED: u32 = 25
+pub const Id.INCLUDED: u32 = 26
+pub const Id.EXTENDED: u32 = 27
+pub const Id.PREPENDED: u32 = 28
+pub const Id.APPEND_FEATURES: u32 = 29
+pub const Id.PREPEND_FEATURES: u32 = 30
+pub const Id.EXTEND_OBJECT: u32 = 31
+pub const Id.METHOD_ADDED: u32 = 32
+pub const Id.SINGLETON_METHOD_ADDED: u32 = 33
+pub const Id.CONST_ADDED: u32 = 34
+pub const Id.CONST_MISSING: u32 = 35
+pub const Id.METHOD_REMOVED: u32 = 36
+pub const Id.METHOD_UNDEFINED: u32 = 37
+pub const Id.SINGLETON_METHOD_REMOVED: u32 = 38
+pub const Id.SINGLETON_METHOD_UNDEFINED: u32 = 39
+pub const Id.INITIALIZE_COPY: u32 = 40
+pub const Id.INITIALIZE_DUP: u32 = 41
+pub const Id.INITIALIZE_CLONE: u32 = 42
+pub const Id.COERCE: u32 = 43
+pub const Id.EXCEPTION: u32 = 44
+pub const Id.MESSAGE: u32 = 45
+pub const Id.BACKTRACE: u32 = 46
+pub const Id.FULL_MESSAGE: u32 = 47
+pub const Id.DETAILED_MESSAGE: u32 = 48
+pub const Id.NAME: u32 = 49
+pub const Id.KEY: u32 = 50
+pub const Id.RECEIVER: u32 = 51
+pub const Id.BEGIN: u32 = 52
+pub const Id.END: u32 = 53
+pub const Id.SUCC: u32 = 54
+pub const Id.SIZE: u32 = 55
+pub const Id.LENGTH: u32 = 56
+pub const Id.FIRST: u32 = 57
+pub const Id.LAST: u32 = 58
+pub const Id.RAISE: u32 = 59
+pub const Id.LAMBDA: u32 = 60
+pub const Id.PROC: u32 = 61
+pub const Id.BLOCK_GIVEN_P: u32 = 62
+pub const Id.BINDING: u32 = 63
+pub const Id.EVAL: u32 = 64
+pub const Id.METHOD_NAME: u32 = 65
+pub const Id.CALLEE_NAME: u32 = 66
+pub const Id.SEND_BANG: u32 = 67
+pub const Id.SEND: u32 = 68
+pub const Id.PUBLIC_SEND: u32 = 69
+pub const Id.CLASS: u32 = 70
+pub const Id.NIL_P: u32 = 71
+pub const Id.WRITE: u32 = 72
+pub const Id.PUTS: u32 = 73
+pub const Id.PRINT: u32 = 74
+pub const Id.RESULT: u32 = 75
+pub const Id.REASON: u32 = 76
+pub const Id.EXIT_VALUE: u32 = 77
+pub const Id.STATUS: u32 = 78
+pub const Id.MAIN: u32 = 79
+pub const Id.ID_BANG: u32 = 80
+pub const Id.OBJECT_ID: u32 = 81
+pub const Id.SUPERCLASS: u32 = 82
+pub const Id.PRIVATE: u32 = 83
+pub const Id.PUBLIC: u32 = 84
+pub const Id.PROTECTED: u32 = 85
+pub const Id.MODULE_FUNCTION: u32 = 86
+pub const Id.PRIVATE_CONSTANT: u32 = 87
+pub const Id.DEFINE_METHOD: u32 = 88
+pub const Id.INSTANCE_VARIABLE_GET: u32 = 89
+pub const Id.EQ: u32 = 90
+pub const Id.NEQ: u32 = 91
+pub const Id.NOT: u32 = 92
+pub const Id.CASE_EQ: u32 = 93
+pub const Id.MATCH: u32 = 94
+pub const Id.NOT_MATCH: u32 = 95
+pub const Id.CMP: u32 = 96
+pub const Id.LT: u32 = 97
+pub const Id.LE: u32 = 98
+pub const Id.GT: u32 = 99
+pub const Id.GE: u32 = 100
+pub const Id.ADD: u32 = 101
+pub const Id.SUB: u32 = 102
+pub const Id.MUL: u32 = 103
+pub const Id.DIV: u32 = 104
+pub const Id.MOD: u32 = 105
+pub const Id.POW: u32 = 106
+pub const Id.SHL: u32 = 107
+pub const Id.SHR: u32 = 108
+pub const Id.AND: u32 = 109
+pub const Id.OR: u32 = 110
+pub const Id.XOR: u32 = 111
+pub const Id.INV: u32 = 112
+pub const Id.UPLUS: u32 = 113
+pub const Id.UMINUS: u32 = 114
+pub const Id.AREF: u32 = 115
+pub const Id.ASET: u32 = 116
+pub const Id.DECONSTRUCT: u32 = 117
+pub const Id.DECONSTRUCT_KEYS: u32 = 118
+pub const Id.IVAR_MESSAGE: u32 = 119
+pub const Id.STDERR: u32 = 120
+pub const Id.STDOUT: u32 = 121
+pub const Id.ERRINFO: u32 = 122
+pub const Id.ERRAT: u32 = 123
+pub const Id.PROGRAM_NAME: u32 = 124
+pub const Id.EMPTY_P: u32 = 125
+pub const Id.INCLUDE_P: u32 = 126
+pub const Id.NAN_P: u32 = 127
+
+priv const KNOWN_NAMES: [str; 128] = [
+    "initialize",
+    "method_missing",
+    "respond_to?",
+    "respond_to_missing?",
+    "to_s",
+    "inspect",
+    "to_str",
+    "to_ary",
+    "to_a",
+    "to_proc",
+    "to_hash",
+    "to_h",
+    "to_i",
+    "to_int",
+    "to_f",
+    "to_r",
+    "to_c",
+    "to_sym",
+    "hash",
+    "eql?",
+    "equal?",
+    "call",
+    "each",
+    "new",
+    "allocate",
+    "inherited",
+    "included",
+    "extended",
+    "prepended",
+    "append_features",
+    "prepend_features",
+    "extend_object",
+    "method_added",
+    "singleton_method_added",
+    "const_added",
+    "const_missing",
+    "method_removed",
+    "method_undefined",
+    "singleton_method_removed",
+    "singleton_method_undefined",
+    "initialize_copy",
+    "initialize_dup",
+    "initialize_clone",
+    "coerce",
+    "exception",
+    "message",
+    "backtrace",
+    "full_message",
+    "detailed_message",
+    "name",
+    "key",
+    "receiver",
+    "begin",
+    "end",
+    "succ",
+    "size",
+    "length",
+    "first",
+    "last",
+    "raise",
+    "lambda",
+    "proc",
+    "block_given?",
+    "binding",
+    "eval",
+    "__method__",
+    "__callee__",
+    "__send__",
+    "send",
+    "public_send",
+    "class",
+    "nil?",
+    "write",
+    "puts",
+    "print",
+    "result",
+    "reason",
+    "exit_value",
+    "status",
+    "main",
+    "__id__",
+    "object_id",
+    "superclass",
+    "private",
+    "public",
+    "protected",
+    "module_function",
+    "private_constant",
+    "define_method",
+    "instance_variable_get",
+    "==",
+    "!=",
+    "!",
+    "===",
+    "=~",
+    "!~",
+    "<=>",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "**",
+    "<<",
+    ">>",
+    "&",
+    "|",
+    "^",
+    "~",
+    "+@",
+    "-@",
+    "[]",
+    "[]=",
+    "deconstruct",
+    "deconstruct_keys",
+    "@message",
+    "$$stderr",
+    "$$stdout",
+    "$$!",
+    "$$@",
+    "$$0",
+    "empty?",
+    "include?",
+    "nan?",
+]
+
+/// Object ids of classes and modules, such as `Cls.STRING`.
+@derive(Copy)
+pub struct Cls {}
+
+pub const Cls.BASIC_OBJECT: u32 = 0
+pub const Cls.OBJECT: u32 = 1
+pub const Cls.MODULE: u32 = 2
+pub const Cls.CLASS: u32 = 3
+pub const Cls.KERNEL: u32 = 4
+pub const Cls.COMPARABLE: u32 = 5
+pub const Cls.ENUMERABLE: u32 = 6
+pub const Cls.NIL_CLASS: u32 = 7
+pub const Cls.TRUE_CLASS: u32 = 8
+pub const Cls.FALSE_CLASS: u32 = 9
+pub const Cls.NUMERIC: u32 = 10
+pub const Cls.INTEGER: u32 = 11
+pub const Cls.FLOAT: u32 = 12
+pub const Cls.RATIONAL: u32 = 13
+pub const Cls.COMPLEX: u32 = 14
+pub const Cls.STRING: u32 = 15
+pub const Cls.SYMBOL: u32 = 16
+pub const Cls.ARRAY: u32 = 17
+pub const Cls.HASH: u32 = 18
+pub const Cls.RANGE: u32 = 19
+pub const Cls.PROC: u32 = 20
+pub const Cls.METHOD: u32 = 21
+pub const Cls.UNBOUND_METHOD: u32 = 22
+pub const Cls.BINDING: u32 = 23
+pub const Cls.EXCEPTION: u32 = 24
+pub const Cls.IO: u32 = 25
+pub const Cls.STRUCT: u32 = 26
+pub const Cls.ENUMERATOR: u32 = 27
+pub const Cls.TIME: u32 = 28
+pub const Cls.RANDOM: u32 = 29
+pub const Cls.MATH: u32 = 30
+pub const Cls.PROCESS: u32 = 31
+pub const Cls.GC: u32 = 32
+pub const Cls.OBJECT_SPACE: u32 = 33
+pub const Cls.SIGNAL: u32 = 34
+pub const Cls.MARSHAL: u32 = 35
+pub const Cls.WARNING: u32 = 36
+pub const Cls.ERRNO: u32 = 37
+pub const Cls.PRIMITIVE: u32 = 38
+pub const Cls.NO_MEMORY_ERROR: u32 = 39
+pub const Cls.SCRIPT_ERROR: u32 = 40
+pub const Cls.SECURITY_ERROR: u32 = 41
+pub const Cls.SIGNAL_EXCEPTION: u32 = 42
+pub const Cls.STANDARD_ERROR: u32 = 43
+pub const Cls.SYSTEM_EXIT: u32 = 44
+pub const Cls.SYSTEM_STACK_ERROR: u32 = 45
+pub const Cls.LOAD_ERROR: u32 = 46
+pub const Cls.NOT_IMPLEMENTED_ERROR: u32 = 47
+pub const Cls.SYNTAX_ERROR: u32 = 48
+pub const Cls.INTERRUPT: u32 = 49
+pub const Cls.ARGUMENT_ERROR: u32 = 50
+pub const Cls.ENCODING_ERROR: u32 = 51
+pub const Cls.FIBER_ERROR: u32 = 52
+pub const Cls.IO_ERROR: u32 = 53
+pub const Cls.INDEX_ERROR: u32 = 54
+pub const Cls.LOCAL_JUMP_ERROR: u32 = 55
+pub const Cls.NAME_ERROR: u32 = 56
+pub const Cls.RANGE_ERROR: u32 = 57
+pub const Cls.REGEXP_ERROR: u32 = 58
+pub const Cls.RUNTIME_ERROR: u32 = 59
+pub const Cls.THREAD_ERROR: u32 = 60
+pub const Cls.TYPE_ERROR: u32 = 61
+pub const Cls.ZERO_DIVISION_ERROR: u32 = 62
+pub const Cls.UNCAUGHT_THROW_ERROR: u32 = 63
+pub const Cls.EOF_ERROR: u32 = 64
+pub const Cls.KEY_ERROR: u32 = 65
+pub const Cls.STOP_ITERATION: u32 = 66
+pub const Cls.CLOSED_QUEUE_ERROR: u32 = 67
+pub const Cls.NO_METHOD_ERROR: u32 = 68
+pub const Cls.FLOAT_DOMAIN_ERROR: u32 = 69
+pub const Cls.FROZEN_ERROR: u32 = 70
+pub const Cls.NO_MATCHING_PATTERN_ERROR: u32 = 71
+pub const Cls.NO_MATCHING_PATTERN_KEY_ERROR: u32 = 72
+pub const Cls.ABSTRACT_METHOD_ERROR: u32 = 73
+
+pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false }
+
+priv const KNOWN_CLASSES: [KnownClass; 74] = [
+    KnownClass { name: "BasicObject" },
+    KnownClass { name: "Object", superclass: Cls.BASIC_OBJECT },
+    KnownClass { name: "Module", superclass: Cls.OBJECT },
+    KnownClass { name: "Class", superclass: Cls.MODULE },
+    KnownClass { name: "Kernel", module: true },
+    KnownClass { name: "Comparable", module: true },
+    KnownClass { name: "Enumerable", module: true },
+    KnownClass { name: "NilClass", superclass: Cls.OBJECT },
+    KnownClass { name: "TrueClass", superclass: Cls.OBJECT },
+    KnownClass { name: "FalseClass", superclass: Cls.OBJECT },
+    KnownClass { name: "Numeric", superclass: Cls.OBJECT },
+    KnownClass { name: "Integer", superclass: Cls.NUMERIC },
+    KnownClass { name: "Float", superclass: Cls.NUMERIC },
+    KnownClass { name: "Rational", superclass: Cls.NUMERIC },
+    KnownClass { name: "Complex", superclass: Cls.NUMERIC },
+    KnownClass { name: "String", superclass: Cls.OBJECT },
+    KnownClass { name: "Symbol", superclass: Cls.OBJECT },
+    KnownClass { name: "Array", superclass: Cls.OBJECT },
+    KnownClass { name: "Hash", superclass: Cls.OBJECT },
+    KnownClass { name: "Range", superclass: Cls.OBJECT },
+    KnownClass { name: "Proc", superclass: Cls.OBJECT },
+    KnownClass { name: "Method", superclass: Cls.OBJECT },
+    KnownClass { name: "UnboundMethod", superclass: Cls.OBJECT },
+    KnownClass { name: "Binding", superclass: Cls.OBJECT },
+    KnownClass { name: "Exception", superclass: Cls.OBJECT },
+    KnownClass { name: "IO", superclass: Cls.OBJECT },
+    KnownClass { name: "Struct", superclass: Cls.OBJECT },
+    KnownClass { name: "Enumerator", superclass: Cls.OBJECT },
+    KnownClass { name: "Time", superclass: Cls.OBJECT },
+    KnownClass { name: "Random", superclass: Cls.OBJECT },
+    KnownClass { name: "Math", module: true },
+    KnownClass { name: "Process", module: true },
+    KnownClass { name: "GC", module: true },
+    KnownClass { name: "ObjectSpace", module: true },
+    KnownClass { name: "Signal", module: true },
+    KnownClass { name: "Marshal", module: true },
+    KnownClass { name: "Warning", module: true },
+    KnownClass { name: "Errno", module: true },
+    KnownClass { name: "Primitive", module: true },
+    KnownClass { name: "NoMemoryError", superclass: Cls.EXCEPTION },
+    KnownClass { name: "ScriptError", superclass: Cls.EXCEPTION },
+    KnownClass { name: "SecurityError", superclass: Cls.EXCEPTION },
+    KnownClass { name: "SignalException", superclass: Cls.EXCEPTION },
+    KnownClass { name: "StandardError", superclass: Cls.EXCEPTION },
+    KnownClass { name: "SystemExit", superclass: Cls.EXCEPTION },
+    KnownClass { name: "SystemStackError", superclass: Cls.EXCEPTION },
+    KnownClass { name: "LoadError", superclass: Cls.SCRIPT_ERROR },
+    KnownClass { name: "NotImplementedError", superclass: Cls.SCRIPT_ERROR },
+    KnownClass { name: "SyntaxError", superclass: Cls.SCRIPT_ERROR },
+    KnownClass { name: "Interrupt", superclass: Cls.SIGNAL_EXCEPTION },
+    KnownClass { name: "ArgumentError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "EncodingError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "FiberError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "IOError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "IndexError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "LocalJumpError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "NameError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "RangeError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "RegexpError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "RuntimeError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "ThreadError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "TypeError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "ZeroDivisionError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "UncaughtThrowError", superclass: Cls.ARGUMENT_ERROR },
+    KnownClass { name: "EOFError", superclass: Cls.IO_ERROR },
+    KnownClass { name: "KeyError", superclass: Cls.INDEX_ERROR },
+    KnownClass { name: "StopIteration", superclass: Cls.INDEX_ERROR },
+    KnownClass { name: "ClosedQueueError", superclass: Cls.STOP_ITERATION },
+    KnownClass { name: "NoMethodError", superclass: Cls.NAME_ERROR },
+    KnownClass { name: "FloatDomainError", superclass: Cls.RANGE_ERROR },
+    KnownClass { name: "FrozenError", superclass: Cls.RUNTIME_ERROR },
+    KnownClass { name: "NoMatchingPatternError", superclass: Cls.STANDARD_ERROR },
+    KnownClass { name: "NoMatchingPatternKeyError", superclass: Cls.NO_MATCHING_PATTERN_ERROR },
+    KnownClass { name: "AbstractMethodError", superclass: Cls.SCRIPT_ERROR },
+]

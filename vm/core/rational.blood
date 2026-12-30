@@ -1,0 +1,200 @@
+/// `Rational` and `Complex`, as far as literals need them.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum RationalFn {
+    Add, Sub, Mul, Div, Mod, Pow, Negate, Equal, Order(IntegerFn), Compare, Hash, ToS, Inspect, Numerator, Denominator, ToI, ToF, ToR, Floor
+    Ceil, Round, Abs, Coerce, Make
+}
+
+pub fn RationalFn.define(mut vm: Vm) {
+    let c = Cls.RATIONAL
+    vm.def(c, "+", .Rational(.Add), 1, 1)
+    vm.def(c, "-", .Rational(.Sub), 1, 1)
+    vm.def(c, "*", .Rational(.Mul), 1, 1)
+    vm.def(c, "/", .Rational(.Div), 1, 1)
+    vm.def(c, "quo", .Rational(.Div), 1, 1)
+    vm.def(c, "%", .Rational(.Mod), 1, 1)
+    vm.def(c, "**", .Rational(.Pow), 1, 1)
+    vm.def(c, "-@", .Rational(.Negate), 0, 0)
+    vm.def(c, "==", .Rational(.Equal), 1, 1)
+    vm.def(c, "<", .Rational(.Order(.Lt)), 1, 1)
+    vm.def(c, "<=", .Rational(.Order(.Le)), 1, 1)
+    vm.def(c, ">", .Rational(.Order(.Gt)), 1, 1)
+    vm.def(c, ">=", .Rational(.Order(.Ge)), 1, 1)
+    vm.def(c, "<=>", .Rational(.Compare), 1, 1)
+    vm.def(c, "hash", .Rational(.Hash), 0, 0)
+    vm.def(c, "to_s", .Rational(.ToS), 0, 0)
+    vm.def(c, "inspect", .Rational(.Inspect), 0, 0)
+    vm.def(c, "numerator", .Rational(.Numerator), 0, 0)
+    vm.def(c, "denominator", .Rational(.Denominator), 0, 0)
+    vm.def(Cls.INTEGER, "numerator", .Rational(.Numerator), 0, 0)
+    vm.def(Cls.INTEGER, "denominator", .Rational(.Denominator), 0, 0)
+    vm.def(c, "to_i", .Rational(.ToI), 0, 0)
+    vm.def(c, "truncate", .Rational(.ToI), 0, 0)
+    vm.def(c, "to_f", .Rational(.ToF), 0, 0)
+    vm.def(c, "to_r", .Rational(.ToR), 0, 0)
+    vm.def(c, "floor", .Rational(.Floor), 0, 0)
+    vm.def(c, "ceil", .Rational(.Ceil), 0, 0)
+    vm.def(c, "round", .Rational(.Round), 0, 0)
+    vm.def(c, "abs", .Rational(.Abs), 0, 0)
+    vm.def(c, "coerce", .Rational(.Coerce), 1, 1)
+    vm.function("Rational", .Rational(.Make), 1, 2)
+}
+
+pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let other = vm.arg(args, 0)
+    let (n, d) = vm.ratio(me)
+    match f {
+        .Add => vm.number_arith(.Add, me, other, Id.ADD)?,
+        .Sub => vm.number_arith(.Sub, me, other, Id.SUB)?,
+        .Mul => vm.number_arith(.Mul, me, other, Id.MUL)?,
+        .Div => vm.number_arith(.Div, me, other, Id.DIV)?,
+        .Mod => vm.number_arith(.Mod, me, other, Id.MOD)?,
+        .Pow => vm.number_pow(me, other)?,
+        .Negate => vm.heap.new_rational(vm.int_arith(.Sub, .Int(0), n)?, d),
+        .Equal => {
+            if vm.is_real(other) { return Val.bool(vm.real_compare(me, other)? is .Some(.Equal)) }
+            Val.bool(other is .Obj(_) && !(vm.heap.body(other) is .String(_)) && vm.call(other, Id.EQ, [me])?.truthy())
+        },
+        .Order(which) => vm.number_order(which, me, other)?,
+        .Compare => {
+            if vm.is_real(other) { return order_value(vm.real_compare(me, other)?) }
+            vm.coerced(me, other, Id.CMP, false)?
+        },
+        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
+        .ToS => vm.new_str("${vm.int_text(n, 10)}/${vm.int_text(d, 10)}"),
+        .Inspect => vm.new_str("(${vm.int_text(n, 10)}/${vm.int_text(d, 10)})"),
+        .Numerator => n,
+        .Denominator => d,
+        .ToI => {
+            let q = vm.int_arith(.Div, n, d)?
+            let below = vm.int_compare(n, .Int(0)) is .Less && !(vm.int_arith(.Mod, n, d)? is .Int(0))
+            if below { vm.int_arith(.Add, q, .Int(1))? } else { q }
+        },
+        .ToF => .Flo(vm.real_to_float(me)),
+        .ToR => me,
+        .Floor => vm.int_arith(.Div, n, d)?,
+        .Ceil => vm.int_arith(.Sub, .Int(0), vm.int_arith(.Div, vm.int_arith(.Sub, .Int(0), n)?, d)?)?,
+        .Round => {
+            // Halves go away from zero.
+            let negative = vm.int_compare(n, .Int(0)) is .Less
+            let size = if negative { vm.int_arith(.Sub, .Int(0), n)? } else { n }
+            let twice = vm.int_arith(.Add, vm.int_arith(.Mul, size, .Int(2))?, d)?
+            let q = vm.int_arith(.Div, twice, vm.int_arith(.Mul, d, .Int(2))?)?
+            if negative { vm.int_arith(.Sub, .Int(0), q)? } else { q }
+        },
+        .Abs => if vm.int_compare(n, .Int(0)) is .Less { vm.heap.new_rational(vm.int_arith(.Sub, .Int(0), n)?, d) } else { me },
+        .Coerce => {
+            if vm.is_integer(other) { return vm.new_array([vm.heap.new_rational(other, .Int(1)), me]) }
+            if other is .Flo(_) { return vm.new_array([other, .Flo(vm.real_to_float(me))]) }
+            vm.new_array([other, me])
+        },
+        .Make => {
+            let bottom = if args.count > 1 { vm.arg(args, 1) } else { Val.Int(1) }
+            let top = exact(mut vm, other)?
+            vm.ratio_arith(.Div, top, exact(mut vm, bottom)?)?
+        },
+    }
+}
+
+priv fn exact(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if v is .Flo(_) { return vm.call(v, vm.symbols.intern("to_r"), [])? }
+    if vm.is_real(v) { return v }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Rational")
+}
+
+@derive(Copy)
+pub enum ComplexFn { Add, Sub, Mul, Div, Negate, Equal, Hash, ToS, Inspect, Real, Imaginary, Coerce, Make }
+
+pub fn ComplexFn.define(mut vm: Vm) {
+    let c = Cls.COMPLEX
+    vm.def(c, "+", .Complex(.Add), 1, 1)
+    vm.def(c, "-", .Complex(.Sub), 1, 1)
+    vm.def(c, "*", .Complex(.Mul), 1, 1)
+    vm.def(c, "/", .Complex(.Div), 1, 1)
+    vm.def(c, "-@", .Complex(.Negate), 0, 0)
+    vm.def(c, "==", .Complex(.Equal), 1, 1)
+    vm.def(c, "hash", .Complex(.Hash), 0, 0)
+    vm.def(c, "to_s", .Complex(.ToS), 0, 0)
+    vm.def(c, "inspect", .Complex(.Inspect), 0, 0)
+    vm.def(c, "real", .Complex(.Real), 0, 0)
+    vm.def(c, "imaginary", .Complex(.Imaginary), 0, 0)
+    vm.def(c, "imag", .Complex(.Imaginary), 0, 0)
+    vm.def(c, "coerce", .Complex(.Coerce), 1, 1)
+    vm.function("Complex", .Complex(.Make), 1, 2)
+}
+
+pub fn ComplexFn.run(f: ComplexFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let other = vm.arg(args, 0)
+    let a = parts(vm, me)
+    let b = parts(vm, other)
+    let fits = vm.is_real(other) || vm.heap.body(other) is .Complex(_)
+    match f {
+        .Add | .Sub => {
+            let op: Arith = if f is .Add { .Add } else { .Sub }
+            let name = if f is .Add { Id.ADD } else { Id.SUB }
+            if !fits { return vm.coerced(me, other, name, true)? }
+            let real = vm.number_arith(op, a.first, b.first, name)?
+            vm.root(real)
+            vm.heap.new_complex(real, vm.number_arith(op, a.second, b.second, name)?)
+        },
+        .Mul => {
+            if !fits { return vm.coerced(me, other, Id.MUL, true)? }
+            multiply(mut vm, a, b)?
+        },
+        .Div => {
+            if !fits { return vm.coerced(me, other, Id.DIV, true)? }
+            // Times the conjugate, over the square of the size.
+            let conjugate = RPair { first: b.first, second: vm.number_arith(.Sub, .Int(0), b.second, Id.SUB)? }
+            let top = parts(vm, multiply(mut vm, a, conjugate)?)
+            let size = vm.number_arith(
+                .Add, vm.number_arith(.Mul, b.first, b.first, Id.MUL)?, vm.number_arith(.Mul, b.second, b.second, Id.MUL)?, Id.ADD,
+            )?
+            let real = quotient(mut vm, top.first, size)?
+            vm.heap.new_complex(real, quotient(mut vm, top.second, size)?)
+        },
+        .Negate => vm.heap.new_complex(vm.number_arith(.Sub, .Int(0), a.first, Id.SUB)?, vm.number_arith(.Sub, .Int(0), a.second, Id.SUB)?),
+        .Equal => Val.bool(fits && vm.real_compare(a.first, b.first)? is .Some(.Equal) && vm.real_compare(a.second, b.second)? is .Some(.Equal)),
+        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
+        .ToS => vm.new_str(complex_text(vm, a)),
+        .Inspect => vm.new_str("(${complex_text(vm, a)})"),
+        .Real => a.first,
+        .Imaginary => a.second,
+        .Coerce => vm.new_array([if vm.is_real(other) { vm.heap.new_complex(other, .Int(0)) } else { other }, me]),
+        .Make => vm.heap.new_complex(other, if args.count > 1 { vm.arg(args, 1) } else { .Int(0) }),
+    }
+}
+
+priv fn parts(vm: Vm, v: Val) -> RPair {
+    if vm.heap.body(v) is .Complex(p) { vm.heap.pairs[p] } else { RPair { first: v, second: .Int(0) } }
+}
+
+priv fn multiply(mut vm: Vm, a: RPair, b: RPair) -> Val needs { Host } fails { Unwind } {
+    let real = vm.number_arith(.Sub, vm.number_arith(.Mul, a.first, b.first, Id.MUL)?, vm.number_arith(.Mul, a.second, b.second, Id.MUL)?, Id.SUB)?
+    let imaginary = vm.number_arith(.Add, vm.number_arith(.Mul, a.first, b.second, Id.MUL)?, vm.number_arith(.Mul, a.second, b.first, Id.MUL)?, Id.ADD)?
+    vm.heap.new_complex(real, imaginary)
+}
+
+/// `a / b` without rounding.
+priv fn quotient(mut vm: Vm, a: Val, b: Val) -> Val fails { Unwind } {
+    if a is .Flo(_) || b is .Flo(_) { return .Flo(vm.real_to_float(a) / vm.real_to_float(b)) }
+    vm.ratio_arith(.Div, a, b)?
+}
+
+priv fn complex_text(vm: Vm, p: RPair) -> str {
+    let real = real_text(vm, p.first)
+    let imaginary = real_text(vm, p.second)
+    let sign = if imaginary.starts_with("-") { "" } else { "+" }
+    let star = if p.second is .Flo(f) && !f.is_finite() { "*" } else { "" }
+    "$real$sign$imaginary${star}i"
+}
+
+priv fn real_text(vm: Vm, v: Val) -> str {
+    if v is .Flo(f) { return float_text(f) }
+    if vm.heap.body(v) is .Rational(p) { return "${vm.int_text(vm.heap.pairs[p].first, 10)}/${vm.int_text(vm.heap.pairs[p].second, 10)}" }
+    vm.int_text(v, 10)
+}

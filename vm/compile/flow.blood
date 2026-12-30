@@ -1,0 +1,399 @@
+/// Compiles loops, jumps out of them, and `rescue` and `ensure`.
+///
+/// An `ensure` body is compiled once. Every way into it leaves two values at the depth where the
+/// protected part began: the value on its way out, and where to go on, as a position in the code or
+/// a `Pending` object that holds an unwind. `EnsureEnd` reads the second one.
+namespace ruby.vm
+
+pub fn Gen.loop_node(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, predicate: ruby.syntax.NodeId,
+    body: Option<ruby.syntax.NodeId>, on: bool, want: bool,
+) fails { TooDeep } {
+    let depth = g.unit.depth
+    let next = g.label()
+    let stop = g.label()
+    let again = g.label()
+    // `begin ... end while x` runs the body first.
+    if !t.tree.flags(id).has(ruby.syntax.LoopFlags.BEGIN_MODIFIER) { g.emit(.Jump(next)) }
+    g.bind(again)
+    g.emit(.Safepoint)
+    g.unit.controls.push(.Loop { depth, next, stop, again, want })
+    g.maybe(mut vm, t, body, false)?
+    g.bind(next)
+    g.at_node(t, predicate)
+    g.branch(mut vm, t, predicate, again, on)?
+    g.pop_control()
+    g.constant(.Nil, want)
+    g.bind(stop)
+}
+
+priv fn Gen.pop_control(mut g: Gen) { g.unit.controls.truncate(g.unit.controls.len() - 1) }
+
+/// The innermost loop's place among the controls, if the jump is inside one.
+priv fn Gen.loop_control(g: Gen) -> Option<u64> {
+    let i = g.unit.controls.len()
+    while i > 0 {
+        i -= 1
+        if g.unit.controls[i] is .Loop { .. } { return .Some(i) }
+    }
+    .None
+}
+
+/// The value of `break`, `next` or `return`: `nil`, the argument, or an array of the arguments.
+priv fn Gen.jump_value(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>) fails { TooDeep } {
+    let .Some(id) = arguments else {
+        g.push(.Nil)
+        return
+    }
+    let .ArgumentsNode(n) = t.tree.node(id) else { return }
+    let list = t.tree.nodes(n.arguments)
+    if list.len() == 1 && !(t.tree.node(list[0]) is .SplatNode(_)) {
+        if t.tree.node(list[0]) is .KeywordHashNode(k) { g.hash(mut vm, t, k.elements)? } else { g.expr(mut vm, t, list[0], true)? }
+        return
+    }
+    g.array(mut vm, t, list)?
+}
+
+/// After a jump nothing runs, but the code around it counts on a value.
+priv fn Gen.after_jump(mut g: Gen, depth: u32, want: bool) {
+    g.left()
+    g.unit.depth = depth + (if want { 1u32 } else { 0 })
+}
+
+pub fn Gen.break_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    g.jump_value(mut vm, t, arguments)?
+    g.jump(mut vm, .Break)
+    g.after_jump(depth, want)
+}
+
+pub fn Gen.next_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    g.jump_value(mut vm, t, arguments)?
+    g.jump(mut vm, .Next)
+    g.after_jump(depth, want)
+}
+
+pub fn Gen.redo_node(mut g: Gen, mut vm: Vm, want: bool) {
+    let depth = g.unit.depth
+    g.push(.Nil)
+    g.jump(mut vm, .Redo)
+    g.after_jump(depth, want)
+}
+
+/// Leaves the innermost loop or block, or this round of it, with the top value.
+priv fn Gen.jump(mut g: Gen, mut vm: Vm, kind: ExitKind) {
+    if g.loop_control() is .Some(at) && g.unit.controls[at] is .Loop { depth: base, next, stop, again, want: wanted } {
+        g.leave(at)
+        if kind is .Break && wanted { g.trim(base) } else { g.cut(base) }
+        g.emit(.Jump(match kind { .Break => stop, .Next => next, .Redo => again }))
+        return
+    }
+    if g.unit.kind is .Class {
+        // The loop is outside this class body: the code around it finishes the job.
+        vm.pads.push(Pad { pc: 0, depth: 0 })
+        let pad = vm.pads.len().to_u32() - 1
+        g.unit.exits.push(Exit { kind, pad })
+        g.emit(.LeaveBody(pad))
+        return
+    }
+    match kind {
+        // Unwinds, which runs the `ensure` bodies in this block too.
+        .Break => g.emit(.BreakOuter),
+        .Next => {
+            g.leave(0)
+            g.emit(.Ret)
+        },
+        .Redo => {
+            g.leave(0)
+            g.cut(0)
+            g.emit(.Jump(g.unit.again))
+        },
+    }
+}
+
+/// Emits `op`, which runs the class body just compiled, and the places where `break` and the like
+/// in it arrive.
+pub fn Gen.run_body(mut g: Gen, mut vm: Vm, op: Op) {
+    g.emit(op)
+    let exits = std.mem.take(mut g.exits)
+    if exits.is_empty() { return }
+    let depth = g.unit.depth
+    let over = g.label()
+    g.emit(.Jump(over))
+    for e in exits {
+        let label = g.label()
+        g.bind(label)
+        g.unit.pads.push(LandingPad { pad: e.pad, label, depth: depth - 1 })
+        g.unit.depth = depth
+        g.jump(mut vm, e.kind)
+        g.left()
+    }
+    g.bind(over)
+    g.unit.depth = depth
+}
+
+pub fn Gen.return_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    g.jump_value(mut vm, t, arguments)?
+    if g.unit.kind is .Block {
+        // Unwinds, because the blocks around this one can have `ensure` bodies.
+        g.emit(.ReturnOuter)
+    } else {
+        g.leave(0)
+        g.emit(.Ret)
+    }
+    g.after_jump(depth, want)
+}
+
+pub fn Gen.retry_node(mut g: Gen, want: bool) {
+    let depth = g.unit.depth
+    let at = g.unit.controls.len()
+    while at > 0 {
+        at -= 1
+        if g.unit.controls[at] is .Rescue { depth: base, start } {
+            g.push(.Nil)
+            g.leave(at)
+            g.cut(base)
+            g.emit(.Jump(start))
+            break
+        }
+    }
+    g.after_jump(depth, want)
+}
+
+pub fn Gen.begin_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.BeginNode, want: bool) fails { TooDeep } {
+    let .Some(clause) = n.ensure_clause else {
+        g.rescue_part(mut vm, t, n, want)?
+        return
+    }
+    let .EnsureNode(ensure_node) = t.tree.node(clause) else { return }
+    let depth = g.unit.depth
+    let body = g.label()
+    let after = g.label()
+    let start = g.here()
+    let control = g.unit.controls.len().to_u32()
+    g.unit.controls.push(.Ensure { depth, body })
+    g.rescue_part(mut vm, t, n, true)?
+    g.pop_control()
+    g.catch_range(start, g.here(), body, depth, .Ensure, control)
+    g.unit.pcs.push(g.here())
+    g.push(.Int(after.to_i32()))
+    g.bind(body)
+    g.unit.controls.push(.EnsureBody { depth })
+    g.maybe(mut vm, t, ensure_node.statements, false)?
+    g.pop_control()
+    g.take(.EnsureEnd, 1)
+    g.bind(after)
+    g.drop_unless(want)
+}
+
+/// The part of a `begin` before `ensure`: body, `rescue` clauses, `else`.
+priv fn Gen.rescue_part(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.BeginNode, want: bool) fails { TooDeep } {
+    let .Some(first) = n.rescue_clause else {
+        // An `else` without `rescue` is a syntax error, so there is only the body.
+        g.maybe(mut vm, t, n.statements, want)?
+        return
+    }
+    let depth = g.unit.depth
+    let start = g.label()
+    let handler = g.label()
+    let done = g.label()
+    g.bind(start)
+    let from = g.here()
+    g.maybe(mut vm, t, n.statements, want && n.else_clause is .None)?
+    g.catch_range(from, g.here(), handler, depth, .Rescue, NONE)
+    if n.else_clause is .Some(e) { g.expr(mut vm, t, e, want)? }
+    g.emit(.Jump(done))
+
+    // The earlier `$!` and the exception.
+    g.bind(handler)
+    g.unit.depth = depth + 2
+    g.unit.controls.push(.Rescue { depth, start })
+    let clause: Option<ruby.syntax.NodeId> = .Some(first)
+    while clause is .Some(id) && t.tree.node(id) is .RescueNode(r) {
+        g.at_node(t, id)
+        let body = g.label()
+        let next = g.label()
+        let classes = t.tree.nodes(r.exceptions)
+        if classes.is_empty() {
+            g.literal(mut vm, .Obj(Cls.STANDARD_ERROR))
+            g.rescue_match(mut vm, body, false)
+        }
+        for class in classes {
+            if t.tree.node(class) is .SplatNode(s) {
+                g.splat_value(mut vm, t, s)?
+                g.rescue_match(mut vm, body, true)
+            } else {
+                g.expr(mut vm, t, class, true)?
+                g.rescue_match(mut vm, body, false)
+            }
+        }
+        g.emit(.Jump(next))
+        g.bind(body)
+        if r.reference is .Some(target) {
+            g.emit(.Dup)
+            g.unit.depth += 1
+            g.assign(mut vm, t, target)?
+        }
+        g.maybe(mut vm, t, r.statements, true)?
+        g.emit(.RescueEnd(depth))
+        g.unit.depth = depth + 1
+        g.drop_unless(want)
+        g.emit(.Jump(done))
+        g.bind(next)
+        g.unit.depth = depth + 2
+        clause = r.subsequent
+    }
+    g.emit(.Reraise(depth))
+    g.pop_control()
+    g.bind(done)
+    g.unit.depth = depth + (if want { 1u32 } else { 0 })
+}
+
+/// Goes to `body` when the exception below the top matches the class or list on top.
+pub fn Gen.rescue_match(mut g: Gen, mut vm: Vm, body: u32, list: bool) {
+    let site = g.site(mut vm, Site { name: Id.CASE_EQ, argc: 1, flags: Call.OWN })
+    g.emit(if list { .RescueMatchAny(site) } else { .RescueMatch(site) })
+    g.take(.JumpIf(body), 1)
+}
+
+pub fn Gen.rescue_modifier(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.RescueModifierNode, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    let start = g.label()
+    let handler = g.label()
+    let body = g.label()
+    let done = g.label()
+    g.bind(start)
+    let from = g.here()
+    g.expr(mut vm, t, n.expression, want)?
+    g.catch_range(from, g.here(), handler, depth, .Rescue, NONE)
+    g.emit(.Jump(done))
+    g.bind(handler)
+    g.unit.depth = depth + 2
+    g.unit.controls.push(.Rescue { depth, start })
+    g.literal(mut vm, .Obj(Cls.STANDARD_ERROR))
+    g.rescue_match(mut vm, body, false)
+    g.emit(.Reraise(depth))
+    g.bind(body)
+    g.expr(mut vm, t, n.rescue_expression, true)?
+    g.emit(.RescueEnd(depth))
+    g.unit.depth = depth + 1
+    g.drop_unless(want)
+    g.pop_control()
+    g.bind(done)
+}
+
+/// Pushes the text `defined?` gives, or `nil`.
+pub fn Gen.defined(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId) fails { TooDeep } {
+    let depth = g.unit.depth
+    let no = g.label()
+    let done = g.label()
+    let from = g.here()
+    let text = g.defined_check(mut vm, t, id, no)?
+    let to = g.here()
+    let s = vm.new_str(text)
+    vm.heap.freeze(s)
+    g.literal(mut vm, s)
+    g.emit(.Jump(done))
+    if to > from { g.catch_range(from, to, no, depth, .Quiet, NONE) }
+    g.bind(no)
+    g.unit.depth = depth
+    g.push(.Nil)
+    g.bind(done)
+}
+
+/// Goes to `no` unless `id` is defined. Returns what to call it.
+priv fn Gen.defined_check(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, no: u32) -> str fails { TooDeep } {
+    match t.tree.node(id) {
+        .NilNode => "nil",
+        .SelfNode => "self",
+        .TrueNode => "true",
+        .FalseNode => "false",
+        .LocalVariableReadNode(_) | .ItLocalVariableReadNode => "local-variable",
+        .ParenthesesNode(n) => {
+            let .Some(b) = n.body else { return "nil" }
+            if t.tree.node(b) is .StatementsNode(s) && s.body.len() == 1 { return g.defined_check(mut vm, t, t.tree.nodes(s.body)[0], no)? }
+            "expression"
+        },
+        .InstanceVariableReadNode(n) => {
+            g.defined_name(.Ivar, g.name(n.name), no)
+            "instance-variable"
+        },
+        .GlobalVariableReadNode(n) => {
+            g.defined_name(.Global, g.name(n.name), no)
+            "global-variable"
+        },
+        .ClassVariableReadNode(n) => {
+            g.defined_name(.Cvar, g.name(n.name), no)
+            "class variable"
+        },
+        .ConstantReadNode(n) => {
+            g.defined_name(.Const, g.name(n.name), no)
+            "constant"
+        },
+        .ConstantPathNode(n) => {
+            if n.parent is .Some(p) {
+                let _ = g.defined_check(mut vm, t, p, no)?
+                g.expr(mut vm, t, p, true)?
+            } else {
+                g.literal(mut vm, .Obj(Cls.OBJECT))
+            }
+            if n.name is .Some(name) { g.emit(.DefinedConstIn(g.name(name))) }
+            g.take(.JumpUnless(no), 1)
+            "constant"
+        },
+        .CallNode(n) => {
+            g.defined_arguments(mut vm, t, n.arguments, no)?
+            if n.receiver is .Some(r) {
+                let _ = g.defined_check(mut vm, t, r, no)?
+                g.expr(mut vm, t, r, true)?
+                g.emit(.DefinedCall { name: g.name(n.name), own: false })
+            } else {
+                g.push(.SelfVal)
+                g.emit(.DefinedCall { name: g.name(n.name), own: true })
+            }
+            g.take(.JumpUnless(no), 1)
+            "method"
+        },
+        .YieldNode(n) => {
+            g.defined_arguments(mut vm, t, n.arguments, no)?
+            g.defined_name(.Yield, 0, no)
+            "yield"
+        },
+        .SuperNode(n) => {
+            g.defined_arguments(mut vm, t, n.arguments, no)?
+            g.defined_name(.Super, 0, no)
+            "super"
+        },
+        .ForwardingSuperNode(_) => {
+            g.defined_name(.Super, 0, no)
+            "super"
+        },
+        .LocalVariableWriteNode(_) | .LocalVariableOrWriteNode(_) | .LocalVariableAndWriteNode(_) | .LocalVariableOperatorWriteNode(_)
+            | .InstanceVariableWriteNode(_) | .InstanceVariableOrWriteNode(_) | .InstanceVariableAndWriteNode(_)
+            | .InstanceVariableOperatorWriteNode(_) | .GlobalVariableWriteNode(_) | .GlobalVariableOrWriteNode(_)
+            | .GlobalVariableAndWriteNode(_) | .GlobalVariableOperatorWriteNode(_) | .ClassVariableWriteNode(_)
+            | .ClassVariableOrWriteNode(_) | .ClassVariableAndWriteNode(_) | .ClassVariableOperatorWriteNode(_)
+            | .ConstantWriteNode(_) | .ConstantOrWriteNode(_) | .ConstantAndWriteNode(_) | .ConstantOperatorWriteNode(_)
+            | .ConstantPathWriteNode(_) | .ConstantPathOrWriteNode(_) | .ConstantPathAndWriteNode(_) | .ConstantPathOperatorWriteNode(_)
+            | .MultiWriteNode(_) | .CallOrWriteNode(_) | .CallAndWriteNode(_) | .CallOperatorWriteNode(_) | .IndexOrWriteNode(_)
+            | .IndexAndWriteNode(_) | .IndexOperatorWriteNode(_) => "assignment",
+        .ArrayNode(n) => {
+            for e in t.tree.nodes(n.elements) { let _ = g.defined_check(mut vm, t, e, no)? }
+            "expression"
+        },
+        _ => "expression",
+    }
+}
+
+pub fn Gen.defined_name(mut g: Gen, what: DefinedKind, name: u32, no: u32) {
+    g.push(.Defined { what, name })
+    g.take(.JumpUnless(no), 1)
+}
+
+priv fn Gen.defined_arguments(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, no: u32) fails { TooDeep } {
+    if arguments is .Some(a) && t.tree.node(a) is .ArgumentsNode(n) {
+        for e in t.tree.nodes(n.arguments) { let _ = g.defined_check(mut vm, t, e, no)? }
+    }
+}

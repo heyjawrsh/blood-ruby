@@ -1,0 +1,153 @@
+/// Ruby programs with the output CRuby 4.1.0 gives for them. Each runs twice, the second time with a
+/// collection at every safepoint.
+namespace ruby.cli
+
+/// What a program prints. A failure shows up as the status and standard error.
+priv fn printed(code: str) -> str needs { ruby.syntax.Parser } fails { std.Malformed } {
+    let plain = run_once(code, false)?
+    let stressed = run_once(code, true)?
+    if plain == stressed { plain } else { "without stress: $plain\nwith stress: $stressed" }
+}
+
+priv fn run_once(code: str, gc_stress: bool) -> str needs { ruby.syntax.Parser } fails { std.Malformed } {
+    let command = Command { program: .Inline(std.bytes.of_str(code)), warnings: 0, gc_stress }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let status = run(command)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        if status == 0 { out } else { "$out[status $status] ${std.sys.Stdio.Capture.stderr_text()?}" }
+    }
+}
+
+/// Checks programs that come in pairs with their output.
+priv fn check_programs(cases: [(str, str)]) needs { ruby.syntax.Parser } fails { std.Malformed } {
+    for (code, want) in cases { assert printed(code)? == want }
+}
+
+test "arithmetic moves between small and big integers" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print 9223372036854775807 + 1", "9223372036854775808"),
+            ("print -9223372036854775808 - 1", "-9223372036854775809"),
+            ("print (9223372036854775807 + 1 - 1).equal?(9223372036854775807)", "true"),
+            ("print -9223372036854775808 / -1, ' ', -9223372036854775808 % -1", "9223372036854775808 0"),
+            ("print -7 / 2, ' ', -7 % 3, ' ', 7.remainder(-3), ' ', -7.0 % 3", "-4 2 1 2.0"),
+            ("print 3 ** 50, ' ', 2 ** -2, ' ', (1 << 70) >> 69", "717897987691852588770249 1/4 2"),
+            ("print 2 ** 64 == 2.0 ** 64, 2 ** 53 + 1 == 2.0 ** 53", "truefalse"),
+        ])?
+    }
+}
+
+test "blocks see, change and outlive the variables around them" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("x = 1; 3.times { |i| x += i }; print x", "4"),
+            ("def counter; n = 0; [-> { n += 1 }, -> { n }]; end; a, b = counter; a.(); a.(); print b.()", "2"),
+            ("f = nil; [1, 2].each { |i| f ||= -> { i } }; print f.call", "1"),
+            ("def m; yield 1, [2, 3]; end; m { |a, (b, c), d| print [a, b, c, d] }", "[1, 2, 3, nil]"),
+            ("print [[1, 2], [3, 4]].map { |a, b| a * b }", "[2, 12]"),
+            ("print [[1, 2]].each { |a| print a }.size", "[1, 2]1"),
+            ("p = proc { |a, b = 5, *c, d| [a, b, c, d] }; print p.call(1), p.call([1, 2]), p.call(1, 2, 3, 4)", "[1, 5, [], nil][1, 5, [], 2][1, 2, [3], 4]"),
+            ("print [3, 1].map { it + 1 }, [[1, 2]].map { _1 + _2 }", "[4, 2][3]"),
+        ])?
+    }
+}
+
+test "break, next, redo and return leave the right thing" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [1, 2, 3].each { |x| break x * 10 if x == 2 }", "20"),
+            ("def f; [1, 2].each { |x| return x }; 9; end; print f", "1"),
+            ("def f; yield; 1; end; print f { next 5 }", "1"),
+            ("n = 0; r = 1.times { n += 1; redo if n < 3 }; print n, r", "31"),
+            ("i = 0; r = while true; i += 1; next if i < 3; break i; end; print r", "3"),
+            ("print 1 + (while true; break 2; end)", "3"),
+            ("def f; l = lambda { return 1 }; l.call + 1; end; print f", "2"),
+            ("pr = proc { return 1 }; def f(x) = x.call; begin; def g = proc { return 1 }; f(g); rescue LocalJumpError => e; print e.reason; end", "return"),
+            ("pr = proc { break }; begin; pr.call; rescue LocalJumpError => e; print e.message; end", "break from proc-closure"),
+            ("while true; class A; break; end; end; print 1", "1"),
+        ])?
+    }
+}
+
+test "ensure runs once on every way out" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def f; return 1; ensure; print 'e'; end; print f", "e1"),
+            ("def f; begin; begin; return 1; ensure; print 'a'; end; ensure; print 'b'; end; end; print f", "ab1"),
+            ("def f; [1].each { begin; return 2; ensure; print 'e'; end }; end; print f", "e2"),
+            ("x = [1, 2].each { |i| begin; break i; ensure; print 'e'; end }; print x", "e1"),
+            ("i = 0; while i < 2; begin; i += 1; next; ensure; print i; end; end", "12"),
+            ("def f; begin; raise 'x'; ensure; return 3; end; end; print f, $$!.inspect", "3nil"),
+            ("begin; begin; raise 'a'; ensure; print $$!.message; end; rescue => e; print e.message; end; print $$!.inspect", "aanil"),
+            ("def f; 1; ensure; 2; end; print f", "1"),
+        ])?
+    }
+}
+
+test "rescue finds the clause, and restores the error around it" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; Integer('x'); rescue TypeError, ArgumentError => e; print e.class; else; print 1; ensure; print 2; end", "ArgumentError2"),
+            ("n = 0; begin; n += 1; raise if n < 3; print n; rescue; retry; end", "3"),
+            ("begin; raise 'a'; rescue; begin; raise 'b'; rescue => e; print e.cause.message; end; print $$!.message; end; print $$!.inspect", "aanil"),
+            ("print (raise 'x' rescue 5)", "5"),
+            ("class E < StandardError; def initialize(m = 'mine') = super; end; begin; raise E; rescue => e; print e.message; end", "mine"),
+            ("print catch(:a) { catch(:b) { throw :a, 4 }; 5 }", "4"),
+            ("begin; throw :zz; rescue UncaughtThrowError => e; print e.message; end", "uncaught throw :zz"),
+            ("begin; raise 'x'; rescue *[TypeError, RuntimeError]; print 1; end", "1"),
+        ])?
+    }
+}
+
+test "methods take their arguments in every form" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def f(a, b = 2, *c, d, e:, f: 6, **g, &h) = [a, b, c, d, e, f, g, h&.call]; print f(1, 4, e: 5, z: 7) { 8 }", "[1, 2, [], 4, 5, 6, {z: 7}, 8]"),
+            ("def f(*) = g(*); def g(*a) = a; print f(1, 2)", "[1, 2]"),
+            ("def f(...) = g(...); def g(a, b: 1, &c) = [a, b, c.()]; print f(1, b: 2) { 3 }", "[1, 2, 3]"),
+            ("def f(a) = a; print f(b: 1)", "{b: 1}"),
+            ("def f(a, b) = 1; begin; f(1); rescue ArgumentError => e; print e.message; end", "wrong number of arguments (given 1, expected 2)"),
+            ("def f(a:, b:) = 1; begin; f; rescue ArgumentError => e; print e.message; end", "missing keywords: :a, :b"),
+            ("def f(a: 1) = 1; begin; f(b: 1); rescue ArgumentError => e; print e.message; end", "unknown keyword: :b"),
+            ("a, (b, *c), d = 1, [2, 3, 4], 5; print [a, b, c, d]", "[1, 2, [3, 4], 5]"),
+            ("*a, b = 1, 2, 3; print a, b; h = {}; h[:x], h[:y] = 1, 2; print h", "[1, 2]3{x: 1, y: 2}"),
+        ])?
+    }
+}
+
+test "classes, modules and super" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class A; def f(x) = [x]; end; class B < A; def f(x) = super + [2]; end; print B.new.f(1)", "[1, 2]"),
+            ("module M; def f = 'M' + super; end; class A; def f = 'A'; end; class B < A; include M; def f = 'B' + super; end; print B.new.f, B.ancestors.first(3)", "BMA[B, M, A]"),
+            ("module M; def f = 'M' + super; end; class A; prepend M; def f = 'A'; end; print A.new.f", "MA"),
+            ("class A; def method_missing(n, *a) = [n, a]; def respond_to_missing?(*) = true; end; print A.new.foo(1), A.new.respond_to?(:x)", "[:foo, [1]]true"),
+            ("class A; private def f = 1; public; def g = f; end; print A.new.g; begin; A.new.f; rescue NoMethodError => e; print e.message; end", "1private method 'f' called for an instance of A"),
+            ("class A; X = 1; class B; print X; end; end; class A::C; print defined?(X).inspect; end", "1nil"),
+            ("class A; @@n = 0; def self.up = @@n += 1; end; A.up; print A.up", "2"),
+            ("o = Object.new; def o.hi = :hi; class << o; attr_accessor :z; end; o.z = 3; print o.hi, o.z, o.singleton_methods.sort", "hi3[:hi, :z, :z=]"),
+        ])?
+    }
+}
+
+test "deep recursion raises, through natives too" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        // Once each: a collection at every call of a hundred thousand would take minutes.
+        let cases: Vec<str> = [
+            "def f = f; begin; f; rescue SystemStackError => e; print e.message; end",
+            "def f = [1].each { f }; begin; f; rescue SystemStackError => e; print e.message; end",
+        ]
+        for code in cases { assert run_once(code, false)? == "stack level too deep" }
+    }
+}
+
+test "long chains and deep nesting compile" {
+    provide { ruby.prism.Native, ruby.prism.Live } {
+        let chain = "print 0"
+        for _ in 0..20_000 { chain.push(".succ") }
+        assert run_once(chain, false)? == "20000"
+        let sum = "print 0"
+        for _ in 0..20_000 { sum.push(" + 1") }
+        assert run_once(sum, false)? == "20000"
+    }
+}

@@ -1,0 +1,618 @@
+/// Method calls: finding the method, laying out arguments, and starting frames.
+///
+/// The receiver and the arguments lie on the value stack, `at` being the receiver's place. A Ruby
+/// method's parameters become its first local variables where they are. Starting a method never runs
+/// it: these functions either leave a result at `at` or push a frame for the interpreter loop.
+namespace ruby.vm
+
+/// What a native gets: where its receiver and arguments are on the value stack. Read them with
+/// `vm.recv(args)` and `vm.arg(args, i)`.
+@derive(Copy)
+pub struct Args {
+    /// Index of the receiver on the value stack.
+    pub at: u64
+    /// Number of positional arguments. A keyword hash that the method does not take itself counts.
+    pub count: u32
+    /// Whether a hash of keywords comes after the positional arguments.
+    pub keywords: bool
+    pub block: Blk
+}
+
+priv fn Vm.push_frame(mut vm: Vm, f: Frame) fails { Unwind } {
+    let n = vm.ex.frames.len()
+    if n >= MAX_FRAMES || vm.ex.stack.len() >= MAX_STACK { fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+    if n > 0 { vm.ex.frames[n - 1].pc = vm.pc }
+    vm.serial += 1
+    vm.ex.frames.push(Frame { serial: vm.serial, native: vm.native, ..f })
+    vm.native = NONE
+}
+
+/// A frame with nothing special about it.
+priv fn plain_frame(code: Code, id: u32, at: u64, ret: u64, flags: u32) -> Frame {
+    Frame {
+        pc: code.start, base: at.to_u32() + 1, ret: ret.to_u32(), code: id, flags, env: NONE, parent: NONE, method: NONE, pos: 0, scope: NONE,
+        native: NONE, block: .None, serial: 0, err: .Undef,
+    }
+}
+
+/// Adds `nil` for the variables of `code` that are not on the stack yet.
+priv fn Vm.fill_locals(mut vm: Vm, code: u32, first: u64) {
+    let end = first + vm.codes[code].locals.len()
+    while vm.ex.stack.len() < end { vm.push(.Nil) }
+}
+
+/// Starts a class body or program, whose `self` is on top of the stack at `at`.
+pub fn Vm.enter_body(mut vm: Vm, code: u32, at: u64, scope: u32, flags: u32) fails { Unwind } {
+    vm.fill_locals(code, at + 1)
+    vm.push_frame(Frame { scope, ..plain_frame(vm.codes[code], code, at, at, flags | FrameFlag.METHOD) })?
+}
+
+/// The method call at a site.
+pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
+    let s = vm.sites[site]
+    let top = vm.ex.frames.len() - 1
+    vm.ex.frames[top].pc = vm.pc
+    let block: Blk = if s.block == NONE { .None } else { .Lit { code: s.block, frame: top.to_u32() } }
+    let argc = s.argc
+    if s.flags & (Call.BLOCK_ARG | Call.SPLAT) != 0 {
+        if s.flags & Call.BLOCK_ARG != 0 { block = vm.pop_block()? }
+        if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+    }
+    let at = vm.ex.stack.len() - argc.to_u64() - 1
+    let me = vm.ex.stack[at]
+    let class = vm.dispatch_class(me)
+    let entry = s.entry
+    if s.class != class || s.epoch != vm.epoch {
+        entry = vm.find_method(class, s.name)
+        vm.sites[site].class = class
+        vm.sites[site].epoch = vm.epoch
+        vm.sites[site].entry = entry
+        vm.sites[site].start = NONE
+        let plain = s.flags & (Call.BLOCK_ARG | Call.SPLAT | Call.KEYWORDS) == 0
+        if plain && entry.found() && (s.flags & Call.OWN != 0 || entry.visibility is .Public) {
+            if vm.methods[entry.method].body is .Code { code, scope } && vm.codes[code].simple && vm.codes[code].params.required == argc {
+                vm.sites[site].start = vm.codes[code].start
+                vm.sites[site].extra = vm.codes[code].locals.len().to_u32() - argc
+                vm.sites[site].code = code
+                vm.sites[site].scope = scope
+            }
+        }
+    }
+    if !entry.found() || !(entry.visibility is .Public) {
+        if vm.call_problem(entry, me, s.flags) is .Some(problem) {
+            vm.call_missing(s.name, at, argc, s.flags, block, problem)?
+            return
+        }
+    }
+    vm.invoke(entry, at, argc, s.flags & Call.KEYWORDS != 0, block)?
+}
+
+/// Why a call finds no method it may use.
+@derive(Copy, Eq)
+pub enum Problem { Missing, Private, Protected, NoSuper }
+
+pub fn Vm.call_problem(vm: Vm, entry: Entry, me: Val, flags: u32) -> Option<Problem> {
+    if !entry.found() { return .Some(.Missing) }
+    if flags & Call.OWN != 0 { return .None }
+    match entry.visibility {
+        .Public => .None,
+        .Private => .Some(.Private),
+        .Protected => {
+            let owner = vm.methods[entry.method].owner
+            if vm.is_a(vm.frame_self(), owner) { .None } else { .Some(.Protected) }
+        },
+    }
+}
+
+/// `self` of the running Ruby code.
+pub fn Vm.frame_self(vm: Vm) -> Val {
+    let n = vm.ex.frames.len()
+    if n == 0 { vm.main } else { vm.ex.stack[vm.ex.frames[n - 1].base.to_u64() - 1] }
+}
+
+/// Calls `method_missing`, or raises when nobody has defined one.
+priv fn Vm.call_missing(mut vm: Vm, name: u32, at: u64, argc: u32, flags: u32, block: Blk, problem: Problem) needs { Host } fails { Unwind } {
+    let me = vm.ex.stack[at]
+    let entry = vm.find_method(vm.dispatch_class(me), Id.METHOD_MISSING)
+    if !entry.found() || vm.methods[entry.method].body is .Native(_) { fail vm.no_method(name, me, flags, problem) }
+    vm.ex.stack.insert_copy(at + 1, .Sym(name)) ?? ()
+    vm.invoke(entry, at, argc + 1, flags & Call.KEYWORDS != 0, block)?
+}
+
+/// Takes the block argument off the stack and makes it a block.
+priv fn Vm.pop_block(mut vm: Vm) -> Blk needs { Host } fails { Unwind } {
+    // It stays on the stack while `to_proc` runs.
+    let b = vm.to_block(vm.top())?
+    let _ = vm.pop()
+    b
+}
+
+/// What `&v` passes.
+pub fn Vm.to_block(mut vm: Vm, v: Val) -> Blk needs { Host } fails { Unwind } {
+    match vm.heap.body(v) {
+        .Proc(_) => { if v is .Obj(id) { return .Obj(id) } },
+        .Method(_) => {
+            if v is .Obj(id) {
+                let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Method(id), self_val: .Nil, lambda: true, scope: NONE })
+                if p is .Obj(made) { return .Obj(made) }
+            }
+        },
+        _ => {},
+    }
+    if v is .Nil { return .None }
+    if v is .Sym(name) {
+        let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Symbol(name), self_val: .Nil, lambda: true, scope: NONE })
+        if p is .Obj(id) { return .Obj(id) }
+    }
+    if vm.responds(v, Id.TO_PROC)? {
+        let p = vm.call(v, Id.TO_PROC, [])?
+        if vm.heap.body(p) is .Proc(_) && p is .Obj(id) { return .Obj(id) }
+        let class = vm.class_text(vm.class_of(v))
+        let got = vm.class_text(vm.class_of(p))
+        fail vm.raise(Cls.TYPE_ERROR, "can't convert $class to Proc ($class#to_proc gives $got)")
+    }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Proc)")
+}
+
+/// Puts the elements of the argument array in its place. With `keywords`, a hash follows it. Gives
+/// the number of arguments, the hash included.
+priv fn Vm.spread(mut vm: Vm, keywords: bool) -> u32 {
+    let hash: Val = if keywords { vm.pop() } else { .Nil }
+    let list = vm.pop()
+    let count: u64 = 0
+    if vm.heap.body(list) is .Array(a) {
+        count = vm.heap.arrays[a].len()
+        for v in vm.heap.arrays[a].view() { vm.ex.stack.push(v) }
+    }
+    if keywords {
+        vm.push(hash)
+        count += 1
+    }
+    count.to_u32()
+}
+
+/// Runs or starts a method. `keywords` says that the last argument is a hash of keywords.
+pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, block: Blk) needs { Host } fails { Unwind } {
+    let m = vm.methods[entry.method]
+    match m.body {
+        .Code { code, scope } => {
+            let given = block
+            if vm.codes[code].simple && !keywords {
+                if argc != vm.codes[code].params.required { fail vm.arity_error(code, entry.method, argc) }
+            } else {
+                given = vm.bind(code, entry.method, at + 1, argc, keywords, block, true)?
+            }
+            vm.fill_locals(code, at + 1)
+            vm.push_frame(Frame { method: entry.method, pos: entry.pos, scope, block: given, ..plain_frame(vm.codes[code], code, at, at, FrameFlag.METHOD) })?
+        },
+        .Native(native) => {
+            let count = argc
+            let own = keywords && m.keywords
+            if keywords {
+                // An empty `**hash` passes nothing.
+                if vm.is_empty_hash(vm.top()) {
+                    let _ = vm.pop()
+                    count -= 1
+                    own = false
+                } else if own {
+                    count -= 1
+                }
+            }
+            if count < m.min || count > m.max { fail vm.native_arity_error(entry.method, count, m.min, m.max) }
+            vm.native = entry.method
+            let r = native.run(mut vm, Args { at, count, keywords: own, block })?
+            vm.native = NONE
+            if !(r is .Undef) {
+                vm.ex.stack.truncate(at)
+                vm.push(r)
+            }
+        },
+        .Reader(name) => {
+            if argc != 0 { fail vm.native_arity_error(entry.method, argc, 0, 0) }
+            let v = vm.ivar_get(vm.ex.stack[at], name).or_nil()
+            vm.ex.stack.truncate(at)
+            vm.push(v)
+        },
+        .Writer(name) => {
+            if argc != 1 { fail vm.native_arity_error(entry.method, argc, 1, 1) }
+            let v = vm.ex.stack[at + 1]
+            vm.check_frozen(vm.ex.stack[at])?
+            vm.ivar_set(vm.ex.stack[at], name, v)
+            vm.ex.stack.truncate(at)
+            vm.push(v)
+        },
+        .Proc(p) => {
+            let me = vm.ex.stack[at]
+            vm.enter_block(.Obj(p), at, at, argc, keywords, block, BlockCall { self_val: me, method: entry.method, pos: entry.pos, ..BlockCall {} })?
+        },
+        .Undefined | .Inherited => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "method has no body"),
+    }
+}
+
+/// `Primitive.name(...)`: like a native method, without the lookup.
+pub fn Vm.call_primitive(mut vm: Vm, native: Native, argc: u32) needs { Host } fails { Unwind } {
+    let at = vm.ex.stack.len() - argc.to_u64() - 1
+    let r = native.run(mut vm, Args { at, count: argc, keywords: false, block: .None })?
+    if !(r is .Undef) {
+        vm.ex.stack.truncate(at)
+        vm.push(r)
+    }
+}
+
+priv fn Vm.is_empty_hash(vm: Vm, v: Val) -> bool { if vm.heap.body(v) is .Hash(h) { vm.heap.hashes[h].len() == 0 } else { false } }
+
+/// Finds method `name` of the receiver at `at` and runs or starts it. With `Call.OWN` in `flags`
+/// private methods count.
+pub fn Vm.dispatch(mut vm: Vm, name: u32, at: u64, argc: u32, flags: u32, block: Blk) needs { Host } fails { Unwind } {
+    let me = vm.ex.stack[at]
+    let entry = vm.find_method(vm.dispatch_class(me), name)
+    if vm.call_problem(entry, me, flags) is .Some(problem) {
+        vm.call_missing(name, at, argc, flags, block, problem)?
+        return
+    }
+    vm.invoke(entry, at, argc, flags & Call.KEYWORDS != 0, block)?
+}
+
+// Blocks.
+
+/// What differs from a plain `yield` when a block runs.
+@derive(Copy)
+pub struct BlockCall {
+    /// `self` in the block, or `Undef` for the one it was made with.
+    self_val: Val = .Undef
+    /// The method that the block is the body of (`define_method`), or `NONE`.
+    method: u32 = NONE
+    pos: u32 = 0
+    /// Where `def` and constants go, or `NONE` for where the block was made.
+    scope: u32 = NONE
+}
+
+/// The scope `up` blocks out from the running frame.
+priv fn Vm.method_scope(vm: Vm, up: u32) -> Outer { vm.outer_scope(vm.ex.frames.len() - 1, up) }
+
+/// The block passed to the method around the running code.
+pub fn Vm.method_block(vm: Vm) -> Blk {
+    let scope: Outer = .Frame(vm.ex.frames.len() - 1)
+    while vm.around(scope) is .Some(next) {
+        let (_, flags) = vm.scope_mark(scope)
+        if flags & FrameFlag.BLOCK_METHOD != 0 { break }
+        scope = next
+    }
+    vm.block_of(scope)
+}
+
+priv fn Vm.block_of(vm: Vm, scope: Outer) -> Blk {
+    match scope {
+        .Frame(i) => vm.ex.frames[i].block,
+        .Env(at) => vm.heap.envs[at].block,
+    }
+}
+
+/// `yield`
+pub fn Vm.yield_site(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
+    let s = vm.sites[site]
+    let top = vm.ex.frames.len() - 1
+    vm.ex.frames[top].pc = vm.pc
+    let argc = s.argc
+    if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+    let at = vm.ex.stack.len() - argc.to_u64() - 1
+    let block = vm.block_of(vm.method_scope(s.up))
+    if block is .None { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
+    vm.enter_block(block, at, at, argc, s.flags & Call.KEYWORDS != 0, .None, BlockCall {})?
+}
+
+/// Starts a block. The place for its `self` is at `at`, its arguments follow. The result will be at
+/// `ret`.
+pub fn Vm.enter_block(
+    mut vm: Vm, block: Blk, at: u64, ret: u64, argc: u32, keywords: bool, block_arg: Blk, how: BlockCall,
+) needs { Host } fails { Unwind } {
+    let code = NONE
+    let frame = Frame {
+        pc: 0, base: at.to_u32() + 1, ret: ret.to_u32(), code: 0, flags: FrameFlag.BLOCK, env: NONE, parent: NONE, method: NONE, pos: 0,
+        scope: NONE, native: NONE, block: block_arg, serial: 0, err: .Undef,
+    }
+    match block {
+        .None => fail vm.jump_error("no block given (yield)", "noreason", .Nil),
+        .Lit { code: c, frame: home } => {
+            code = c
+            let f = vm.ex.frames[home]
+            frame.parent = home
+            frame.method = f.method
+            frame.pos = f.pos
+            frame.scope = f.scope
+            vm.ex.stack[at] = vm.ex.stack[f.base.to_u64() - 1]
+        },
+        .Obj(id) => {
+            let .Proc(p) = vm.heap.slots[id].body else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type (expected Proc)") }
+            let proc = vm.heap.procs[p]
+            match proc.kind {
+                .Block { code: c, env } => {
+                    code = c
+                    let e = vm.env_index(env)
+                    frame.parent = env
+                    frame.flags |= FrameFlag.PARENT_ENV
+                    if proc.lambda { frame.flags |= FrameFlag.LAMBDA }
+                    frame.method = vm.heap.envs[e].method
+                    frame.pos = vm.heap.envs[e].pos
+                    frame.scope = proc.scope
+                    vm.ex.stack[at] = proc.self_val
+                },
+                .Symbol(name) => {
+                    if argc == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver given") }
+                    // The first argument is the receiver.
+                    let _ = vm.ex.stack.remove_copy(at) ?? Val.Nil
+                    vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg)?
+                    vm.move_result(at, ret)
+                    return
+                },
+                .Method(id) => {
+                    let .Method(m) = vm.heap.slots[id].body else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type (expected Method)") }
+                    vm.ex.stack[at] = vm.heap.methods[m].receiver
+                    vm.invoke(vm.heap.methods[m].entry, at, argc, keywords, block_arg)?
+                    vm.move_result(at, ret)
+                    return
+                },
+            }
+        },
+    }
+    if !(how.self_val is .Undef) { vm.ex.stack[at] = how.self_val }
+    if how.scope != NONE { frame.scope = how.scope }
+    if how.method != NONE {
+        frame.method = how.method
+        frame.pos = how.pos
+        frame.flags |= FrameFlag.LAMBDA | FrameFlag.BLOCK_METHOD
+    }
+    let strict = frame.flags & FrameFlag.LAMBDA != 0
+    let required = vm.codes[code].params.required
+    if vm.codes[code].simple && !keywords && (argc == required && (argc != 1 || strict || true)) {
+        // The arguments are ready where they are.
+    } else if vm.codes[code].simple && !keywords && !strict && (required < 2 || argc != 1) {
+        // A block takes what it has parameters for, and gets `nil` for the rest.
+        vm.ex.stack.truncate(std.num.min(vm.ex.stack.len(), at + 1 + required.to_u64()))
+    } else {
+        frame.block = vm.bind(code, how.method, at + 1, argc, keywords, block_arg, strict)?
+    }
+    vm.fill_locals(code, at + 1)
+    frame.pc = vm.codes[code].start
+    frame.code = code
+    vm.push_frame(frame)?
+}
+
+/// A call that was set up at `at` has left its result there or pushed a frame: sends it to `ret`.
+pub fn Vm.move_result(mut vm: Vm, at: u64, ret: u64) {
+    if at == ret { return }
+    let n = vm.ex.frames.len()
+    if n > 0 && vm.ex.frames[n - 1].ret.to_u64() == at && vm.ex.frames[n - 1].base.to_u64() == at + 1 {
+        vm.ex.frames[n - 1].ret = ret.to_u32()
+        return
+    }
+    let v = vm.pop()
+    vm.ex.stack.truncate(ret)
+    vm.push(v)
+}
+
+// super.
+
+pub fn Vm.call_super(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
+    let s = vm.sites[site]
+    let top = vm.ex.frames.len() - 1
+    vm.ex.frames[top].pc = vm.pc
+    let block: Blk = if s.block == NONE { .None } else { .Lit { code: s.block, frame: top.to_u32() } }
+    if s.flags & Call.BLOCK_ARG != 0 { block = vm.pop_block()? }
+    let argc = s.argc
+    if s.flags & Call.SPLAT != 0 { argc = vm.spread(s.flags & Call.KEYWORDS != 0) }
+    let at = vm.ex.stack.len() - argc.to_u64() - 1
+    let f = vm.ex.frames[top]
+    if f.method == NONE { fail vm.raise(Cls.RUNTIME_ERROR, "super called outside of method") }
+    if s.flags & Call.IMPLICIT != 0 && vm.methods[f.method].body is .Proc(_) {
+        fail vm.raise(
+            Cls.RUNTIME_ERROR,
+            "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.",
+        )
+    }
+    // Without a block of its own, `super` passes on the method's.
+    if s.block == NONE && s.flags & Call.BLOCK_ARG == 0 { block = vm.method_block() }
+    let me = vm.ex.stack[at]
+    let entry = vm.super_entry(me, f.method, f.pos)
+    let name = vm.methods[f.method].name
+    if !entry.found() {
+        vm.call_missing(name, at, argc, s.flags, block, .NoSuper)?
+        return
+    }
+    vm.invoke(entry, at, argc, s.flags & Call.KEYWORDS != 0, block)?
+}
+
+/// The method that `super` runs in `method`, which was found at `pos` among the ancestors of `me`.
+pub fn Vm.super_entry(vm: Vm, me: Val, method: u32, pos: u32) -> Entry {
+    let class = vm.dispatch_class(me)
+    let m = vm.methods[method]
+    let at = vm.class_at(class)
+    let from = pos.to_u64()
+    if from >= vm.heap.classes[at].mro.len() || vm.heap.classes[at].mro[from] != m.owner {
+        // The ancestry has changed since, or the method runs on an object of another class.
+        let .Some(now) = position(vm.heap.classes[at].mro, m.owner) else { return Entry.MISSING }
+        from = now
+    }
+    vm.search_method(class, m.name, from.to_u32() + 1)
+}
+
+// Parameters.
+
+/// Turns the `argc` arguments from `first` on into the parameters of `code`, in the order of their
+/// slots. With `strict`, the number has to be right, as for methods and lambdas; blocks make do.
+/// Gives the block as the frame should hold it.
+pub fn Vm.bind(
+    mut vm: Vm, code: u32, method: u32, first: u64, argc: u32, keywords: bool, block: Blk, strict: bool,
+) -> Blk needs { Host } fails { Unwind } {
+    let required = vm.codes[code].params.required.to_u64()
+    let optional = vm.codes[code].params.optional.to_u64()
+    let post = vm.codes[code].params.post.to_u64()
+    let rest = vm.codes[code].params.rest
+    let takes_keywords = vm.codes[code].params.takes_keywords()
+    let count = argc.to_u64()
+    let hash: Val = .Undef
+    if keywords {
+        let given = vm.top()
+        if takes_keywords {
+            hash = given
+            count -= 1
+        } else if vm.is_empty_hash(given) {
+            let _ = vm.pop()
+            count -= 1
+        } else if vm.codes[code].params.keyword_rest is .Refused {
+            fail vm.raise_arity(code, method, "no keywords accepted")
+        }
+    }
+    // A block with several parameters takes a lone array apart.
+    let several = required + post + optional > 1 || (required + post + optional == 1 && !(rest is .None)) || (rest is .Slot && required + post + optional > 0)
+    if !strict && count == 1 && several && (!keywords || !(hash is .Undef)) {
+        let list = vm.array_or_undef(vm.ex.stack[first])?
+        if vm.heap.body(list) is .Array(a) {
+            let items = vm.heap.arrays[a].view().to_vec()
+            vm.ex.stack.truncate(first)
+            vm.ex.stack.append_copy(items)
+            count = items.len()
+            if !(hash is .Undef) { vm.push(hash) }
+        }
+    }
+    if strict && (count < required + post || (count > required + post + optional && !(rest is .Slot))) {
+        fail vm.arity_error(code, method, count.to_u32())
+    }
+    if vm.codes[code].params.block is .Refused && !(block is .None) { fail vm.raise_arity(code, method, "no block accepted") }
+
+    // From here on nothing calls back into Ruby, so values can wait in Blood variables.
+    if !(hash is .Undef) { let _ = vm.pop() }
+    let args = vm.ex.stack.view_of()[first..first + count].to_vec()
+    vm.ex.stack.truncate(first)
+    for _ in args.len()..std.num.max(required, args.len()) { args.push(.Nil) }
+    let spare = std.num.min(optional, args.len() - required - std.num.min(post, args.len() - required))
+    for i in 0..required { vm.push(args[i]) }
+    for i in 0..optional { vm.push(if i < spare { args[required + i] } else { .Undef }) }
+    let next = required + spare
+    let post_at = std.num.max(next, if rest is .Slot && args.len() >= next + post { args.len() - post } else { next })
+    if rest is .Slot {
+        let list = vm.heap.new_array(Cls.ARRAY, RArray.from_vec(args.view_of()[next..post_at].to_vec()))
+        vm.push(list)
+    }
+    for i in 0..post { vm.push(args.get_cloned(post_at + i) ?? .Nil) }
+    if takes_keywords { vm.bind_keywords(code, method, hash)? }
+    if vm.codes[code].params.block is .Slot {
+        let p = vm.block_val(block)
+        vm.push(p)
+        return if p is .Obj(id) { .Obj(id) } else { .None }
+    }
+    block
+}
+
+/// Pushes the keyword parameters. A missing optional one becomes `Undef`, for `Op.Given`.
+priv fn Vm.bind_keywords(mut vm: Vm, code: u32, method: u32, hash: Val) fails { Unwind } {
+    let missing: Vec<u32> = []
+    let found: u64 = 0
+    let n = vm.codes[code].params.keywords.len()
+    for i in 0..n {
+        let k = vm.codes[code].params.keywords[i]
+        let v = vm.symbol_key(hash, k.name)
+        if v is .Undef { if k.required { missing.push(k.name) } } else { found += 1 }
+        vm.push(v)
+    }
+    if missing.len() > 0 {
+        let names = join_symbols(vm.symbols, missing)
+        let word = if missing.len() == 1 { "keyword" } else { "keywords" }
+        fail vm.raise_arity(code, method, "missing $word: $names")
+    }
+    let total = if vm.heap.body(hash) is .Hash(h) { vm.heap.hashes[h].len() } else { 0 }
+    if vm.codes[code].params.keyword_rest is .Slot {
+        // The rest is a new hash with the others, in their order.
+        let rest = RHash.new()
+        if vm.heap.body(hash) is .Hash(h) {
+            for i in 0..vm.heap.hashes[h].keys.len() {
+                let key = vm.heap.hashes[h].keys[i]
+                if key is .Undef { continue }
+                let taken = false
+                if key is .Sym(name) { for k in vm.codes[code].params.keywords { if k.name == name { taken = true } } }
+                if !taken { rest.append(key, vm.heap.hashes[h].vals[i], vm.heap.hashes[h].codes[i]) }
+            }
+        }
+        let v = vm.heap.new_hash(Cls.HASH, rest)
+        vm.push(v)
+        return
+    }
+    if total > found && vm.heap.body(hash) is .Hash(h) {
+        let unknown: Vec<str> = []
+        for i in 0..vm.heap.hashes[h].keys.len() {
+            let key = vm.heap.hashes[h].keys[i]
+            if key is .Undef { continue }
+            if key is .Sym(name) {
+                let taken = false
+                for k in vm.codes[code].params.keywords { if k.name == name { taken = true } }
+                if !taken { unknown.push(std.text.from_utf8_lossy(inspect_symbol(vm.symbols.name(name)))) }
+            } else {
+                unknown.push(std.text.from_utf8_lossy(vm.quick_inspect(key)))
+            }
+        }
+        let word = if unknown.len() == 1 { "keyword" } else { "keywords" }
+        let names = std.text.join(unknown, ", ")
+        fail vm.raise_arity(code, method, "unknown $word: $names")
+    }
+}
+
+priv fn join_symbols(symbols: Symbols, names: [u32]) -> str {
+    let texts: Vec<str> = []
+    for n in names { texts.push(std.text.from_utf8_lossy(inspect_symbol(symbols.name(n)))) }
+    std.text.join(texts, ", ")
+}
+
+/// The value of symbol key `name` in a hash, or `Undef`. Never calls Ruby code.
+pub fn Vm.symbol_key(vm: Vm, hash: Val, name: u32) -> Val {
+    let .Hash(h) = vm.heap.body(hash) else { return .Undef }
+    let code = symbol_code(name)
+    let from = vm.heap.hashes[h].probe_start(code)
+    while vm.heap.hashes[h].probe(code, from) is .Some((entry, next)) {
+        if vm.heap.hashes[h].keys[entry] is .Sym(s) && s == name { return vm.heap.hashes[h].vals[entry] }
+        from = next
+    }
+    .Undef
+}
+
+// Errors about arguments.
+
+/// An `ArgumentError` whose backtrace starts in the method that was called.
+priv fn Vm.raise_arity(mut vm: Vm, code: u32, method: u32, message: str) -> Unwind {
+    let u = vm.raise(Cls.ARGUMENT_ERROR, message)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) && !vm.codes[code].internal {
+        vm.heap.exceptions[x].trace.insert_copy(0, TraceLine { code, pc: vm.codes[code].start + 1, method: NONE }) ?? ()
+        let _ = method
+    }
+    u
+}
+
+priv fn expected_text(min: u32, max: u32) -> str {
+    if max == NONE { return "$min+" }
+    if min == max { "$min" } else { "$min..$max" }
+}
+
+priv fn Vm.arity_error(mut vm: Vm, code: u32, method: u32, given: u32) -> Unwind {
+    let min = vm.codes[code].params.required + vm.codes[code].params.post
+    let max = if vm.codes[code].params.rest is .Slot { NONE } else { min + vm.codes[code].params.optional }
+    let expected = expected_text(min, max)
+    let needed: Vec<str> = []
+    for k in vm.codes[code].params.keywords { if k.required { needed.push(vm.symbols.text(k.name)) } }
+    let extra = ""
+    if needed.len() > 0 {
+        let names = std.text.join(needed, ", ")
+        extra = if needed.len() == 1 { "; required keyword: $names" } else { "; required keywords: $names" }
+    }
+    vm.raise_arity(code, method, "wrong number of arguments (given $given, expected $expected$extra)")
+}
+
+priv fn Vm.native_arity_error(mut vm: Vm, method: u32, given: u32, min: u32, max: u32) -> Unwind {
+    vm.native = method
+    vm.wrong_arguments(given, min, max)
+}
+
+/// The error for a wrong number of arguments. `max` is `NONE` for no limit.
+pub fn Vm.wrong_arguments(mut vm: Vm, given: u32, min: u32, max: u32) -> Unwind {
+    let expected = expected_text(min, max)
+    vm.raise(Cls.ARGUMENT_ERROR, "wrong number of arguments (given $given, expected $expected)")
+}

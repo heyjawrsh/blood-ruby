@@ -1,0 +1,73 @@
+namespace ruby.vm
+
+test "an array reads nil past its end and fills gaps with nil" {
+    let a = RArray.from_vec([.Int(1), .Int(2)])
+    assert a.get(5) is .Nil && a.get(std.u64.MAX) is .Nil
+    a.set(4, .Int(9))
+    assert a.len() == 5 && a.get(3) is .Nil && a.get(4) is .Int(9)
+}
+
+test "shifting many times keeps the rest in place" {
+    let a = RArray.new()
+    for i in 0i64..1000 { a.push(.Int(i)) }
+    for i in 0i64..990 { assert a.shift() is .Int(n) && n == i }
+    assert a.len() == 10 && a.get(0) is .Int(990)
+    a.set(0, .Int(5))
+    a.push(.Int(6))
+    assert a.view().len() == 11 && a.view()[0] is .Int(5) && a.pop() is .Int(6)
+    a.clear()
+    assert a.shift() is .Nil && a.pop() is .Nil && a.is_empty()
+}
+
+test "splice replaces, inserts, removes and pads" {
+    let a = RArray.from_vec([.Int(0), .Int(1), .Int(2), .Int(3)])
+    a.splice(1, 2, [.Int(8), .Int(9), .Int(10)])
+    assert a.len() == 5 && a.get(1) is .Int(8) && a.get(4) is .Int(3)
+    a.splice(0, 4, [])
+    assert a.len() == 1 && a.get(0) is .Int(3)
+    a.splice(3, 7, [.Int(1)])
+    assert a.len() == 4 && a.get(2) is .Nil && a.get(3) is .Int(1)
+}
+
+/// The position of integer key `n` whose code is `n % 7`, so that codes collide.
+priv fn lookup(h: RHash, n: i64) -> Option<u64> {
+    let code = (n % 7).to_u64()
+    let from = h.probe_start(code)
+    while h.probe(code, from) is .Some((entry, next)) {
+        if h.keys[entry] is .Int(k) && k == n { return .Some(entry) }
+        from = next
+    }
+    .None
+}
+
+test "a hash finds keys with equal codes, after growing and deleting" {
+    let h = RHash.new()
+    for i in 0i64..500 { h.append(.Int(i), .Int(i * 2), (i % 7).to_u64()) }
+    for i in 0i64..500 {
+        if i % 3 == 0 && lookup(h, i) is .Some(at) { let _ = h.remove_at(at) }
+    }
+    for i in 500i64..900 { h.append(.Int(i), .Int(i * 2), (i % 7).to_u64()) }
+    for i in 0i64..900 {
+        let there = lookup(h, i)
+        if i < 500 && i % 3 == 0 { assert there is .None } else { assert there is .Some(at) && h.vals[at] is .Int(v) && v == i * 2 }
+    }
+    assert h.len() == 733
+    // In insertion order.
+    let last: i64 = -1
+    let at = h.next_entry(0)
+    while at < h.keys.len() {
+        if h.keys[at] is .Int(k) {
+            assert k > last
+            last = k
+        }
+        at = h.next_entry(at + 1)
+    }
+}
+
+test "entries stay where they are while a loop runs" {
+    let h = RHash.new()
+    for i in 0i64..20 { h.append(.Int(i), .Nil, i.to_u64()) }
+    h.walkers = 1
+    for at in 0..20 { let _ = h.remove_at(at) }
+    assert h.len() == 0 && h.keys.len() == 20 && h.next_entry(0) == 20
+}

@@ -1,0 +1,438 @@
+/// Text forms of values: a stand-in until `ruby.text` is merged. Everything of that kind goes
+/// through here, so that this is the only file to change.
+namespace ruby.vm
+
+/// `Float#to_s`
+pub fn float_text(f: f64) -> str {
+    if f.is_nan() { return "NaN" }
+    if f.is_infinite() { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
+    let sign = if f.to_bits() >> 63 == 1 { "-" } else { "" }
+    if f == 0.0 { return "${sign}0.0" }
+    // `std` gives the shortest digits that read back as the same number, laid out its own way.
+    let shown = "${f.abs()}"
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let at: u64 = 0
+    while at < shown.len() {
+        let c = shown.byte(at)
+        at += 1
+        if c == '.' {
+            seen_point = true
+            continue
+        }
+        if c == 'e' {
+            exponent = std.num.parse_i64(shown[at..]) ?? 0
+            break
+        }
+        digits.push(std.text.from_utf8([c]) ?? "")
+        if !seen_point { point += 1 }
+    }
+    // The value is 0.DIGITS times ten to the `point`.
+    point += exponent
+    let zeros: u64 = 0
+    while zeros < digits.len() && digits.byte(zeros) == '0' {
+        zeros += 1
+        point -= 1
+    }
+    let end = digits.len()
+    while end > zeros + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let d: str = digits[zeros..end].clone()
+    let n = d.len().to_i64()
+    let out = sign.clone()
+    if point > 0 && point <= 16 {
+        if n <= point {
+            out.push(d)
+            for _ in n..point { out.push("0") }
+            out.push(".0")
+        } else {
+            out.push(d[0..point.to_u64()])
+            out.push(".")
+            out.push(d[point.to_u64()..])
+        }
+    } else if point > -4 && point <= 0 {
+        out.push("0.")
+        for _ in point..0 { out.push("0") }
+        out.push(d)
+    } else {
+        out.push(d[0..1])
+        out.push(".")
+        out.push(if n > 1 { d[1..].clone() } else { "0" })
+        let e = point - 1
+        out.push(if e < 0 { "e-" } else { "e+" })
+        let size = if e < 0 { -e } else { e }
+        if size < 10 { out.push("0") }
+        out.push("$size")
+    }
+    out
+}
+
+/// `String#inspect`
+pub fn inspect_string(s: RString) -> Vec<u8> {
+    let out: Vec<u8> = b"\""
+    let bytes = s.bytes.view_of()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        let next: u8 = if at + 1 < bytes.len() { bytes[at + 1] } else { 0 }
+        let escape: u8 = match c {
+            '"' => '"',
+            '\\' => '\\',
+            '\n' => 'n',
+            '\r' => 'r',
+            '\t' => 't',
+            12 => 'f',
+            11 => 'v',
+            8 => 'b',
+            7 => 'a',
+            27 => 'e',
+            '#' => if next == '{' || next == '$' || next == '@' { '#' } else { 0 },
+            _ => 0,
+        }
+        if escape != 0 {
+            out.push('\\')
+            out.push(escape)
+            at += 1
+            continue
+        }
+        if c >= 32 && c < 127 {
+            out.push(c)
+            at += 1
+            continue
+        }
+        let size = if s.encoding is .Utf8 { utf8_len(bytes, at) } else { 0 }
+        if c < 128 || size == 0 {
+            // A character that cannot be shown, or a byte that is not one.
+            let character = s.encoding is .Utf8 && c < 128
+            out.push_str(if character { "\\u" } else { "\\x" })
+            out.push_hex(c.to_u64(), if character { 4 } else { 2 }, .Upper)
+            at += 1
+            continue
+        }
+        out.push_bytes(bytes[at..at + size])
+        at += size
+    }
+    out.push('"')
+    out
+}
+
+/// Number of bytes in the character at `at`, or 0 when it is not valid UTF-8.
+pub fn utf8_len(bytes: [u8], at: u64) -> u64 {
+    let c = bytes[at]
+    let size: u64 = if c < 0x80 { 1 } else if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+    if size == 0 || at + size > bytes.len() { return 0 }
+    if std.bytes.is_valid_utf8(bytes[at..at + size]) { size } else { 0 }
+}
+
+/// Operators that can be written as `:+` and are method names.
+priv const OPERATOR_NAMES: [str; 28] = [
+    "+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "<=>", "===", "[]", "[]=", "<<", ">>", "!", "=~", "!~", "&", "|", "^", "~",
+    "+@", "-@", "`",
+]
+
+/// `Symbol#inspect`
+pub fn inspect_symbol(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b":"
+    if is_plain_symbol(name) { out.push_bytes(name) } else { out.push_bytes(inspect_string(RString.new(name.to_vec()))) }
+    out
+}
+
+priv fn is_plain_symbol(name: [u8]) -> bool {
+    for o in OPERATOR_NAMES { if std.bytes.eq(name, o) { return true } }
+    let from: u64 = 0
+    while from < name.len() && from < 2 && name[from] == '@' { from += 1 }
+    if from == 0 && name.len() > 1 && name[0] == '$' { from = 1 }
+    if !is_word(name[from..]) {
+        // A method name can end in `?`, `!` or `=`.
+        if from > 0 || name.len() < 2 { return false }
+        let last = name[name.len() - 1]
+        return (last == '?' || last == '!' || last == '=') && is_word(name[0..name.len() - 1])
+    }
+    true
+}
+
+priv fn is_word(name: [u8]) -> bool {
+    if name.is_empty() || (name[0] >= '0' && name[0] <= '9') { return false }
+    for c in name { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false } }
+    true
+}
+
+/// A hash key as `inspect` writes it: `name: ` for a symbol that can be written so.
+pub fn inspect_key(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let simple = is_word(name) || (name.len() > 1 && (name[name.len() - 1] == '?' || name[name.len() - 1] == '!') && is_word(name[0..name.len() - 1]))
+    if simple { out.push_bytes(name) } else { out.push_bytes(inspect_string(RString.new(name.to_vec()))) }
+    out.push_str(": ")
+    out
+}
+
+// Reading numbers.
+
+/// An integer in `text`, in `base`, or with base 0 by its prefix. When `strict`, all of the text has
+/// to be the number, as for `Integer()`. Otherwise what follows does not matter, as for `to_i`.
+pub fn parse_integer(text: str, base: i64, strict: bool) -> Option<std.bigint.BigInt> {
+    let t = text.trim()
+    let at: u64 = 0
+    let negative = false
+    if t.len() > 0 && (t.byte(0) == '-' || t.byte(0) == '+') {
+        negative = t.byte(0) == '-'
+        at = 1
+    }
+    let radix = base
+    if at + 1 < t.len() && t.byte(at) == '0' {
+        let kind: i64 = match t.byte(at + 1) {
+            'x' | 'X' => 16,
+            'b' | 'B' => 2,
+            'o' | 'O' => 8,
+            'd' | 'D' => 10,
+            _ => 0,
+        }
+        if kind != 0 && (base == 0 || base == kind) {
+            radix = kind
+            at += 2
+        } else if base == 0 {
+            radix = 8
+        }
+    }
+    if radix == 0 { radix = 10 }
+    let digits = ""
+    let last_mark = true
+    while at < t.len() {
+        let c = t.byte(at)
+        let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_i64() + 10 } else { 99 }
+        if c == '_' && !last_mark {
+            last_mark = true
+        } else if d < radix {
+            digits.push(t[at..at + 1])
+            last_mark = false
+        } else {
+            break
+        }
+        at += 1
+    }
+    if strict && (digits.is_empty() || at < t.len() || last_mark) { return .None }
+    if digits.is_empty() { return .None }
+    let n = std.bigint.BigInt.parse_radix(digits, radix.to_u32()) ?? std.bigint.BigInt.zero()
+    .Some(if negative { n.neg() } else { n })
+}
+
+/// All of `text` as a float.
+pub fn parse_float(text: str) -> Option<f64> {
+    let t = text.trim()
+    let n = float_length(t)
+    if n == 0 || n != t.len() { return .None }
+    (try std.num.parse_f64(t.replace("_", ""))).ok()
+}
+
+/// The float that `text` starts with, or 0.
+pub fn float_prefix(text: str) -> f64 {
+    let t = text.trim()
+    let n = float_length(t)
+    if n == 0 { return 0.0 }
+    let digits: str = t[0..n].clone()
+    std.num.parse_f64(digits.replace("_", "")) ?? 0.0
+}
+
+/// Bytes of `t` that are part of a number at its start.
+priv fn float_length(t: str) -> u64 {
+    let at: u64 = 0
+    if at < t.len() && (t.byte(at) == '-' || t.byte(at) == '+') { at += 1 }
+    let start = at
+    at = digits_end(t, at)
+    if at == start { return 0 }
+    if at + 1 < t.len() && t.byte(at) == '.' && digits_end(t, at + 1) > at + 1 { at = digits_end(t, at + 1) }
+    if at < t.len() && (t.byte(at) == 'e' || t.byte(at) == 'E') {
+        let e = at + 1
+        if e < t.len() && (t.byte(e) == '-' || t.byte(e) == '+') { e += 1 }
+        if digits_end(t, e) > e { at = digits_end(t, e) }
+    }
+    at
+}
+
+priv fn digits_end(t: str, from: u64) -> u64 {
+    let at = from
+    while at < t.len() && ((t.byte(at) >= '0' && t.byte(at) <= '9') || (t.byte(at) == '_' && at > from)) { at += 1 }
+    at
+}
+
+/// `format`: the common directives, `%s %p %d %i %u %f %x %o %b %c %e %g %%`, with flags and width.
+pub fn Vm.format(mut vm: Vm, format: [u8], args: [Val]) -> Val needs { Host } fails { Unwind } {
+    let out: Vec<u8> = []
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < format.len() {
+        let c = format[at]
+        at += 1
+        if c != '%' {
+            out.push(c)
+            continue
+        }
+        let left = false
+        let zero = false
+        let plus = false
+        let space = false
+        let alternate = false
+        let width: u64 = 0
+        let precision: Option<u64> = .None
+        let named: Val = .Undef
+        while at < format.len() {
+            match format[at] {
+                '-' => left = true,
+                '0' => zero = true,
+                '+' => plus = true,
+                ' ' => space = true,
+                '#' => alternate = true,
+                '<' | '{' => {
+                    let close: u8 = if format[at] == '<' { '>' } else { '}' }
+                    let end = at
+                    while end < format.len() && format[end] != close { end += 1 }
+                    let name = vm.symbols.intern(format[at + 1..end])
+                    named = vm.symbol_key(if args.is_empty() { .Nil } else { args[0] }, name)
+                    if named is .Undef { fail vm.raise(Cls.KEY_ERROR, "key${std.text.from_utf8_lossy(format[at..std.num.min(end + 1, format.len())])} not found") }
+                    at = std.num.min(end, format.len() - 1)
+                    if close == '}' {
+                        let s = vm.to_s(named)?
+                        out.push_bytes(vm.bytes_of(s))
+                    }
+                },
+                _ => break,
+            }
+            at += 1
+            if format[at - 1] == '}' { break }
+        }
+        if at > 0 && format[at - 1] == '}' && !(named is .Undef) { continue }
+        while at < format.len() && format[at] >= '0' && format[at] <= '9' {
+            width = std.num.min(width * 10 + (format[at] - '0').to_u64(), 1_000_000)
+            at += 1
+        }
+        if at < format.len() && format[at] == '*' {
+            let w = vm.to_i64(if next < args.len() { args[next] } else { .Nil })?
+            next += 1
+            if w < 0 { left = true }
+            width = std.num.min(w.unsigned_abs(), 1_000_000)
+            at += 1
+        }
+        if at < format.len() && format[at] == '.' {
+            at += 1
+            let p: u64 = 0
+            while at < format.len() && format[at] >= '0' && format[at] <= '9' {
+                p = std.num.min(p * 10 + (format[at] - '0').to_u64(), 10_000)
+                at += 1
+            }
+            precision = .Some(p)
+        }
+        if at >= format.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "incomplete format specifier; use %% (double %) instead") }
+        let kind = format[at]
+        at += 1
+        if kind == '%' {
+            out.push('%')
+            continue
+        }
+        let v: Val = named
+        if v is .Undef {
+            if next >= args.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "too few arguments") }
+            v = args[next]
+            next += 1
+        }
+        let sign = ""
+        let body: Vec<u8> = []
+        match kind {
+            's' | 'p' => {
+                body = if kind == 's' { vm.bytes_of(vm.to_s(v)?) } else { vm.inspect(v)? }
+                if precision is .Some(p) {
+                    let s = RString.new(move body)
+                    body = s.bytes.view_of()[0..s.byte_at(p)].to_vec()
+                }
+                zero = false
+            },
+            'c' => {
+                if v is .Int(code) { let _ = body.push_scalar(code.to_u32()) } else {
+                    let s = RString.new(vm.bytes_of(vm.to_str(v)?))
+                    body = s.bytes.view_of()[0..s.byte_at(1)].to_vec()
+                }
+                zero = false
+            },
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'b' | 'B' => {
+                let n = if v is .Flo(f) { vm.to_integer(.Flo(f.floor()))? } else { vm.call(vm.main, vm.symbols.intern("Integer"), [v])? }
+                let base: u32 = match kind { 'x' | 'X' => 16, 'o' => 8, 'b' | 'B' => 2, _ => 10 }
+                let text = vm.int_text(n, base)
+                if text.starts_with("-") {
+                    sign = "-"
+                    text = text[1..].clone()
+                } else if plus { sign = "+" } else if space { sign = " " }
+                if alternate { sign.push(match kind { 'x' => "0x", 'X' => "0X", 'o' => "0", 'b' => "0b", 'B' => "0B", _ => "" }) }
+                if precision is .Some(p) {
+                    zero = false
+                    for _ in text.len()..std.num.max(p, text.len()) { body.push('0') }
+                }
+                body.push_str(text)
+                if kind == 'X' { for i in 0..body.len() { if body[i] >= 'a' && body[i] <= 'z' { body[i] = body[i] - 32 } } }
+            },
+            'f' | 'e' | 'g' | 'E' | 'G' => {
+                let x = vm.call(vm.main, vm.symbols.intern("Float"), [v])?
+                let f = if x is .Flo(f) { f } else { 0.0 }
+                let negative = f.to_bits() >> 63 == 1
+                if negative { sign = "-" } else if plus { sign = "+" } else if space { sign = " " }
+                if !f.is_finite() {
+                    zero = false
+                    body.push_str(if f.is_nan() { "NaN" } else { "Inf" })
+                } else {
+                    body.push_str(fixed_text(mut vm, f.abs(), kind, precision ?? 6)?)
+                }
+            },
+            _ => {
+                let shown = std.text.from_utf8_lossy([kind])
+                fail vm.raise(Cls.ARGUMENT_ERROR, "malformed format string - %$shown")
+            },
+        }
+        let have = RString.new(body.clone()).char_count() + sign.len()
+        let room = if width > have { width - have } else { 0 }
+        if !left && !zero { for _ in 0..room { out.push(' ') } }
+        out.push_str(sign)
+        if !left && zero { for _ in 0..room { out.push('0') } }
+        out.push_bytes(body)
+        if left { for _ in 0..room { out.push(' ') } }
+    }
+    vm.new_bytes(out)
+}
+
+/// A float that is not negative, with `digits` after the point.
+priv fn fixed_text(mut vm: Vm, f: f64, kind: u8, digits: u64) -> str fails { Unwind } {
+    if kind == 'f' {
+        // Work with the exact value, so that rounding is right.
+        let whole = vm.int_from_float(f)
+        let rest = f - f.trunc()
+        // The fraction is a multiple of 2 ** -1074 at worst: scale it up until it is whole.
+        let bits: i64 = 0
+        while rest != rest.trunc() {
+            rest = rest * 2.0
+            bits += 1
+        }
+        let unit = vm.int_pow(.Int(10), .Int(digits.to_i64()))?
+        let scaled = vm.int_arith(.Mul, vm.int_from_float(rest), unit)?
+        let half = if bits == 0 { Val.Int(0) } else { vm.int_shift(.Int(1), bits - 1)? }
+        let rounded = vm.int_shift(vm.int_arith(.Add, scaled, half)?, -bits)?
+        // Exactly in the middle goes to the even digit.
+        if bits > 0 {
+            let back = vm.int_arith(.Sub, vm.int_shift(rounded, bits)?, scaled)?
+            if back.same(half) || vm.int_compare(back, half) is .Equal {
+                if !(vm.int_arith(.Mod, rounded, .Int(2))? is .Int(0)) { rounded = vm.int_arith(.Sub, rounded, .Int(1))? }
+            }
+        }
+        if !(vm.int_compare(rounded, unit) is .Less) {
+            rounded = vm.int_arith(.Sub, rounded, unit)?
+            whole = vm.int_arith(.Add, whole, .Int(1))?
+        }
+        let out = vm.int_text(whole, 10)
+        if digits > 0 {
+            let fraction = vm.int_text(rounded, 10)
+            out.push(".")
+            for _ in fraction.len()..digits { out.push("0") }
+            out.push(fraction)
+        }
+        return out
+    }
+    // Good enough until `ruby.text` is there.
+    float_text(f)
+}

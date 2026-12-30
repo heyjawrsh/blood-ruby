@@ -1,9 +1,14 @@
 /// The `blood-ruby` program.
 namespace ruby.cli
 
-priv const VERSION: str = "blood-ruby 0.0.1 (ruby 4.1.0)"
+priv const VERSION: str = "blood-ruby 0.0.2 (ruby 4.1.0)"
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Native stack for the interpreter. The operating system hands it out page by page, so this costs
+/// nothing until it is used. The limits in `ruby.vm` on nested loops and nested syntax stop well
+/// before the end.
+priv const STACK_BYTES: u64 = 1_073_741_824
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
     let args: Vec<Vec<u8>> = []
     for arg in std.os.args_bytes() { args.push(arg.view_of().to_vec()) }
     let command = read_command(args) catch {
@@ -12,7 +17,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             return 1
         },
     }
-    provide { ruby.prism.Native, ruby.prism.Live } { run(command) }
+    // For the test gates: finds values that the garbage collector cannot see.
+    command.gc_stress = (std.sys.Env.var("BLOOD_RUBY_GC_STRESS") ?? "") == "1"
+    for entry in std.os.environ_bytes() { command.environment.push(entry.view_of().to_vec()) }
+    // The main thread's stack is too small for deep programs, and its size is not ours to set.
+    let options = std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }
+    provide { ruby.prism.Native } {
+        let thread = match move std.sys.Thread.spawn(command, options, { move command => execute(command) }) {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("blood-ruby: can't create the interpreter's thread (fatal)")
+                return 1
+            },
+        }
+        std.sys.Thread.join(move thread)
+    }
+}
+
+priv fn execute(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.prism.Native } {
+    provide { ruby.prism.Live } { run(command) }
 }
 
 priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.syntax.Parser } {
@@ -47,8 +70,11 @@ priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, ruby.synt
         .CheckSyntax => print("Syntax OK\n"),
         .AstStats => print(ast_stats(parsed.tree)),
         .Run => {
-            std.sys.Stdio.eprintln("blood-ruby: evaluation is not implemented yet")
-            1
+            let settings = ruby.vm.Options {
+                gc_stress: command.gc_stress, warnings: command.warnings, program_name: options.path.clone(), args: command.args.clone(),
+                environment: command.environment.clone(),
+            }
+            interpret(parsed, options.path, settings)
         },
     }
 }
@@ -69,11 +95,12 @@ priv fn read_program(program: Program) -> Vec<u8> needs { std.sys.Fs, std.sys.St
 /// The options `ruby` itself uses, except that `--ast-stats` reads a file as `Prism.parse` does.
 priv fn program_options(command: Command) -> ruby.syntax.ParseOptions {
     let main_script = !(command.action is .AstStats)
+    let frozen_string_literal = command.frozen_strings
     match command.program {
-        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script },
+        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script, frozen_string_literal },
         .Inline(_) => ruby.syntax.ParseOptions {
-            path: b"-e", main_script, command_line: ruby.syntax.ParseOptions.COMMAND_LINE_E,
+            path: b"-e", main_script, frozen_string_literal, command_line: ruby.syntax.ParseOptions.COMMAND_LINE_E,
         },
-        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script },
+        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script, frozen_string_literal },
     }
 }

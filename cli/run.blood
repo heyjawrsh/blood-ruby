@@ -1,0 +1,21 @@
+/// Runs a program: the interpreter's way to the operating system.
+namespace ruby.cli
+
+/// `ruby.vm`'s view of the outside, with real output and the real parser.
+priv layer Live: ruby.vm.Host needs { std.sys.Stdio, ruby.syntax.Parser } {
+    fn write(to: u8, bytes: [u8]) -> bool {
+        if to == 2 { (try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)) is .Ok(_) } else { (try std.sys.Stdio.write_out_no_sigpipe(bytes)) is .Ok(_) }
+    }
+
+    fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure } {
+        ruby.syntax.Parser.parse(source, options)?
+    }
+}
+
+/// Runs a parsed program and gives the exit status.
+priv fn interpret(source: ruby.syntax.ParseResult, path: [u8], options: ruby.vm.Options) -> u8 needs { std.sys.Stdio, ruby.syntax.Parser } {
+    provide { Live } {
+        let vm = ruby.vm.Vm.new(options)
+        vm.run_program(source, path)
+    }
+}

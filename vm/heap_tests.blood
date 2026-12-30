@@ -1,0 +1,85 @@
+namespace ruby.vm
+
+/// A heap whose object 0 stands for every class, so that `Slot.class` points at something.
+priv fn small_heap() -> Heap {
+    let h = Heap.new(false)
+    let _ = h.new_object(0)
+    h
+}
+
+priv fn collect(mut h: Heap, roots: [Val]) {
+    h.mark(.Obj(0))
+    h.mark_all(roots)
+    h.trace()
+    h.sweep()
+}
+
+test "an object keeps its number, and a freed number is used again" {
+    let h = small_heap()
+    let kept = h.new_array(0, RArray.from_vec([.Int(7)]))
+    let lost = h.new_string(0, RString.new(b"gone"))
+    let other = h.new_string(0, RString.new(b"stays"))
+    collect(mut h, [kept, other])
+    assert h.live() == 3
+    assert h.body(lost) is .Free
+    assert h.body(kept) is .Array(a) && h.arrays[a].get(0) is .Int(7)
+    assert h.body(other) is .String(s) && std.bytes.eq(h.strings[s].bytes, b"stays")
+    let new = h.new_object(0)
+    assert new.same(lost)
+    assert !new.same(kept)
+}
+
+test "everything reachable survives, through every kind of object" {
+    let h = small_heap()
+    let leaf = h.new_string(0, RString.new(b"leaf"))
+    let list = h.new_array(0, RArray.from_vec([leaf]))
+    let range = h.new_range(0, RRange { first: list, last: .Nil, exclusive: false })
+    let table = RHash.new()
+    table.append(.Int(1), range, 1)
+    let hash = h.new_hash(0, table)
+    let error = h.new_exception(0, RException.new(hash))
+    let held = h.new_pending(.Raise(error))
+    let env = h.new_env(REnv {
+        vals: [held], code: 0, parent: NONE, self_val: .Nil, block: .None, serial: 0, flags: 0, method: NONE, pos: 0, scope: 0,
+    })
+    let id = if env is .Obj(id) { id } else { NONE }
+    let block = h.new_proc(0, RProc { kind: .Block { code: 0, env: id }, self_val: .Nil, lambda: false, scope: 0 })
+    collect(mut h, [block])
+    assert h.live() == 9
+    assert h.body(leaf) is .String(_)
+    collect(mut h, [])
+    assert h.live() == 1
+}
+
+test "a cycle is freed, and a long chain does not use the native stack" {
+    let h = small_heap()
+    let a = h.new_array(0, RArray.new())
+    let b = h.new_array(0, RArray.from_vec([a]))
+    if h.body(a) is .Array(x) { h.arrays[x].push(b) }
+    collect(mut h, [])
+    assert h.live() == 1
+    let chain = h.new_array(0, RArray.new())
+    for _ in 0..200_000 { chain = h.new_array(0, RArray.from_vec([chain])) }
+    collect(mut h, [chain])
+    assert h.live() == 200_002
+}
+
+test "object ids are never used twice" {
+    let h = small_heap()
+    let a = h.new_object(0)
+    let first = if a is .Obj(id) { h.object_id(id) } else { 0 }
+    assert (if a is .Obj(id) { h.object_id(id) } else { 0 }) == first
+    collect(mut h, [])
+    let b = h.new_object(0)
+    assert b.same(a)
+    assert (if b is .Obj(id) { h.object_id(id) } else { 0 }) != first
+}
+
+test "stress mode asks for a collection every time" {
+    let h = Heap.new(true)
+    assert h.debt >= h.limit
+    h.mark_all([])
+    h.trace()
+    h.sweep()
+    assert h.debt >= h.limit && h.runs == 1
+}

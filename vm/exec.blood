@@ -1,0 +1,724 @@
+/// The interpreter loop.
+namespace ruby.vm
+
+/// A running method, block or body. `self` is the value below the first local variable, at
+/// `base - 1`.
+@derive(Copy)
+pub struct Frame {
+    /// Where to go on when a call made here returns.
+    pub pc: u32
+    /// Index on the value stack of the first local variable.
+    pub base: u32
+    /// The stack is cut to this when the frame returns, and then takes the result.
+    pub ret: u32
+    pub code: u32
+    /// Bits of `FrameFlag`.
+    pub flags: u32
+    /// The `Env` object that has the local variables, once something may outlive the frame.
+    /// `NONE` while they are on the stack.
+    pub env: u32
+    /// For a block, the scope around it: an index in `Exec.frames`, or with `PARENT_ENV` an `Env`.
+    pub parent: u32
+    /// The method this code belongs to, `NONE` outside one, and its place in the ancestry.
+    pub method: u32
+    pub pos: u32
+    /// Index in `Vm.scopes`.
+    pub scope: u32
+    /// The native method that called this, for backtraces.
+    pub native: u32
+    /// The block passed to the method.
+    pub block: Blk
+    /// Never used twice, so a jump can tell whether its target is still running.
+    pub serial: u64
+    /// `$!` as set by a `rescue` in this frame. `Undef` when it is the caller's.
+    pub err: Val
+}
+
+/// Bits of `Frame.flags` and `REnv.flags`.
+@derive(Copy)
+pub struct FrameFlag {}
+pub const FrameFlag.METHOD: u32 = 0x1
+pub const FrameFlag.BLOCK: u32 = 0x2
+/// `parent` is an `Env`.
+pub const FrameFlag.PARENT_ENV: u32 = 0x4
+/// `return` and `break` end this frame.
+pub const FrameFlag.LAMBDA: u32 = 0x8
+/// The body of a `define_method` method: `method` is its own, not the one around the block.
+pub const FrameFlag.BLOCK_METHOD: u32 = 0x10
+/// `initialize` called by `new`: gives `self`, whatever the method returns.
+pub const FrameFlag.NEW: u32 = 0x20
+/// The interpreter loop ends when this returns.
+pub const FrameFlag.LAST: u32 = 0x40
+pub const FrameFlag.CLASS: u32 = 0x80
+pub const FrameFlag.TOP: u32 = 0x100
+
+/// Calls that can be running inside each other before `SystemStackError`.
+priv const MAX_FRAMES: u64 = 100_000
+priv const MAX_STACK: u64 = 4_000_000
+/// Interpreter loops inside each other before `SystemStackError`. Each takes some of the native
+/// stack.
+priv const MAX_NESTED_LOOPS: u32 = 4_000
+
+/// Runs the top frame until it returns, and gives its value.
+pub fn Vm.run(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
+    let top = vm.ex.frames.len() - 1
+    let pc = vm.pc
+    let native = vm.native
+    vm.ex.frames[top].flags |= FrameFlag.LAST
+    if vm.nesting >= MAX_NESTED_LOOPS {
+        vm.ex.frames.truncate(top)
+        fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep")
+    }
+    vm.nesting += 1
+    vm.native = NONE
+    let result = vm.run_frames()
+    vm.nesting -= 1
+    vm.native = native
+    vm.pc = pc
+    match result {
+        .Ok(v) => v,
+        .Err(u) => fail u,
+    }
+}
+
+priv fn Vm.run_frames(mut vm: Vm) -> Result<Val, Unwind> needs { Host } {
+    while true {
+        let u: Unwind = match try vm.interpret() {
+            .Ok(v) => return .Ok(v),
+            .Err(u) => u,
+        }
+        // Either finds a handler and goes on there, or ends this loop.
+        match vm.unwind(u) {
+            .Resume => {},
+            .Return(v) => return .Ok(v),
+            .Leave(u) => return .Err(u),
+        }
+    }
+    .Ok(.Nil)
+}
+
+@inline
+pub fn Vm.push(mut vm: Vm, v: Val) { vm.ex.stack.push(v) }
+
+@inline
+pub fn Vm.pop(mut vm: Vm) -> Val {
+    let last = vm.ex.stack.len() - 1
+    let v = vm.ex.stack[last]
+    vm.ex.stack.truncate(last)
+    v
+}
+
+@inline
+pub fn Vm.top(vm: Vm) -> Val { vm.ex.stack[vm.ex.stack.len() - 1] }
+
+/// Puts `v` in place of the top value.
+@inline
+pub fn Vm.set_top(mut vm: Vm, v: Val) {
+    let last = vm.ex.stack.len() - 1
+    vm.ex.stack[last] = v
+}
+
+/// Puts `v` in place of the top two values.
+@inline
+priv fn Vm.set_two(mut vm: Vm, v: Val) {
+    let last = vm.ex.stack.len() - 1
+    vm.ex.stack[last - 1] = v
+    vm.ex.stack.truncate(last)
+}
+
+/// The outer loop picks up the top frame. The inner one runs instructions until the frame changes
+/// or a call may have changed something about it, and then breaks out. So every call and return
+/// passes the safepoint at the top.
+priv fn Vm.interpret(mut vm: Vm) -> Val needs { Host } fails { Unwind } {
+    while true {
+        vm.safepoint()
+        let top = vm.ex.frames.len() - 1
+        let pc = vm.ex.frames[top].pc
+        let base = vm.ex.frames[top].base.to_u64()
+        // Index in `heap.envs` of the local variables, or `NONE` while they are on the stack.
+        let env = vm.env_index(vm.ex.frames[top].env)
+        while true {
+            let op = vm.ops[pc]
+            pc += 1
+            vm.pc = pc
+            match op {
+                .Nil => vm.push(.Nil),
+                .True => vm.push(.True),
+                .False => vm.push(.False),
+                .Undef => vm.push(.Undef),
+                .SelfVal => vm.push(vm.ex.stack[base - 1]),
+                .Int(i) => vm.push(.Int(i.to_i64())),
+                .Literal(l) => vm.push(vm.literals[l]),
+                .Sym(s) => vm.push(.Sym(s)),
+                .Str(l) => {
+                    let s = vm.copy_literal(vm.literals[l])
+                    vm.push(s)
+                },
+                .Pop => { let _ = vm.pop() },
+                .Dup => vm.push(vm.top()),
+                .DupN(n) => {
+                    let from = vm.ex.stack.len() - n.to_u64()
+                    for i in 0..n.to_u64() { vm.push(vm.ex.stack[from + i]) }
+                },
+                .Swap => {
+                    let last = vm.ex.stack.len() - 1
+                    let v = vm.ex.stack[last]
+                    vm.ex.stack[last] = vm.ex.stack[last - 1]
+                    vm.ex.stack[last - 1] = v
+                },
+                .At(d) => vm.push(vm.ex.stack[base + d.to_u64()]),
+                .Poke(n) => {
+                    let last = vm.ex.stack.len() - 1
+                    vm.ex.stack[last - n.to_u64()] = vm.ex.stack[last]
+                },
+                .Tuck(n) => {
+                    let v = vm.top()
+                    vm.ex.stack.insert_copy(vm.ex.stack.len() - n.to_u64(), v) ?? ()
+                },
+                .TuckLast(n) => {
+                    let v: Val = if vm.heap.body(vm.top()) is .Array(a) && !vm.heap.arrays[a].is_empty() {
+                        vm.heap.arrays[a].get(vm.heap.arrays[a].len() - 1)
+                    } else { .Nil }
+                    vm.ex.stack.insert_copy(vm.ex.stack.len() - n.to_u64(), v) ?? ()
+                },
+                .Cut(d) => vm.ex.stack.truncate(base + d.to_u64()),
+                .Trim(d) => {
+                    let v = vm.top()
+                    vm.ex.stack.truncate(base + d.to_u64())
+                    vm.push(v)
+                },
+
+                .Get(slot) => {
+                    let v = if env == NONE { vm.ex.stack[base + slot.to_u64()] } else { vm.heap.envs[env].vals[slot] }
+                    vm.push(v)
+                },
+                .Set(slot) => {
+                    let v = vm.pop()
+                    if env == NONE { vm.ex.stack[base + slot.to_u64()] = v } else { vm.heap.envs[env].vals[slot] = v }
+                },
+                .GetUp { up, slot } => {
+                    let v = vm.outer_get(top, up, slot)
+                    vm.push(v)
+                },
+                .SetUp { up, slot } => {
+                    let v = vm.pop()
+                    vm.outer_set(top, up, slot, v)
+                },
+                .Given { slot, to } => {
+                    let v = if env == NONE { vm.ex.stack[base + slot.to_u64()] } else { vm.heap.envs[env].vals[slot] }
+                    if v is .Undef {
+                        if env == NONE { vm.ex.stack[base + slot.to_u64()] = .Nil } else { vm.heap.envs[env].vals[slot] = .Nil }
+                    } else {
+                        pc = to
+                    }
+                },
+                .GetIvar(site) => {
+                    let me = vm.ex.stack[base - 1]
+                    let s = vm.ivar_sites[site]
+                    let v: Val = if vm.heap.body(me) is .Object(o) && vm.heap.objects[o].shape == s.shape {
+                        vm.heap.objects[o].vals[s.at]
+                    } else {
+                        vm.ivar_get_slow(site, me)
+                    }
+                    vm.push(v.or_nil())
+                },
+                .SetIvar(site) => {
+                    let me = vm.ex.stack[base - 1]
+                    let v = vm.pop()
+                    let s = vm.ivar_sites[site]
+                    let done = false
+                    if me is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 && vm.heap.slots[id].body is .Object(o) {
+                        if vm.heap.objects[o].shape == s.shape {
+                            done = true
+                            if s.next == NONE { vm.heap.objects[o].vals[s.at] = v } else {
+                                vm.heap.objects[o].shape = s.next
+                                vm.heap.objects[o].vals.push(v)
+                            }
+                        }
+                    }
+                    if !done { vm.ivar_set_slow(site, me, v)? }
+                },
+                .GetGlobal(name) => {
+                    let v = vm.get_global(name)
+                    vm.push(v)
+                },
+                .SetGlobal(name) => {
+                    vm.set_global(name, vm.top())?
+                    let _ = vm.pop()
+                },
+                .GetCvar(name) => {
+                    let v = vm.get_cvar(vm.ex.frames[top].scope, name)?
+                    vm.push(v)
+                },
+                .SetCvar(name) => {
+                    vm.set_cvar(vm.ex.frames[top].scope, name, vm.top())?
+                    let _ = vm.pop()
+                },
+                .GetConst(site) => {
+                    let s = vm.const_sites[site]
+                    if s.epoch == vm.const_epoch && s.scope == vm.ex.frames[top].scope { vm.push(s.val) } else {
+                        let v = vm.load_const(site, vm.ex.frames[top].scope)?
+                        vm.push(v)
+                    }
+                },
+                .ConstIn(name) => {
+                    let v = vm.const_in(vm.top(), name)?
+                    vm.set_top(v)
+                },
+                .SetConst(name) => {
+                    let n = vm.ex.stack.len()
+                    vm.define_const(vm.ex.stack[n - 1], name, vm.ex.stack[n - 2])?
+                    vm.ex.stack.truncate(n - 2)
+                },
+                .ConstBase => vm.push(.Obj(vm.scope_module(vm.ex.frames[top].scope))),
+
+                .Jump(to) => pc = to,
+                .JumpIf(to) => { if vm.pop().truthy() { pc = to } },
+                .JumpUnless(to) => { if !vm.pop().truthy() { pc = to } },
+                .JumpIfKeep(to) => { if vm.top().truthy() { pc = to } else { let _ = vm.pop() } },
+                .JumpUnlessKeep(to) => { if vm.top().truthy() { let _ = vm.pop() } else { pc = to } },
+                .JumpIfNil(to) => { if vm.top() is .Nil { pc = to } },
+                .JumpIfUndef(to) => {
+                    if vm.top() is .Undef {
+                        let _ = vm.pop()
+                        pc = to
+                    }
+                },
+                .Safepoint => vm.safepoint(),
+
+                .Send(site) => {
+                    // The common case in line: the same class as last time, a Ruby method with plain
+                    // parameters.
+                    let s = vm.sites[site]
+                    let at = vm.ex.stack.len() - s.argc.to_u64() - 1
+                    if s.start != NONE && s.epoch == vm.epoch && vm.ex.frames.len() < MAX_FRAMES {
+                        let me = vm.ex.stack[at]
+                        if vm.dispatch_class(me) == s.class {
+                            vm.ex.frames[top].pc = pc
+                            vm.serial += 1
+                            for _ in 0..s.extra { vm.push(.Nil) }
+                            vm.ex.frames.push(Frame {
+                                pc: s.start, base: at.to_u32() + 1, ret: at.to_u32(), code: s.code, flags: FrameFlag.METHOD, env: NONE,
+                                parent: NONE, method: s.entry.method, pos: s.entry.pos, scope: s.scope, native: NONE,
+                                block: if s.block == NONE { .None } else { .Lit { code: s.block, frame: top.to_u32() } }, serial: vm.serial,
+                                err: .Undef,
+                            })
+                            pc = s.start
+                            base = at + 1
+                            env = NONE
+                            top += 1
+                            continue
+                        }
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Super(site) => {
+                    vm.call_super(site)?
+                    break
+                },
+                .Yield(site) => {
+                    vm.yield_site(site)?
+                    break
+                },
+                .Add(site) => {
+                    let n = vm.ex.stack.len()
+                    let a = vm.ex.stack[n - 2]
+                    let b = vm.ex.stack[n - 1]
+                    if a is .Int(x) && b is .Int(y) && !vm.basics_changed {
+                        let sum = x.wrapping_add(y)
+                        if (x ^ sum) & (y ^ sum) >= 0 {
+                            vm.set_two(.Int(sum))
+                            continue
+                        }
+                    } else if a is .Flo(x) && b is .Flo(y) && !vm.basics_changed {
+                        vm.set_two(.Flo(x + y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Sub(site) => {
+                    let n = vm.ex.stack.len()
+                    let a = vm.ex.stack[n - 2]
+                    let b = vm.ex.stack[n - 1]
+                    if a is .Int(x) && b is .Int(y) && !vm.basics_changed {
+                        let difference = x.wrapping_sub(y)
+                        if (x ^ y) & (x ^ difference) >= 0 {
+                            vm.set_two(.Int(difference))
+                            continue
+                        }
+                    } else if a is .Flo(x) && b is .Flo(y) && !vm.basics_changed {
+                        vm.set_two(.Flo(x - y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Mul(site) => {
+                    let n = vm.ex.stack.len()
+                    let a = vm.ex.stack[n - 2]
+                    let b = vm.ex.stack[n - 1]
+                    if a is .Int(x) && b is .Int(y) && !vm.basics_changed {
+                        if (try std.i64.checked_mul(x, y)).ok() is .Some(product) {
+                            vm.set_two(.Int(product))
+                            continue
+                        }
+                    } else if a is .Flo(x) && b is .Flo(y) && !vm.basics_changed {
+                        vm.set_two(.Flo(x * y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Div(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && y > 0 && !vm.basics_changed {
+                        vm.set_two(.Int(x.div_floor(y)))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Mod(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && y > 0 && !vm.basics_changed {
+                        vm.set_two(.Int(x.rem_floor(y)))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Lt(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && !vm.basics_changed {
+                        vm.set_two(Val.bool(x < y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Le(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && !vm.basics_changed {
+                        vm.set_two(Val.bool(x <= y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Gt(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && !vm.basics_changed {
+                        vm.set_two(Val.bool(x > y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Ge(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && !vm.basics_changed {
+                        vm.set_two(Val.bool(x >= y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Eq(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.quick_equal(vm.ex.stack[n - 2], vm.ex.stack[n - 1]) is .Some(same) {
+                        vm.set_two(Val.bool(same))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Neq(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.quick_equal(vm.ex.stack[n - 2], vm.ex.stack[n - 1]) is .Some(same) {
+                        vm.set_two(Val.bool(!same))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Not(site) => {
+                    let v = vm.top()
+                    if !(v is .Obj(_)) && !vm.basics_changed {
+                        vm.set_top(Val.bool(!v.truthy()))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Shl(site) => {
+                    let n = vm.ex.stack.len()
+                    let list = vm.ex.stack[n - 2]
+                    if list is .Obj(id) && !vm.basics_changed && vm.heap.slots[id].body is .Array(a) && vm.heap.slots[id].class == Cls.ARRAY
+                        && vm.heap.slots[id].flags & Flag.FROZEN == 0 {
+                        vm.heap.arrays[a].push(vm.ex.stack[n - 1])
+                        let _ = vm.pop()
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .BitAnd(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Int(x) && vm.ex.stack[n - 1] is .Int(y) && !vm.basics_changed {
+                        vm.set_two(.Int(x & y))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Aref(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 2] is .Obj(id) && vm.ex.stack[n - 1] is .Int(i) && i >= 0 && !vm.basics_changed {
+                        if vm.heap.slots[id].class == Cls.ARRAY && vm.heap.slots[id].body is .Array(a) {
+                            vm.set_two(vm.heap.arrays[a].get(i.to_u64()))
+                            continue
+                        }
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Aset(site) => {
+                    let n = vm.ex.stack.len()
+                    if vm.ex.stack[n - 3] is .Obj(id) && vm.ex.stack[n - 2] is .Int(i) && i >= 0 && !vm.basics_changed {
+                        if vm.heap.slots[id].class == Cls.ARRAY && vm.heap.slots[id].flags & Flag.FROZEN == 0 && vm.heap.slots[id].body is .Array(a) {
+                            if i.to_u64() < vm.heap.arrays[a].len() {
+                                let v = vm.ex.stack[n - 1]
+                                vm.heap.arrays[a].set(i.to_u64(), v)
+                                vm.ex.stack[n - 3] = v
+                                vm.ex.stack.truncate(n - 2)
+                                continue
+                            }
+                        }
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Succ(site) => {
+                    if vm.top() is .Int(x) && x < std.i64.MAX && !vm.basics_changed {
+                        vm.set_top(.Int(x + 1))
+                        continue
+                    }
+                    vm.send(site)?
+                    break
+                },
+                .Primitive { native, argc } => {
+                    vm.ex.frames[top].pc = pc
+                    vm.call_primitive(native, argc.to_u32())?
+                    break
+                },
+
+                .Def { .. } | .DefSingleton { .. } | .Alias | .AliasGlobal { .. } | .UndefMethod | .AtExit(_) | .Unsupported(_) => vm.definition(op)?,
+                .ClassBody { .. } | .ModuleBody { .. } | .SingletonBody(_) => {
+                    vm.open_class(op)?
+                    break
+                },
+                .Lambda(code) => {
+                    let p = vm.block_val(.Lit { code, frame: top.to_u32() })
+                    if vm.heap.body(p) is .Proc(at) { vm.heap.procs[at].lambda = true }
+                    vm.push(p)
+                    vm.ex.frames[top].pc = pc
+                    break
+                },
+
+                .Ret => {
+                    let v = vm.pop()
+                    if vm.leave_frame(v) is .Some(last) { return last }
+                    break
+                },
+                .ReturnOuter => fail vm.return_target(vm.top()),
+                .BreakOuter => fail vm.break_target(vm.top()),
+                .LeaveBody(pad) => fail Unwind.Break { serial: vm.ex.frames[top - 1].serial, val: vm.top(), pad },
+                .RescueMatch(_) => vm.rescue_match(false)?,
+                .RescueMatchAny(_) => vm.rescue_match(true)?,
+                .RescueEnd(d) => {
+                    let v = vm.top()
+                    let at = base + d.to_u64()
+                    vm.ex.frames[top].err = vm.ex.stack[at]
+                    vm.ex.stack.truncate(at)
+                    vm.push(v)
+                },
+                .RestoreError(d) => {
+                    // After an `ensure` body that no exception brought on, there is nothing to undo.
+                    let at = base + d.to_u64()
+                    if !(vm.ex.stack[at + 1] is .Int(_)) { vm.ex.frames[top].err = vm.ex.stack[at] }
+                },
+                .Reraise(d) => {
+                    let at = base + d.to_u64()
+                    vm.ex.frames[top].err = vm.ex.stack[at]
+                    fail Unwind.Raise(vm.ex.stack[at + 1])
+                },
+                .EnsureEnd => {
+                    let next = vm.pop()
+                    if next is .Int(to) { pc = to.to_u32() } else if vm.heap.body(next) is .Pending(p) {
+                        vm.ex.frames[top].err = vm.top()
+                        fail vm.heap.pendings[p]
+                    }
+                },
+                // The rest build values, and can call back into Ruby from there.
+                _ => {
+                    vm.ex.frames[top].pc = pc
+                    vm.build(op)?
+                    env = vm.env_index(vm.ex.frames[top].env)
+                },
+            }
+        }
+    }
+    .Nil
+}
+
+@inline
+pub fn Vm.env_index(vm: Vm, env: u32) -> u32 {
+    if env == NONE { return NONE }
+    match vm.heap.slots[env].body { .Env(at) => at, _ => NONE }
+}
+
+/// Ends the top frame with `v` as its value. When it was the last one of this loop, gives the value
+/// back; otherwise the caller finds it on the stack.
+@inline
+pub fn Vm.leave_frame(mut vm: Vm, v: Val) -> Option<Val> {
+    let top = vm.ex.frames.len() - 1
+    let f = vm.ex.frames[top]
+    let result = if f.flags & FrameFlag.NEW != 0 { vm.ex.stack[f.base.to_u64() - 1] } else { v }
+    vm.ex.stack.truncate(f.ret.to_u64())
+    vm.ex.frames.truncate(top)
+    if f.flags & FrameFlag.LAST != 0 { return .Some(result) }
+    vm.push(result)
+    .None
+}
+
+/// `a == b` where no method has to be called: `.None` when one has.
+@inline
+pub fn Vm.quick_equal(vm: Vm, a: Val, b: Val) -> Option<bool> {
+    if vm.basics_changed { return .None }
+    match a {
+        .Int(x) => if b is .Int(y) { .Some(x == y) } else { .None },
+        .Sym(x) => if b is .Sym(y) { .Some(x == y) } else { .None },
+        .Flo(x) => if b is .Flo(y) { .Some(x == y) } else { .None },
+        .Nil => .Some(b is .Nil),
+        .True => .Some(b is .True),
+        .False => .Some(b is .False),
+        .Obj(_) | .Undef => .None,
+    }
+}
+
+// Variables of the scopes around a block.
+
+@derive(Copy)
+pub enum Outer {
+    /// Index in `Exec.frames`.
+    Frame(u64)
+    /// Index in `heap.envs`.
+    Env(u32)
+}
+
+/// The scope `up` levels out from the frame at `top`.
+pub fn Vm.outer_scope(vm: Vm, top: u64, up: u32) -> Outer {
+    let at: Outer = .Frame(top)
+    for _ in 0..up { at = vm.around(at) ?? at }
+    if at is .Frame(i) && vm.ex.frames[i].env != NONE { return .Env(vm.env_index(vm.ex.frames[i].env)) }
+    at
+}
+
+/// The scope around this one, `.None` for a method, body or program.
+pub fn Vm.around(vm: Vm, scope: Outer) -> Option<Outer> {
+    match scope {
+        .Frame(i) => {
+            let f = vm.ex.frames[i]
+            if f.parent == NONE { return .None }
+            if f.flags & FrameFlag.PARENT_ENV != 0 { return .Some(.Env(vm.env_index(f.parent))) }
+            .Some(.Frame(f.parent.to_u64()))
+        },
+        .Env(at) => {
+            let parent = vm.heap.envs[at].parent
+            if parent == NONE { .None } else { .Some(.Env(vm.env_index(parent))) }
+        },
+    }
+}
+
+@inline
+priv fn Vm.outer_get(vm: Vm, top: u64, up: u32, slot: u32) -> Val {
+    match vm.outer_scope(top, up) {
+        .Frame(i) => vm.ex.stack[vm.ex.frames[i].base.to_u64() + slot.to_u64()],
+        .Env(at) => vm.heap.envs[at].vals[slot],
+    }
+}
+
+@inline
+priv fn Vm.outer_set(mut vm: Vm, top: u64, up: u32, slot: u32, v: Val) {
+    match vm.outer_scope(top, up) {
+        .Frame(i) => {
+            let at = vm.ex.frames[i].base.to_u64() + slot.to_u64()
+            vm.ex.stack[at] = v
+        },
+        .Env(at) => vm.heap.envs[at].vals[slot] = v,
+    }
+}
+
+/// Moves the variables of the frame at `index` into an `Env` object, and those of the scopes and
+/// blocks it depends on, so that a `Proc` can keep them. Gives the object's number. Nothing happens
+/// to a frame whose variables have moved before.
+pub fn Vm.capture(mut vm: Vm, index: u64) -> u32 {
+    if vm.ex.frames[index].env != NONE { return vm.ex.frames[index].env }
+    // A frame depends only on frames below it, so collect them all and go from the bottom up.
+    let needed: Vec<u64> = [index]
+    let i: u64 = 0
+    while i < needed.len() {
+        let f = vm.ex.frames[needed[i]]
+        i += 1
+        if f.flags & FrameFlag.BLOCK != 0 && f.flags & FrameFlag.PARENT_ENV == 0 {
+            let p = f.parent.to_u64()
+            if vm.ex.frames[p].env == NONE { needed.push(p) }
+        }
+        if f.block is .Lit { frame, .. } && vm.ex.frames[frame].env == NONE { needed.push(frame.to_u64()) }
+    }
+    needed.sort()
+    for at in needed {
+        let f = vm.ex.frames[at]
+        if f.env != NONE { continue }
+        let parent = NONE
+        if f.flags & FrameFlag.BLOCK != 0 {
+            parent = if f.flags & FrameFlag.PARENT_ENV != 0 { f.parent } else { vm.ex.frames[f.parent].env }
+        }
+        let block = f.block
+        if block is .Lit { code, frame } {
+            block = .Obj(vm.proc_for(code, frame.to_u64()))
+            vm.ex.frames[at].block = block
+        }
+        let from = f.base.to_u64()
+        let to = from + vm.codes[f.code].locals.len()
+        let vals = vm.ex.stack.view_of()[from..to].to_vec()
+        let env = vm.heap.new_env(REnv {
+            vals, code: f.code, parent, self_val: vm.ex.stack[from - 1], block, serial: f.serial, flags: f.flags & ~FrameFlag.LAST,
+            method: f.method, pos: f.pos, scope: f.scope,
+        })
+        vm.ex.frames[at].env = if env is .Obj(id) { id } else { NONE }
+    }
+    vm.ex.frames[index].env
+}
+
+/// A `Proc` for block code whose variables are in the captured frame at `index`.
+priv fn Vm.proc_for(mut vm: Vm, code: u32, index: u64) -> u32 {
+    let f = vm.ex.frames[index]
+    let self_val = vm.ex.stack[f.base.to_u64() - 1]
+    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: f.env }, self_val, lambda: false, scope: f.scope })
+    if p is .Obj(id) { id } else { NONE }
+}
+
+/// A block as a value: a `Proc`, or `nil` for no block.
+pub fn Vm.block_val(mut vm: Vm, b: Blk) -> Val {
+    match b {
+        .None => .Nil,
+        .Obj(id) => .Obj(id),
+        .Lit { code, frame } => {
+            let _ = vm.capture(frame.to_u64())
+            .Obj(vm.proc_for(code, frame.to_u64()))
+        },
+    }
+}

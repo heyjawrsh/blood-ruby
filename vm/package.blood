@@ -1,4 +1,5 @@
-/// `ruby.vm`: the interpreter. Empty for now.
+/// `ruby.vm`: the interpreter: heap, compiler, interpreter loop and core classes. It reaches the
+/// outside only through its `Host` service.
 Package {
     name: "ruby.vm"
     caps: []

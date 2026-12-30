@@ -1,0 +1,46 @@
+namespace ruby.vm
+
+test "the known names have the numbers of their constants" {
+    let s = Symbols.new()
+    assert s.name(Id.INITIALIZE) == b"initialize"
+    assert s.name(Id.TO_S) == b"to_s"
+    assert s.name(Id.EQ) == b"=="
+    assert s.name(Id.ASET) == b"[]="
+    assert s.name(Id.STDERR) == b"$stderr"
+    assert s.name(Id.NAN_P) == b"nan?"
+    assert s.len() == KNOWN_NAMES.len()
+}
+
+test "a name is one symbol" {
+    let s = Symbols.new()
+    let a = s.intern("a")
+    assert s.intern("a") == a && s.intern("b") != a
+    assert s.find("a") is .Some(x) && x == a
+    assert s.find("c") is .None
+}
+
+test "the known classes have the numbers of their constants" {
+    assert KNOWN_CLASSES[Cls.BASIC_OBJECT].name == "BasicObject"
+    assert KNOWN_CLASSES[Cls.STRING].name == "String"
+    assert KNOWN_CLASSES[Cls.STANDARD_ERROR].name == "StandardError"
+    assert KNOWN_CLASSES[Cls.ABSTRACT_METHOD_ERROR].name == "AbstractMethodError"
+}
+
+test "values are the same by identity" {
+    assert Val.Int(1).same(.Int(1)) && !Val.Int(1).same(.Flo(1.0))
+    assert !Val.Flo(0.0).same(.Flo(-0.0))
+    assert Val.Flo(std.f64.NAN).same(.Flo(std.f64.NAN))
+    assert Val.Int(0).truthy() && !Val.Nil.truthy() && !Val.False.truthy()
+    assert std.mem.size_of<Val>() == 16 && std.mem.size_of<Slot>() == 16
+}
+
+test "shapes give each name its place" {
+    let s = Shapes.new()
+    let a = s.with(0, 10)
+    let ab = s.with(a, 11)
+    assert s.with(0, 10) == a && s.with(a, 11) == ab
+    assert s.find(ab, 10) == 0 && s.find(ab, 11) == 1 && s.find(ab, 12) == NONE && s.find(0, 10) == NONE
+    let ba = s.with(s.with(0, 11), 10)
+    assert ba != ab && s.find(ba, 10) == 1
+    assert s.names(ba) == [11, 10]
+}

@@ -1,0 +1,731 @@
+/// Compiles expressions and statements. `want` says whether the value is used: with it an
+/// expression leaves one value on the stack, without it none.
+namespace ruby.vm
+
+/// Compiles a whole program. Returns its code.
+pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, internal: bool) -> u32 fails { TooDeep } {
+    let names: Vec<u32> = []
+    for i in 0..source.tree.constant_count() {
+        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern(source.tree.constant(id))) }
+    }
+    let g = Gen { unit: Unit {}, names, file, internal }
+    let .ProgramNode(n) = source.tree.node(source.root) else { return NONE }
+    let main = vm.symbols.intern("<main>")
+    g.open_unit(mut vm, .Program, main, 1)
+    g.add_locals(source, n.locals)
+    g.expr(mut vm, source, n.statements, true)?
+    g.emit(.Ret)
+    g.finish(mut vm)
+}
+
+/// Starts the code of a method, block or body.
+pub fn Gen.open_unit(mut g: Gen, mut vm: Vm, kind: CodeKind, name: u32, line: u32) {
+    let code = vm.codes.len().to_u32()
+    vm.codes.push(Code { name, kind, params: Params {}, parent: g.unit.code, file: g.file, line, internal: g.internal })
+    g.open(Unit { kind, code })
+}
+
+/// Adds the scope's variables that are not there yet: parameters come first.
+pub fn Gen.add_locals(mut g: Gen, t: ruby.syntax.ParseResult, locals: ruby.syntax.ConstantList) {
+    for id in t.tree.constants(locals) {
+        let name = g.names[id.index()]
+        if position(g.unit.locals, name) is .None { g.unit.locals.push(name) }
+    }
+}
+
+pub fn Gen.name(g: Gen, id: ruby.syntax.ConstantId) -> u32 { g.names[id.index()] }
+
+/// Notes the line `offset` is on for the instructions that follow.
+pub fn Gen.at_offset(mut g: Gen, t: ruby.syntax.ParseResult, offset: u32) { g.line = std.num.max(t.lines.line(offset), 0).to_u32() }
+
+pub fn Gen.at_node(mut g: Gen, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId) { g.at_offset(t, t.tree.loc(id).start()) }
+
+/// An optional list of statements. `nil` when there is none.
+pub fn Gen.maybe(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    if id is .Some(body) { g.expr(mut vm, t, body, want)? } else if want { g.push(.Nil) }
+}
+
+/// `op` pushes a value: only worth it when the value is used.
+pub fn Gen.constant(mut g: Gen, op: Op, want: bool) { if want { g.push(op) } }
+
+pub fn Gen.literal(mut g: Gen, mut vm: Vm, v: Val) {
+    vm.literals.push(v)
+    g.push(.Literal(vm.literals.len().to_u32() - 1))
+}
+
+pub fn Gen.expr(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, want: bool) fails { TooDeep } {
+    if g.nesting >= MAX_NESTING { fail TooDeep { line: g.line } }
+    g.nesting += 1
+    g.node(mut vm, t, id, want)?
+    g.nesting -= 1
+}
+
+/// An expression whose value is not used here but that has one: drops it.
+pub fn Gen.drop_unless(mut g: Gen, want: bool) { if !want { g.take(.Pop, 1) } }
+
+pub fn Gen.unsupported(mut g: Gen, mut vm: Vm, what: str, want: bool) {
+    let message = vm.symbols.intern("$what is not supported yet")
+    g.emit(.Unsupported(message))
+    if want { g.push(.Nil) }
+}
+
+pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, want: bool) fails { TooDeep } {
+    match t.tree.node(id) {
+        .StatementsNode(n) => g.statements(mut vm, t, n.body, want)?,
+        .ParenthesesNode(n) => g.maybe(mut vm, t, n.body, want)?,
+        .NilNode => g.constant(.Nil, want),
+        .TrueNode => g.constant(.True, want),
+        .FalseNode => g.constant(.False, want),
+        .SelfNode => g.constant(.SelfVal, want),
+        .IntegerNode(n) => if want { g.integer(mut vm, t, n.value) },
+        .FloatNode(n) => if want { g.literal(mut vm, .Flo(n.value)) },
+        .RationalNode(n) => if want {
+            let v = vm.rational_literal(t, n)
+            g.literal(mut vm, v)
+        },
+        .ImaginaryNode(n) => if want {
+            let part: Val = match t.tree.node(n.numeric) {
+                .IntegerNode(i) => vm.integer_literal(t, i.value),
+                .FloatNode(f) => .Flo(f.value),
+                .RationalNode(r) => vm.rational_literal(t, r),
+                _ => .Nil,
+            }
+            let v = vm.heap.new_complex(.Int(0), part)
+            g.literal(mut vm, v)
+        },
+        .StringNode(n) => if want { g.string(mut vm, t, id, n.unescaped) },
+        .SymbolNode(n) => if want { g.push(.Sym(vm.symbols.intern(t.tree.text(n.unescaped)))) },
+        .InterpolatedStringNode(n) => {
+            g.interpolated(mut vm, t, n.parts)?
+            g.drop_unless(want)
+        },
+        .InterpolatedSymbolNode(n) => {
+            g.interpolated(mut vm, t, n.parts)?
+            g.emit(.Intern)
+            g.drop_unless(want)
+        },
+        .SourceFileNode(n) => if want {
+            let path = vm.heap.new_string(Cls.STRING, RString.new(t.tree.text(n.filepath).to_vec()))
+            vm.literals.push(path)
+            g.push(.Str(vm.literals.len().to_u32() - 1))
+        },
+        .SourceLineNode => {
+            g.at_node(t, id)
+            g.constant(.Int(g.line.to_i32()), want)
+        },
+        .ArrayNode(n) => {
+            if want { g.array(mut vm, t, t.tree.nodes(n.elements))? } else { g.each_void(mut vm, t, t.tree.nodes(n.elements))? }
+        },
+        .HashNode(n) => {
+            g.hash(mut vm, t, n.elements)?
+            g.drop_unless(want)
+        },
+        .RangeNode(n) => {
+            g.maybe(mut vm, t, n.left, true)?
+            g.maybe(mut vm, t, n.right, true)?
+            g.at_node(t, id)
+            g.take(.NewRange(t.tree.flags(id).has(ruby.syntax.RangeFlags.EXCLUDE_END)), 1)
+            g.drop_unless(want)
+        },
+        .AndNode(n) => g.short_circuit(mut vm, t, n.left, n.right, false, want)?,
+        .OrNode(n) => g.short_circuit(mut vm, t, n.left, n.right, true, want)?,
+        .IfNode(n) => {
+            let other: Option<ruby.syntax.NodeId> = n.subsequent
+            g.conditional(mut vm, t, n.predicate, n.statements, other, true, want)?
+        },
+        .UnlessNode(n) => g.conditional(mut vm, t, n.predicate, n.statements, n.else_clause, false, want)?,
+        .ElseNode(n) => g.maybe(mut vm, t, n.statements, want)?,
+        .WhileNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, true, want)?,
+        .UntilNode(n) => g.loop_node(mut vm, t, id, n.predicate, n.statements, false, want)?,
+        .ForNode(n) => g.for_node(mut vm, t, id, n, want)?,
+        .BreakNode(n) => g.break_node(mut vm, t, n.arguments, want)?,
+        .NextNode(n) => g.next_node(mut vm, t, n.arguments, want)?,
+        .RedoNode => g.redo_node(mut vm, want),
+        .RetryNode => g.retry_node(want),
+        .ReturnNode(n) => g.return_node(mut vm, t, n.arguments, want)?,
+        .CaseNode(n) => g.case_node(mut vm, t, n, want)?,
+        .BeginNode(n) => g.begin_node(mut vm, t, n, want)?,
+        .RescueModifierNode(n) => g.rescue_modifier(mut vm, t, n, want)?,
+
+        .LocalVariableReadNode(n) => if want { g.load_place(g.local(g.name(n.name), n.depth)) },
+        .ItLocalVariableReadNode => if want { g.load(g.it_level(), 0) },
+        .LocalVariableWriteNode(n) => g.write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, want)?,
+        .LocalVariableAndWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, false, want)?,
+        .LocalVariableOrWriteNode(n) => g.logic_write(mut vm, t, g.local(g.name(n.name), n.depth), n.value, true, want)?,
+        .LocalVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, g.local(g.name(n.name), n.depth), n.binary_operator, n.value, want)?,
+
+        .InstanceVariableReadNode(n) => if want {
+            let p = ivar_place(mut vm, g.name(n.name))
+            g.load_place(p)
+        },
+        .InstanceVariableWriteNode(n) => {
+            let p = ivar_place(mut vm, g.name(n.name))
+            g.write(mut vm, t, p, n.value, want)?
+        },
+        .InstanceVariableAndWriteNode(n) => {
+            let p = ivar_place(mut vm, g.name(n.name))
+            g.logic_write(mut vm, t, p, n.value, false, want)?
+        },
+        .InstanceVariableOrWriteNode(n) => {
+            let p = ivar_place(mut vm, g.name(n.name))
+            g.logic_write(mut vm, t, p, n.value, true, want)?
+        },
+        .InstanceVariableOperatorWriteNode(n) => {
+            let p = ivar_place(mut vm, g.name(n.name))
+            g.operator_write(mut vm, t, id, p, n.binary_operator, n.value, want)?
+        },
+
+        .GlobalVariableReadNode(n) => if want { g.load_place(.Global(g.name(n.name))) },
+        .GlobalVariableWriteNode(n) => g.write(mut vm, t, .Global(g.name(n.name)), n.value, want)?,
+        .GlobalVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, false, want)?,
+        .GlobalVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, true, want)?,
+        .GlobalVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, .Global(g.name(n.name)), n.binary_operator, n.value, want)?,
+
+        .ClassVariableReadNode(n) => {
+            g.at_node(t, id)
+            g.load_place(.Cvar(g.name(n.name)))
+            g.drop_unless(want)
+        },
+        .ClassVariableWriteNode(n) => g.write(mut vm, t, .Cvar(g.name(n.name)), n.value, want)?,
+        .ClassVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, false, want)?,
+        .ClassVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Cvar(g.name(n.name)), n.value, true, want)?,
+        .ClassVariableOperatorWriteNode(n) => g.operator_write(mut vm, t, id, .Cvar(g.name(n.name)), n.binary_operator, n.value, want)?,
+
+        .ConstantReadNode(n) => {
+            g.at_node(t, id)
+            let p = const_place(mut vm, g.name(n.name))
+            g.load_place(p)
+            g.drop_unless(want)
+        },
+        .ConstantWriteNode(n) => {
+            let p = const_place(mut vm, g.name(n.name))
+            g.write(mut vm, t, p, n.value, want)?
+        },
+        .ConstantAndWriteNode(n) => {
+            let p = const_place(mut vm, g.name(n.name))
+            g.logic_write(mut vm, t, p, n.value, false, want)?
+        },
+        .ConstantOrWriteNode(n) => {
+            let p = const_place(mut vm, g.name(n.name))
+            g.logic_write(mut vm, t, p, n.value, true, want)?
+        },
+        .ConstantOperatorWriteNode(n) => {
+            let p = const_place(mut vm, g.name(n.name))
+            g.operator_write(mut vm, t, id, p, n.binary_operator, n.value, want)?
+        },
+        .ConstantPathNode(n) => {
+            g.const_parent(mut vm, t, n.parent)?
+            g.at_node(t, id)
+            if n.name is .Some(name) { g.emit(.ConstIn(g.name(name))) }
+            g.drop_unless(want)
+        },
+        .ConstantPathWriteNode(n) => g.const_path_write(mut vm, t, n.target, n.value, .Plain, want)?,
+        .ConstantPathOrWriteNode(n) => g.const_path_write(mut vm, t, n.target, n.value, .Or, want)?,
+        .ConstantPathAndWriteNode(n) => g.const_path_write(mut vm, t, n.target, n.value, .And, want)?,
+        .ConstantPathOperatorWriteNode(n) => g.const_path_write(mut vm, t, n.target, n.value, .Operator(g.name(n.binary_operator)), want)?,
+        .ShareableConstantNode(n) => g.expr(mut vm, t, n.write, want)?,
+
+        .MultiWriteNode(n) => g.multi_write(mut vm, t, n, want)?,
+        .CallNode(_) => g.call_chain(mut vm, t, id, want)?,
+        .CallOperatorWriteNode(n) => g.attribute_write(mut vm, t, id, n.receiver, n.read_name, n.write_name, .Operator(g.name(n.binary_operator)), n.value, want)?,
+        .CallOrWriteNode(n) => g.attribute_write(mut vm, t, id, n.receiver, n.read_name, n.write_name, .Or, n.value, want)?,
+        .CallAndWriteNode(n) => g.attribute_write(mut vm, t, id, n.receiver, n.read_name, n.write_name, .And, n.value, want)?,
+        .IndexOperatorWriteNode(n) => g.index_write(mut vm, t, id, n.receiver, n.arguments, .Operator(g.name(n.binary_operator)), n.value, want)?,
+        .IndexOrWriteNode(n) => g.index_write(mut vm, t, id, n.receiver, n.arguments, .Or, n.value, want)?,
+        .IndexAndWriteNode(n) => g.index_write(mut vm, t, id, n.receiver, n.arguments, .And, n.value, want)?,
+        .SuperNode(n) => g.super_node(mut vm, t, id, n, want)?,
+        .ForwardingSuperNode(n) => g.forwarding_super(mut vm, t, id, n.block, want)?,
+        .YieldNode(n) => g.yield_node(mut vm, t, id, n.arguments, want)?,
+        .LambdaNode(n) => {
+            g.at_node(t, id)
+            let code = g.block(mut vm, t, id, n.locals, n.parameters, n.body)?
+            if want { g.push(.Lambda(code)) }
+        },
+        .ImplicitNode(n) => g.expr(mut vm, t, n.value, want)?,
+
+        .DefNode(n) => g.def_node(mut vm, t, id, n, want)?,
+        .ClassNode(n) => g.class_node(mut vm, t, id, n, want)?,
+        .ModuleNode(n) => g.module_node(mut vm, t, id, n, want)?,
+        .SingletonClassNode(n) => {
+            g.expr(mut vm, t, n.expression, true)?
+            g.at_node(t, id)
+            let name = vm.symbols.intern("singleton class")
+            let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
+            g.run_body(mut vm, .SingletonBody(code))
+            g.drop_unless(want)
+        },
+        .AliasMethodNode(n) => {
+            g.expr(mut vm, t, n.new_name, true)?
+            g.expr(mut vm, t, n.old_name, true)?
+            g.at_node(t, id)
+            g.take(.Alias, 2)
+            g.constant(.Nil, want)
+        },
+        .AliasGlobalVariableNode(n) => {
+            g.emit(.AliasGlobal { new_name: g.global_name(mut vm, t, n.new_name), old_name: g.global_name(mut vm, t, n.old_name) })
+            g.constant(.Nil, want)
+        },
+        .UndefNode(n) => {
+            for name in t.tree.nodes(n.names) {
+                g.expr(mut vm, t, name, true)?
+                g.at_node(t, id)
+                g.take(.UndefMethod, 1)
+            }
+            g.constant(.Nil, want)
+        },
+        .DefinedNode(n) => {
+            g.defined(mut vm, t, n.value)?
+            g.drop_unless(want)
+        },
+        .PostExecutionNode(n) => {
+            let code = g.plain_block(mut vm, t, id, n.statements)?
+            g.emit(.AtExit(code))
+            g.constant(.Nil, want)
+        },
+        .PreExecutionNode(n) => g.maybe(mut vm, t, n.statements, want)?,
+        .FlipFlopNode(n) => {
+            let on = g.label()
+            let done = g.label()
+            g.flip_flop(mut vm, t, n, t.tree.flags(id).has(ruby.syntax.RangeFlags.EXCLUDE_END), on, true)?
+            g.constant(.False, want)
+            g.emit(.Jump(done))
+            if want { g.unit.depth -= 1 }
+            g.bind(on)
+            g.constant(.True, want)
+            g.bind(done)
+        },
+        .CaseMatchNode(n) => g.case_match(mut vm, t, id, n, want)?,
+        .MatchPredicateNode(n) => {
+            g.match_predicate(mut vm, t, n.value, n.pattern)?
+            g.drop_unless(want)
+        },
+        .MatchRequiredNode(n) => {
+            g.match_required(mut vm, t, id, n.value, n.pattern)?
+            g.constant(.Nil, want)
+        },
+
+        .SourceEncodingNode => g.unsupported(mut vm, "__ENCODING__", want),
+        .RegularExpressionNode(_) | .InterpolatedRegularExpressionNode(_) | .MatchLastLineNode(_) | .InterpolatedMatchLastLineNode(_)
+            | .MatchWriteNode(_) => g.unsupported(mut vm, "Regexp", want),
+        .BackReferenceReadNode(_) | .NumberedReferenceReadNode(_) => g.constant(.Nil, want),
+        .XStringNode(_) | .InterpolatedXStringNode(_) => g.unsupported(mut vm, "a command in backquotes", want),
+        // Parts of other nodes, compiled with those. They are never an expression of their own.
+        .AlternationPatternNode(_) | .ArgumentsNode(_) | .ArrayPatternNode(_) | .AssocNode(_) | .AssocSplatNode(_)
+            | .BlockArgumentNode(_) | .BlockLocalVariableNode(_) | .BlockNode(_) | .BlockParameterNode(_) | .BlockParametersNode(_)
+            | .CallTargetNode(_) | .CapturePatternNode(_) | .ClassVariableTargetNode(_) | .ConstantPathTargetNode(_)
+            | .ConstantTargetNode(_) | .EmbeddedStatementsNode(_) | .EmbeddedVariableNode(_) | .EnsureNode(_) | .ErrorRecoveryNode(_)
+            | .FindPatternNode(_) | .ForwardingArgumentsNode | .ForwardingParameterNode | .GlobalVariableTargetNode(_)
+            | .HashPatternNode(_) | .ImplicitRestNode | .InNode(_) | .IndexTargetNode(_) | .InstanceVariableTargetNode(_)
+            | .ItParametersNode | .KeywordHashNode(_) | .KeywordRestParameterNode(_) | .LocalVariableTargetNode(_)
+            | .MultiTargetNode(_) | .NoBlockParameterNode(_) | .NoKeywordsParameterNode(_) | .NumberedParametersNode(_)
+            | .OptionalKeywordParameterNode(_) | .OptionalParameterNode(_) | .ParametersNode(_) | .PinnedExpressionNode(_)
+            | .PinnedVariableNode(_) | .ProgramNode(_) | .RequiredKeywordParameterNode(_) | .RequiredParameterNode(_)
+            | .RescueNode(_) | .RestParameterNode(_) | .SplatNode(_) | .WhenNode(_) => g.unsupported(mut vm, "this syntax", want),
+    }
+}
+
+priv fn Gen.statements(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, body: ruby.syntax.NodeList, want: bool) fails { TooDeep } {
+    let list = t.tree.nodes(body)
+    if list.is_empty() {
+        g.constant(.Nil, want)
+        return
+    }
+    for i in 0..list.len() {
+        g.at_node(t, list[i])
+        g.expr(mut vm, t, list[i], want && i + 1 == list.len())?
+    }
+}
+
+priv fn Gen.each_void(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: [ruby.syntax.NodeId]) fails { TooDeep } {
+    for id in list {
+        if t.tree.node(id) is .SplatNode(_) | .KeywordHashNode(_) {
+            g.array(mut vm, t, [id])?
+            g.take(.Pop, 1)
+        } else {
+            g.expr(mut vm, t, id, false)?
+        }
+    }
+}
+
+// Literals.
+
+priv fn Gen.integer(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.Integer) {
+    if t.tree.integer_i64(n) is .Some(i) && i >= std.i32.MIN.to_i64() && i <= std.i32.MAX.to_i64() {
+        g.push(.Int(i.to_i32()))
+        return
+    }
+    let v = vm.integer_literal(t, n)
+    g.literal(mut vm, v)
+}
+
+priv fn Vm.integer_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.Integer) -> Val {
+    if t.tree.integer_i64(n) is .Some(i) { return .Int(i) }
+    vm.int_from_words(t.tree.integer_words(n), n.is_negative())
+}
+
+priv fn Vm.rational_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.RationalNode) -> Val {
+    let numerator = vm.integer_literal(t, n.numerator)
+    let denominator = vm.integer_literal(t, n.denominator)
+    vm.reduced_rational(numerator, denominator)
+}
+
+priv fn string_encoding(flags: ruby.syntax.Flags) -> Encoding {
+    if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { .Binary } else { .Utf8 }
+}
+
+priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, text: ruby.syntax.Text) {
+    let flags = t.tree.flags(id)
+    let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(flags) })
+    vm.heap.freeze(s)
+    vm.literals.push(s)
+    let at = vm.literals.len().to_u32() - 1
+    g.push(if flags.has(ruby.syntax.StringFlags.FROZEN) { .Literal(at) } else { .Str(at) })
+}
+
+/// Pushes the joined parts of a string with `#{}` in it.
+priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parts: ruby.syntax.NodeList) fails { TooDeep } {
+    let list = t.tree.nodes(parts)
+    for id in list { g.string_part(mut vm, t, id)? }
+    let n = list.len().to_u32()
+    g.emit(.Concat(n))
+    g.unit.depth = g.unit.depth - n + 1
+}
+
+priv fn Gen.string_part(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId) fails { TooDeep } {
+    match t.tree.node(id) {
+        .EmbeddedStatementsNode(n) => g.maybe(mut vm, t, n.statements, true)?,
+        .EmbeddedVariableNode(n) => g.expr(mut vm, t, n.variable, true)?,
+        _ => {
+            g.expr(mut vm, t, id, true)?
+            return
+        },
+    }
+    let site = g.site(mut vm, Site { name: Id.TO_S, argc: 0, flags: Call.OWN, depth: g.unit.depth - 1 })
+    g.emit(.ToS(site))
+}
+
+/// Pushes an array of the elements, which can have splats.
+pub fn Gen.array(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: [ruby.syntax.NodeId]) fails { TooDeep } {
+    // Collect in batches, so that a long literal does not need as much stack as it has elements.
+    let made = false
+    let waiting: u32 = 0
+    if list.len() == 1 && t.tree.node(list[0]) is .SplatNode(n) {
+        g.splat_value(mut vm, t, n)?
+        g.emit(.Splat)
+        return
+    }
+    for id in list {
+        if t.tree.node(id) is .SplatNode(n) {
+            g.flush_elements(mut made, mut waiting)
+            g.splat_value(mut vm, t, n)?
+            g.take(.ArraySplat, 1)
+            continue
+        }
+        if waiting == 256 { g.flush_elements(mut made, mut waiting) }
+        if t.tree.node(id) is .KeywordHashNode(n) { g.hash(mut vm, t, n.elements)? } else { g.expr(mut vm, t, id, true)? }
+        waiting += 1
+    }
+    if waiting > 0 || !made { g.flush_elements(mut made, mut waiting) }
+}
+
+/// Puts the `waiting` values on top into the array being built.
+priv fn Gen.flush_elements(mut g: Gen, mut made: bool, mut waiting: u32) {
+    if waiting > 0 || !made {
+        g.emit(.NewArray(waiting))
+        g.unit.depth = g.unit.depth - waiting + 1
+        if made { g.take(.ArraySplat, 1) }
+    }
+    made = true
+    waiting = 0
+}
+
+/// The value after a `*`. Alone, it is the method's own nameless rest parameter.
+pub fn Gen.splat_value(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.SplatNode) fails { TooDeep } {
+    if n.expression is .Some(e) { g.expr(mut vm, t, e, true)? } else { g.anonymous(mut vm, "*") }
+}
+
+pub fn Gen.anonymous(mut g: Gen, mut vm: Vm, name: str) {
+    if g.find_anonymous(vm.symbols.intern(name)) is .Some((up, slot)) { g.load(up, slot) } else { g.push(.Nil) }
+}
+
+/// Pushes a hash of the elements, `AssocNode`s and `AssocSplatNode`s.
+pub fn Gen.hash(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, elements: ruby.syntax.NodeList) fails { TooDeep } {
+    let list = t.tree.nodes(elements)
+    let plain = list.len() <= 64
+    for id in list { if t.tree.node(id) is .AssocSplatNode(_) { plain = false } }
+    if !plain { g.push(.NewHash(0)) }
+    for id in list {
+        match t.tree.node(id) {
+            .AssocNode(n) => {
+                g.expr(mut vm, t, n.key, true)?
+                g.expr(mut vm, t, n.value, true)?
+                if !plain { g.take(.HashSet, 2) }
+            },
+            .AssocSplatNode(n) => {
+                if n.value is .Some(v) { g.expr(mut vm, t, v, true)? } else { g.anonymous(mut vm, "**") }
+                g.take(.HashSplat, 1)
+            },
+            _ => {},
+        }
+    }
+    if plain {
+        let n = list.len().to_u32() * 2
+        g.emit(.NewHash(n))
+        g.unit.depth = g.unit.depth - n + 1
+    }
+}
+
+// Conditions.
+
+priv fn Gen.short_circuit(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, left: ruby.syntax.NodeId, right: ruby.syntax.NodeId, on: bool, want: bool,
+) fails { TooDeep } {
+    // `a && b && c` nests on the left: walk down instead of recursing.
+    let rights: Vec<ruby.syntax.NodeId> = [right]
+    let first = left
+    while true {
+        let (l, r) = match t.tree.node(first) {
+            .AndNode(n) if !on => (n.left, n.right),
+            .OrNode(n) if on => (n.left, n.right),
+            _ => break,
+        }
+        rights.push(r)
+        first = l
+    }
+    let done = g.label()
+    g.expr(mut vm, t, first, true)?
+    while rights.len() > 0 {
+        let next = rights[rights.len() - 1]
+        rights.truncate(rights.len() - 1)
+        g.take(if !want { if on { .JumpIf(done) } else { .JumpUnless(done) } } else if on { .JumpIfKeep(done) } else { .JumpUnlessKeep(done) }, 1)
+        g.expr(mut vm, t, next, want || rights.len() > 0)?
+    }
+    g.bind(done)
+}
+
+/// Goes to `to` when the truth of `id` is `on`, and falls through otherwise.
+pub fn Gen.branch(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, to: u32, on: bool) fails { TooDeep } {
+    match t.tree.node(id) {
+        .AndNode(n) => {
+            if on {
+                let no = g.label()
+                g.branch(mut vm, t, n.left, no, false)?
+                g.branch(mut vm, t, n.right, to, true)?
+                g.bind(no)
+            } else {
+                g.branch(mut vm, t, n.left, to, false)?
+                g.branch(mut vm, t, n.right, to, false)?
+            }
+            return
+        },
+        .OrNode(n) => {
+            if on {
+                g.branch(mut vm, t, n.left, to, true)?
+                g.branch(mut vm, t, n.right, to, true)?
+            } else {
+                let yes = g.label()
+                g.branch(mut vm, t, n.left, yes, true)?
+                g.branch(mut vm, t, n.right, to, false)?
+                g.bind(yes)
+            }
+            return
+        },
+        .TrueNode | .IntegerNode(_) | .SymbolNode(_) => {
+            if on { g.emit(.Jump(to)) }
+            return
+        },
+        .NilNode | .FalseNode => {
+            if !on { g.emit(.Jump(to)) }
+            return
+        },
+        .FlipFlopNode(n) => {
+            g.flip_flop(mut vm, t, n, t.tree.flags(id).has(ruby.syntax.RangeFlags.EXCLUDE_END), to, on)?
+            return
+        },
+        _ => {},
+    }
+    g.expr(mut vm, t, id, true)?
+    g.take(if on { .JumpIf(to) } else { .JumpUnless(to) }, 1)
+}
+
+priv fn Gen.conditional(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, predicate: ruby.syntax.NodeId, then: Option<ruby.syntax.NodeId>,
+    other: Option<ruby.syntax.NodeId>, on: bool, want: bool,
+) fails { TooDeep } {
+    let done = g.label()
+    let depth = g.unit.depth
+    let test_node = predicate
+    let body = then
+    let rest = other
+    let sense = on
+    // `elsif` nests in the else part: walk along instead of recursing.
+    while true {
+        let no = g.label()
+        g.branch(mut vm, t, test_node, no, !sense)?
+        g.maybe(mut vm, t, body, want)?
+        g.unit.depth = depth
+        if rest is .None && !want {
+            g.bind(no)
+            break
+        }
+        g.emit(.Jump(done))
+        g.bind(no)
+        if rest is .Some(r) && t.tree.node(r) is .IfNode(n) {
+            g.at_node(t, r)
+            test_node = n.predicate
+            body = n.statements
+            rest = n.subsequent
+            sense = true
+            continue
+        }
+        g.maybe(mut vm, t, rest, want)?
+        break
+    }
+    g.bind(done)
+    g.unit.depth = depth + (if want { 1u32 } else { 0 })
+}
+
+priv fn Gen.flip_flop(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.FlipFlopNode, exclusive: bool, to: u32, on: bool,
+) fails { TooDeep } {
+    let up = g.method_level()
+    let slot = if up == 0 { g.unit.hidden_local() } else {
+        let at = g.outer.len() - up.to_u64()
+        g.outer[at].hidden_local()
+    }
+    let running = g.label()
+    let yes = g.label()
+    let no = g.label()
+    g.load(up, slot)
+    g.take(.JumpIf(running), 1)
+    // Off: the left side turns it on.
+    if n.left is .Some(left) { g.branch(mut vm, t, left, no, false)? }
+    g.push(.True)
+    g.store(up, slot)
+    if exclusive { g.emit(.Jump(yes)) }
+    // On: the right side turns it off, but this time it still counts.
+    g.bind(running)
+    if n.right is .Some(right) {
+        g.branch(mut vm, t, right, yes, false)?
+        g.push(.False)
+        g.store(up, slot)
+    }
+    g.bind(yes)
+    if on { g.emit(.Jump(to)) }
+    if on { g.bind(no) } else {
+        let past = g.label()
+        g.emit(.Jump(past))
+        g.bind(no)
+        g.emit(.Jump(to))
+        g.bind(past)
+    }
+}
+
+priv fn Gen.case_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.CaseNode, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    let done = g.label()
+    let subject = n.predicate is .Some(_)
+    if n.predicate is .Some(p) { g.expr(mut vm, t, p, true)? }
+    for clause in t.tree.nodes(n.conditions) {
+        let .WhenNode(w) = t.tree.node(clause) else { continue }
+        let body = g.label()
+        let next = g.label()
+        for condition in t.tree.nodes(w.conditions) {
+            g.at_node(t, condition)
+            if t.tree.node(condition) is .SplatNode(s) {
+                if !subject { g.push(.Undef) }
+                g.splat_value(mut vm, t, s)?
+                g.emit(.WhenSplat(g.site(mut vm, Site { name: Id.CASE_EQ, argc: 1, flags: Call.OWN })))
+                g.take(.JumpIf(body), 1)
+                if !subject { g.take(.Pop, 1) }
+            } else if subject {
+                // pattern === subject
+                g.expr(mut vm, t, condition, true)?
+                g.push(.At(depth))
+                let site = g.site(mut vm, Site { name: Id.CASE_EQ, argc: 1, flags: Call.OWN, depth: g.unit.depth - 2 })
+                g.take(.Send(site), 1)
+                g.take(.JumpIf(body), 1)
+            } else {
+                g.branch(mut vm, t, condition, body, true)?
+            }
+        }
+        g.emit(.Jump(next))
+        g.bind(body)
+        // A splat without subject jumps here with its placeholder still there.
+        g.emit(.Cut(depth))
+        g.unit.depth = depth
+        g.maybe(mut vm, t, w.statements, want)?
+        g.emit(.Jump(done))
+        g.bind(next)
+        g.unit.depth = depth + (if subject { 1u32 } else { 0 })
+    }
+    g.cut(depth)
+    if n.else_clause is .Some(e) { g.expr(mut vm, t, e, want)? } else { g.constant(.Nil, want) }
+    g.bind(done)
+}
+
+// Definitions.
+
+priv fn Gen.def_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.DefNode, want: bool) fails { TooDeep } {
+    if n.receiver is .Some(r) { g.expr(mut vm, t, r, true)? }
+    g.at_node(t, id)
+    let line = g.line
+    let name = g.name(n.name)
+    g.open_unit(mut vm, .Method, name, line)
+    g.parameters(mut vm, t, n.parameters)
+    g.add_locals(t, n.locals)
+    g.parameter_values(mut vm, t, n.parameters)?
+    g.maybe(mut vm, t, n.body, true)?
+    g.emit(.Ret)
+    let code = g.finish(mut vm)
+    g.line = line
+    if n.receiver is .Some(_) { g.take(.DefSingleton { name, code }, 1) } else { g.emit(.Def { name, code }) }
+    g.constant(.Sym(name), want)
+}
+
+priv fn Gen.class_body(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, name: u32, locals: ruby.syntax.ConstantList,
+    body: Option<ruby.syntax.NodeId>,
+) -> u32 fails { TooDeep } {
+    g.at_node(t, id)
+    let line = g.line
+    g.open_unit(mut vm, .Class, name, line)
+    g.add_locals(t, locals)
+    g.maybe(mut vm, t, body, true)?
+    g.emit(.Ret)
+    g.line = line
+    g.exits = std.mem.take(mut g.unit.exits)
+    g.finish(mut vm)
+}
+
+/// Pushes the module that `class Path` or `module Path` defines a constant in.
+priv fn Gen.definition_base(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, path: ruby.syntax.NodeId) fails { TooDeep } {
+    if t.tree.node(path) is .ConstantPathNode(p) { g.const_parent(mut vm, t, p.parent)? } else { g.push(.ConstBase) }
+}
+
+priv fn Gen.class_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.ClassNode, want: bool) fails { TooDeep } {
+    g.definition_base(mut vm, t, n.constant_path)?
+    if n.superclass is .Some(s) { g.expr(mut vm, t, s, true)? } else { g.push(.Undef) }
+    let name = g.name(n.name)
+    let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
+    g.unit.depth -= 1
+    g.run_body(mut vm, .ClassBody { name, code })
+    g.drop_unless(want)
+}
+
+priv fn Gen.module_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.ModuleNode, want: bool) fails { TooDeep } {
+    g.definition_base(mut vm, t, n.constant_path)?
+    let name = g.name(n.name)
+    let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
+    g.run_body(mut vm, .ModuleBody { name, code })
+    g.drop_unless(want)
+}
+
+priv fn Gen.global_name(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId) -> u32 {
+    match t.tree.node(id) {
+        .GlobalVariableReadNode(n) => g.name(n.name),
+        .BackReferenceReadNode(n) => g.name(n.name),
+        .NumberedReferenceReadNode(n) => vm.symbols.intern("$$${n.number}"),
+        _ => vm.symbols.intern("$$"),
+    }
+}

@@ -1,0 +1,115 @@
+/// Instance variables. An object's shape says which variables it has and in what order; objects that
+/// got the same ones in the same order share it, so code can remember where a variable is.
+namespace ruby.vm
+
+/// Shape 0 has no variables. Every other one is `parent` with one more name at the end.
+@derive(Copy)
+pub struct Shape { parent: u32, name: u32, len: u32 }
+
+pub struct Shapes {
+    priv list: Vec<Shape>
+    /// `(shape, name)` to the shape with that name added.
+    priv next: Map<u64, u32>
+    /// `(shape, name)` to the variable's position, for those looked up before.
+    priv places: Map<u64, u32>
+}
+
+pub fn Shapes.new() -> Shapes { Shapes { list: [Shape { parent: 0, name: NONE, len: 0 }], next: Map.new(), places: Map.new() } }
+
+priv fn shape_key(shape: u32, name: u32) -> u64 { (shape.to_u64() << 32) | name.to_u64() }
+
+/// The position of variable `name` in objects of this shape, or `NONE`.
+pub fn Shapes.find(mut s: Shapes, shape: u32, name: u32) -> u32 {
+    let key = shape_key(shape, name)
+    if s.places.get_cloned(key) is .Some(at) { return at }
+    let i = shape
+    let at = NONE
+    while i != 0 {
+        if s.list[i].name == name {
+            at = s.list[i].len - 1
+            break
+        }
+        i = s.list[i].parent
+    }
+    s.places.insert(key, at)
+    at
+}
+
+/// The shape with `name` added. `name` must not be in `shape`.
+pub fn Shapes.with(mut s: Shapes, shape: u32, name: u32) -> u32 {
+    let key = shape_key(shape, name)
+    if s.next.get_cloned(key) is .Some(next) { return next }
+    s.list.push(Shape { parent: shape, name, len: s.list[shape].len + 1 })
+    let next = s.list.len().to_u32() - 1
+    s.next.insert(key, next)
+    next
+}
+
+/// The names in order.
+pub fn Shapes.names(s: Shapes, shape: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = shape
+    while i != 0 {
+        out.push(s.list[i].name)
+        i = s.list[i].parent
+    }
+    out.reverse()
+    out
+}
+
+/// An instance variable's value, or `Undef` when it is not set.
+pub fn Vm.ivar_get(mut vm: Vm, v: Val, name: u32) -> Val {
+    let .Obj(id) = v else { return .Undef }
+    if vm.heap.slots[id].body is .Object(o) {
+        let at = vm.shapes.find(vm.heap.objects[o].shape, name)
+        return if at == NONE { .Undef } else { vm.heap.objects[o].vals[at] }
+    }
+    if vm.heap.slots[id].flags & Flag.SIDE_IVARS == 0 { return .Undef }
+    let shape = if vm.heap.side_ivars.get_view(id) is .Some(o) { o.shape } else { 0 }
+    let at = vm.shapes.find(shape, name)
+    if at == NONE { return .Undef }
+    if vm.heap.side_ivars.get_view(id) is .Some(o) { o.vals[at] } else { .Undef }
+}
+
+/// Sets an instance variable. The caller checks that the object is not frozen. `Undef` removes it.
+pub fn Vm.ivar_set(mut vm: Vm, v: Val, name: u32, val: Val) {
+    let .Obj(id) = v else { return }
+    if vm.heap.slots[id].body is .Object(o) {
+        let shape = vm.heap.objects[o].shape
+        let at = vm.shapes.find(shape, name)
+        if at != NONE {
+            vm.heap.objects[o].vals[at] = val
+            return
+        }
+        vm.heap.objects[o].shape = vm.shapes.with(shape, name)
+        vm.heap.objects[o].vals.push(val)
+        return
+    }
+    vm.heap.slots[id].flags |= Flag.SIDE_IVARS
+    let place = vm.heap.side_ivars.ensure(id, RObject { shape: 0, vals: [] })
+    let shape = vm.heap.side_ivars.values_view()[place].shape
+    let at = vm.shapes.find(shape, name)
+    let next = if at == NONE { vm.shapes.with(shape, name) } else { shape }
+    vm.heap.side_ivars.with_value_mut(place) { mut o => {
+        o.shape = next
+        if at == NONE { o.vals.push(val) } else { o.vals[at] = val }
+    } }
+}
+
+/// The names of the instance variables that are set, in the order they were first set.
+pub fn Vm.ivar_names(vm: Vm, v: Val) -> Vec<u32> {
+    let .Obj(id) = v else { return [] }
+    let shape: u32 = 0
+    let vals: Vec<Val> = []
+    if vm.heap.slots[id].body is .Object(o) {
+        shape = vm.heap.objects[o].shape
+        vals = vm.heap.objects[o].vals.clone()
+    } else if vm.heap.side_ivars.get_view(id) is .Some(o) {
+        shape = o.shape
+        vals = o.vals.clone()
+    }
+    let names = vm.shapes.names(shape)
+    let out: Vec<u32> = []
+    for i in 0..names.len() { if !(vals[i] is .Undef) { out.push(names[i]) } }
+    out
+}

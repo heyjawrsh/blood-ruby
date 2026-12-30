@@ -6,6 +6,13 @@ priv struct Command {
     /// `-v`: print the version first. That is all when there is no program.
     version: bool = false
     program: Program = .Stdin
+    /// Collect garbage at every chance.
+    gc_stress: bool = false
+    environment: Vec<Vec<u8>> = []
+    /// 0 to 2, from `-W0` to `-w`.
+    warnings: u8 = 1
+    /// `--enable-frozen-string-literal` and `--disable-frozen-string-literal`.
+    frozen_strings: Option<bool> = .None
     /// The program's own arguments, `ARGV`.
     args: Vec<Vec<u8>> = []
 }
@@ -32,6 +39,8 @@ priv struct UsageError { message: str }
 priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
     let action = Action.Run
     let version = false
+    let warnings: u8 = 1
+    let frozen_strings: Option<bool> = .None
     let inline: Option<Vec<u8>> = .None
     let at: u64 = 0
     while at < args.len() {
@@ -43,8 +52,11 @@ priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
             "-c" => action = .CheckSyntax,
             "--ast-stats" => action = .AstStats,
             "-v" | "--version" => version = true,
-            // Warnings are not printed yet, so their level does not matter.
-            "-w" | "-W" | "-W0" | "-W1" | "-W2" => {},
+            "-W0" => warnings = 0,
+            "-W1" => warnings = 1,
+            "-w" | "-W" | "-W2" => warnings = 2,
+            "--enable-frozen-string-literal" | "--enable=frozen-string-literal" => frozen_strings = .Some(true),
+            "--disable-frozen-string-literal" | "--disable=frozen-string-literal" => frozen_strings = .Some(false),
             "-e" => {
                 if at >= args.len() { fail UsageError { message: "no code specified for -e" } }
                 let code = if move inline is .Some(earlier) { earlier } else { [] }
@@ -64,5 +76,5 @@ priv fn read_command(args: [Vec<u8>]) -> Command fails { UsageError } {
         at += 1
         if std.bytes.eq(args[at - 1], b"-") { Program.Stdin } else { Program.File(args[at - 1].clone()) }
     }
-    Command { action, version, program, args: args[at..].to_vec() }
+    Command { action, version, program, warnings, frozen_strings, args: args[at..].to_vec() }
 }

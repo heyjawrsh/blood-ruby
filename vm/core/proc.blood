@@ -1,0 +1,306 @@
+/// `Proc`, `Method` and `UnboundMethod`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ProcFn {
+    New, Call, ToProc, IsLambda, Arity, Equal, Hash, Inspect, Parameters, Curry
+    MethodCall, MethodToProc, MethodName, MethodOwner, MethodReceiver, MethodArity, MethodUnbind, MethodBind, MethodInspect, MethodEqual
+    MethodParameters
+}
+
+pub fn ProcFn.define(mut vm: Vm) {
+    let c = Cls.PROC
+    vm.def_single(c, "new", .Proc(.New), 0, NONE)
+    for name in ["call", "()", "yield", "===", "[]"] { vm.def_keywords(c, name, .Proc(.Call), 0, NONE) }
+    vm.def(c, "to_proc", .Proc(.ToProc), 0, 0)
+    vm.def(c, "lambda?", .Proc(.IsLambda), 0, 0)
+    vm.def(c, "arity", .Proc(.Arity), 0, 0)
+    vm.def(c, "==", .Proc(.Equal), 1, 1)
+    vm.def(c, "eql?", .Proc(.Equal), 1, 1)
+    vm.def(c, "hash", .Proc(.Hash), 0, 0)
+    vm.def(c, "inspect", .Proc(.Inspect), 0, 0)
+    vm.def(c, "to_s", .Proc(.Inspect), 0, 0)
+    vm.def_keywords(c, "parameters", .Proc(.Parameters), 0, 0)
+    let m = Cls.METHOD
+    for name in ["call", "===", "[]"] { vm.def_keywords(m, name, .Proc(.MethodCall), 0, NONE) }
+    vm.def(m, "to_proc", .Proc(.MethodToProc), 0, 0)
+    vm.def(m, "receiver", .Proc(.MethodReceiver), 0, 0)
+    vm.def(m, "unbind", .Proc(.MethodUnbind), 0, 0)
+    vm.def(Cls.UNBOUND_METHOD, "bind", .Proc(.MethodBind), 1, 1)
+    for class in [m, Cls.UNBOUND_METHOD] {
+        vm.def(class, "name", .Proc(.MethodName), 0, 0)
+        vm.def(class, "owner", .Proc(.MethodOwner), 0, 0)
+        vm.def(class, "arity", .Proc(.MethodArity), 0, 0)
+        vm.def(class, "parameters", .Proc(.MethodParameters), 0, 0)
+        vm.def(class, "inspect", .Proc(.MethodInspect), 0, 0)
+        vm.def(class, "to_s", .Proc(.MethodInspect), 0, 0)
+        vm.def(class, "==", .Proc(.MethodEqual), 1, 1)
+        vm.def(class, "eql?", .Proc(.MethodEqual), 1, 1)
+    }
+}
+
+pub const PROC_RUBY: str = r##"
+class Proc
+  def curry(count = nil)
+    if lambda?
+      wanted = arity < 0 ? -arity - 1 : arity
+      if count && (arity < 0 ? count < wanted : count != wanted)
+        raise ArgumentError, "wrong number of arguments (given #{count}, expected #{wanted}#{"+" if arity < 0})"
+      end
+    end
+    count ||= arity < 0 ? -arity - 1 : arity
+    __curry(count, [])
+  end
+
+  def __curry(count, args)
+    target = self
+    step = lambda do |*more, &block|
+      all = args + more
+      all.size >= count ? target.call(*all, &block) : target.__send__(:__curry, count, all)
+    end
+    step
+  end
+  private :__curry
+
+  def >>(other)
+    raise TypeError, "callable object is expected" unless other.respond_to?(:call)
+    first = self
+    lambda { |*args, &block| other.call(first.call(*args, &block)) }
+  end
+
+  def <<(other)
+    raise TypeError, "callable object is expected" unless other.respond_to?(:call)
+    last = self
+    lambda { |*args, &block| last.call(other.call(*args, &block)) }
+  end
+end
+
+class Method
+  def curry(count = nil)
+    to_proc.curry(count)
+  end
+
+  def >>(other)
+    to_proc >> other
+  end
+
+  def <<(other)
+    to_proc << other
+  end
+end
+"##
+
+pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let id = if me is .Obj(id) { id } else { NONE }
+    let first = vm.arg(args, 0)
+    match f {
+        .New => {
+            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+            let literal = args.block is .Lit { .. }
+            let p = vm.block_val(args.block)
+            if id == Cls.PROC { return p }
+            let made = p
+            if !literal && vm.heap.body(p) is .Proc(at) { made = vm.heap.new_proc(id, vm.heap.procs[at]) } else if p is .Obj(o) { vm.heap.slots[o].class = id }
+            vm.root(made)
+            let _ = vm.call(made, Id.INITIALIZE, vm.args_from(args, 0))?
+            made
+        },
+        .Call => {
+            let with = vm.args_from(args, 0)
+            if args.keywords { with.push(vm.keywords(args)) }
+            vm.then_block(args, .Obj(id), with, args.keywords, args.block, .Undef, NONE)?
+        },
+        .ToProc => me,
+        .IsLambda => Val.bool(proc_of(vm, me).lambda),
+        .Arity => {
+            let p = proc_of(vm, me)
+            .Int(match p.kind {
+                .Block { code, .. } => vm.codes[code].params.arity(p.lambda),
+                .Symbol(_) => -2,
+                .Method(m) => if vm.heap.slots[m].body is .Method(at) { vm.entry_arity(vm.heap.methods[at].entry) } else { -1 },
+            })
+        },
+        .Equal => {
+            if me.same(first) { return .True }
+            let .Proc(_) = vm.heap.body(first) else { return .False }
+            let p = proc_of(vm, me)
+            let q = proc_of(vm, first)
+            if p.lambda != q.lambda { return .False }
+            Val.bool(match p.kind {
+                .Block { code, env } => q.kind is .Block { code: c, env: e } && c == code && e == env,
+                .Symbol(s) => q.kind is .Symbol(t) && s == t,
+                .Method(m) => q.kind is .Method(o) && m == o,
+            })
+        },
+        .Hash => {
+            let p = proc_of(vm, me)
+            let code = match p.kind {
+                .Block { code, env } => mix_code(code.to_u64(), env.to_u64()),
+                .Symbol(s) => symbol_code(s),
+                .Method(m) => mix_code(4, m.to_u64()),
+            }
+            .Int((code >> 2).to_i64())
+        },
+        .Inspect => {
+            let out = vm.any_to_s(me)
+            out.truncate(out.len() - 1)
+            let p = proc_of(vm, me)
+            if p.kind is .Block { code, .. } {
+                out.push(' ')
+                out.push_bytes(vm.files[vm.codes[code].file])
+                out.push(':')
+                out.push_u64(vm.codes[code].line.to_u64())
+            }
+            if p.kind is .Symbol(s) {
+                out.push_str("(&")
+                out.push_bytes(inspect_symbol(vm.symbols.name(s)))
+                out.push(')')
+            }
+            if p.lambda { out.push_str(" (lambda)") }
+            out.push('>')
+            vm.new_bytes(out)
+        },
+        .Parameters => {
+            let p = proc_of(vm, me)
+            let strict = p.lambda
+            let asked = vm.symbol_key(vm.keywords(args), vm.symbols.intern("lambda"))
+            if !(asked is .Undef | .Nil) { strict = asked.truthy() }
+            match p.kind {
+                .Block { code, .. } => vm.parameter_list(code, strict),
+                _ => vm.new_array([vm.new_array([vm.sym("req")]), vm.new_array([vm.sym("rest")])]),
+            }
+        },
+        .Curry => me,
+        .MethodCall => {
+            let m = method_of(vm, me)
+            let at = vm.ex.stack.len()
+            vm.ex.stack.push(m.receiver)
+            if !m.entry.found() {
+                vm.ex.stack.push(.Sym(m.name))
+                for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
+                vm.dispatch(Id.METHOD_MISSING, at, args.count + 1, Call.OWN, args.block)?
+            } else {
+                for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
+                if args.keywords { vm.ex.stack.push(vm.keywords(args)) }
+                vm.invoke(m.entry, at, args.count + (if args.keywords { 1u32 } else { 0 }), args.keywords, args.block)?
+            }
+            vm.move_result(at, args.at)
+            vm.passed_on(args)
+        },
+        .MethodToProc => vm.block_val(vm.to_block(me)?),
+        .MethodName => .Sym(method_of(vm, me).name),
+        .MethodOwner => {
+            let m = method_of(vm, me)
+            .Obj(if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class })
+        },
+        .MethodReceiver => method_of(vm, me).receiver,
+        .MethodArity => .Int(vm.entry_arity(method_of(vm, me).entry)),
+        .MethodParameters => {
+            let m = method_of(vm, me)
+            if !m.entry.found() { return vm.new_array([vm.new_array([vm.sym("rest")])]) }
+            match vm.methods[m.entry.method].body {
+                .Code { code, .. } => vm.parameter_list(code, true),
+                .Proc(p) => if vm.heap.slots[p].body is .Proc(at) && vm.heap.procs[at].kind is .Block { code, .. } { vm.parameter_list(code, true) } else { vm.new_array([]) },
+                .Writer(_) => vm.new_array([vm.new_array([vm.sym("req")])]),
+                .Native(_) => {
+                    let method = vm.methods[m.entry.method]
+                    let list: Vec<Val> = []
+                    if method.max == NONE { list.push(vm.new_array([vm.sym("rest")])) } else {
+                        for i in 0..method.max { list.push(vm.new_array([vm.sym(if i < method.min { "req" } else { "opt" })])) }
+                    }
+                    vm.new_array(list)
+                },
+                _ => vm.new_array([]),
+            }
+        },
+        .MethodUnbind => {
+            let m = method_of(vm, me)
+            vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, ..m })
+        },
+        .MethodBind => {
+            let m = method_of(vm, me)
+            let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
+            if !vm.is_module(.Obj(owner)) && !vm.is_a(first, owner) {
+                let class = vm.class_text(owner)
+                fail vm.raise(Cls.TYPE_ERROR, "bind argument must be an instance of $class")
+            }
+            vm.heap.new_method(Cls.METHOD, RMethod { receiver: first, ..m })
+        },
+        .MethodEqual => {
+            let .Method(_) = vm.heap.body(first) else { return .False }
+            let m = method_of(vm, me)
+            let o = method_of(vm, first)
+            Val.bool(m.receiver.same(o.receiver) && m.entry.method == o.entry.method && vm.class_of(me) == vm.class_of(first))
+        },
+        .MethodInspect => {
+            let m = method_of(vm, me)
+            let out: Vec<u8> = b"#<"
+            out.push_bytes(vm.class_name(vm.class_of(me)))
+            out.push_str(": ")
+            out.push_bytes(vm.class_name(vm.real_class(m.class)))
+            out.push('#')
+            out.push_bytes(vm.symbols.name(m.name))
+            out.push_str("(")
+            if m.entry.found() && vm.methods[m.entry.method].body is .Code { code, .. } {
+                for i in 0..vm.codes[code].params.slots() {
+                    if i > 0 { out.push_str(", ") }
+                    let name = vm.codes[code].locals[i]
+                    if name != NONE { out.push_bytes(vm.symbols.name(name)) }
+                }
+                out.push_str(") ")
+                out.push_bytes(vm.files[vm.codes[code].file])
+                out.push(':')
+                out.push_u64(vm.codes[code].line.to_u64())
+                out.push('>')
+            } else {
+                out.push_str(")>")
+            }
+            vm.new_bytes(out)
+        },
+    }
+}
+
+priv fn proc_of(vm: Vm, v: Val) -> RProc {
+    if vm.heap.body(v) is .Proc(p) { vm.heap.procs[p] } else { RProc { kind: .Symbol(0), self_val: .Nil, lambda: false, scope: NONE } }
+}
+
+priv fn method_of(vm: Vm, v: Val) -> RMethod {
+    if vm.heap.body(v) is .Method(m) { vm.heap.methods[m] } else { RMethod { receiver: .Nil, class: Cls.OBJECT, name: 0, entry: Entry.MISSING } }
+}
+
+/// The number `arity` gives for a method.
+pub fn Vm.entry_arity(vm: Vm, entry: Entry) -> i64 {
+    if !entry.found() { return -1 }
+    let m = vm.methods[entry.method]
+    match m.body {
+        .Code { code, .. } => vm.codes[code].params.arity(true),
+        .Native(_) => if m.min == m.max { m.min.to_i64() } else { -m.min.to_i64() - 1 },
+        .Writer(_) => 1,
+        .Proc(p) => if vm.heap.slots[p].body is .Proc(at) && vm.heap.procs[at].kind is .Block { code, .. } { vm.codes[code].params.arity(true) } else { -1 },
+        .Reader(_) | .Undefined | .Inherited => 0,
+    }
+}
+
+/// What `parameters` gives.
+pub fn Vm.parameter_list(mut vm: Vm, code: u32, strict: bool) -> Val {
+    let kinds: Vec<str> = []
+    let p = vm.codes[code].params
+    for _ in 0..p.required { kinds.push(if strict { "req" } else { "opt" }) }
+    for _ in 0..p.optional { kinds.push("opt") }
+    if p.rest is .Slot { kinds.push("rest") }
+    for _ in 0..p.post { kinds.push(if strict { "req" } else { "opt" }) }
+    for k in p.keywords { kinds.push(if k.required { "keyreq" } else { "key" }) }
+    if p.keyword_rest is .Slot { kinds.push("keyrest") }
+    if p.block is .Slot { kinds.push("block") }
+    let none = p.keyword_rest is .Refused
+    let out: Vec<Val> = []
+    for i in 0..kinds.len() {
+        let pair: Vec<Val> = [vm.sym(kinds[i])]
+        let name = vm.codes[code].locals[i]
+        if name != NONE { pair.push(.Sym(name)) }
+        out.push(vm.new_array(pair))
+    }
+    if none { out.push(vm.new_array([vm.sym("nokey")])) }
+    vm.new_array(out)
+}

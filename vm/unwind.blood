@@ -1,0 +1,331 @@
+/// Leaving frames early: exceptions, `break`, `return` from a block, `throw`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum Landing {
+    /// The top frame goes on at its `pc`.
+    Resume
+    /// The last frame of this loop returns the value.
+    Return(Val)
+    /// Nothing in this loop stops it.
+    Leave(Unwind)
+}
+
+/// Pops frames until one has a handler for `u` or is its target.
+pub fn Vm.unwind(mut vm: Vm, u: Unwind) -> Landing {
+    vm.native = NONE
+    let top = vm.ex.frames.len() - 1
+    vm.ex.frames[top].pc = vm.pc
+    while true {
+        let at = vm.ex.frames.len() - 1
+        let f = vm.ex.frames[at]
+        if u is .Break { serial, val, pad } && serial == f.serial {
+            // The call that got the block returns the value.
+            let depth = vm.break_depth(f)
+            if pad != NONE {
+                depth = vm.pads[pad].depth
+                vm.ex.frames[at].pc = vm.pads[pad].pc
+            }
+            vm.ex.stack.truncate(f.base.to_u64() + depth.to_u64())
+            vm.push(val)
+            return .Resume
+        }
+        if vm.handler_at(f, u) is .Some(c) {
+            vm.land(at, f, c, u)
+            return .Resume
+        }
+        if u is .Return { serial, val } && serial == f.serial {
+            if vm.leave_frame(val) is .Some(v) { return .Return(v) }
+            return .Resume
+        }
+        vm.ex.stack.truncate(f.ret.to_u64())
+        vm.ex.frames.truncate(at)
+        if f.flags & FrameFlag.LAST != 0 { return .Leave(u) }
+    }
+    .Leave(u)
+}
+
+/// Where the result of the call that frame `f` is waiting for goes.
+priv fn Vm.break_depth(vm: Vm, f: Frame) -> u32 {
+    let base = vm.codes[f.code].locals.len().to_u32()
+    match vm.ops[f.pc - 1] { .Send(s) | .Super(s) => vm.sites[s].depth + base, _ => base }
+}
+
+priv fn Vm.handler_at(vm: Vm, f: Frame, u: Unwind) -> Option<Catch> {
+    if u is .Fatal(_) { return .None }
+    let at = f.pc - 1
+    for c in vm.codes[f.code].catches {
+        if at < c.start || at >= c.end { continue }
+        match c.kind {
+            .Ensure => return .Some(c),
+            .Rescue => { if u is .Raise(_) { return .Some(c) } },
+            .Quiet => { if u is .Raise(e) && vm.is_a(e, Cls.STANDARD_ERROR) { return .Some(c) } },
+        }
+    }
+    .None
+}
+
+/// Sets the frame up to run a handler.
+priv fn Vm.land(mut vm: Vm, at: u64, f: Frame, c: Catch, u: Unwind) {
+    let base = f.base.to_u64()
+    // `$!` as it was before the protected code: that of the clause around it, or the caller's.
+    let earlier: Val = .Undef
+    if c.outer != NONE {
+        let held = vm.ex.stack[base + c.outer.to_u64() + 1]
+        earlier = if vm.heap.body(held) is .Pending(p) && vm.heap.pendings[p] is .Raise(e) { e } else if held is .Int(_) { .Undef } else { held }
+    }
+    vm.ex.stack.truncate(base + c.depth.to_u64())
+    vm.ex.frames[at].pc = c.handler
+    if c.kind is .Quiet { return }
+    vm.push(earlier)
+    if u is .Raise(e) { vm.ex.frames[at].err = e }
+    if c.kind is .Rescue && u is .Raise(e) {
+        vm.push(e)
+    } else {
+        let held = vm.heap.new_pending(u)
+        vm.push(held)
+    }
+}
+
+/// `return val` in the block that is running: leaves the lambda or method around it.
+pub fn Vm.return_target(mut vm: Vm, val: Val) -> Unwind {
+    let scope: Outer = .Frame(vm.ex.frames.len() - 1)
+    while true {
+        let (serial, flags) = vm.scope_mark(scope)
+        if flags & (FrameFlag.LAMBDA | FrameFlag.METHOD) != 0 {
+            // At the top level this ends the program, but not from within a class body.
+            if flags & FrameFlag.TOP != 0 && vm.in_class_above(serial) { break }
+            if vm.is_running(serial) { return .Return { serial, val } }
+            break
+        }
+        let .Some(next) = vm.around(scope) else { break }
+        scope = next
+    }
+    vm.jump_error("unexpected return", "return", val)
+}
+
+/// Whether a class body runs on top of the frame with this serial number.
+priv fn Vm.in_class_above(vm: Vm, serial: u64) -> bool {
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        if vm.ex.frames[i].serial == serial { return false }
+        if vm.ex.frames[i].flags & FrameFlag.CLASS != 0 { return true }
+    }
+    false
+}
+
+/// `break val` in the block that is running: ends the call the block was passed to.
+pub fn Vm.break_target(mut vm: Vm, val: Val) -> Unwind {
+    let top = vm.ex.frames.len() - 1
+    let f = vm.ex.frames[top]
+    if f.flags & FrameFlag.LAMBDA != 0 { return .Return { serial: f.serial, val } }
+    if vm.around(.Frame(top)) is .Some(home) {
+        let (serial, _) = vm.scope_mark(home)
+        let i = top
+        while i > 0 {
+            i -= 1
+            if vm.ex.frames[i].serial == serial {
+                // The frame has to be in that very call still.
+                if vm.ex.frames[i].pc == vm.codes[f.code].break_pc { return .Break { serial, val, pad: NONE } }
+                break
+            }
+        }
+    }
+    vm.jump_error("break from proc-closure", "break", val)
+}
+
+pub fn Vm.scope_mark(vm: Vm, scope: Outer) -> (u64, u32) {
+    match scope {
+        .Frame(i) => (vm.ex.frames[i].serial, vm.ex.frames[i].flags),
+        .Env(at) => (vm.heap.envs[at].serial, vm.heap.envs[at].flags),
+    }
+}
+
+priv fn Vm.is_running(vm: Vm, serial: u64) -> bool {
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        if vm.ex.frames[i].serial == serial { return true }
+        // Serial numbers go up with the frames.
+        if vm.ex.frames[i].serial < serial { return false }
+    }
+    false
+}
+
+pub fn Vm.jump_error(mut vm: Vm, message: str, reason: str, val: Val) -> Unwind {
+    let u = vm.raise(Cls.LOCAL_JUMP_ERROR, message)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
+        vm.heap.exceptions[x].detail = .Sym(vm.symbols.intern(reason))
+        vm.heap.exceptions[x].receiver = val
+    }
+    u
+}
+
+/// The current `$!`.
+pub fn Vm.current_error(vm: Vm) -> Val {
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        if !(vm.ex.frames[i].err is .Undef) { return vm.ex.frames[i].err }
+    }
+    vm.last_error
+}
+
+/// `rescue Class`: stack exception, class. Leaves the exception and whether it matches.
+pub fn Vm.rescue_match(mut vm: Vm, list: bool) needs { Host } fails { Unwind } {
+    let n = vm.ex.stack.len()
+    let e = vm.ex.stack[n - 2]
+    let class = vm.ex.stack[n - 1]
+    let matches = false
+    if list {
+        let classes = vm.to_a_splat(class)?
+        vm.push(classes)
+        let i: u64 = 0
+        while vm.heap.body(classes) is .Array(a) && i < vm.heap.arrays[a].len() && !matches {
+            matches = vm.class_rescues(vm.heap.arrays[a].get(i), e)?
+            i += 1
+        }
+        let _ = vm.pop()
+    } else {
+        matches = vm.class_rescues(class, e)?
+    }
+    vm.set_top(Val.bool(matches))
+}
+
+priv fn Vm.class_rescues(mut vm: Vm, class: Val, e: Val) -> bool needs { Host } fails { Unwind } {
+    let .Class(_) = vm.heap.body(class) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required for rescue clause") }
+    if vm.is_native(vm.dispatch_class(class), Id.CASE_EQ) && class is .Obj(id) { return vm.is_a(e, id) }
+    vm.call(class, Id.CASE_EQ, [e])?.truthy()
+}
+
+// Exceptions.
+
+/// A new exception with this message, ready to be thrown: `fail vm.raise(Cls.TYPE_ERROR, "...")`.
+pub fn Vm.raise(mut vm: Vm, class: u32, message: str) -> Unwind {
+    let text = vm.new_str(message)
+    let e = vm.heap.new_exception(class, RException.new(text))
+    vm.set_trace(e)
+    .Raise(e)
+}
+
+/// The same with a message that need not be UTF-8.
+pub fn Vm.raise_bytes(mut vm: Vm, class: u32, message: [u8]) -> Unwind {
+    let text = vm.heap.new_string(Cls.STRING, RString.new(message.to_vec()))
+    let e = vm.heap.new_exception(class, RException.new(text))
+    vm.set_trace(e)
+    .Raise(e)
+}
+
+/// Fills in where the exception was raised and what `$!` was, unless it was raised before.
+pub fn Vm.set_trace(mut vm: Vm, e: Val) {
+    let .Exception(x) = vm.heap.body(e) else { return }
+    if vm.heap.exceptions[x].trace.is_empty() && vm.heap.exceptions[x].backtrace is .Undef {
+        vm.heap.exceptions[x].trace = vm.trace_lines()
+        let cause = vm.current_error()
+        if vm.heap.exceptions[x].cause is .Nil && !cause.same(e) { vm.heap.exceptions[x].cause = cause }
+    }
+}
+
+/// Where the program is, innermost call first. Prelude code shows as the line that called it.
+pub fn Vm.trace_lines(vm: Vm) -> Vec<TraceLine> {
+    let out: Vec<TraceLine> = []
+    let native = vm.native
+    // Methods waiting for the line of the program code below them.
+    let waiting: Vec<u32> = []
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = vm.ex.frames[i]
+        let pc = if i + 1 == vm.ex.frames.len() { vm.pc } else { f.pc }
+        if native != NONE && !vm.is_hidden_native(native) { waiting.push(native) }
+        native = f.native
+        if vm.codes[f.code].internal {
+            // Of a prelude method and its blocks, only the method counts, and only once.
+            if f.flags & FrameFlag.METHOD != 0 {
+                waiting.clear()
+                waiting.push(f.method)
+            }
+            continue
+        }
+        for m in waiting { out.push(TraceLine { code: f.code, pc, method: m }) }
+        waiting.clear()
+        out.push(TraceLine { code: f.code, pc, method: NONE })
+    }
+    out
+}
+
+/// `raise` and the like are not part of the backtrace.
+priv fn Vm.is_hidden_native(vm: Vm, method: u32) -> bool {
+    match vm.methods[method].body { .Native(n) => n is .Kernel(.Raise) | .Exception(.SetTrace), _ => false }
+}
+
+/// `file:line:in 'Class#method'`
+pub fn Vm.trace_text(mut vm: Vm, t: TraceLine) -> Vec<u8> {
+    let out = vm.files[vm.codes[t.code].file].clone()
+    out.push(':')
+    out.push_u64(vm.line_at(t.pc).to_u64())
+    out.push_str(":in ")
+    out.push('\'')
+    out.push_bytes(vm.trace_label(t))
+    out.push('\'')
+    out
+}
+
+/// The line of the instruction before `pc`.
+pub fn Vm.line_at(vm: Vm, pc: u32) -> u32 { if pc == 0 { 0 } else { vm.lines[pc - 1] } }
+
+priv fn Vm.trace_label(mut vm: Vm, t: TraceLine) -> Vec<u8> {
+    if t.method != NONE { return vm.method_label(t.method) }
+    let levels: u64 = 0
+    let code = t.code
+    while vm.codes[code].kind is .Block && vm.codes[code].parent != NONE {
+        levels += 1
+        code = vm.codes[code].parent
+    }
+    let out: Vec<u8> = []
+    if levels == 1 { out.push_str("block in ") }
+    if levels > 1 { out.push_str("block ($levels levels) in ") }
+    let name = vm.codes[code].name
+    match vm.codes[code].kind {
+        .Method => {
+            // The class is known from the method that has this code.
+            let owner = NONE
+            for i in 0..vm.methods.len() {
+                if vm.methods[i].body is .Code { code: c, .. } && c == code {
+                    owner = i.to_u32()
+                    break
+                }
+            }
+            if owner != NONE { out.push_bytes(vm.method_label(owner)) } else { out.push_bytes(vm.symbols.name(name)) }
+        },
+        .Class => {
+            if vm.symbols.name(name).starts_with("singleton class") { out.push_str("singleton class") } else {
+                out.push_str("<class:")
+                out.push_bytes(vm.symbols.name(name))
+                out.push('>')
+            }
+        },
+        .Program | .Eval | .Block => out.push_bytes(vm.symbols.name(name)),
+    }
+    out
+}
+
+/// `Class#method` or `Class.method`
+pub fn Vm.method_label(mut vm: Vm, method: u32) -> Vec<u8> {
+    let m = vm.methods[method]
+    let out: Vec<u8> = []
+    let owner = vm.class_at(m.owner)
+    if vm.heap.classes[owner].kind is .Singleton {
+        let of = vm.heap.classes[owner].attached
+        if vm.heap.body(of) is .Class(at) && !vm.heap.classes[at].name.is_empty() {
+            out.push_bytes(vm.heap.classes[at].name)
+            out.push('.')
+        }
+    } else if !vm.heap.classes[owner].name.is_empty() {
+        out.push_bytes(vm.heap.classes[owner].name)
+        out.push('#')
+    }
+    out.push_bytes(vm.symbols.name(m.name))
+    out
+}

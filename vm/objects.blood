@@ -1,0 +1,336 @@
+/// The data behind each kind of object: strings, arrays, hashes, procs, scopes and exceptions.
+/// These types know nothing of the interpreter. Whatever has to call Ruby code (`==`, `hash`,
+/// `to_s`) is a method of `Vm`.
+namespace ruby.vm
+
+// Strings.
+
+@derive(Copy, Eq)
+pub enum Encoding { Utf8, UsAscii, Binary }
+
+/// The name `Encoding#to_s` gives.
+pub fn Encoding.name(e: Encoding) -> str {
+    match e { .Utf8 => "UTF-8", .UsAscii => "US-ASCII", .Binary => "BINARY" }
+}
+
+/// Bytes with an encoding. They need not be valid in it.
+pub struct RString { pub bytes: Vec<u8>, pub encoding: Encoding }
+
+/// A UTF-8 string.
+pub fn RString.new(move bytes: Vec<u8>) -> RString { RString { bytes, encoding: .Utf8 } }
+
+// Arrays.
+
+/// A Ruby array. `shift` is cheap: it moves `head` instead of the elements.
+pub struct RArray { priv items: Vec<Val>, priv head: u64 }
+
+pub fn RArray.new() -> RArray { RArray { items: [], head: 0 } }
+
+pub fn RArray.from_vec(move items: Vec<Val>) -> RArray { RArray { items, head: 0 } }
+
+@inline
+pub fn RArray.len(a: RArray) -> u64 { a.items.len() - a.head }
+
+pub fn RArray.is_empty(a: RArray) -> bool { a.items.len() == a.head }
+
+/// The elements, for reading.
+pub fn RArray.view(a: RArray) -> [Val] { a.items.view_of()[a.head..] }
+
+/// The element at `i`, or `nil` past the end.
+@inline
+pub fn RArray.get(a: RArray, i: u64) -> Val {
+    let at = a.head.wrapping_add(i)
+    if i < a.items.len() - a.head { a.items[at] } else { .Nil }
+}
+
+/// Stores at `i`, which must be at most `RArray.MAX_LEN`. Fills a gap with `nil`.
+@inline
+pub fn RArray.set(mut a: RArray, i: u64, v: Val) {
+    if i < a.items.len() - a.head {
+        a.items[a.head + i] = v
+        return
+    }
+    while a.len() < i { a.items.push(.Nil) }
+    a.items.push(v)
+}
+
+/// The longest array. An index past this has to raise.
+pub const RArray.MAX_LEN: u64 = 0xffff_ffff
+
+@inline
+pub fn RArray.push(mut a: RArray, v: Val) { a.items.push(v) }
+
+pub fn RArray.push_all(mut a: RArray, more: [Val]) {
+    a.items.reserve(more.len())
+    for v in more { a.items.push(v) }
+}
+
+/// Removes and returns the last element, or `nil` when empty.
+pub fn RArray.pop(mut a: RArray) -> Val {
+    if a.is_empty() { return .Nil }
+    let last = a.items.len() - 1
+    let v = a.items[last]
+    a.items.truncate(last)
+    v
+}
+
+/// Removes and returns the first element, or `nil` when empty.
+pub fn RArray.shift(mut a: RArray) -> Val {
+    if a.is_empty() { return .Nil }
+    let v = a.items[a.head]
+    a.items[a.head] = .Nil
+    a.head += 1
+    if a.head == a.items.len() {
+        a.items.clear()
+        a.head = 0
+    } else if a.head > 32 && a.head * 2 > a.items.len() {
+        a.items.drop_front(a.head)
+        a.head = 0
+    }
+    v
+}
+
+/// Replaces `count` elements from `from` on with `with`. Both are cut to the array's end, and a gap
+/// before `from` is filled with `nil`.
+pub fn RArray.splice(mut a: RArray, from: u64, count: u64, with: [Val]) {
+    while a.len() < from { a.items.push(.Nil) }
+    let rest_at = from + std.num.min(count, a.len() - from)
+    let rest = a.view()[rest_at..].to_vec()
+    a.items.truncate(a.head + from)
+    a.push_all(with)
+    a.push_all(rest)
+}
+
+pub fn RArray.truncate(mut a: RArray, len: u64) { a.items.truncate(a.head + len) }
+
+pub fn RArray.clear(mut a: RArray) {
+    a.items.clear()
+    a.head = 0
+}
+
+// Hashes.
+
+/// A Ruby hash: entries in insertion order, and an index over them once there are more than a few.
+/// A deleted entry stays as a key of `Undef` until the next rebuild, so walk by position and skip
+/// those. `Vm.hash_get`, `Vm.hash_set` and `Vm.hash_delete` find keys, because comparing them can
+/// call Ruby code.
+pub struct RHash {
+    pub keys: Vec<Val>
+    pub vals: Vec<Val>
+    priv codes: Vec<u64>
+    /// Open addressing over the entries: entry number plus one, or 0 where empty.
+    priv index: Vec<u32>
+    priv live: u64
+    pub default: Val
+    pub default_proc: Val
+    pub by_identity: bool
+    /// Loops running over the entries. Entries keep their positions while it is not 0, and adding a
+    /// key raises.
+    pub walkers: u32
+}
+
+priv const SMALL_HASH: u64 = 8
+
+pub fn RHash.new() -> RHash {
+    RHash {
+        keys: [], vals: [], codes: [], index: [], live: 0, default: .Nil, default_proc: .Nil, by_identity: false, walkers: 0,
+    }
+}
+
+pub fn RHash.len(h: RHash) -> u64 { h.live }
+
+/// Where a search for an entry with hash code `code` begins. Feed the result to `probe`.
+pub fn RHash.probe_start(h: RHash, code: u64) -> u64 { if h.index.is_empty() { 0 } else { code & (h.index.len() - 1) } }
+
+/// The next entry that has hash code `code`, and where to go on from. `.None` when there is none.
+pub fn RHash.probe(h: RHash, code: u64, start: u64) -> Option<(u64, u64)> {
+    let at = start
+    if h.index.is_empty() {
+        while at < h.codes.len() {
+            if h.codes[at] == code && !(h.keys[at] is .Undef) { return .Some((at, at + 1)) }
+            at += 1
+        }
+        return .None
+    }
+    let mask = h.index.len() - 1
+    at = at & mask
+    while h.index[at] != 0 {
+        let entry = h.index[at].to_u64() - 1
+        at = (at + 1) & mask
+        if h.codes[entry] == code && !(h.keys[entry] is .Undef) { return .Some((entry, at)) }
+    }
+    .None
+}
+
+/// Adds an entry whose key is not there yet.
+pub fn RHash.append(mut h: RHash, key: Val, val: Val, code: u64) {
+    if h.keys.len() >= SMALL_HASH && (h.keys.len() + 1) * 2 > h.index.len() { h.rebuild() }
+    h.keys.push(key)
+    h.vals.push(val)
+    h.codes.push(code)
+    h.live += 1
+    if !h.index.is_empty() { h.link(h.keys.len() - 1) }
+}
+
+priv fn RHash.link(mut h: RHash, entry: u64) {
+    let mask = h.index.len() - 1
+    let at = h.codes[entry] & mask
+    while h.index[at] != 0 { at = (at + 1) & mask }
+    h.index[at] = (entry + 1).to_u32()
+}
+
+/// Drops deleted entries, unless a loop is running, and makes the index afresh.
+priv fn RHash.rebuild(mut h: RHash) {
+    if h.walkers == 0 && h.live < h.keys.len() {
+        let to: u64 = 0
+        for from in 0..h.keys.len() {
+            if h.keys[from] is .Undef { continue }
+            h.keys[to] = h.keys[from]
+            h.vals[to] = h.vals[from]
+            h.codes[to] = h.codes[from]
+            to += 1
+        }
+        h.keys.truncate(to)
+        h.vals.truncate(to)
+        h.codes.truncate(to)
+    }
+    let size: u64 = 32
+    while size < h.keys.len() * 4 { size *= 2 }
+    h.index = Vec.filled(size, 0)
+    for entry in 0..h.keys.len() { h.link(entry) }
+}
+
+pub fn RHash.remove_at(mut h: RHash, entry: u64) -> Val {
+    let val = h.vals[entry]
+    h.keys[entry] = .Undef
+    h.vals[entry] = .Nil
+    h.live -= 1
+    if h.live == 0 && h.walkers == 0 { h.clear() }
+    val
+}
+
+pub fn RHash.clear(mut h: RHash) {
+    if h.walkers > 0 {
+        for i in 0..h.keys.len() {
+            h.keys[i] = .Undef
+            h.vals[i] = .Nil
+        }
+    } else {
+        h.keys.clear()
+        h.vals.clear()
+        h.codes.clear()
+        h.index.clear()
+    }
+    h.live = 0
+}
+
+/// The position of the first entry at or after `at`, or the number of positions when there is none.
+pub fn RHash.next_entry(h: RHash, at: u64) -> u64 {
+    let i = at
+    while i < h.keys.len() && h.keys[i] is .Undef { i += 1 }
+    i
+}
+
+/// A mix of `code` and `more`, for hash codes of compound values.
+@overflow(wrap)
+pub fn mix_code(code: u64, more: u64) -> u64 {
+    let x = (code ^ more) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
+
+// Procs and scopes.
+
+/// The block passed to a call.
+@derive(Copy)
+pub enum Blk {
+    None
+    /// A literal block: its code, and the frame in `Exec.frames` whose variables it sees. Only good
+    /// while that frame is running, so it never leaves the stack: `Vm.block_val` makes it a `Proc`.
+    Lit { code: u32, frame: u32 }
+    /// A `Proc` object.
+    Obj(u32)
+}
+
+@derive(Copy)
+pub enum ProcKind {
+    /// A block with the scope it sees, an `Env` object.
+    Block { code: u32, env: u32 }
+    /// `:name.to_proc`
+    Symbol(u32)
+    /// `method(:name).to_proc`, with the `Method` object
+    Method(u32)
+}
+
+@derive(Copy)
+pub struct RProc {
+    pub kind: ProcKind
+    pub self_val: Val
+    pub lambda: bool
+    pub scope: u32
+}
+
+/// The variables of a frame that something may look at after the frame is gone, with the rest of
+/// what a block needs from the frames around it. See `Frame` for the fields.
+pub struct REnv {
+    pub vals: Vec<Val>
+    pub code: u32
+    /// The `Env` around this one, or `NONE`.
+    pub parent: u32
+    pub self_val: Val
+    pub block: Blk
+    pub serial: u64
+    pub flags: u32
+    pub method: u32
+    pub pos: u32
+    pub scope: u32
+}
+
+/// A method taken from an object. `receiver` is `Undef` in an `UnboundMethod`.
+@derive(Copy)
+pub struct RMethod {
+    pub receiver: Val
+    /// The class it was looked up in.
+    pub class: u32
+    /// The name it was asked for by.
+    pub name: u32
+    pub entry: Entry
+}
+
+// Exceptions.
+
+/// One line of a backtrace: where in the code, and which method.
+@derive(Copy)
+pub struct TraceLine { pub code: u32, pub pc: u32, pub method: u32 }
+
+pub struct RException {
+    /// What was passed to `new`, or `Undef` for the default, which is the class name.
+    pub message: Val
+    pub trace: Vec<TraceLine>
+    /// What `set_backtrace` set, or the array made from `trace` when first asked. `Undef` before that.
+    pub backtrace: Val
+    pub cause: Val
+    /// What the class adds: `name` of a `NameError`, `key` of a `KeyError`, `result` of a
+    /// `StopIteration`, `status` of a `SystemExit`, `reason` of a `LocalJumpError`, `tag` of an
+    /// `UncaughtThrowError`.
+    pub detail: Val
+    /// `receiver`, or the value of a `LocalJumpError` or `UncaughtThrowError`.
+    pub receiver: Val
+}
+
+pub fn RException.new(message: Val) -> RException {
+    RException { message, trace: [], backtrace: .Undef, cause: .Nil, detail: .Undef, receiver: .Undef }
+}
+
+/// Why control leaves a frame other than by returning. Travels in `fails`.
+@derive(Copy)
+pub enum Unwind {
+    /// An exception object.
+    Raise(Val)
+    /// `break`: the call in the frame with this serial number returns `val`. Or, unless `pad` is
+    /// `NONE`, the frame goes on at that place in `Vm.pads`.
+    Break { serial: u64, val: Val, pad: u32 }
+    /// `return` from inside a block, and `throw`: the frame itself returns `val`.
+    Return { serial: u64, val: Val }
+    /// The program ends without running anything more: `exit!`.
+    Fatal(u8)
+}

@@ -1,0 +1,58 @@
+/// Steps of pattern matching, called by compiled code. See `compile/pattern.blood`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum PatternFn {
+    NoMatch, OnlyElement, Deconstruct, DeconstructKeys, HasLength, HasRoom, Element, ElementFrom, Middle, Before, After, Next, HasKey, ValueOf
+    Without, IsEmpty
+}
+
+pub fn PatternFn.define(mut vm: Vm) { let _ = vm.booted }
+
+pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let i = if vm.arg(args, 0) is .Int(i) { i } else { 0 }
+    let k = if vm.arg(args, 1) is .Int(k) { k } else { 0 }
+    let items: Vec<Val> = vm.list_items(me)
+    let len = items.len().to_i64()
+    match f {
+        .NoMatch => {
+            let text = vm.inspect(me)?
+            fail vm.raise_bytes(Cls.NO_MATCHING_PATTERN_ERROR, text)
+        },
+        .OnlyElement => if len == 1 { items[0] } else { me },
+        // `Nil` stands for "does not match" from here on: every later step says no to it.
+        .Deconstruct => {
+            if vm.heap.body(me) is .Array(_) { return me }
+            if !vm.responds(me, Id.DECONSTRUCT)? { return .Nil }
+            let list = vm.call(me, Id.DECONSTRUCT, [])?
+            if !(vm.heap.body(list) is .Array(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct must return Array") }
+            list
+        },
+        .DeconstructKeys => {
+            if vm.heap.body(me) is .Hash(_) { return me }
+            if !vm.responds(me, Id.DECONSTRUCT_KEYS)? { return .Nil }
+            let table = vm.call(me, Id.DECONSTRUCT_KEYS, [vm.arg(args, 0)])?
+            if !(vm.heap.body(table) is .Hash(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct_keys must return Hash") }
+            table
+        },
+        .HasLength => Val.bool(vm.heap.body(me) is .Array(_) && (len == i || (len > i && vm.arg(args, 1).truthy()))),
+        .HasRoom => Val.bool(vm.heap.body(me) is .Array(_) && i + k <= len),
+        .Element => items.get_cloned((if i < 0 { i + len } else { i }).to_u64()) ?? .Nil,
+        .ElementFrom => items.get_cloned((i + k).to_u64()) ?? .Nil,
+        .Middle => vm.new_array(items.view_of()[i.to_u64()..(len - k).to_u64()].to_vec()),
+        .Before => vm.new_array(items.view_of()[0..i.to_u64()].to_vec()),
+        .After => vm.new_array(items.view_of()[(i + k).to_u64()..].to_vec()),
+        .Next => if me is .Int(n) { .Int(n + 1) } else { .Int(0) },
+        .HasKey => Val.bool(!(vm.hash_get(me, vm.arg(args, 0))? is .Undef)),
+        .ValueOf => vm.hash_get(me, vm.arg(args, 0))?.or_nil(),
+        .Without => {
+            let out = vm.new_hash()
+            vm.root(out)
+            vm.hash_update(out, me)?
+            for key in vm.list_items(vm.arg(args, 0)) { let _ = vm.hash_delete(out, key)? }
+            out
+        },
+        .IsEmpty => Val.bool(vm.heap.body(me) is .Hash(h) && vm.heap.hashes[h].len() == 0),
+    }
+}

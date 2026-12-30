@@ -1,0 +1,507 @@
+/// `Enumerable` and `Enumerator`, in Ruby on top of `each`.
+namespace ruby.vm
+
+pub const ENUMERABLE_RUBY: str = r##"
+module Kernel
+  def to_enum(method = :each, *args, &size)
+    enum = Enumerator.allocate
+    enum.__send__(:setup, self, method, args, size)
+    enum
+  end
+
+  alias enum_for to_enum
+end
+
+module Enumerable
+  # `each` can yield several values: `|*item|` with `item.size == 1 ? item[0] : item` makes one of
+  # them, as `each_entry` does.
+  def to_a(*args)
+    out = []
+    each(*args) { |*item| out << (item.size == 1 ? item[0] : item) }
+    out
+  end
+
+  def each_entry(*args)
+    return to_enum(:each_entry, *args) unless block_given?
+    each(*args) { |*item| yield(item.size == 1 ? item[0] : item) }
+    self
+  end
+
+  def map
+    return to_enum(:map) unless block_given?
+    out = []
+    each { |*item| out << yield(*item) }
+    out
+  end
+
+  def flat_map
+    return to_enum(:flat_map) unless block_given?
+    out = []
+    each do |*item|
+      value = yield(*item)
+      list = Array === value ? value : value.respond_to?(:to_ary) ? value.to_ary : nil
+      list ? out.concat(list) : out << value
+    end
+    out
+  end
+
+  def select
+    return to_enum(:select) unless block_given?
+    out = []
+    each_entry { |item| out << item if yield(item) }
+    out
+  end
+
+  def reject
+    return to_enum(:reject) unless block_given?
+    out = []
+    each_entry { |item| out << item unless yield(item) }
+    out
+  end
+
+  def filter_map
+    return to_enum(:filter_map) unless block_given?
+    out = []
+    each do |*item|
+      value = yield(*item)
+      out << value if value
+    end
+    out
+  end
+
+  def find(none = nil)
+    return to_enum(:find, none) unless block_given?
+    each_entry { |item| return item if yield(item) }
+    none&.call
+  end
+
+  def find_index(value = (missing = true; nil))
+    return to_enum(:find_index) if missing && !block_given?
+    at = 0
+    each_entry do |item|
+      return at if missing ? yield(item) : item == value
+      at += 1
+    end
+    nil
+  end
+
+  def each_with_index(*args)
+    return to_enum(:each_with_index, *args) unless block_given?
+    at = 0
+    each(*args) do |*item|
+      yield((item.size == 1 ? item[0] : item), at)
+      at += 1
+    end
+    self
+  end
+
+  def each_with_object(memo)
+    return to_enum(:each_with_object, memo) unless block_given?
+    each { |*item| yield((item.size == 1 ? item[0] : item), memo) }
+    memo
+  end
+
+  def inject(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
+    operator = args.pop if args.size == 2 || (args.size == 1 && !block_given?)
+    started = !args.empty?
+    memo = args[0]
+    each_entry do |item|
+      if started
+        memo = operator ? memo.__send__(operator, item) : yield(memo, item)
+      else
+        memo = item
+        started = true
+      end
+    end
+    memo
+  end
+
+  def include?(value)
+    each_entry { |item| return true if item == value }
+    false
+  end
+
+  def all?(pattern = (missing = true; nil))
+    if !missing
+      each_entry { |item| return false unless pattern === item }
+    elsif block_given?
+      each { |*item| return false unless yield(*item) }
+    else
+      each_entry { |item| return false unless item }
+    end
+    true
+  end
+
+  def any?(pattern = (missing = true; nil))
+    if !missing
+      each_entry { |item| return true if pattern === item }
+    elsif block_given?
+      each { |*item| return true if yield(*item) }
+    else
+      each_entry { |item| return true if item }
+    end
+    false
+  end
+
+  def none?(pattern = (missing = true; nil), &block)
+    if !missing
+      each_entry { |item| return false if pattern === item }
+    elsif block
+      each { |*item| return false if yield(*item) }
+    else
+      each_entry { |item| return false if item }
+    end
+    true
+  end
+
+  def one?(pattern = (missing = true; nil))
+    found = 0
+    each_entry do |item|
+      found += 1 if missing ? (block_given? ? yield(item) : item) : pattern === item
+      return false if found > 1
+    end
+    found == 1
+  end
+
+  def count(value = (missing = true; nil))
+    n = 0
+    if !missing
+      each_entry { |item| n += 1 if item == value }
+    elsif block_given?
+      each_entry { |item| n += 1 if yield(item) }
+    else
+      each { n += 1 }
+    end
+    n
+  end
+
+  def first(count = (missing = true; nil))
+    if missing
+      each_entry { |item| return item }
+      return nil
+    end
+    raise ArgumentError, "attempt to take negative size" if count < 0
+    out = []
+    return out if count == 0
+    each_entry do |item|
+      out << item
+      break if out.size >= count
+    end
+    out
+  end
+
+  def take(count)
+    first(count)
+  end
+
+  def take_while
+    return to_enum(:take_while) unless block_given?
+    out = []
+    each_entry do |item|
+      break unless yield(item)
+      out << item
+    end
+    out
+  end
+
+  def drop(count)
+    raise ArgumentError, "attempt to drop negative size" if count < 0
+    out = []
+    at = 0
+    each_entry do |item|
+      out << item if at >= count
+      at += 1
+    end
+    out
+  end
+
+  def drop_while
+    return to_enum(:drop_while) unless block_given?
+    out = []
+    dropping = true
+    each_entry do |item|
+      dropping = false if dropping && !yield(item)
+      out << item unless dropping
+    end
+    out
+  end
+
+  def min(count = nil, &block)
+    return sort(&block).first(count) if count
+    best = nil
+    started = false
+    each_entry do |item|
+      if !started
+        best = item
+        started = true
+      elsif Primitive.order(block ? yield(item, best) : item <=> best, item, best) < 0
+        best = item
+      end
+    end
+    best
+  end
+
+  def max(count = nil, &block)
+    return sort(&block).reverse.first(count) if count
+    best = nil
+    started = false
+    each_entry do |item|
+      if !started
+        best = item
+        started = true
+      elsif Primitive.order(block ? yield(item, best) : item <=> best, item, best) > 0
+        best = item
+      end
+    end
+    best
+  end
+
+  def minmax(&block)
+    [min(&block), max(&block)]
+  end
+
+  def min_by(count = nil, &block)
+    return to_enum(:min_by, count) unless block
+    return sort_by(&block).first(count) if count
+    best = key = nil
+    started = false
+    each_entry do |item|
+      value = yield(item)
+      best, key, started = item, value, true if !started || (value <=> key) < 0
+    end
+    best
+  end
+
+  def max_by(count = nil, &block)
+    return to_enum(:max_by, count) unless block
+    return sort_by(&block).reverse.first(count) if count
+    best = key = nil
+    started = false
+    each_entry do |item|
+      value = yield(item)
+      best, key, started = item, value, true if !started || (value <=> key) > 0
+    end
+    best
+  end
+
+  def sort(&block)
+    to_a.sort(&block)
+  end
+
+  def sort_by
+    return to_enum(:sort_by) unless block_given?
+    pairs = []
+    each_entry { |item| pairs << [yield(item), item] }
+    pairs.sort { |a, b| a[0] <=> b[0] }.map { |pair| pair[1] }
+  end
+
+  def sum(init = 0)
+    each_entry { |item| init += block_given? ? yield(item) : item }
+    init
+  end
+
+  def group_by
+    return to_enum(:group_by) unless block_given?
+    out = {}
+    each_entry { |item| (out[yield(item)] ||= []) << item }
+    out
+  end
+
+  def partition
+    return to_enum(:partition) unless block_given?
+    yes = []
+    no = []
+    each_entry { |item| (yield(item) ? yes : no) << item }
+    [yes, no]
+  end
+
+  def each_slice(count)
+    return to_enum(:each_slice, count) unless block_given?
+    raise ArgumentError, "invalid slice size" if count <= 0
+    part = []
+    each_entry do |item|
+      part << item
+      if part.size == count
+        yield part
+        part = []
+      end
+    end
+    yield part unless part.empty?
+    self
+  end
+
+  def each_cons(count)
+    return to_enum(:each_cons, count) unless block_given?
+    raise ArgumentError, "invalid size" if count <= 0
+    part = []
+    each_entry do |item|
+      part.shift if part.size == count
+      part << item
+      yield part.dup if part.size == count
+    end
+    self
+  end
+
+  def zip(*others)
+    lists = others.map(&:to_a)
+    out = []
+    at = 0
+    each_entry do |item|
+      out << [item, *lists.map { |list| list[at] }]
+      at += 1
+    end
+    return out unless block_given?
+    out.each { |row| yield row }
+    nil
+  end
+
+  def tally
+    out = {}
+    each_entry { |item| out[item] = (out[item] || 0) + 1 }
+    out
+  end
+
+  def uniq(&block)
+    to_a.uniq(&block)
+  end
+
+  def to_h(&block)
+    out = {}
+    each_entry do |item|
+      item = yield(item) if block
+      raise TypeError, "wrong element type #{item.class} (expected array)" unless Array === item
+      raise ArgumentError, "element has wrong array length (expected 2, was #{item.size})" if item.size != 2
+      out[item[0]] = item[1]
+    end
+    out
+  end
+
+  def reverse_each(&block)
+    return to_enum(:reverse_each) unless block
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def cycle(count = nil)
+    return to_enum(:cycle, count) unless block_given?
+    items = to_a
+    return nil if items.empty?
+    done = 0
+    while count.nil? || done < count
+      items.each { |item| yield item }
+      done += 1
+    end
+    nil
+  end
+
+  alias entries to_a
+  alias collect map
+  alias collect_concat flat_map
+  alias filter select
+  alias detect find
+  alias reduce inject
+  alias member? include?
+end
+
+class Enumerator
+  def initialize(size = nil, &block)
+    raise ArgumentError, "no block given" unless block
+    setup(Generator.new(block), :each, [], size)
+  end
+
+  def setup(object, method, args, size)
+    @object = object
+    @method = method
+    @args = args
+    @size = size
+    self
+  end
+  private :setup
+
+  def each(*more, &block)
+    return self unless block
+    @object.__send__(@method, *@args, *more, &block)
+  end
+
+  def size
+    Proc === @size ? @object.instance_exec(&@size) : @size
+  end
+
+  def with_index(offset = 0)
+    return to_enum(:with_index, offset) unless block_given?
+    at = (offset || 0) - 1
+    each { |*item| yield((item.size == 1 ? item[0] : item), at += 1) }
+  end
+
+  def each_with_index(&block)
+    return to_enum(:each_with_index) unless block
+    with_index(0, &block)
+  end
+
+  def with_object(memo)
+    return to_enum(:with_object, memo) unless block_given?
+    each { |*item| yield((item.size == 1 ? item[0] : item), memo) }
+    memo
+  end
+
+  def next
+    @buffer ||= to_a
+    @at ||= 0
+    raise StopIteration, "iteration reached an end" if @at >= @buffer.size
+    @at += 1
+    @buffer[@at - 1]
+  end
+
+  def peek
+    @buffer ||= to_a
+    raise StopIteration, "iteration reached an end" if (@at || 0) >= @buffer.size
+    @buffer[@at || 0]
+  end
+
+  def rewind
+    @buffer = @at = nil
+    self
+  end
+
+  def inspect
+    text = @args.empty? ? "" : "(#{@args.map(&:inspect).join(", ")})"
+    "#<Enumerator: #{@object.inspect}:#{@method}#{text}>"
+  end
+
+  alias to_s inspect
+
+  class Generator
+    def initialize(block)
+      @block = block
+    end
+
+    def each(*args, &block)
+      @block.call(Yielder.new(block), *args)
+    end
+
+    def inspect
+      Primitive.default_inspect(self)
+    end
+  end
+
+  class Yielder
+    def initialize(block)
+      @block = block
+    end
+
+    def yield(*args)
+      @block.call(*args)
+    end
+
+    def <<(value)
+      @block.call(value)
+      self
+    end
+
+    def to_proc
+      method(:yield).to_proc
+    end
+  end
+end
+"##

@@ -1,0 +1,453 @@
+/// `Hash`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum HashFn {
+    Create, Aref, Aset, Length, IsEmpty, HasKey, HasValue, KeyOf, Keys, Values, Delete, Clear, Replace, Update, ToA, ToH, Inspect, Equal, Eql
+    Hash, Default, SetDefault, DefaultProc, SetDefaultProc, ByIdentity, IsByIdentity, Shift, First, Setup
+    // For the prelude: positions of entries.
+    NextEntry, KeyAt, ValueAt, Walk, GetOr
+}
+
+pub fn HashFn.define(mut vm: Vm) {
+    let c = Cls.HASH
+    vm.def_single(c, "[]", .Hash(.Create), 0, NONE)
+    vm.def(c, "[]", .Hash(.Aref), 1, 1)
+    vm.def(c, "[]=", .Hash(.Aset), 2, 2)
+    vm.def(c, "store", .Hash(.Aset), 2, 2)
+    vm.def(c, "length", .Hash(.Length), 0, 0)
+    vm.def(c, "size", .Hash(.Length), 0, 0)
+    vm.def(c, "empty?", .Hash(.IsEmpty), 0, 0)
+    for name in ["key?", "has_key?", "include?", "member?"] { vm.def(c, name, .Hash(.HasKey), 1, 1) }
+    for name in ["value?", "has_value?"] { vm.def(c, name, .Hash(.HasValue), 1, 1) }
+    vm.def(c, "key", .Hash(.KeyOf), 1, 1)
+    vm.def(c, "keys", .Hash(.Keys), 0, 0)
+    vm.def(c, "values", .Hash(.Values), 0, 0)
+    vm.def(c, "clear", .Hash(.Clear), 0, 0)
+    vm.def(c, "replace", .Hash(.Replace), 1, 1)
+    vm.def_private(c, "initialize_copy", .Hash(.Replace), 1, 1)
+    vm.def(c, "to_a", .Hash(.ToA), 0, 0)
+    vm.def(c, "to_hash", .Hash(.ToH), 0, 0)
+    vm.def(c, "inspect", .Hash(.Inspect), 0, 0)
+    vm.def(c, "to_s", .Hash(.Inspect), 0, 0)
+    vm.def(c, "==", .Hash(.Equal), 1, 1)
+    vm.def(c, "eql?", .Hash(.Eql), 1, 1)
+    vm.def(c, "hash", .Hash(.Hash), 0, 0)
+    vm.def(c, "default", .Hash(.Default), 0, 1)
+    vm.def(c, "default=", .Hash(.SetDefault), 1, 1)
+    vm.def(c, "default_proc", .Hash(.DefaultProc), 0, 0)
+    vm.def(c, "default_proc=", .Hash(.SetDefaultProc), 1, 1)
+    vm.def(c, "compare_by_identity", .Hash(.ByIdentity), 0, 0)
+    vm.def(c, "compare_by_identity?", .Hash(.IsByIdentity), 0, 0)
+    vm.def(c, "shift", .Hash(.Shift), 0, 0)
+    vm.def_primitive("hash_setup", .Hash(.Setup))
+    vm.def_primitive("hash_delete", .Hash(.Delete))
+    vm.def_primitive("hash_update", .Hash(.Update))
+    vm.def_primitive("hash_next", .Hash(.NextEntry))
+    vm.def_primitive("hash_key_at", .Hash(.KeyAt))
+    vm.def_primitive("hash_value_at", .Hash(.ValueAt))
+    vm.def_primitive("hash_walk", .Hash(.Walk))
+    vm.def_primitive("hash_get", .Hash(.GetOr))
+}
+
+pub const HASH_RUBY: str = r##"
+class Hash
+  def initialize(default = nil, capacity: 0, &block)
+    raise ArgumentError, "wrong number of arguments (given 1, expected 0)" if block && !default.nil?
+    Primitive.hash_setup(self, default, block)
+  end
+
+  # `hash_walk` holds the entries in place while a block runs.
+  def each
+    return to_enum(:each) { size } unless block_given?
+    Primitive.hash_walk(self, 1)
+    begin
+      at = 0
+      while at = Primitive.hash_next(self, at)
+        yield [Primitive.hash_key_at(self, at), Primitive.hash_value_at(self, at)]
+        at += 1
+      end
+    ensure
+      Primitive.hash_walk(self, -1)
+    end
+    self
+  end
+
+  def each_key
+    return to_enum(:each_key) { size } unless block_given?
+    each { |key, _| yield key }
+  end
+
+  def each_value
+    return to_enum(:each_value) { size } unless block_given?
+    each { |_, value| yield value }
+  end
+
+  def fetch(key, default = (missing = true; nil))
+    return Primitive.hash_get(self, key, nil) if key?(key)
+    return yield(key) if block_given?
+    raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key) if missing
+    default
+  end
+
+  def delete(key)
+    there = key?(key)
+    value = Primitive.hash_delete(self, key)
+    return yield(key) if !there && block_given?
+    value
+  end
+
+  def delete_if
+    return to_enum(:delete_if) { size } unless block_given?
+    each { |key, value| Primitive.hash_delete(self, key) if yield(key, value) }
+  end
+
+  def reject!(&block)
+    return to_enum(:reject!) { size } unless block
+    before = size
+    delete_if(&block)
+    before == size ? nil : self
+  end
+
+  def keep_if
+    return to_enum(:keep_if) { size } unless block_given?
+    each { |key, value| Primitive.hash_delete(self, key) unless yield(key, value) }
+  end
+
+  def select!(&block)
+    return to_enum(:select!) { size } unless block
+    before = size
+    keep_if(&block)
+    before == size ? nil : self
+  end
+
+  def select
+    return to_enum(:select) { size } unless block_given?
+    out = {}
+    each { |key, value| out[key] = value if yield(key, value) }
+    out
+  end
+
+  def reject
+    return to_enum(:reject) { size } unless block_given?
+    out = {}
+    each { |key, value| out[key] = value unless yield(key, value) }
+    out
+  end
+
+  def map
+    return to_enum(:map) { size } unless block_given?
+    out = []
+    each { |pair| out << yield(pair) }
+    out
+  end
+
+  def to_h
+    return dup.tap { |copy| copy.default = nil } unless block_given? || instance_of?(Hash)
+    return self unless block_given?
+    out = {}
+    each do |key, value|
+      pair = yield(key, value)
+      out[pair[0]] = pair[1]
+    end
+    out
+  end
+
+  def merge(*others, &block)
+    dup.update(*others, &block)
+  end
+
+  def update(*others)
+    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+    others.each do |other|
+      if block_given?
+        other.each { |key, value| self[key] = key?(key) ? yield(key, self[key], value) : value }
+      else
+        Primitive.hash_update(self, other)
+      end
+    end
+    self
+  end
+
+  def transform_values
+    return to_enum(:transform_values) { size } unless block_given?
+    out = {}
+    each { |key, value| out[key] = yield(value) }
+    out
+  end
+
+  def transform_keys(names = nil)
+    return to_enum(:transform_keys) { size } unless block_given? || names
+    out = {}
+    each { |key, value| out[names && names.key?(key) ? names[key] : block_given? ? yield(key) : key] = value }
+    out
+  end
+
+  def any?(pattern = (missing = true; nil))
+    unless missing
+      each { |pair| return true if pattern === pair }
+      return false
+    end
+    return !empty? unless block_given?
+    each { |key, value| return true if yield(key, value) }
+    false
+  end
+
+  def values_at(*keys)
+    keys.map { |key| self[key] }
+  end
+
+  def fetch_values(*keys, &block)
+    keys.map { |key| fetch(key, &block) }
+  end
+
+  def dig(key, *rest)
+    value = self[key]
+    rest.empty? || value.nil? ? value : value.dig(*rest)
+  end
+
+  def invert
+    out = {}
+    each { |key, value| out[value] = key }
+    out
+  end
+
+  def slice(*keys)
+    out = {}
+    keys.each { |key| out[key] = self[key] if key?(key) }
+    out
+  end
+
+  def except(*keys)
+    out = {}
+    each { |key, value| out[key] = value unless keys.include?(key) }
+    out
+  end
+
+  def compact
+    reject { |_, value| value.nil? }
+  end
+
+  def count(*args, &block)
+    return size if args.empty? && !block
+    super
+  end
+
+  def sort_by(&block)
+    to_a.sort_by(&block)
+  end
+
+  alias each_pair each
+  alias merge! update
+  alias filter select
+  alias filter! select!
+  alias collect map
+end
+"##
+
+pub fn HashFn.run(f: HashFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .Create { return hash_create(mut vm, me, args)? }
+    let h = match vm.heap.body(me) { .Hash(h) => h, _ => fail vm.raise(Cls.TYPE_ERROR, "not a hash") }
+    match f {
+        .Create | .First => .Nil,
+        .Setup => {
+            vm.check_frozen(me)?
+            vm.heap.hashes[h].default = first
+            vm.heap.hashes[h].default_proc = vm.arg(args, 1)
+            me
+        },
+        .Aref => {
+            let v = vm.hash_get(me, first)?
+            if !(v is .Undef) { return v }
+            if !vm.is_native(vm.dispatch_class(me), vm.symbols.intern("default")) { return vm.then_call(args, me, vm.symbols.intern("default"), [first], 0, .None)? }
+            let p = vm.heap.hashes[h].default_proc
+            if p is .Obj(id) { return vm.then_block(args, .Obj(id), [me, first], false, .None, .Undef, NONE)? }
+            vm.heap.hashes[h].default
+        },
+        .Aset => {
+            vm.check_frozen(me)?
+            let key = if vm.heap.hashes[h].by_identity { first } else { vm.literal_key(first) }
+            vm.root(key)
+            vm.hash_set(me, key, vm.arg(args, 1))?
+            vm.arg(args, 1)
+        },
+        .Length => .Int(vm.heap.hashes[h].len().to_i64()),
+        .IsEmpty => Val.bool(vm.heap.hashes[h].len() == 0),
+        .HasKey => Val.bool(!(vm.hash_get(me, first)? is .Undef)),
+        .HasValue | .KeyOf => {
+            let i: u64 = 0
+            while i < vm.heap.hashes[h].keys.len() {
+                let key = vm.heap.hashes[h].keys[i]
+                if !(key is .Undef) && vm.equal(vm.heap.hashes[h].vals[i], first)? { return if f is .KeyOf { key } else { .True } }
+                i += 1
+            }
+            if f is .KeyOf { .Nil } else { .False }
+        },
+        .Keys | .Values | .ToA => {
+            let out: Vec<Val> = []
+            for i in 0..vm.heap.hashes[h].keys.len() {
+                let key = vm.heap.hashes[h].keys[i]
+                if key is .Undef { continue }
+                let val = vm.heap.hashes[h].vals[i]
+                out.push(match f { .Keys => key, .Values => val, _ => vm.new_array([key, val]) })
+            }
+            vm.new_array(out)
+        },
+        .Delete => {
+            vm.check_frozen(me)?
+            vm.hash_delete(me, first)?.or_nil()
+        },
+        .Clear => {
+            vm.check_frozen(me)?
+            vm.heap.hashes[h].clear()
+            me
+        },
+        .Replace => {
+            vm.check_frozen(me)?
+            let from = to_hash(mut vm, first)?
+            if vm.heap.body(from) is .Hash(o) && o != h {
+                let table = vm.heap.hashes[o].clone()
+                table.walkers = 0
+                vm.heap.hashes[h] = table
+            }
+            me
+        },
+        .Update => {
+            vm.check_frozen(me)?
+            let from = to_hash(mut vm, first)?
+            vm.root(from)
+            vm.hash_update(me, from)?
+            me
+        },
+        .ToH => me,
+        .Inspect => hash_inspect(mut vm, me, h)?,
+        .Equal => {
+            if me.same(first) { return .True }
+            if !(vm.heap.body(first) is .Hash(_)) {
+                if !(first is .Obj(_)) || !vm.responds(first, Id.TO_HASH)? { return .False }
+                return Val.bool(vm.call(first, Id.EQ, [me])?.truthy())
+            }
+            Val.bool(vm.same_hash(me, first, false)?)
+        },
+        .Eql => Val.bool(vm.builtin_eql(me, first)?),
+        .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
+        .Default => {
+            let p = vm.heap.hashes[h].default_proc
+            if args.count > 0 && p is .Obj(id) { return vm.then_block(args, .Obj(id), [me, first], false, .None, .Undef, NONE)? }
+            vm.heap.hashes[h].default
+        },
+        .SetDefault => {
+            vm.check_frozen(me)?
+            vm.heap.hashes[h].default = first
+            vm.heap.hashes[h].default_proc = .Nil
+            first
+        },
+        .DefaultProc => vm.heap.hashes[h].default_proc,
+        .SetDefaultProc => {
+            vm.check_frozen(me)?
+            if !(first is .Nil) && !(vm.heap.body(first) is .Proc(_)) {
+                let class = vm.type_text(first)
+                fail vm.raise(Cls.TYPE_ERROR, "wrong default_proc type $class (expected Proc)")
+            }
+            vm.heap.hashes[h].default_proc = first
+            vm.heap.hashes[h].default = .Nil
+            first
+        },
+        .ByIdentity => {
+            vm.check_frozen(me)?
+            let entries = vm.heap.hashes[h].clone()
+            vm.heap.hashes[h].clear()
+            vm.heap.hashes[h].by_identity = true
+            for i in 0..entries.keys.len() { if !(entries.keys[i] is .Undef) { vm.hash_set(me, entries.keys[i], entries.vals[i])? } }
+            me
+        },
+        .IsByIdentity => Val.bool(vm.heap.hashes[h].by_identity),
+        .Shift => {
+            vm.check_frozen(me)?
+            let at = vm.heap.hashes[h].next_entry(0)
+            if at >= vm.heap.hashes[h].keys.len() { return .Nil }
+            let key = vm.heap.hashes[h].keys[at]
+            let val = vm.heap.hashes[h].remove_at(at)
+            vm.new_array([key, val])
+        },
+        .NextEntry => {
+            let at = vm.heap.hashes[h].next_entry(if first is .Int(i) { i.to_u64() } else { 0 })
+            if at < vm.heap.hashes[h].keys.len() { .Int(at.to_i64()) } else { .Nil }
+        },
+        .KeyAt | .ValueAt => {
+            let i = if first is .Int(i) { i.to_u64() } else { 0 }
+            if i >= vm.heap.hashes[h].keys.len() { .Nil } else if f is .KeyAt { vm.heap.hashes[h].keys[i].or_nil() } else { vm.heap.hashes[h].vals[i] }
+        },
+        .Walk => {
+            if first is .Int(1) { vm.heap.hashes[h].walkers += 1 } else if vm.heap.hashes[h].walkers > 0 { vm.heap.hashes[h].walkers -= 1 }
+            .Nil
+        },
+        .GetOr => {
+            let v = vm.hash_get(me, first)?
+            if v is .Undef { vm.arg(args, 1) } else { v }
+        },
+    }
+}
+
+priv fn to_hash(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into Hash") }
+    vm.to_hash_splat(v)?
+}
+
+/// `Hash[key, value, ...]`, `Hash[pairs]` and `Hash[hash]`.
+priv fn hash_create(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Unwind } {
+    let made = vm.heap.new_hash(if me is .Obj(id) { id } else { Cls.HASH }, RHash.new())
+    vm.root(made)
+    let first = vm.arg(args, 0)
+    if args.count == 1 {
+        if vm.heap.body(first) is .Hash(_) {
+            vm.hash_update(made, first)?
+            return made
+        }
+        let list = vm.array_or_undef(first)?
+        if !(list is .Undef) {
+            for pair in vm.list_items(list) {
+                let items = vm.list_items(vm.array_or_undef(pair)?)
+                if items.is_empty() || items.len() > 2 {
+                    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid number of elements (${items.len()} for 1..2)")
+                }
+                vm.hash_set(made, vm.literal_key(items[0]), items.get_cloned(1) ?? .Nil)?
+            }
+            return made
+        }
+    }
+    if args.count % 2 != 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "odd number of arguments for Hash") }
+    let i: u32 = 0
+    while i < args.count {
+        vm.hash_set(made, vm.literal_key(vm.arg(args, i)), vm.arg(args, i + 1))?
+        i += 2
+    }
+    made
+}
+
+priv fn hash_inspect(mut vm: Vm, me: Val, h: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.heap.hashes[h].len() == 0 { return vm.new_str("{}") }
+    if !vm.start_visit(me, me) { return vm.new_str("{...}") }
+    let out: Vec<u8> = b"{"
+    let i: u64 = 0
+    let result: Result<(), Unwind> = try {
+        while i < vm.heap.hashes[h].keys.len() {
+            let key = vm.heap.hashes[h].keys[i]
+            let val = vm.heap.hashes[h].vals[i]
+            i += 1
+            if key is .Undef { continue }
+            if out.len() > 1 { out.push_str(", ") }
+            if key is .Sym(name) { out.push_bytes(inspect_key(vm.symbols.name(name))) } else {
+                out.push_bytes(vm.inspect(key)?)
+                out.push_str(" => ")
+            }
+            out.push_bytes(vm.inspect(val)?)
+        }
+    }
+    vm.end_visit()
+    result?
+    out.push('}')
+    vm.new_bytes(out)
+}

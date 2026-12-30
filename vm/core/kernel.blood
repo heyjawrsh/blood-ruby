@@ -1,0 +1,339 @@
+/// `Kernel` functions: the methods called without a receiver.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum KernelFn {
+    Print, Puts, P, Raise, BlockGiven, Proc, Lambda, Exit, ExitNow, Abort, AtExit, Throw, Integer, Float, String, Array, Format, Caller
+    MethodName, Require, Rand, CatchTag, Warn, Sleep, Binding
+}
+
+pub fn KernelFn.define(mut vm: Vm) {
+    let k = Cls.KERNEL
+    vm.function("print", .Kernel(.Print), 0, NONE)
+    vm.function("puts", .Kernel(.Puts), 0, NONE)
+    vm.function("p", .Kernel(.P), 0, NONE)
+    vm.function("raise", .Kernel(.Raise), 0, 3)
+    vm.function("fail", .Kernel(.Raise), 0, 3)
+    vm.function("block_given?", .Kernel(.BlockGiven), 0, 0)
+    vm.function("proc", .Kernel(.Proc), 0, 0)
+    vm.function("lambda", .Kernel(.Lambda), 0, 0)
+    vm.function("exit", .Kernel(.Exit), 0, 1)
+    vm.function("exit!", .Kernel(.ExitNow), 0, 1)
+    vm.function("abort", .Kernel(.Abort), 0, 1)
+    vm.function("at_exit", .Kernel(.AtExit), 0, 0)
+    vm.function("throw", .Kernel(.Throw), 1, 2)
+    vm.function("Integer", .Kernel(.Integer), 1, 2)
+    vm.function("Float", .Kernel(.Float), 1, 1)
+    vm.function("String", .Kernel(.String), 1, 1)
+    vm.function("Array", .Kernel(.Array), 1, 1)
+    vm.function("format", .Kernel(.Format), 1, NONE)
+    vm.function("sprintf", .Kernel(.Format), 1, NONE)
+    vm.function("caller", .Kernel(.Caller), 0, 2)
+    vm.function("__method__", .Kernel(.MethodName), 0, 0)
+    vm.function("require", .Kernel(.Require), 1, 1)
+    vm.function("require_relative", .Kernel(.Require), 1, 1)
+    vm.function("rand", .Kernel(.Rand), 0, 1)
+    vm.function("warn", .Kernel(.Warn), 0, NONE)
+    vm.function("sleep", .Kernel(.Sleep), 0, 1)
+    let raise = vm.search_method(k, vm.symbols.intern("raise"), 0).method
+    vm.methods[raise].keywords = true
+    let warn = vm.search_method(k, vm.symbols.intern("warn"), 0).method
+    vm.methods[warn].keywords = true
+    vm.def_primitive("catch_tag", .Kernel(.CatchTag))
+}
+
+/// A `Kernel` function: a private method of every object, and a method of `Kernel` itself.
+pub fn Vm.function(mut vm: Vm, name: str, native: Native, min: u32, max: u32) {
+    vm.def_private(Cls.KERNEL, name, native, min, max)
+    vm.def_single(Cls.KERNEL, name, native, min, max)
+}
+
+pub const KERNEL_RUBY: str = r##"
+module Kernel
+  def loop
+    return to_enum(:loop) { Float::INFINITY } unless block_given?
+    begin
+      while true
+        yield
+      end
+    rescue StopIteration => e
+      e.result
+    end
+  end
+
+  # `throw` finds the frame of this method by its first variable.
+  def catch(tag = Object.new)
+    yield tag
+  end
+
+  private :loop, :catch
+
+  def tap
+    yield self
+    self
+  end
+
+  def then
+    return to_enum(:then) { 1 } unless block_given?
+    yield self
+  end
+
+  def yield_self
+    return to_enum(:yield_self) { 1 } unless block_given?
+    yield self
+  end
+end
+"##
+
+pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    match f {
+        .Print => {
+            let list = vm.args_from(args, 0)
+            if list.is_empty() { list.push(vm.get_global(vm.symbols.intern("$$_"))) }
+            for v in list {
+                let s = vm.to_s(v)?
+                vm.write_to(Id.STDOUT, vm.bytes_of(s))?
+            }
+            .Nil
+        },
+        .Puts => {
+            let out: Vec<u8> = []
+            if args.count == 0 { out.push('\n') }
+            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+            vm.write_to(Id.STDOUT, out)?
+            .Nil
+        },
+        .P => {
+            for v in vm.args_from(args, 0) {
+                let text = vm.inspect(v)?
+                text.push('\n')
+                vm.write_to(Id.STDOUT, text)?
+            }
+            match args.count { 0 => .Nil, 1 => first, _ => vm.new_array(vm.args_from(args, 0)) }
+        },
+        .Raise => raise(mut vm, args)?,
+        .BlockGiven => Val.bool(!(vm.method_block() is .None)),
+        .Proc | .Lambda => {
+            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+            let literal = args.block is .Lit { .. }
+            let p = vm.block_val(args.block)
+            if f is .Lambda && literal && vm.heap.body(p) is .Proc(at) { vm.heap.procs[at].lambda = true }
+            if f is .Lambda && !literal && vm.heap.body(p) is .Proc(at) && !vm.heap.procs[at].lambda {
+                fail vm.raise(Cls.ARGUMENT_ERROR, "the lambda method requires a literal block")
+            }
+            p
+        },
+        .Exit | .ExitNow => {
+            let status: i64 = match first {
+                .True | .Undef => 0,
+                .False => 1,
+                .Nil => if args.count == 0 { 0 } else { vm.to_i64(first)? },
+                _ => vm.to_i64(first)?,
+            }
+            if f is .ExitNow { fail Unwind.Fatal(status.to_u8()) }
+            let u = vm.raise(Cls.SYSTEM_EXIT, "exit")
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(status) }
+            fail u
+        },
+        .Abort => {
+            let message = "exit"
+            if args.count > 0 {
+                let s = vm.to_str(first)?
+                message = std.text.from_utf8_lossy(vm.bytes_of(s))
+                vm.write_to(Id.STDERR, "$message\n")?
+            } else {
+                let e = vm.current_error()
+                if !(e is .Nil) { vm.write_to(Id.STDERR, vm.full_message(e)?)? }
+            }
+            let u = vm.raise(Cls.SYSTEM_EXIT, message)
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(1) }
+            fail u
+        },
+        .AtExit => {
+            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "called without block") }
+            let p = vm.block_val(args.block)
+            vm.at_exit.push(p)
+            p
+        },
+        .Throw => {
+            let val = vm.arg(args, 1)
+            if catch_frame(vm, first) is .Some(serial) { fail Unwind.Return { serial, val } }
+            let text = std.text.from_utf8_lossy(vm.inspect(first)?)
+            let u = vm.raise(Cls.UNCAUGHT_THROW_ERROR, "uncaught throw $text")
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
+                vm.heap.exceptions[x].detail = first
+                vm.heap.exceptions[x].receiver = val
+            }
+            fail u
+        },
+        .CatchTag => .Nil,
+        .Integer => integer_function(mut vm, args)?,
+        .Float => match first {
+            .Flo(_) => first,
+            .Nil => fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Float"),
+            _ => {
+                if vm.is_integer(first) { return .Flo(vm.int_to_float(first)) }
+                if vm.heap.body(first) is .String(s) {
+                    let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+                    if parse_float(text) is .Some(x) { return .Flo(x) }
+                    let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
+                    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Float(): $shown")
+                }
+                vm.call(first, Id.TO_F, [])?
+            },
+        },
+        .String => vm.to_s(first)?,
+        .Array => {
+            let list = vm.array_or_undef(first)?
+            if list is .Undef { vm.to_a_splat(first)? } else { list }
+        },
+        .Format => {
+            let format = vm.to_str(first)?
+            vm.format(vm.bytes_of(format), vm.args_from(args, 1))?
+        },
+        .Caller => {
+            let lines: Vec<Val> = []
+            let skip = if first is .Int(n) && n >= 0 { n.to_u64() } else { 1 }
+            let trace = vm.trace_lines()
+            for i in skip + 1..trace.len() { lines.push(vm.new_bytes(vm.trace_text(trace[i]))) }
+            vm.new_array(lines)
+        },
+        .MethodName => {
+            let method = vm.ex.frames[vm.ex.frames.len() - 1].method
+            if method == NONE { .Nil } else { .Sym(vm.methods[method].name) }
+        },
+        // Libraries are not there yet. The ones that are part of the core need no loading.
+        .Require => .False,
+        .Rand => {
+            vm.seed = mix_code(vm.seed, 0x5bd1_e995).wrapping_add(0x9e37_79b9)
+            let unit = (vm.seed >> 11).to_f64() / 9007199254740992.0
+            if first is .Int(n) && n != 0 { return .Int((vm.seed % n.unsigned_abs()).to_i64()) }
+            .Flo(unit)
+        },
+        .Warn => {
+            if vm.verbose is .Nil { return .Nil }
+            let out: Vec<u8> = []
+            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+            vm.write_to(Id.STDERR, out)?
+            .Nil
+        },
+        .Sleep => .Int(0),
+        .Binding => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "binding is not supported yet"),
+    }
+}
+
+/// Finds the running `catch` with this tag.
+priv fn catch_frame(vm: Vm, tag: Val) -> Option<u64> {
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = vm.ex.frames[i]
+        if f.method == NONE || f.flags & FrameFlag.METHOD == 0 || !vm.codes[f.code].internal { continue }
+        let m = vm.methods[f.method]
+        if m.owner != Cls.KERNEL || !vm.symbols.name(m.name).eq(b"catch") { continue }
+        let held = if f.env == NONE { vm.ex.stack[f.base] } else { vm.heap.envs[vm.env_index(f.env)].vals[0] }
+        if held.same(tag) { return .Some(f.serial) }
+    }
+    .None
+}
+
+/// `raise` in all its forms.
+priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let cause: Val = .Undef
+    let options = vm.keywords(args)
+    let rest: Val = .Undef
+    if !(options is .Nil) {
+        cause = vm.symbol_key(options, vm.symbols.intern("cause"))
+        // Other keywords go to `exception`, as one hash.
+        if vm.heap.body(options) is .Hash(h) && vm.heap.hashes[h].len() > (if cause is .Undef { 0u64 } else { 1 }) {
+            rest = vm.new_hash()
+            vm.root(rest)
+            vm.hash_update(rest, options)?
+            if !(cause is .Undef) { let _ = vm.hash_delete(rest, vm.sym("cause"))? }
+        }
+    }
+    let first = vm.arg(args, 0)
+    let e: Val = .Nil
+    if args.count == 0 {
+        if !(cause is .Undef) { fail vm.raise(Cls.ARGUMENT_ERROR, "only cause is given with no arguments") }
+        let current = vm.current_error()
+        if !(current is .Nil) { fail Unwind.Raise(current) }
+        fail vm.raise(Cls.RUNTIME_ERROR, "unhandled exception")
+    }
+    if vm.heap.body(first) is .String(_) && args.count == 1 {
+        e = vm.call(.Obj(Cls.RUNTIME_ERROR), Id.NEW, [first])?
+    } else if vm.responds(first, Id.EXCEPTION)? {
+        let with: Vec<Val> = if args.count > 1 { [vm.arg(args, 1)] } else { [] }
+        if !(rest is .Undef) { with.push(rest) }
+        e = vm.call(first, Id.EXCEPTION, with)?
+        if !(vm.heap.body(e) is .Exception(_)) { fail vm.raise(Cls.TYPE_ERROR, "exception object expected") }
+    } else {
+        fail vm.raise(Cls.TYPE_ERROR, "exception class/object expected")
+    }
+    if args.count > 2 && vm.heap.body(e) is .Exception(x) && !(vm.arg(args, 2) is .Nil) { vm.heap.exceptions[x].backtrace = vm.arg(args, 2) }
+    if !(cause is .Undef) {
+        if vm.heap.body(e) is .Exception(x) {
+            vm.heap.exceptions[x].cause = cause
+            if vm.heap.exceptions[x].trace.is_empty() { vm.heap.exceptions[x].trace = vm.trace_lines() }
+        }
+    } else {
+        vm.set_trace(e)
+    }
+    fail Unwind.Raise(e)
+}
+
+/// Adds the lines `puts v` prints.
+pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unwind } {
+    let list = if vm.heap.body(v) is .String(_) { Val.Undef } else { vm.array_or_undef(v)? }
+    if vm.heap.body(list) is .Array(a) {
+        if !vm.start_visit(list, list) {
+            out.push_str("[...]\n")
+            return
+        }
+        vm.root(list)
+        let i: u64 = 0
+        let result: Result<(), Unwind> = try {
+            while i < vm.heap.arrays[a].len() {
+                put_line(mut vm, vm.heap.arrays[a].get(i), mut out)?
+                i += 1
+            }
+        }
+        vm.end_visit()
+        result?
+        return
+    }
+    let s = vm.to_s(v)?
+    let bytes = vm.bytes_of(s)
+    out.push_bytes(bytes)
+    if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { out.push('\n') }
+}
+
+/// Writes to the object in `$stdout` or `$stderr`.
+pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Unwind } {
+    let io = vm.get_global(name)
+    if io is .Obj(id) && vm.heap.slots[id].class == Cls.IO && vm.is_native(Cls.IO, Id.WRITE) {
+        if io_target(mut vm, io) is .Int(2) { vm.write_err(bytes) } else { vm.write_out(bytes) }
+        return
+    }
+    let s = vm.new_bytes(bytes.to_vec())
+    let _ = vm.call(io, Id.WRITE, [s])?
+}
+
+priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let v = vm.arg(args, 0)
+    if vm.is_integer(v) { return v }
+    if v is .Flo(_) { return vm.to_integer(v)? }
+    if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Integer") }
+    if vm.heap.body(v) is .String(s) {
+        let base = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
+        let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+        if parse_integer(text, base, true) is .Some(n) { return vm.big(n) }
+        let shown = std.text.from_utf8_lossy(inspect_string(vm.heap.strings[s]))
+        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for Integer(): $shown")
+    }
+    if vm.responds(v, Id.TO_INT)? { return vm.to_integer(v)? }
+    if vm.responds(v, Id.TO_I)? { return vm.call(v, Id.TO_I, [])? }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Integer")
+}

@@ -1,0 +1,446 @@
+/// Compiles method calls, blocks and parameters.
+namespace ruby.vm
+
+/// `a.b.c` nests on the receiver side as deep as the chain is long, so this finds the start of the
+/// chain and works forward.
+pub fn Gen.call_chain(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, want: bool) fails { TooDeep } {
+    let .CallNode(n) = t.tree.node(id) else { return }
+    let .Some(at) = n.receiver else {
+        g.call(mut vm, t, id, n, want)?
+        return
+    }
+    if !(t.tree.node(at) is .CallNode(_)) {
+        g.call(mut vm, t, id, n, want)?
+        return
+    }
+    let chain: Vec<ruby.syntax.NodeId> = [id]
+    while t.tree.node(at) is .CallNode(inner) {
+        chain.push(at)
+        let .Some(next) = inner.receiver else { break }
+        at = next
+    }
+    for i in 0..chain.len() {
+        let next = chain[chain.len() - 1 - i]
+        let .CallNode(c) = t.tree.node(next) else { return }
+        // The first one evaluates its own receiver. The others find theirs on the stack.
+        if i == 0 { g.call(mut vm, t, next, c, true)? } else { g.call_on(mut vm, t, next, c, false, want || i + 1 < chain.len())? }
+    }
+}
+
+pub fn Gen.call(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.CallNode, want: bool) fails { TooDeep } {
+    let own = false
+    if n.receiver is .Some(r) {
+        if g.internal && t.tree.node(r) is .ConstantReadNode(c) && std.bytes.eq(t.tree.constant(c.name), b"Primitive") {
+            g.primitive(mut vm, t, n, want)?
+            return
+        }
+        own = t.tree.node(r) is .SelfNode
+        g.expr(mut vm, t, r, true)?
+    } else {
+        own = true
+        g.push(.SelfVal)
+    }
+    g.call_on(mut vm, t, id, n, own, want)?
+}
+
+/// `Primitive.name(receiver, ...)` in the prelude.
+priv fn Gen.primitive(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.CallNode, want: bool) fails { TooDeep } {
+    let (argc, _) = g.arguments(mut vm, t, n.arguments)?
+    let entry = vm.search_method(Cls.PRIMITIVE, g.name(n.name), 0)
+    if entry.found() && vm.methods[entry.method].body is .Native(native) && argc > 0 {
+        g.emit(.Primitive { native, argc: (argc - 1).to_u8() })
+        g.unit.depth = g.unit.depth - argc + 1
+        g.drop_unless(want)
+        return
+    }
+    let name = vm.symbols.text(g.name(n.name))
+    g.unsupported(mut vm, "Primitive.$name", false)
+    g.unit.depth -= argc
+    g.constant(.Nil, want)
+}
+
+/// The call itself, with its receiver on the stack.
+priv fn Gen.call_on(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.CallNode, own: bool, want: bool,
+) fails { TooDeep } {
+    let flags = t.tree.flags(id)
+    let line_at = if n.message_loc is .Some(m) { m.start() } else { t.tree.loc(id).start() }
+    let done = g.label()
+    let depth = g.unit.depth - 1
+    g.at_offset(t, line_at)
+    let safe = flags.has(ruby.syntax.CallNodeFlags.SAFE_NAVIGATION)
+    if safe { g.emit(.JumpIfNil(done)) }
+    // `x.y = v` gives `v`, whatever the method returns.
+    let writes = flags.has(ruby.syntax.CallNodeFlags.ATTRIBUTE_WRITE)
+    let (argc, call_flags) = g.arguments(mut vm, t, n.arguments)?
+    if writes && want {
+        // Receiver, arguments with the value last: slide a copy of the value in below them.
+        g.emit(if call_flags & Call.SPLAT != 0 { .TuckLast(argc + 1) } else { .Tuck(argc + 1) })
+        g.unit.depth += 1
+    }
+    if own { call_flags |= Call.OWN }
+    if flags.has(ruby.syntax.CallNodeFlags.VARIABLE_CALL) { call_flags |= Call.VARIABLE }
+    let block = NONE
+    if n.block is .Some(b) {
+        match t.tree.node(b) {
+            .BlockNode(bn) => block = g.block(mut vm, t, b, bn.locals, bn.parameters, bn.body)?,
+            .BlockArgumentNode(arg) => {
+                if arg.expression is .Some(e) { g.expr(mut vm, t, e, true)? } else { g.anonymous(mut vm, "&") }
+                call_flags |= Call.BLOCK_ARG
+            },
+            _ => {},
+        }
+    }
+    g.at_offset(t, line_at)
+    g.call_site(mut vm, g.name(n.name), argc, call_flags, block)
+    if writes {
+        g.take(.Pop, 1)
+        if !want { g.push(.Nil) }
+    }
+    if safe { g.bind(done) }
+    g.unit.depth = depth + 1
+    if writes && !want && !safe {
+        // Nothing to drop but the `nil` just pushed: leave both out.
+        g.unpush()
+        return
+    }
+    g.drop_unless(want)
+}
+
+/// Takes back the last instruction, which pushed a value no jump needs.
+priv fn Gen.unpush(mut g: Gen) {
+    let last = g.unit.ops.len() - 1
+    g.unit.ops.truncate(last)
+    g.unit.lines.truncate(last)
+    g.unit.depth -= 1
+}
+
+/// Emits a call. The receiver, `argc` values and perhaps a block argument are on the stack.
+pub fn Gen.call_site(mut g: Gen, mut vm: Vm, name: u32, argc: u32, flags: u32, block: u32) {
+    let taken = argc + 1 + (if flags & Call.BLOCK_ARG != 0 { 1u32 } else { 0 })
+    let depth = g.unit.depth - taken
+    let site = g.site(mut vm, Site { name, argc, flags, block, depth })
+    g.emit(if flags & (Call.KEYWORDS | Call.SPLAT | Call.BLOCK_ARG) == 0 && block == NONE { operator(name, argc, site) } else { .Send(site) })
+    g.unit.depth = depth + 1
+}
+
+/// Pushes the arguments. Gives the number of values pushed and the `Call` bits for them.
+pub fn Gen.arguments(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>) -> (u32, u32) fails { TooDeep } {
+    let .Some(id) = arguments else { return (0, 0) }
+    let .ArgumentsNode(n) = t.tree.node(id) else { return (0, 0) }
+    let list = t.tree.nodes(n.arguments)
+    let (argc, flags) = g.argument_shape(t, arguments)
+    let forwarding = false
+    let positional = list.len()
+    if positional > 0 && t.tree.node(list[positional - 1]) is .ForwardingArgumentsNode {
+        forwarding = true
+        positional -= 1
+    } else if flags & Call.KEYWORDS != 0 {
+        positional -= 1
+    }
+    if flags & Call.SPLAT == 0 {
+        for i in 0..positional { g.expr(mut vm, t, list[i], true)? }
+    } else {
+        g.array(mut vm, t, list[0..positional])?
+        if forwarding {
+            g.anonymous(mut vm, "*")
+            g.take(.ArraySplat, 1)
+        }
+    }
+    if forwarding {
+        g.push(.NewHash(0))
+        g.anonymous(mut vm, "**")
+        g.take(.HashSplat, 1)
+        g.anonymous(mut vm, "&")
+    } else if flags & Call.KEYWORDS != 0 {
+        if t.tree.node(list[list.len() - 1]) is .KeywordHashNode(k) { g.hash(mut vm, t, k.elements)? }
+    }
+    (argc, flags)
+}
+
+/// What `arguments` pushes, without pushing it.
+pub fn Gen.argument_shape(g: Gen, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>) -> (u32, u32) {
+    let .Some(id) = arguments else { return (0, 0) }
+    let .ArgumentsNode(n) = t.tree.node(id) else { return (0, 0) }
+    let list = t.tree.nodes(n.arguments)
+    let flags: u32 = 0
+    let argc = list.len().to_u32()
+    for item in list {
+        match t.tree.node(item) {
+            .SplatNode(_) => flags |= Call.SPLAT,
+            .KeywordHashNode(_) => flags |= Call.KEYWORDS,
+            .ForwardingArgumentsNode => flags |= Call.SPLAT | Call.KEYWORDS | Call.BLOCK_ARG,
+            _ => {},
+        }
+    }
+    if flags & Call.SPLAT != 0 { argc = if flags & Call.KEYWORDS != 0 { 2 } else { 1 } }
+    (argc, flags)
+}
+
+pub fn Gen.yield_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    let depth = g.unit.depth
+    g.push(.Nil)
+    let (argc, flags) = g.arguments(mut vm, t, arguments)?
+    g.at_node(t, id)
+    let site = g.site(mut vm, Site { name: Id.CALL, argc, flags, depth, up: g.method_level() })
+    g.emit(.Yield(site))
+    g.unit.depth = depth + 1
+    g.drop_unless(want)
+}
+
+pub fn Gen.super_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.SuperNode, want: bool) fails { TooDeep } {
+    g.push(.SelfVal)
+    let (argc, flags) = g.arguments(mut vm, t, n.arguments)?
+    g.super_call(mut vm, t, id, argc, flags, n.block, want)?
+}
+
+/// `super` without parentheses: passes on what the method's parameters hold now.
+pub fn Gen.forwarding_super(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, block: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
+    g.push(.SelfVal)
+    let up = g.method_level()
+    let (required, optional, rest, post, rest_keywords) = {
+        let p = g.unit_at(up).params
+        (p.required, p.optional, p.rest is .Slot, p.post, p.keyword_rest is .Slot)
+    }
+    let keywords: Vec<KeywordParam> = g.unit_at(up).params.keywords.clone()
+    let argc = required + optional + post
+    let flags = Call.IMPLICIT
+    let slot = required + optional
+    for i in 0..slot { g.load(up, i) }
+    if rest {
+        g.emit(.NewArray(slot))
+        g.unit.depth = g.unit.depth - slot + 1
+        g.load(up, slot)
+        g.take(.ArraySplat, 1)
+        slot += 1
+        flags |= Call.SPLAT
+        argc = 1
+    }
+    for _ in 0..post {
+        g.load(up, slot)
+        slot += 1
+        if rest { g.take(.ArrayPush, 1) }
+    }
+    if keywords.len() > 0 || rest_keywords {
+        flags |= Call.KEYWORDS
+        argc += 1
+        g.push(.NewHash(0))
+        for k in keywords {
+            g.push(.Sym(k.name))
+            g.load(up, slot)
+            g.take(.HashSet, 2)
+            slot += 1
+        }
+        if rest_keywords {
+            g.load(up, slot)
+            g.take(.HashSplat, 1)
+        }
+    }
+    g.super_call(mut vm, t, id, argc, flags, block, want)?
+}
+
+priv fn Gen.super_call(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, argc: u32, flags: u32,
+    block_node: Option<ruby.syntax.NodeId>, want: bool,
+) fails { TooDeep } {
+    let taken = argc + 1
+    let call_flags = flags | Call.OWN
+    let block = NONE
+    if block_node is .Some(b) {
+        match t.tree.node(b) {
+            .BlockNode(bn) => block = g.block(mut vm, t, b, bn.locals, bn.parameters, bn.body)?,
+            .BlockArgumentNode(arg) => {
+                if arg.expression is .Some(e) { g.expr(mut vm, t, e, true)? } else { g.anonymous(mut vm, "&") }
+                call_flags |= Call.BLOCK_ARG
+            },
+            _ => {},
+        }
+    }
+    if call_flags & Call.BLOCK_ARG != 0 { taken += 1 }
+    g.at_node(t, id)
+    let depth = g.unit.depth - taken
+    let site = g.site(mut vm, Site { name: NONE, argc, flags: call_flags, block, depth, up: g.method_level() })
+    g.emit(.Super(site))
+    g.unit.depth = depth + 1
+    g.drop_unless(want)
+}
+
+// Blocks.
+
+/// Compiles a block or lambda. Returns its code.
+pub fn Gen.block(
+    mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, locals: ruby.syntax.ConstantList,
+    parameters: Option<ruby.syntax.NodeId>, body: Option<ruby.syntax.NodeId>,
+) -> u32 fails { TooDeep } {
+    let line = g.line
+    g.at_node(t, id)
+    let name = vm.symbols.intern("block")
+    g.open_unit(mut vm, .Block, name, g.line)
+    let list: Option<ruby.syntax.NodeId> = .None
+    if parameters is .Some(p) {
+        match t.tree.node(p) {
+            .BlockParametersNode(n) => list = n.parameters,
+            .NumberedParametersNode(n) => {
+                for i in 1..n.maximum + 1 { g.unit.locals.push(vm.symbols.intern("_$i")) }
+                g.unit.params.required = n.maximum.to_u32()
+            },
+            .ItParametersNode => {
+                let _ = g.unit.hidden_local()
+                g.unit.params.required = 1
+            },
+            _ => {},
+        }
+    }
+    g.parameters(mut vm, t, list)
+    g.add_locals(t, locals)
+    g.parameter_values(mut vm, t, list)?
+    g.block_end(mut vm, t, body, line)?
+}
+
+/// Compiles the statements of a block after its parameters, and closes it.
+priv fn Gen.block_end(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, body: Option<ruby.syntax.NodeId>, line: u32) -> u32 fails { TooDeep } {
+    g.unit.again = g.label()
+    g.bind(g.unit.again)
+    g.maybe(mut vm, t, body, true)?
+    g.emit(.Ret)
+    g.line = line
+    g.finish(mut vm)
+}
+
+/// A block without parameters or variables of its own.
+pub fn Gen.plain_block(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, body: Option<ruby.syntax.NodeId>) -> u32 fails { TooDeep } {
+    let line = g.line
+    g.at_node(t, id)
+    let name = vm.symbols.intern("block")
+    g.open_unit(mut vm, .Block, name, g.line)
+    g.unit.transparent = true
+    g.block_end(mut vm, t, body, line)?
+}
+
+/// `for x in list`: `list.each` with a block that assigns to the variables around it.
+pub fn Gen.for_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, n: ruby.syntax.ForNode, want: bool) fails { TooDeep } {
+    g.expr(mut vm, t, n.collection, true)?
+    g.at_node(t, id)
+    let line = g.line
+    let name = vm.symbols.intern("block")
+    g.open_unit(mut vm, .Block, name, line)
+    g.unit.transparent = true
+    let slot = g.unit.hidden_local()
+    // With several variables the values come one by one or as an array: take both.
+    if t.tree.node(n.index) is .MultiTargetNode(_) { g.unit.params.rest = .Slot } else { g.unit.params.required = 1 }
+    g.load(0, slot)
+    if g.unit.params.rest is .Slot { g.native(.Pattern(.OnlyElement), 0) }
+    g.assign(mut vm, t, n.index)?
+    let code = g.block_end(mut vm, t, n.statements, line)?
+    g.call_site(mut vm, Id.EACH, 0, 0, code)
+    g.drop_unless(want)
+}
+
+// Parameters.
+
+/// Gives every parameter its slot, in the order of `Params`.
+pub fn Gen.parameters(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parameters: Option<ruby.syntax.NodeId>) {
+    let .Some(id) = parameters else { return }
+    let .ParametersNode(n) = t.tree.node(id) else { return }
+    for p in t.tree.nodes(n.requireds) { g.positional_slot(t, p) }
+    g.unit.params.required = n.requireds.len().to_u32()
+    for p in t.tree.nodes(n.optionals) {
+        if t.tree.node(p) is .OptionalParameterNode(o) { g.unit.locals.push(g.name(o.name)) }
+    }
+    g.unit.params.optional = n.optionals.len().to_u32()
+    if n.rest is .Some(r) {
+        if t.tree.node(r) is .RestParameterNode(rest) {
+            g.unit.params.rest = .Slot
+            g.unit.locals.push(if rest.name is .Some(name) { g.name(name) } else { vm.symbols.intern("*") })
+        } else {
+            g.unit.params.rest = .Refused
+        }
+    }
+    for p in t.tree.nodes(n.posts) { g.positional_slot(t, p) }
+    g.unit.params.post = n.posts.len().to_u32()
+    for p in t.tree.nodes(n.keywords) {
+        match t.tree.node(p) {
+            .RequiredKeywordParameterNode(k) => {
+                g.unit.locals.push(g.name(k.name))
+                g.unit.params.keywords.push(KeywordParam { name: g.name(k.name), required: true })
+            },
+            .OptionalKeywordParameterNode(k) => {
+                g.unit.locals.push(g.name(k.name))
+                g.unit.params.keywords.push(KeywordParam { name: g.name(k.name), required: false })
+            },
+            _ => {},
+        }
+    }
+    if n.keyword_rest is .Some(r) {
+        match t.tree.node(r) {
+            .KeywordRestParameterNode(k) => {
+                g.unit.params.keyword_rest = .Slot
+                g.unit.locals.push(if k.name is .Some(name) { g.name(name) } else { vm.symbols.intern("**") })
+            },
+            .ForwardingParameterNode => {
+                g.unit.params.rest = .Slot
+                g.unit.params.keyword_rest = .Slot
+                g.unit.params.block = .Slot
+                for name in ["*", "**", "&"] { g.unit.locals.push(vm.symbols.intern(name)) }
+            },
+            _ => g.unit.params.keyword_rest = .Refused,
+        }
+    }
+    if n.block is .Some(b) {
+        if t.tree.node(b) is .BlockParameterNode(p) {
+            g.unit.params.block = .Slot
+            g.unit.locals.push(if p.name is .Some(name) { g.name(name) } else { vm.symbols.intern("&") })
+        } else {
+            g.unit.params.block = .Refused
+        }
+    }
+}
+
+priv fn Gen.positional_slot(mut g: Gen, t: ruby.syntax.ParseResult, p: ruby.syntax.NodeId) {
+    if t.tree.node(p) is .RequiredParameterNode(r) {
+        // `|_, _|`: a repeated name reads as the first one.
+        g.unit.locals.push(if position(g.unit.locals, g.name(r.name)) is .None { g.name(r.name) } else { NONE })
+    } else {
+        let _ = g.unit.hidden_local()
+    }
+}
+
+/// Emits what runs before the body: default values, and taking `(a, b)` parameters apart.
+pub fn Gen.parameter_values(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parameters: Option<ruby.syntax.NodeId>) fails { TooDeep } {
+    let .Some(id) = parameters else { return }
+    let .ParametersNode(n) = t.tree.node(id) else { return }
+    let slot: u32 = 0
+    for p in t.tree.nodes(n.requireds) {
+        g.take_apart(mut vm, t, p, slot)?
+        slot += 1
+    }
+    for p in t.tree.nodes(n.optionals) {
+        if t.tree.node(p) is .OptionalParameterNode(o) { g.default_value(mut vm, t, slot, o.value)? }
+        slot += 1
+    }
+    if g.unit.params.rest is .Slot { slot += 1 }
+    for p in t.tree.nodes(n.posts) {
+        g.take_apart(mut vm, t, p, slot)?
+        slot += 1
+    }
+    for p in t.tree.nodes(n.keywords) {
+        if t.tree.node(p) is .OptionalKeywordParameterNode(k) { g.default_value(mut vm, t, slot, k.value)? }
+        slot += 1
+    }
+}
+
+priv fn Gen.take_apart(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: ruby.syntax.NodeId, slot: u32) fails { TooDeep } {
+    if t.tree.node(p) is .MultiTargetNode(_) {
+        g.load(0, slot)
+        g.assign(mut vm, t, p)?
+    }
+}
+
+priv fn Gen.default_value(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, slot: u32, value: ruby.syntax.NodeId) fails { TooDeep } {
+    let given = g.label()
+    g.emit(.Given { slot, to: given })
+    g.at_node(t, value)
+    g.expr(mut vm, t, value, true)?
+    g.store(0, slot)
+    g.bind(given)
+}
