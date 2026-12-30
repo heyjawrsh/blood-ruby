@@ -139,7 +139,7 @@ pub fn Gen.run_body(mut g: Gen, mut vm: Vm, op: Op) {
 pub fn Gen.return_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
     let depth = g.unit.depth
     g.jump_value(mut vm, t, arguments)?
-    if g.unit.kind is .Block {
+    if g.unit.kind is .Block | .Eval {
         // Unwinds, because the blocks around this one can have `ensure` bodies.
         g.emit(.ReturnOuter)
     } else {

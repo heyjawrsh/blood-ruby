@@ -5,7 +5,7 @@ namespace ruby.vm
 pub enum ModuleFn {
     Name, ToS, CaseEqual, Equal, Below, BelowOrSame, Above, AboveOrSame, Compare, Ancestors, Include, Prepend, AppendFeatures
     PrependFeatures, ExtendObject, Hook, IncludedModules, IsIncluded, AttrReader, AttrWriter, AttrAccessor, DefineMethod, AliasMethod
-    RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, InstanceMethod, IsDefined, IsPublic
+    RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, ProtectedInstanceMethods, UndefinedInstanceMethods, InstanceMethod, IsDefined, IsPublic
     IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
     Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
     ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants
@@ -45,6 +45,8 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def(m, "instance_methods", .Module(.InstanceMethods), 0, 1)
     vm.def(m, "public_instance_methods", .Module(.PublicInstanceMethods), 0, 1)
     vm.def(m, "private_instance_methods", .Module(.PrivateInstanceMethods), 0, 1)
+    vm.def(m, "protected_instance_methods", .Module(.ProtectedInstanceMethods), 0, 1)
+    vm.def(m, "undefined_instance_methods", .Module(.UndefinedInstanceMethods), 0, 0)
     vm.def(m, "instance_method", .Module(.InstanceMethod), 1, 1)
     vm.def(m, "public_instance_method", .Module(.InstanceMethod), 1, 1)
     vm.def(m, "method_defined?", .Module(.IsDefined), 1, 2)
@@ -198,8 +200,23 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for v in vm.args_from(args, 0) { vm.undef_method(class, vm.to_name(v)?)? }
             me
         },
-        .InstanceMethods | .PublicInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), .Callable),
-        .PrivateInstanceMethods => vm.method_names(class, args.count == 0 || first.truthy(), .Private),
+        .InstanceMethods | .PublicInstanceMethods | .PrivateInstanceMethods | .ProtectedInstanceMethods => {
+            let kind: MethodKind = match f {
+                .PublicInstanceMethods => .Public,
+                .PrivateInstanceMethods => .Private,
+                .ProtectedInstanceMethods => .Protected,
+                _ => .Callable,
+            }
+            vm.method_names(class, args.count == 0 || first.truthy(), kind)
+        },
+        .UndefinedInstanceMethods => {
+            let names: Vec<Val> = []
+            for i in 0..vm.heap.classes[at].methods.len() {
+                let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
+                if m.body is .Undefined { names.push(.Sym(vm.heap.classes[at].methods.keys_view()[i])) }
+            }
+            vm.new_array(names)
+        },
         .InstanceMethod => {
             let name = vm.to_name(first)?
             let entry = vm.find_method(class, name)
@@ -266,14 +283,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Constants => {
             let names: Vec<Val> = []
             let seen: Set<u32> = Set.new()
-            for owner in vm.heap.classes[at].mro {
+            for owner in own_first(vm.heap.classes[at].mro, class) {
                 if owner == Cls.OBJECT && class != Cls.OBJECT { break }
+                if args.count > 0 && !first.truthy() && owner != class { continue }
                 let o = vm.class_at(owner)
                 for i in 0..vm.heap.classes[o].consts.len() {
                     let name = vm.heap.classes[o].consts.keys_view()[i]
                     if !vm.heap.classes[o].consts.values_view()[i].private && seen.insert(name) { names.push(.Sym(name)) }
                 }
-                if args.count > 0 && !first.truthy() { break }
             }
             vm.new_array(names)
         },
@@ -323,17 +340,18 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .IsCvarDefined => Val.bool(vm.cvar_owner(class, cvar_name(mut vm, first)?) is .Some(_)),
         .CvarNames => {
             let names: Vec<Val> = []
-            for owner in vm.heap.classes[at].mro {
+            for owner in own_first(vm.heap.classes[at].mro, class) {
+                if args.count > 0 && !first.truthy() && owner != class { continue }
                 for name in vm.heap.classes[vm.class_at(owner)].cvars.keys_view() { names.push(.Sym(name)) }
-                if args.count > 0 && !first.truthy() { break }
             }
             vm.new_array(names)
         },
         .ClassExec | .ClassEval => {
             if args.block is .None {
                 if f is .ClassExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
-                fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "class_eval of a string is not supported yet")
+                return vm.then_eval_on(args, me, class)?
             }
+            if f is .ClassEval && args.count > 0 { fail vm.wrong_arguments(args.count, 0, 0) }
             let scope = vm.eval_scope(args.block, class)
             let with: Vec<Val> = if f is .ClassExec { vm.args_from(args, 0) } else { [me] }
             vm.then_block(args, args.block, with, false, .None, me, scope)?
@@ -369,6 +387,13 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.new_array(list)
         },
     }
+}
+
+/// The ancestors with the class itself in front of prepended modules, the order for constants.
+priv fn own_first(mro: [u32], class: u32) -> Vec<u32> {
+    let out: Vec<u32> = [class]
+    for c in mro { if c != class { out.push(c) } }
+    out
 }
 
 priv fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
@@ -518,20 +543,27 @@ pub fn Vm.eval_scope(mut vm: Vm, block: Blk, class: u32) -> u32 {
 }
 
 @derive(Copy)
-pub enum MethodKind { Private, Callable }
+pub enum MethodKind { Private, Protected, Public, Callable }
 
-/// The names of the methods of `class`, as symbols: private ones, or all that can be called from outside.
+/// The names of the methods of `class`, as symbols. `Callable` is public and protected ones.
 pub fn Vm.method_names(mut vm: Vm, class: u32, inherit: bool, kind: MethodKind) -> Val {
     let names: Vec<Val> = []
     let seen: Set<u32> = Set.new()
     for owner in vm.heap.classes[vm.class_at(class)].mro.clone() {
-        if !inherit && owner != class { break }
+        // A prepended module comes before the class.
+        if !inherit && owner != class { continue }
         let at = vm.class_at(owner)
         for i in 0..vm.heap.classes[at].methods.len() {
             let name = vm.heap.classes[at].methods.keys_view()[i]
             if !seen.insert(name) { continue }
             let m = vm.methods[vm.heap.classes[at].methods.values_view()[i]]
-            if !(m.body is .Undefined) && (m.visibility is .Private) == (kind is .Private) { names.push(.Sym(name)) }
+            let fits = match kind {
+                .Private => m.visibility is .Private,
+                .Protected => m.visibility is .Protected,
+                .Public => m.visibility is .Public,
+                .Callable => !(m.visibility is .Private),
+            }
+            if !(m.body is .Undefined) && fits { names.push(.Sym(name)) }
         }
     }
     vm.new_array(names)

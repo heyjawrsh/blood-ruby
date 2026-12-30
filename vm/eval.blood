@@ -1,0 +1,197 @@
+/// Running source text in a scope that exists already: `eval`, `binding`, `instance_eval` and
+/// `class_eval` with a string.
+///
+/// The text is compiled as if it were a block written in that scope, so it finds the variables there
+/// by the same way out as any block. Its own new variables live in its frame. A `Binding` keeps that
+/// frame's `Env` as its scope from then on, which is how a second `eval` sees what the first defined.
+namespace ruby.vm
+
+/// Where text runs.
+@derive(Copy)
+pub struct EvalPlace {
+    /// The `Env` object with the variables.
+    pub env: u32
+    pub self_val: Val
+    /// Index in `Vm.scopes`.
+    pub scope: u32
+}
+
+/// The frame of the program code that called the native.
+pub fn Vm.caller_frame(vm: Vm) -> Option<u64> {
+    let i = vm.ex.frames.len()
+    while i > 0 {
+        i -= 1
+        if !vm.codes[vm.ex.frames[i].code].internal { return .Some(i) }
+    }
+    .None
+}
+
+/// The frame of the program itself.
+pub fn Vm.main_frame(vm: Vm) -> Option<u64> {
+    for i in 0..vm.ex.frames.len() {
+        let code = vm.ex.frames[i].code
+        if vm.codes[code].kind is .Program && !vm.codes[code].internal { return .Some(i) }
+    }
+    .None
+}
+
+/// The scope of the program code that called the native.
+pub fn Vm.caller_place(mut vm: Vm) -> EvalPlace {
+    let .Some(i) = vm.caller_frame() else { return EvalPlace { env: NONE, self_val: vm.main, scope: 0 } }
+    let env = vm.capture(i)
+    let f = vm.ex.frames[i]
+    EvalPlace { env, self_val: vm.ex.stack[f.base.to_u64() - 1], scope: f.scope }
+}
+
+/// The scopes around `env`, innermost first, as indices in `heap.envs`.
+priv fn Vm.env_chain(vm: Vm, env: u32) -> Vec<u32> {
+    let chain: Vec<u32> = []
+    let at = env
+    while at != NONE {
+        let index = vm.env_index(at)
+        chain.push(index)
+        at = vm.heap.envs[index].parent
+    }
+    chain
+}
+
+/// Whether a slot's name is one that a program can write.
+priv fn Vm.is_variable(vm: Vm, name: u32) -> bool {
+    if name == NONE { return false }
+    let text = vm.symbols.name(name)
+    !text.is_empty() && !(text[0] == '*' || text[0] == '&')
+}
+
+/// Compiles text for the scope `env`. Raises `SyntaxError` when it is not Ruby.
+pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> u32 needs { Host } fails { Unwind } {
+    let .String(s) = vm.heap.body(text) else { return NONE }
+    let chain = vm.env_chain(env)
+    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: encoding_name(vm.heap.strings[s].encoding) }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let code = vm.heap.envs[chain[i]].code
+        if vm.codes[code].transparent { continue }
+        let scope = ruby.syntax.ParseScope {}
+        for name in vm.codes[code].locals {
+            if vm.is_variable(name) { scope.locals.push(vm.symbols.name(name).to_vec()) } else if name != NONE {
+                match vm.symbols.name(name).len() {
+                    2 => scope.forwarding |= ruby.syntax.ParseScope.FORWARDING_KEYWORDS,
+                    _ => scope.forwarding |= if vm.symbols.name(name)[0] == '&' { ruby.syntax.ParseScope.FORWARDING_BLOCK } else { ruby.syntax.ParseScope.FORWARDING_POSITIONALS },
+                }
+            }
+        }
+        options.scopes.push(scope)
+    }
+    options.scopes.push(ruby.syntax.ParseScope {})
+    let source = vm.parse_source(vm.heap.strings[s].bytes.clone(), options)?
+    vm.files.push(path.to_vec())
+    let file = vm.files.len().to_u32() - 1
+    vm.compile_eval(source, file, chain) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+}
+
+/// Parses text of the program's own. Raises `SyntaxError` with every mistake in it.
+pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult needs { Host } fails { Unwind } {
+    let parsed = try Host.parse(source, options)
+    let result = match move parsed {
+        .Ok(p) => p,
+        .Err(_) => fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory"),
+    }
+    if result.errors.is_empty() { return result }
+    let out: Vec<u8> = []
+    for e in result.errors {
+        if !out.is_empty() { out.push('\n') }
+        out.push_bytes(options.path)
+        out.push(':')
+        out.push_i64(result.lines.line(e.loc.start()))
+        out.push_str(": ")
+        out.push_bytes(e.message)
+    }
+    let class = match result.errors[0].level {
+        .Argument => Cls.ARGUMENT_ERROR,
+        .Load => Cls.LOAD_ERROR,
+        _ => Cls.SYNTAX_ERROR,
+    }
+    let u = vm.raise_bytes(class, out)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(options.path.clone()) }
+    fail u
+}
+
+/// Ends a native by running text in `place`. `binding` is the `Binding` that keeps new variables, or
+/// `nil`.
+pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: [u8], line: i32, place: EvalPlace, binding: Val) -> Val needs { Host } fails { Unwind } {
+    let code = vm.compile_in(text, path, line, place.env)?
+    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope: place.scope })
+    vm.root(p)
+    let id = if p is .Obj(id) { id } else { NONE }
+    let result = vm.then_block(args, .Obj(id), [], false, .None, .Undef, NONE)?
+    if !(binding is .Nil) && !vm.codes[code].locals.is_empty() && result is .Undef {
+        let env = vm.capture(vm.ex.frames.len() - 1)
+        vm.ivar_set(binding, vm.symbols.intern("env"), .Obj(env))
+    }
+    result
+}
+
+/// The file name and line that `eval` and its relatives take after the text, from argument `from` on.
+/// Without them the text says where it was run.
+pub fn Vm.eval_origin(mut vm: Vm, args: Args, from: u32) -> (Vec<u8>, i32) needs { Host } fails { Unwind } {
+    let path: Vec<u8> = []
+    if vm.arg(args, from) is .Nil {
+        let (file, line) = vm.place()
+        path.push_str("(eval at ")
+        if file != NONE { path.push_bytes(vm.files[file]) }
+        path.push_str(":$line)")
+    } else {
+        path = vm.bytes_of(vm.to_str(vm.arg(args, from))?)
+    }
+    let line = if args.count > from + 1 { vm.to_i32(vm.arg(args, from + 1))?.to_i32() } else { 1 }
+    (path, line)
+}
+
+/// `instance_eval` and `class_eval` with a string: `self` is `me`, and `class` is where `def` and
+/// constants go. Unlike in a block, constants of `class` are seen too.
+pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32) -> Val needs { Host } fails { Unwind } {
+    if args.count == 0 { fail vm.wrong_arguments(0, 1, 3) }
+    let text = vm.to_str(vm.arg(args, 0))?
+    let (path, line) = vm.eval_origin(args, 1)?
+    let place = vm.caller_place()
+    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false })
+    vm.then_eval(args, text, path, line, EvalPlace { self_val: me, scope: vm.scopes.len().to_u32() - 1, ..place }, .Nil)?
+}
+
+// Variables of a scope by name.
+
+/// The names of the variables that code in `env` sees, innermost first.
+pub fn Vm.variable_names(vm: Vm, env: u32) -> Vec<u32> {
+    let names: Vec<u32> = []
+    for at in vm.env_chain(env) {
+        for name in vm.codes[vm.heap.envs[at].code].locals {
+            if vm.is_variable(name) && position(names, name) is .None { names.push(name) }
+        }
+    }
+    names
+}
+
+/// Where a variable is: an index in `heap.envs` and the slot.
+pub fn Vm.find_variable(vm: Vm, env: u32, name: u32) -> Option<(u32, u64)> {
+    for at in vm.env_chain(env) {
+        if position(vm.codes[vm.heap.envs[at].code].locals, name) is .Some(slot) { return .Some((at, slot)) }
+    }
+    .None
+}
+
+/// A scope inside `env` with one more variable.
+pub fn Vm.add_variable(mut vm: Vm, env: u32, name: u32, v: Val) -> u32 {
+    let around = vm.env_index(env)
+    let outer = vm.heap.envs[around].code
+    let empty = vm.ops.len().to_u32()
+    vm.codes.push(Code {
+        name: vm.codes[outer].name, kind: .Eval, start: empty, end: empty, locals: [name], params: Params {}, simple: true, parent: outer,
+        file: vm.codes[outer].file, line: vm.codes[outer].line,
+    })
+    let made = vm.heap.new_env(REnv {
+        vals: [v], code: vm.codes.len().to_u32() - 1, parent: env, self_val: vm.heap.envs[around].self_val, block: .None, serial: 0,
+        flags: FrameFlag.BLOCK, method: vm.heap.envs[around].method, pos: vm.heap.envs[around].pos, scope: vm.heap.envs[around].scope, last_match: NONE,
+    })
+    if made is .Obj(id) { id } else { env }
+}

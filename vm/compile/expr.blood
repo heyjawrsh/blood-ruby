@@ -24,6 +24,33 @@ pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, intern
     g.finish(mut vm)
 }
 
+/// Compiles text for `eval`, as a block in the scopes `chain`: indices in `heap.envs`, innermost
+/// first.
+pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, chain: [u32]) -> u32 fails { TooDeep } {
+    let names: Vec<u32> = []
+    for i in 0..source.tree.constant_count() {
+        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern(source.tree.constant(id))) }
+    }
+    let g = Gen { unit: Unit {}, names, file, internal: false }
+    let .ProgramNode(n) = source.tree.node(source.root) else { return NONE }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let code = vm.heap.envs[chain[i]].code
+        let around = Unit {
+            kind: vm.codes[code].kind, code, transparent: vm.codes[code].transparent, locals: vm.codes[code].locals.clone(),
+            params: vm.codes[code].params.clone(),
+        }
+        g.open(around)
+    }
+    let name = vm.symbols.intern("eval")
+    g.open_unit(mut vm, .Eval, name, std.num.max(source.lines.line(0), 0).to_u32())
+    g.add_locals(source, n.locals)
+    g.expr(mut vm, source, n.statements, true)?
+    g.emit(.Ret)
+    g.finish(mut vm)
+}
+
 /// Starts the code of a method, block or body.
 pub fn Gen.open_unit(mut g: Gen, mut vm: Vm, kind: CodeKind, name: u32, line: u32) {
     let code = vm.codes.len().to_u32()
@@ -679,7 +706,7 @@ priv fn Gen.conditional(
 priv fn Gen.flip_flop(
     mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.FlipFlopNode, exclusive: bool, to: u32, on: bool,
 ) fails { TooDeep } {
-    let up = g.method_level()
+    let up = g.open_level()
     let slot = if up == 0 { g.unit.hidden_local() } else {
         let at = g.outer.len() - up.to_u64()
         g.outer[at].hidden_local()

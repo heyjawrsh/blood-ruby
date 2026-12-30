@@ -155,6 +155,13 @@ pub fn Gen.find_anonymous(g: Gen, name: u32) -> Option<(u32, u32)> {
 /// How many levels out the method (or program or class body) around this code is.
 pub fn Gen.method_level(g: Gen) -> u32 {
     let up: u32 = 0
+    while g.unit_at(up).kind is .Block | .Eval && up.to_u64() < g.outer.len() { up += 1 }
+    up
+}
+
+/// The same for code that may get another variable. Around code for `eval` that is too late.
+pub fn Gen.open_level(g: Gen) -> u32 {
+    let up: u32 = 0
     while g.unit_at(up).kind is .Block && up.to_u64() < g.outer.len() { up += 1 }
     up
 }
@@ -328,6 +335,7 @@ pub fn Gen.finish(mut g: Gen, mut vm: Vm) -> u32 {
     let simple = unit.params.required == unit.params.slots() && unit.params.rest is .None
         && unit.params.keyword_rest is .None && unit.params.block is .None
     vm.codes[code].simple = simple
+    vm.codes[code].transparent = unit.transparent
     vm.codes[code].params = std.mem.replace(mut unit.params, Params {})
     code
 }

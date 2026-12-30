@@ -295,8 +295,8 @@ priv fn Vm.trace_label(mut vm: Vm, t: TraceLine) -> Vec<u8> {
     if t.method != NONE { return vm.method_label(t.method) }
     let levels: u64 = 0
     let code = t.code
-    while vm.codes[code].kind is .Block && vm.codes[code].parent != NONE {
-        levels += 1
+    while vm.codes[code].kind is .Block | .Eval && vm.codes[code].parent != NONE {
+        if vm.codes[code].kind is .Block { levels += 1 }
         code = vm.codes[code].parent
     }
     let out: Vec<u8> = []

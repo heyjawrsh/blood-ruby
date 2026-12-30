@@ -1,16 +1,112 @@
-/// `Binding` and `Kernel#binding`. Still to be written.
+/// `Binding`, `Kernel#binding` and `Proc#binding`. The scope is in hidden instance variables: `env` is
+/// its `Env` object, `self` and `scope` go with it, and `file` and `line` say where it was made. See
+/// `vm/eval.blood`.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum BindingFn { Todo }
+pub enum BindingFn { Make, OfProc, Eval, Receiver, Names, Get, Set, IsDefined, Location }
 
-pub fn BindingFn.define(mut vm: Vm) {}
+pub fn BindingFn.define(mut vm: Vm) {
+    let c = Cls.BINDING
+    vm.function("binding", .Binding(.Make), 0, 0)
+    vm.def(Cls.PROC, "binding", .Binding(.OfProc), 0, 0)
+    vm.def(c, "eval", .Binding(.Eval), 1, 3)
+    vm.def(c, "receiver", .Binding(.Receiver), 0, 0)
+    vm.def(c, "local_variables", .Binding(.Names), 0, 0)
+    vm.def(c, "local_variable_get", .Binding(.Get), 1, 1)
+    vm.def(c, "local_variable_set", .Binding(.Set), 2, 2)
+    vm.def(c, "local_variable_defined?", .Binding(.IsDefined), 1, 1)
+    vm.def(c, "source_location", .Binding(.Location), 0, 0)
+}
 
 pub const BINDING_RUBY: str = ""
 
-pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+/// A `Binding` of a scope.
+pub fn Vm.new_binding(mut vm: Vm, place: EvalPlace, file: u32, line: u32) -> Val {
+    let b = vm.heap.new_object(Cls.BINDING)
+    vm.ivar_set(b, vm.symbols.intern("env"), .Obj(place.env))
+    vm.ivar_set(b, vm.symbols.intern("self"), place.self_val)
+    vm.ivar_set(b, vm.symbols.intern("scope"), .Int(place.scope.to_i64()))
+    vm.ivar_set(b, vm.symbols.intern("file"), .Int(file.to_i64()))
+    vm.ivar_set(b, vm.symbols.intern("line"), .Int(line.to_i64()))
+    b
+}
+
+/// The scope of a `Binding`. Raises for anything else.
+pub fn Vm.binding_place(mut vm: Vm, b: Val) -> EvalPlace fails { Unwind } {
+    if !vm.is_a(b, Cls.BINDING) {
+        let class = vm.type_text(b)
+        fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected binding)")
     }
+    let env = vm.ivar_get(b, vm.symbols.intern("env"))
+    let scope = vm.ivar_get(b, vm.symbols.intern("scope"))
+    EvalPlace {
+        env: if env is .Obj(id) { id } else { NONE }, self_val: vm.ivar_get(b, vm.symbols.intern("self")).or_nil(),
+        scope: if scope is .Int(n) { n.to_u32() } else { 0 },
+    }
+}
+
+pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Make => {
+            let (file, line) = vm.place()
+            vm.new_binding(vm.caller_place(), file, line)
+        },
+        .OfProc => {
+            if vm.heap.body(me) is .Proc(p) && vm.heap.procs[p].kind is .Block { code, env } {
+                let proc = vm.heap.procs[p]
+                return vm.new_binding(EvalPlace { env, self_val: proc.self_val, scope: proc.scope }, vm.codes[code].file, vm.codes[code].line)
+            }
+            fail vm.raise(Cls.ARGUMENT_ERROR, "Can't create Binding from C level Proc")
+        },
+        .Eval => {
+            let text = vm.to_str(first)?
+            let (path, line) = vm.eval_origin(args, 1)?
+            vm.then_eval(args, text, path, line, vm.binding_place(me)?, me)?
+        },
+        .Receiver => vm.binding_place(me)?.self_val,
+        .Names => {
+            let names: Vec<Val> = []
+            for name in vm.variable_names(vm.binding_place(me)?.env) { names.push(.Sym(name)) }
+            vm.new_array(names)
+        },
+        .Get | .Set | .IsDefined => {
+            let name = vm.to_name(first)?
+            let text = vm.symbols.text(name)
+            let on = std.text.from_utf8_lossy(vm.any_to_s(me))
+            if !is_local_name(text) { fail vm.name_error(Cls.NAME_ERROR, "wrong local variable name '$text' for $on", name, me) }
+            let env = vm.binding_place(me)?.env
+            let found = vm.find_variable(env, name)
+            match f {
+                .IsDefined => Val.bool(found is .Some(_)),
+                .Get => {
+                    let .Some((at, slot)) = found else { fail vm.name_error(Cls.NAME_ERROR, "local variable '$text' is not defined for $on", name, me) }
+                    vm.heap.envs[at].vals[slot].or_nil()
+                },
+                _ => {
+                    let v = vm.arg(args, 1)
+                    if found is .Some((at, slot)) { vm.heap.envs[at].vals[slot] = v } else {
+                        vm.ivar_set(me, vm.symbols.intern("env"), .Obj(vm.add_variable(env, name, v)))
+                    }
+                    v
+                },
+            }
+        },
+        .Location => {
+            let file = vm.ivar_get(me, vm.symbols.intern("file"))
+            let line = vm.ivar_get(me, vm.symbols.intern("line"))
+            let path = if file is .Int(n) && n < vm.files.len().to_i64() { vm.files[n.to_u64()].clone() } else { [] }
+            vm.new_array([vm.new_bytes(path), line])
+        },
+    }
+}
+
+priv fn is_local_name(text: str) -> bool {
+    if text.is_empty() || !(text.byte(0) == '_' || (text.byte(0) >= 'a' && text.byte(0) <= 'z') || text.byte(0) >= 128) { return false }
+    for c in std.bytes.of_str(text) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false }
+    }
+    true
 }

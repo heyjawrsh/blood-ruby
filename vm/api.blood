@@ -565,7 +565,7 @@ pub fn Vm.receiver_text(mut vm: Vm, me: Val) -> str {
         .False => return "false",
         _ => {},
     }
-    if me.same(vm.main) { return "main:Object" }
+    if me.same(vm.main) { return "main" }
     if vm.heap.body(me) is .Class(at) && me is .Obj(id) {
         let name = vm.class_text(id)
         return if vm.heap.classes[at].kind is .Module { "module $name" } else { "class $name" }

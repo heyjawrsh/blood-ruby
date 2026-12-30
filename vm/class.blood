@@ -436,7 +436,9 @@ pub fn Vm.own_const(vm: Vm, class: u32, name: u32) -> Option<Const> {
 /// Looks `name` up in `class` and its ancestors, and for a module in `Object` too.
 pub fn Vm.find_const(vm: Vm, class: u32, name: u32, inherit: bool) -> Option<Const> {
     let at = vm.class_at(class)
-    if !inherit { return vm.heap.classes[at].consts.get_cloned(name) }
+    // Its own come before those of a prepended module.
+    if vm.heap.classes[at].consts.get_cloned(name) is .Some(c) { return .Some(c) }
+    if !inherit { return .None }
     for owner in vm.heap.classes[at].mro {
         if vm.heap.classes[vm.class_at(owner)].consts.get_cloned(name) is .Some(c) { return .Some(c) }
     }

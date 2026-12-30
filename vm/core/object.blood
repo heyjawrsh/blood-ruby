@@ -94,8 +94,9 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .InstanceEval | .InstanceExec => {
             if args.block is .None {
                 if f is .InstanceExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
-                fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "instance_eval of a string is not supported yet")
+                return vm.then_eval_on(args, me, if vm.can_have_singleton(me) { vm.singleton_class(me) } else { vm.class_of(me) })?
             }
+            if f is .InstanceEval && args.count > 0 { fail vm.wrong_arguments(args.count, 0, 0) }
             let with: Vec<Val> = if f is .InstanceExec { vm.args_from(args, 0) } else { [me] }
             let class = if vm.can_have_singleton(me) { vm.singleton_class(me) } else { vm.class_of(me) }
             let scope = vm.eval_scope(args.block, class)

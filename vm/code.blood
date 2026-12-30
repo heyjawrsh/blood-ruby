@@ -270,6 +270,8 @@ pub struct Code {
     pub line: u32
     /// Part of the prelude: left out of backtraces.
     pub internal: bool = false
+    /// The body of a `for` and the like: a block that the parser does not count as a scope.
+    pub transparent: bool = false
     /// For a block: where its call goes on after a `break`, and the stack depth there.
     pub break_pc: u32 = NONE
     pub break_depth: u32 = 0

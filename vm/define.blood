@@ -259,6 +259,14 @@ pub fn Vm.const_in(mut vm: Vm, base: Val, name: u32) -> Val needs { Host } fails
 }
 
 pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host } fails { Unwind } {
+    if module == Cls.OBJECT && vm.symbols.name(name).eq(b"TOPLEVEL_BINDING") && vm.main_frame() is .Some(i) {
+        // Made when it is first asked for, because the variables of the program are faster without it.
+        let env = vm.capture(i)
+        let f = vm.ex.frames[i]
+        let b = vm.new_binding(EvalPlace { env, self_val: vm.main, scope: f.scope }, vm.codes[f.code].file, 1)
+        vm.set_const(Cls.OBJECT, name, b)
+        return b
+    }
     if !vm.is_native(vm.dispatch_class(.Obj(module)), Id.CONST_MISSING) { return vm.call(.Obj(module), Id.CONST_MISSING, [.Sym(name)])? }
     let path = std.text.from_utf8_lossy(vm.const_path(module, name))
     fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, .Obj(module))

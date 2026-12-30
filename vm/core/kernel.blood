@@ -5,7 +5,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum KernelFn {
-    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Require
+    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Require, Eval, LocalVariables
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
@@ -18,6 +18,8 @@ pub fn KernelFn.define(mut vm: Vm) {
     vm.function("caller", .Kernel(.Caller), 0, 2)
     vm.function("__method__", .Kernel(.MethodName), 0, 0)
     vm.function("__callee__", .Kernel(.CalledName), 0, 0)
+    vm.function("eval", .Kernel(.Eval), 1, 4)
+    vm.function("local_variables", .Kernel(.LocalVariables), 0, 0)
     vm.function("require", .Kernel(.Require), 1, 1)
     vm.function("require_relative", .Kernel(.Require), 1, 1)
 }
@@ -118,6 +120,19 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if method == NONE { return .Nil }
             let m = vm.methods[method]
             .Sym(if m.called == NONE { m.name } else { m.called })
+        },
+        .Eval => {
+            let text = vm.to_str(first)?
+            let binding = vm.arg(args, 1)
+            let place = if binding is .Nil { vm.caller_place() } else { vm.binding_place(binding)? }
+            let (path, line) = vm.eval_origin(args, 2)?
+            vm.then_eval(args, text, path, line, place, binding)?
+        },
+        .LocalVariables => {
+            let place = vm.caller_place()
+            let names: Vec<Val> = []
+            for name in vm.variable_names(place.env) { names.push(.Sym(name)) }
+            vm.new_array(names)
         },
         // Libraries are not there yet. The ones that are part of the core need no loading.
         .Require => .False,
