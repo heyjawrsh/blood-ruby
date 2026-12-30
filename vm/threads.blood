@@ -284,7 +284,7 @@ priv fn Vm.run_again(mut vm: Vm) -> bool needs { Host } fails { Unwind } {
 
 /// The native that could not go on never will. What a file without a buffer has left to write goes too.
 pub fn Vm.forget_native(mut vm: Vm, fiber: u32) {
-    if vm.heap.fibers[fiber].again is .Some(again) && !(again.done is .Undef) {
+    if vm.heap.fibers[fiber].again is .Some(again) && !(again.done is .Undef) && again.native is .Io(.Write | .Print | .Append | .Puts) {
         let to: Val = if fiber == vm.fiber_at(vm.fiber) { vm.recv(again.args) } else { vm.heap.fibers[fiber].ex.stack[again.args.at] }
         if vm.heap.body(to) is .File(f) { vm.drop_output(f) }
     }

@@ -51,3 +51,12 @@ test "writing to a full pipe waits for the thread that reads" {
         ])?
     }
 }
+
+test "a thread that waits for a file lets the others run" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("r, w = IO.pipe; r2, w2 = IO.pipe; a = Thread.new { IO.select([r, r2], nil, nil) }; b = Thread.new { r2.wait_readable(0.05) }; p b.value, a.stop?; w << \"x\"; p a.value == [[r], [], []], Thread.new { IO.select([r2], [w2], nil, 5) }.value == [[], [w2], []], Thread.new { IO.select([r2], nil, nil, 0.03) }.value", "nil\ntrue\ntrue\ntrue\nnil\n"),
+            ("r, w = IO.pipe; t = Thread.new { begin; IO.select([r]); rescue => e; e.message; end }; Thread.pass until t.stop?; t.raise(\"up\"); p t.value; ts = 3.times.map { Thread.new { r.wait_readable } }; Thread.pass until ts.all?(&:stop?); w << \"y\"; p ts.count { |x| x.join(5) }", "\"up\"\n3\n"),
+        ])?
+    }
+}

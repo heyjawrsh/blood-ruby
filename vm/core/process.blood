@@ -110,21 +110,7 @@ module Process
     end
   end
 
-  class Tms
-    def initialize(utime = nil, stime = nil, cutime = nil, cstime = nil)
-      @utime, @stime, @cutime, @cstime = utime, stime, cutime, cstime
-    end
-
-    def utime = @utime
-    def stime = @stime
-    def cutime = @cutime
-    def cstime = @cstime
-    def to_a = [@utime, @stime, @cutime, @cstime]
-    alias deconstruct to_a
-    def inspect = "#<struct Process::Tms utime=#{@utime.inspect}, stime=#{@stime.inspect}, cutime=#{@cutime.inspect}, cstime=#{@cstime.inspect}>"
-    alias to_s inspect
-    def self.members = %i[utime stime cutime cstime]
-  end
+  Tms = Struct.new(:utime, :stime, :cutime, :cstime)
 
   class << self
     def wait(pid = -1, flags = 0)

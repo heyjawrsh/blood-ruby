@@ -799,6 +799,7 @@ priv fn next_line(mut vm: Vm, io: Val, given: [Val], chomp: bool) -> Val needs {
 
 /// Waits for files to be ready. Gives the places in both lists of those that are, or `nil` when the time
 /// is up.
+/// Starts the native over while it waits, if there are other threads. `Vm.done` keeps the time to stop then.
 priv fn select(mut vm: Vm, reads: [Val], writes: [Val], timeout: Val) -> Val needs { Host } fails { Unwind } {
     let ready_reads: Vec<Val> = []
     let files: Vec<FileWait> = []
@@ -810,11 +811,14 @@ priv fn select(mut vm: Vm, reads: [Val], writes: [Val], timeout: Val) -> Val nee
     for v in writes { files.push(FileWait { fd: vm.heap.files[vm.file_to_write(v)?].target(), write: true }) }
     if ready_reads.len() > 0 { return vm.new_array([vm.new_array(ready_reads), vm.new_array([])]) }
     let left: i64 = if timeout is .Flo(s) { if s >= 9.0e9 { -1 } else { (s * 1.0e9).to_i64() } } else { -1 }
+    let until: i64 = if left < 0 { -1 } else { vm.now().saturating_add(left) }
+    if std.mem.replace(mut vm.done, .Undef) is .Int(before) { until = before }
     let start = Host.ticks()
     loop {
+        let shared = vm.threads.len() > 1
         let spent = Host.ticks() - start
         let slice: i32 = if left < 0 { 20 } else { std.num.min(std.num.max((left - spent + 999_999) / 1_000_000, 0), 20).to_i32() }
-        let n = Host.wait_files(mut files, slice) catch { e => if e.code == 4 { 0 } else { fail vm.os_error(e, []) } }
+        let n = Host.wait_files(mut files, if shared { 0 } else { slice }) catch { e => if e.code == 4 { 0 } else { fail vm.os_error(e, []) } }
         if n > 0 {
             let write_list: Vec<Val> = []
             for i in 0..files.len() {
@@ -822,6 +826,19 @@ priv fn select(mut vm: Vm, reads: [Val], writes: [Val], timeout: Val) -> Val nee
                 if i < reads.len() { ready_reads.push(.Int(i.to_i64())) } else { write_list.push(.Int((i - reads.len()).to_i64())) }
             }
             return vm.new_array([vm.new_array(ready_reads), vm.new_array(write_list)])
+        }
+        if shared {
+            let now = vm.now()
+            if until >= 0 && now >= until { return .Nil }
+            let wait = Wait { until }
+            if files.len() == 1 { wait = Wait { until, fd: files[0].fd, write: files[0].write } } else if until < 0 || until > now + 5_000_000 {
+                // A thread waits for one file only, so look again now and then.
+                wait = Wait { until: now + 5_000_000 }
+            }
+            vm.done = .Int(until)
+            vm.wait_again(wait)?
+            vm.done = .Undef
+            continue
         }
         vm.interrupts()?
         if left >= 0 && Host.ticks() - start >= left { return .Nil }

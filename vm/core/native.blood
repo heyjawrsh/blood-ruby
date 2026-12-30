@@ -206,6 +206,7 @@ priv const PRELUDE: [(str, str); 49] = [
     ("<internal:pattern>", PATTERN_RUBY),
     ("<internal:primitive>", PRIMITIVE_RUBY),
     ("<internal:proc>", PROC_RUBY),
+    ("<internal:struct>", STRUCT_RUBY),
     ("<internal:process>", PROCESS_RUBY),
     ("<internal:ractor>", RACTOR_RUBY),
     ("<internal:random>", RANDOM_RUBY),
@@ -215,7 +216,6 @@ priv const PRELUDE: [(str, str); 49] = [
     ("<internal:set>", SET_RUBY),
     ("<internal:signal>", SIGNAL_RUBY),
     ("<internal:string>", STRING_RUBY),
-    ("<internal:struct>", STRUCT_RUBY),
     ("<internal:symbol>", SYMBOL_RUBY),
     ("<internal:time>", TIME_RUBY),
 ]
