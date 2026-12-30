@@ -1,3 +1,53 @@
-/// Tests for `vm/core/rational.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Rational conformance cases verified against CRuby 4.1.0.
 namespace ruby.cli
+
+test "rational exact parts and formatting" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Rational(42,-56), Rational(2**180,3*2**120), Rational(0,-3), Rational(7,1).frozen?].inspect", "[(-3/4), (1152921504606846976/3), (0/1), true]"),
+            ("r=Rational(-7,3); print [r.numerator,r.denominator,r.to_i,r.to_f,r.to_r.equal?(r),r.abs,r.magnitude,r.positive?,r.negative?,r.send(:marshal_dump)].inspect", "[-7, 3, -2, -2.3333333333333335, true, (7/3), (7/3), false, true, [-7, 3]]"),
+            ("r=Rational(2,3); print [r.to_s,r.inspect,r.to_s.encoding,r.inspect.encoding,r.to_s.frozen?,r.inspect.frozen?].inspect", "[\"2/3\", \"(2/3)\", #<Encoding:US-ASCII>, #<Encoding:US-ASCII>, false, false]"),
+            ("print [Rational(2**2000+1,2**2000).to_f,Rational(1,2**2000).to_f,Rational(-2**2000,3).to_f].inspect", "[1.0, 0.0, -Infinity]"),
+            ("print [Rational(2,3).coerce(2),Rational(2,3).coerce(0.25),Rational(2,3).coerce(Rational(1,3))].inspect", "[[(2/1), (2/3)], [0.25, 0.6666666666666666], [(1/3), (2/3)]]"),
+            ("[nil,true,:x,\"1\",Object.new].each { |x| begin; Rational(1,2).coerce(x); rescue => e; print [e.class,e.message].inspect,\";\"; end }", "[TypeError, \"NilClass can't be coerced into Rational\"];[TypeError, \"TrueClass can't be coerced into Rational\"];[TypeError, \"Symbol can't be coerced into Rational\"];[TypeError, \"String can't be coerced into Rational\"];[TypeError, \"Object can't be coerced into Rational\"];"),
+        ])?
+    }
+}
+
+test "rational decimal rounding" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[:floor,:ceil,:truncate,:round].each { |m| [-2,-1,0,1,2].each { |d| print Rational(-12345,100).send(m,d).inspect,\";\" } }", "-200;-130;-124;(-247/2);(-2469/20);-100;-120;-123;(-617/5);(-2469/20);-100;-120;-123;(-617/5);(-2469/20);-100;-120;-123;(-247/2);(-2469/20);"),
+            ("[:up,:down,:even,\"EVEN\",nil].each { |h| [Rational(25,100),Rational(-25,100),Rational(35,100),Rational(-35,100)].each { |r| print r.round(1,half:h).inspect,\";\" } }", "(3/10);(-3/10);(2/5);(-2/5);(1/5);(-1/5);(3/10);(-3/10);(1/5);(-1/5);(2/5);(-2/5);(1/5);(-1/5);(2/5);(-2/5);(3/10);(-3/10);(2/5);(-2/5);"),
+            ("[:floor,:ceil,:truncate,:round].each { |m| [nil,1.0,Rational(1),\"1\",2**100].each { |d| begin; Rational(1,3).send(m,d); rescue=>e; print [e.class,e.message].inspect,\";\"; end } }", "[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[ArgumentError, \"exponent is too large\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[ArgumentError, \"exponent is too large\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[ArgumentError, \"exponent is too large\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[TypeError, \"not an integer\"];[ArgumentError, \"exponent is too large\"];"),
+            ("begin; Rational(1,2).round(nil,half: :odd); rescue=>e; print [e.class,e.message].inspect; end", "[ArgumentError, \"invalid rounding mode: odd\"]"),
+        ])?
+    }
+}
+
+test "rational powers and approximation" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("r=Rational(2,3); print [Rational(r,Rational(1)).equal?(r),r**Complex(0,0),Rational(1)**Complex(2,3)].inspect", "[true, (1/1), (1/1)]"),
+            ("[0,1,-1,3,-3,Rational(3,1),Rational(1,2),0.0].each { |e| print (Rational(4,9)**e).inspect,\";\" }", "(1/1);(4/9);(9/4);(64/729);(729/64);(64/729);0.6666666666666666;1.0;"),
+            ("print [Rational(1)**(2**100),Rational(-1)**(2**100+1),Rational(0)**Rational(1,3),Rational(1,2)**Rational(0)].inspect", "[(1/1), (-1/1), (0/1), (1/1)]"),
+            ("[-1,2**100].each { |e| begin; print (Rational(0)**e).inspect; rescue=>x; print [x.class,x.message].inspect; end }; begin; Rational(2)**(2**100); rescue=>e; print [e.class,e.message].inspect; end", "[ZeroDivisionError, \"divided by 0\"](0/1)[ArgumentError, \"exponent is too large\"]"),
+            ("r=Rational(5033165,16777216); print [r.rationalize.equal?(r),r.rationalize(0),r.rationalize(Rational(1,100)),r.rationalize(Rational(1,10)),(-r).rationalize(Rational(1,10))].inspect", "[true, (5033165/16777216), (3/10), (1/3), (-1/3)]"),
+            ("print [Rational(2,3).fdiv(2),Rational(2,3).fdiv(0),Rational(0).fdiv(0),Rational(2**2000,3).fdiv(2**2000)].inspect", "[0.3333333333333333, Infinity, NaN, 0.3333333333333333]"),
+        ])?
+    }
+}
+
+test "rational construction and conversion" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Rational.respond_to?(:new),Rational.respond_to?(:allocate),Rational.respond_to?(:convert,true),Rational(Complex(2,0.0)),Rational(\"1/0\",exception:false)].inspect", "[false, false, true, (2/1), nil]"),
+            ("[\"1/2\",\"1.2e-3\",\".125\",\"1.\",\"  +1_234.5_0e-2/2.5 \",\"1/2.0\"].each { |s| print Rational(s).inspect,\";\" }", "(1/2);(3/2500);(1/8);(1/1);(2469/500);(1/2);"),
+            ("[\"1__2\",\"1/-2\",\"1 /2\",\"0x10\",\"x\",\"1/0\"].each { |s| begin; Rational(s); rescue=>e; print [e.class,e.message].inspect,\";\"; end }", "[ArgumentError, \"invalid value for convert(): \\\"1__2\\\"\"];[ArgumentError, \"invalid value for convert(): \\\"1/-2\\\"\"];[ArgumentError, \"invalid value for convert(): \\\"1 /2\\\"\"];[ArgumentError, \"invalid value for convert(): \\\"0x10\\\"\"];[ArgumentError, \"invalid value for convert(): \\\"x\\\"\"];[ZeroDivisionError, \"divided by 0\"];"),
+            ("print [Rational(0.25),Rational(Rational(1,3),Rational(2,5)),Rational(nil,exception:false),Rational(\"x\",exception:false)].inspect", "[(1/4), (5/6), nil, nil]"),
+            ("class X; def to_r; Rational(2,3); end; end; class Y; def to_int; 9; end; end; print [Rational(X.new),Rational(Y.new),Rational(X.new,2)].inspect", "[(2/3), (9/1), (1/3)]"),
+            ("class NoPair; def coerce(x); nil; end; end; class EqualText < String; def ==(x); true; end; end; r=Rational(2,3); print [r <=> NoPair.new,r == EqualText.new,r.coerce(Complex(2,0r)),Rational(Complex(2,0r))].inspect", "[nil, true, [(2/1), (2/3)], (2/1)]"),
+            ("z=2; 1024.times { z=Complex(z,0) }; print Rational(z).inspect", "(2/1)"),
+        ])?
+    }
+}
