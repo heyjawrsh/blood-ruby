@@ -97,7 +97,8 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .InstanceEval | .InstanceExec => {
             if args.block is .None {
                 if f is .InstanceExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
-                return vm.then_eval_on(args, me, if vm.can_have_singleton(me) { vm.singleton_class(me) } else { Cls.NOWHERE })?
+                let sees = vm.dispatch_class(me)
+                return vm.then_eval_on(args, me, if vm.can_have_singleton(me) { vm.singleton_class(me) } else { Cls.NOWHERE }, sees)?
             }
             if f is .InstanceEval && args.count > 0 { fail vm.wrong_arguments(args.count, 0, 0) }
             let with: Vec<Val> = if f is .InstanceExec { vm.args_from(args, 0) } else { [me] }

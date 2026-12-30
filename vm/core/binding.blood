@@ -51,6 +51,7 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
     let first = vm.arg(args, 0)
     match f {
         .Make => {
+            if vm.caller_frame() is .None { fail vm.raise(Cls.RUNTIME_ERROR, "Can't create Binding Object on top of Fiber.") }
             let (file, line) = vm.place()
             vm.new_binding(vm.caller_place(), file, line)
         },

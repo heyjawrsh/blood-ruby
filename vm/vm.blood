@@ -82,6 +82,8 @@ pub struct Vm {
     pub beginners: Map<u32, (Val, u64)>
     /// The native that stopped with `Unwind.Wait`.
     pub again: Option<Again>
+    /// What the native has to give that waits only for its bytes to be written, else `.Undef`.
+    pub done: Val
     /// How the program ended while a native of another thread was still waiting.
     pub outcome: Option<Result<Val, Unwind>>
     /// The module with the prelude functions that the interpreter calls.
@@ -147,7 +149,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
-        fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, outcome: .None,
+        fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
         library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
@@ -355,7 +357,10 @@ priv fn Vm.collect(mut vm: Vm) {
     for v in vm.globals.values_view() { vm.heap.mark(v) }
     for id in 0..KNOWN_CLASSES.len() { vm.heap.mark_id(id.to_u32()) }
     for m in vm.methods { if m.body is .Proc(p) { vm.heap.mark_id(p) } }
-    for s in vm.scopes { vm.heap.mark_id(s.module) }
+    for s in vm.scopes {
+        vm.heap.mark_id(s.module)
+        if s.sees != NONE { vm.heap.mark_id(s.sees) }
+    }
     for list in vm.heap.finalizers.values_view() { for v in list { vm.finalizer_values.push(v) } }
     for (_, list) in vm.heap.finished { for v in list { vm.finalizer_values.push(v) } }
     vm.heap.mark_all(vm.finalizer_values)

@@ -86,12 +86,12 @@ pub fn Vm.run_frames(mut vm: Vm, held: u64) -> Result<Val, Unwind> needs { Host 
         if u is .Wait {
             // The native is run again when its thread goes on. Others run meanwhile.
             let f = vm.fiber_at(vm.fiber)
-            vm.heap.fibers[f].again = vm.again
+            let done = std.mem.replace(mut vm.done, .Undef)
+            vm.heap.fibers[f].again = if vm.again is .Some(again) { .Some(Again { done, ..again }) } else { .None }
             match try vm.schedule(if vm.again is .Some(again) { again.ret } else { 0 }) {
                 .Ok(_) => continue,
                 .Err(problem) => u = problem,
             }
-            vm.heap.fibers[vm.fiber_at(vm.fiber)].again = .None
         }
         if u is .Back {
             if vm.nesting == 0 && vm.outcome is .Some(result) {

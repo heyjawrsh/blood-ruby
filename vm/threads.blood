@@ -170,10 +170,17 @@ pub fn Vm.wait_here(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
             result = if u is .Err(e) { .Err(e) } else { .Ok(()) }
             continue
         }
-        // The program itself is over, but this native is not. So its thread has to end first.
+        // The program itself is over, but this native is not, and there can be others further down on the
+        // native stack. So their threads have to end first.
         vm.outcome = .Some(u)
         vm.wait_as(Wait { how: .Over })
-        vm.heap.threads[vm.thread_at(me)].pending.push(.True)
+        for v in vm.threads {
+            let t = vm.thread_at(v)
+            if vm.heap.threads[t].wait.how is .Native {
+                vm.heap.threads[t].masks.clear()
+                vm.heap.threads[t].pending.push(.True)
+            }
+        }
         result = try vm.schedule(0)
     }
     vm.nesting -= 1
@@ -223,8 +230,14 @@ pub fn Vm.schedule(mut vm: Vm, at: u64) needs { Host } fails { Unwind } {
         let woken = vm.heap.threads[t].woken
         vm.heap.threads[t].woken = false
         // Handlers of signals run in the main thread, and then it goes on waiting.
-        if !vm.arrived.is_empty() && next.same(vm.main_thread) { vm.run_handlers()? }
-        vm.check_pending(!(w.how is .Nothing))?
+        let told: Result<(), Unwind> = try {
+            if !vm.arrived.is_empty() && next.same(vm.main_thread) { vm.run_handlers()? }
+            vm.check_pending(!(w.how is .Nothing))?
+        }
+        if told is .Err(u) {
+            vm.forget_native(vm.fiber_at(vm.fiber))
+            fail u
+        }
         let due = w.until >= 0 && vm.now() >= w.until
         match w.how {
             .Nothing => return,
@@ -253,7 +266,9 @@ priv fn Vm.run_again(mut vm: Vm) -> bool needs { Host } fails { Unwind } {
     vm.native = again.method
     let held = vm.held.len()
     if again.args.block is .Obj(p) { vm.root(.Obj(p)) }
+    vm.done = again.done
     let result = try again.native.run(mut vm, again.args)
+    vm.done = .Undef
     vm.held.truncate(held)
     if result is .Err(.Wait) { return false }
     vm.heap.fibers[f].again = .None
@@ -264,6 +279,15 @@ priv fn Vm.run_again(mut vm: Vm) -> bool needs { Host } fails { Unwind } {
         vm.push(v)
     }
     true
+}
+
+/// The native that could not go on never will. What a file without a buffer has left to write goes too.
+pub fn Vm.forget_native(mut vm: Vm, fiber: u32) {
+    if vm.heap.fibers[fiber].again is .Some(again) && !(again.done is .Undef) {
+        let to: Val = if fiber == vm.fiber_at(vm.fiber) { vm.recv(again.args) } else { vm.heap.fibers[fiber].ex.stack[again.args.at] }
+        if vm.heap.body(to) is .File(f) { vm.drop_output(f) }
+    }
+    vm.heap.fibers[fiber].again = .None
 }
 
 /// The next thread that can go on, after the running one. Waits when there is none.
@@ -340,7 +364,10 @@ priv fn Vm.deadlock(mut vm: Vm) needs { Host } {
 pub fn Vm.keep_one_thread(mut vm: Vm) {
     for v in vm.threads {
         let t = vm.thread_at(v)
-        if !v.same(vm.thread) { vm.heap.threads[t].state = .Dead }
+        if !v.same(vm.thread) {
+            vm.heap.threads[t].state = .Dead
+            vm.forget_native(vm.fiber_at(vm.heap.threads[t].fiber))
+        }
     }
     let me = vm.thread
     vm.threads = [me]

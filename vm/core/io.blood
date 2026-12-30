@@ -367,6 +367,11 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         },
         .Select => select(mut vm, vm.list_items(me), vm.list_items(first), vm.arg(args, 1))?,
         .Write | .Print | .Append | .Puts => {
+            // Once more, after a wait: all that is left is to pass on the rest.
+            if !(vm.done is .Undef) {
+                let v = std.mem.replace(mut vm.done, .Undef)
+                return vm.finish_write(vm.file_to_write(me)?, v)?
+            }
             // `<<` and the others go through `write`, which a subclass can have changed.
             let out: Vec<u8> = []
             if f is .Puts {
@@ -385,12 +390,12 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             }
             // Writing nothing does not even look at whether the file is open.
             if f is .Write && args.count > 0 && out.is_empty() { return .Int(0) }
-            vm.write_bytes(vm.file_to_write(me)?, out)?
-            match f {
+            let v: Val = match f {
                 .Write => .Int(out.len().to_i64()),
                 .Append => me,
                 _ => .Nil,
             }
+            vm.write_for(vm.file_to_write(me)?, out, v)?
         },
         .Syswrite | .WriteNonblock => {
             let bytes = vm.bytes_of(vm.to_s(first)?)
@@ -524,16 +529,21 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
                 if vm.heap.files[at].target() == 1 { vm.flush() }
                 vm.close_file(at)?
             }
+            vm.wait_command(at)?
             .Nil
         },
         .CloseRead | .CloseWrite => {
             let .File(at) = vm.heap.body(me) else { return .Nil }
-            if vm.heap.files[at].fd < 0 && vm.heap.files[at].write_fd < 0 { return .Nil }
+            if vm.heap.files[at].fd < 0 && vm.heap.files[at].write_fd < 0 {
+                vm.wait_command(at)?
+                return .Nil
+            }
             let reading = f is .CloseRead
             let both = vm.heap.files[at].reads && vm.heap.files[at].writes
             if !both {
                 if vm.heap.files[at].reads != reading { fail vm.raise(Cls.IO_ERROR, if reading { "closing non-duplex IO for reading" } else { "closing non-duplex IO for writing" }) }
                 vm.close_file(at)?
+                vm.wait_command(at)?
                 return .Nil
             }
             if vm.heap.files[at].write_fd < 0 { fail vm.raise(Cls.IO_ERROR, if reading { "closing non-duplex IO for reading" } else { "closing non-duplex IO for writing" }) }

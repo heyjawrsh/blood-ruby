@@ -246,7 +246,9 @@ pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fa
         vm.const_sites[site] = ConstSite { name, scope, epoch: vm.const_epoch, val: c.val }
         return c.val
     }
-    vm.const_missing(vm.scope_module(scope), name)?
+    let around = scope
+    while vm.scopes[around].eval && vm.scopes[around].parent != NONE { around = vm.scopes[around].parent }
+    vm.const_missing(vm.scopes[around].lookup(), name)?
 }
 
 /// `module::Name`

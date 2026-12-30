@@ -247,7 +247,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let s = vm.ex.frames[vm.ex.frames.len() - 1].scope
             let modules: Vec<u32> = []
             while s != NONE {
-                if !vm.scopes[s].eval { modules.push(vm.scopes[s].module) }
+                if !vm.scopes[s].eval { modules.push(vm.scopes[s].lookup()) }
                 s = vm.scopes[s].parent
             }
             modules.push(Cls.OBJECT)
@@ -430,7 +430,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .ClassExec | .ClassEval => {
             if args.block is .None {
                 if f is .ClassExec { fail vm.jump_error("no block given (yield)", "noreason", .Nil) }
-                return vm.then_eval_on(args, me, class)?
+                return vm.then_eval_on(args, me, class, NONE)?
             }
             if f is .ClassEval && args.count > 0 { fail vm.wrong_arguments(args.count, 0, 0) }
             let scope = vm.eval_scope(args.block, class)
@@ -454,7 +454,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let list: Vec<Val> = []
             let s = vm.ex.frames[vm.ex.frames.len() - 1].scope
             while s != NONE && vm.scopes[s].parent != NONE {
-                if !vm.scopes[s].eval { list.push(.Obj(vm.scopes[s].module)) }
+                if !vm.scopes[s].eval { list.push(.Obj(vm.scopes[s].lookup())) }
                 s = vm.scopes[s].parent
             }
             vm.new_array(list)

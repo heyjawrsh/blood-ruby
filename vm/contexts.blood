@@ -40,7 +40,7 @@ pub enum FiberState { Created, Running, Suspended, Terminated }
 
 /// A native call that is to be repeated. Its receiver and arguments are still on the stack.
 @derive(Copy)
-pub struct Again { pub native: Native, pub args: Args, pub method: u32, pub ret: u64 }
+pub struct Again { pub native: Native, pub args: Args, pub method: u32, pub ret: u64, pub done: Val = .Undef }
 
 /// The place of a fiber's data in `heap.fibers`, or `NONE`.
 pub fn Vm.fiber_at(vm: Vm, v: Val) -> u32 {

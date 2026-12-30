@@ -164,13 +164,13 @@ pub fn Vm.eval_origin(mut vm: Vm, args: Args, from: u32) -> (Vec<u8>, i32) needs
 }
 
 /// `instance_eval` and `class_eval` with a string: `self` is `me`, and `class` is where `def` and
-/// constants go. Unlike in a block, constants of `class` are seen too.
-pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32) -> Val needs { Host } fails { Unwind } {
+/// constants go. Unlike in a block, constants of `class` are seen too, or those of `sees`.
+pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32, sees: u32) -> Val needs { Host } fails { Unwind } {
     if args.count == 0 { fail vm.wrong_arguments(0, 1, 3) }
     let text = vm.to_str(vm.arg(args, 0))?
     let (path, line) = vm.eval_origin(args, 1)?
     let place = vm.caller_place()
-    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false })
+    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false, sees })
     vm.then_eval(args, text, path, line, EvalPlace { self_val: me, scope: vm.scopes.len().to_u32() - 1, ..place }, .Nil)?
 }
 

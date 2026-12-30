@@ -116,7 +116,13 @@ pub struct Scope {
     /// What `private` and the like without arguments have set for the `def`s that follow.
     pub visibility: Visibility
     pub module_function: bool
+    /// The class where constant lookup starts when it is not `module`. An object that had no singleton
+    /// class before `instance_eval` counts as its class, and an integer never has one.
+    pub sees: u32 = NONE
 }
+
+/// The module that constants of code in the scope are looked up in.
+pub fn Scope.lookup(s: Scope) -> u32 { if s.sees != NONE { s.sees } else { s.module } }
 
 /// The index in `heap.classes` of a class by object id.
 @inline
@@ -457,9 +463,12 @@ pub fn Vm.find_scoped_const(vm: Vm, scope: u32, name: u32) -> Option<Const> {
     while s != NONE {
         let here = vm.scopes[s]
         if !here.eval {
-            if innermost == NONE { innermost = here.module }
+            if innermost == NONE { innermost = here.lookup() }
             // The top level comes last, as an ancestor.
-            if here.parent != NONE && vm.own_const(here.module, name) is .Some(c) { return .Some(c) }
+            if here.parent != NONE {
+                if vm.own_const(here.module, name) is .Some(c) { return .Some(c) }
+                if vm.own_const(here.lookup(), name) is .Some(c) { return .Some(c) }
+            }
         }
         s = here.parent
     }
@@ -475,8 +484,11 @@ pub fn Vm.const_owner(vm: Vm, scope: u32, name: u32) -> u32 {
     while s != NONE {
         let here = vm.scopes[s]
         if !here.eval {
-            if innermost == NONE { innermost = here.module }
-            if here.parent != NONE && vm.own_const(here.module, name) is .Some(_) { return here.module }
+            if innermost == NONE { innermost = here.lookup() }
+            if here.parent != NONE {
+                if vm.own_const(here.module, name) is .Some(_) { return here.module }
+                if vm.own_const(here.lookup(), name) is .Some(_) { return here.lookup() }
+            }
         }
         s = here.parent
     }

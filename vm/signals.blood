@@ -95,8 +95,7 @@ pub fn Vm.exit_error(mut vm: Vm, status: i64) -> Unwind {
 /// Waits so many nanoseconds, for ever when that is negative.
 pub fn Vm.pause(mut vm: Vm, nanoseconds: i64) needs { Host } fails { Unwind } {
     if vm.threads.len() > 1 {
-        vm.wait_here(Wait { until: if nanoseconds < 0 { -1 } else { vm.now() + nanoseconds } })?
-        return
+        vm.wait_again(Wait { until: if nanoseconds < 0 { -1 } else { vm.now() + nanoseconds } })?
     }
     let start = Host.ticks()
     loop {
@@ -129,7 +128,7 @@ pub fn Vm.wait_any(mut vm: Vm, pid: i64, flags: i32) -> Result<(i64, i32), OsErr
             },
             .Err(e) => { if e.code != 4 { return .Err(e) } },
         }
-        if vm.threads.len() > 1 { vm.wait_here(Wait { until: vm.now() + nap })? } else {
+        if vm.threads.len() > 1 { vm.wait_again(Wait { until: vm.now() + 1_000_000 })? } else {
             vm.interrupts()?
             Host.sleep(nap)
         }

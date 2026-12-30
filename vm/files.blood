@@ -22,6 +22,8 @@ pub struct RFile {
     pub at: u64 = 0
     /// What was written and not passed on yet.
     pub output: Vec<u8> = []
+    /// So many bytes of that have gone out already.
+    pub sent: u64 = 0
     pub sync: bool = false
     /// Not a plain file, so reading can take for ever.
     pub waits: bool = false
@@ -87,7 +89,8 @@ pub fn Vm.open_file(mut vm: Vm, io: Val) -> u32 fails { Unwind } {
 pub fn Vm.file_to_read(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwind } {
     let f = vm.open_file(io)?
     if !vm.heap.files[f].reads || vm.heap.files[f].fd < 0 { fail vm.raise(Cls.IO_ERROR, "not opened for reading") }
-    if !vm.heap.files[f].output.is_empty() { vm.flush_file(f)? }
+    // Without a buffer it is what another thread is still about to write.
+    if !vm.heap.files[f].output.is_empty() && !vm.heap.files[f].sync { vm.flush_file(f)? }
     f
 }
 
@@ -101,18 +104,20 @@ pub fn Vm.file_to_write(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwin
 /// Forgets what was read ahead, and goes back to where the program thinks the file is.
 pub fn Vm.drop_input(mut vm: Vm, f: u32) needs { Host } {
     let ahead = vm.heap.files[f].input.len() - vm.heap.files[f].at
-    if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { OsError { .. } => 0 } }
+    // A pipe cannot go back, so what came through it stays.
+    if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { OsError { .. } => return } }
     vm.heap.files[f].input.clear()
     vm.heap.files[f].at = 0
 }
 
-/// Waits until a descriptor can be read from or written to. Signals are dealt with meanwhile.
+/// Waits until a descriptor can be read from or written to. Signals are dealt with meanwhile. The native
+/// can start over, see `Vm.wait_again`.
 pub fn Vm.wait_for(mut vm: Vm, fd: i32, write: bool) needs { Host } fails { Unwind } {
     if vm.threads.len() > 1 {
         let files: Vec<FileWait> = [FileWait { fd, write }]
         let n = Host.wait_files(mut files, 0) catch { OsError { .. } => return }
         if n > 0 { return }
-        if write { vm.wait_here(Wait { fd, write })? } else { vm.wait_again(Wait { fd })? }
+        vm.wait_again(Wait { fd, write })?
         return
     }
     loop {
@@ -239,53 +244,98 @@ priv fn byte_from(bytes: [u8], b: u8, from: u64) -> Option<u64> {
 /// The descriptor that writing goes to.
 pub fn RFile.target(f: RFile) -> i32 { if f.write_fd >= 0 { f.write_fd } else { f.fd } }
 
-/// Writes to a file that `file_to_write` gave.
+/// Writes to a file that `file_to_write` gave. Does not start the native over.
 pub fn Vm.write_bytes(mut vm: Vm, f: u32, bytes: [u8]) needs { Host } fails { Unwind } {
+    if vm.hold_bytes(f, bytes) {
+        let result = try vm.pass_on(f, false)
+        if result is .Err(_) { vm.drop_output(f) }
+        result?
+    }
+}
+
+/// Writes to a file for a native that gives `v`. When it has to start over because the file cannot take
+/// everything yet, it finds `v` in `Vm.done` and has only `finish_write` left to call.
+pub fn Vm.write_for(mut vm: Vm, f: u32, bytes: [u8], v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.hold_bytes(f, bytes) { vm.finish_write(f, v)? } else { v }
+}
+
+pub fn Vm.finish_write(mut vm: Vm, f: u32, v: Val) -> Val needs { Host } fails { Unwind } {
+    let result = try vm.pass_on(f, true)
+    vm.done = if result is .Err(.Wait) { v } else { .Undef }
+    if result is .Err(u) && !(u is .Wait) { vm.drop_output(f) }
+    result?
+    v
+}
+
+/// A write to a file without a buffer has failed: the rest is lost.
+pub fn Vm.drop_output(mut vm: Vm, f: u32) {
+    if !vm.heap.files[f].sync { return }
+    vm.heap.files[f].output.clear()
+    vm.heap.files[f].sent = 0
+}
+
+/// Puts bytes where they wait to be passed on. Whether that is due.
+priv fn Vm.hold_bytes(mut vm: Vm, f: u32, bytes: [u8]) -> bool needs { Host } {
     let fd = vm.heap.files[f].target()
     if fd == 1 {
         vm.write_out(bytes)
         if vm.heap.files[f].sync { vm.flush() }
-        return
+        return false
     }
     if fd == 2 {
         vm.write_err(bytes)
-        return
+        return false
     }
     vm.heap.files[f].output.push_bytes(bytes)
-    if vm.heap.files[f].sync || vm.heap.files[f].output.len() >= OUTPUT_CHUNK { vm.flush_file(f)? }
+    vm.heap.files[f].sync || vm.heap.files[f].output.len() >= OUTPUT_CHUNK
 }
 
-/// Passes on what `write_bytes` holds back.
-pub fn Vm.flush_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
-    let fd = vm.heap.files[f].target()
-    if fd == 1 { vm.flush() }
-    if vm.heap.files[f].output.is_empty() { return }
-    let bytes = std.mem.take(mut vm.heap.files[f].output)
-    let at: u64 = 0
+/// Passes on what is held back. The native can start over, see `Vm.wait_again`.
+pub fn Vm.flush_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } { vm.pass_on(f, true)? }
+
+priv fn Vm.pass_on(mut vm: Vm, f: u32, again: bool) needs { Host } fails { Unwind } {
+    if vm.heap.files[f].target() == 1 { vm.flush() }
     // A pipe can be full until another thread reads from it. So take what fits, and then wait.
-    if vm.threads.len() > 1 && vm.heap.files[f].waits {
-        let flags = Host.file_control(fd, 3, 0) catch { OsError { .. } => 0 }
-        let _ = Host.file_control(fd, 4, flags | 4) catch { OsError { .. } => 0 }
-        let problem: Option<Unwind> = .None
-        while at < bytes.len() && problem is .None {
-            match try Host.write_file(fd, bytes.view_of()[at..std.num.min(at + OUTPUT_CHUNK, bytes.len())]) {
-                .Ok(n) => at += n,
-                .Err(e) => if e.code == 35 {
-                    if (try vm.wait_here(Wait { fd, write: true })) is .Err(u) { problem = .Some(u) }
-                } else if e.code != 4 { problem = .Some(vm.os_error(e, vm.heap.files[f].path.clone())) },
-            }
+    while !vm.heap.files[f].output.is_empty() {
+        let fd = vm.heap.files[f].target()
+        if fd < 0 { fail vm.raise(Cls.IO_ERROR, "stream closed in another thread") }
+        let shared = vm.threads.len() > 1 && vm.heap.files[f].waits
+        let flags: i32 = 0
+        if shared {
+            flags = Host.file_control(fd, 3, 0) catch { OsError { .. } => 0 }
+            let _ = Host.file_control(fd, 4, flags | 4) catch { OsError { .. } => 0 }
         }
-        let _ = Host.file_control(fd, 4, flags) catch { OsError { .. } => 0 }
-        if problem is .Some(u) {
-            vm.heap.files[f].output = bytes.view_of()[at..].to_vec()
-            fail u
+        let problem = vm.push_some(f, fd, shared)
+        if shared { let _ = Host.file_control(fd, 4, flags) catch { OsError { .. } => 0 } }
+        if problem is .Some(e) {
+            if e.code != 35 { fail vm.os_error(e, vm.heap.files[f].path.clone()) }
+            if again { vm.wait_again(Wait { fd, write: true })? } else { vm.wait_here(Wait { fd, write: true })? }
         }
-        return
     }
-    if vm.push_out(fd, bytes.view_of()[at..]) is .Some(e) {
-        let path = vm.heap.files[f].path.clone()
-        fail vm.os_error(e, path)
+}
+
+/// Writes until all is out or something is in the way, which for a file shared with other threads can be
+/// that it takes no more now.
+priv fn Vm.push_some(mut vm: Vm, f: u32, fd: i32, shared: bool) -> Option<OsError> needs { Host } {
+    while vm.heap.files[f].sent < vm.heap.files[f].output.len() {
+        let at = vm.heap.files[f].sent
+        let end = std.num.min(at + if shared { OUTPUT_CHUNK } else { 1 << 30 }, vm.heap.files[f].output.len())
+        match try Host.write_file(fd, vm.heap.files[f].output.view_of()[at..end]) {
+            .Ok(n) => vm.heap.files[f].sent += n,
+            .Err(e) => {
+                if e.code == 4 { continue }
+                if e.code == 35 && !shared {
+                    let files: Vec<FileWait> = [FileWait { fd, write: true }]
+                    let _ = Host.wait_files(mut files, 1000) catch { OsError { .. } => 0 }
+                    continue
+                }
+                return .Some(e)
+            },
+        }
     }
+    vm.heap.files[f].output.clear()
+    vm.heap.files[f].sent = 0
+    .None
 }
 
 /// Writes everything, however many calls it takes. Gives the error if there is one.
@@ -311,6 +361,9 @@ priv fn Vm.push_out(mut vm: Vm, fd: i32, bytes: [u8]) -> Option<OsError> needs {
 /// Closes both ends. The buffer is written first.
 pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     let flushed = try vm.flush_file(f)
+    if flushed is .Err(.Wait) { fail Unwind.Wait }
+    vm.heap.files[f].output.clear()
+    vm.heap.files[f].sent = 0
     let fd = vm.heap.files[f].fd
     let write_fd = vm.heap.files[f].write_fd
     vm.heap.files[f].fd = -1
@@ -319,18 +372,21 @@ pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     vm.heap.files[f].at = 0
     if write_fd >= 0 && write_fd != fd { ignore(try Host.close_file(write_fd)) }
     if fd >= 0 { ignore(try Host.close_file(fd)) }
-    let child = vm.heap.files[f].child
-    if child != 0 {
-        vm.heap.files[f].child = 0
-        vm.wait_process(child)?
-    }
     flushed?
+}
+
+/// Waits for the command at the other end of a closed file, if there is one.
+pub fn Vm.wait_command(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
+    let child = vm.heap.files[f].child
+    if child == 0 { return }
+    vm.wait_process(child)?
+    vm.heap.files[f].child = 0
 }
 
 /// Writes out and closes the files whose objects the collector has freed.
 pub fn Vm.close_lost(mut vm: Vm) needs { Host } {
     for f in std.mem.take(mut vm.heap.lost_files) {
-        if !f.output.is_empty() { let _ = vm.push_out(f.target(), f.output) }
+        if !f.output.is_empty() { let _ = vm.push_out(f.target(), f.output.view_of()[f.sent..]) }
         if f.write_fd > 2 && f.write_fd != f.fd { ignore(try Host.close_file(f.write_fd)) }
         if f.fd > 2 { ignore(try Host.close_file(f.fd)) }
     }
@@ -342,7 +398,10 @@ pub fn Vm.flush_all(mut vm: Vm) needs { Host } {
     for i in 0..vm.heap.files.len() {
         if vm.heap.files[i].target() >= 0 && !vm.heap.files[i].output.is_empty() {
             // The program is over: nobody is left to tell.
-            let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.heap.files[i].output.clear() }
+            let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => {
+                vm.heap.files[i].output.clear()
+                vm.heap.files[i].sent = 0
+            } }
         }
     }
 }

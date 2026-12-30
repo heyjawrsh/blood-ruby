@@ -125,6 +125,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Eval => {
             let text = vm.to_str(first)?
             let binding = vm.arg(args, 1)
+            if binding is .Nil && vm.caller_frame() is .None { fail vm.raise(Cls.RUNTIME_ERROR, "Can't eval on top of Fiber or Thread") }
             let place = if binding is .Nil { vm.caller_place() } else { vm.binding_place(binding)? }
             let (path, line) = vm.eval_origin(args, 2)?
             vm.then_eval(args, text, path, line, place, binding)?
@@ -184,7 +185,7 @@ pub fn Vm.exception_from(mut vm: Vm, args: [Val], options: Val) -> Val needs { H
         if !(cause is .Undef) { fail vm.raise(Cls.ARGUMENT_ERROR, "only cause is given with no arguments") }
         let current = vm.current_error()
         if !(current is .Nil) { return current }
-        fail vm.raise(Cls.RUNTIME_ERROR, "unhandled exception")
+        fail vm.raise(Cls.RUNTIME_ERROR, "")
     }
     let first = args[0]
     let e: Val = .Nil
