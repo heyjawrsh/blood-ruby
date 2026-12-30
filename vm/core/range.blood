@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum RangeFn { Allocate, First, Last, IsExclusive, Equal, Eql, Hash, ToS, Inspect, Initialize, Copy, Sequence, FloatBits, BitsFloat, FloatSize, FloatAt, CheckString }
+pub enum RangeFn { Allocate, First, Last, IsExclusive, Equal, Eql, Hash, ToS, Inspect, Initialize, Copy, FloatBits, BitsFloat, FloatSize, FloatAt, CheckString }
 
 pub fn RangeFn.define(mut vm: Vm) {
     let c = Cls.RANGE
@@ -20,7 +20,6 @@ pub fn RangeFn.define(mut vm: Vm) {
     vm.def(c, "inspect", .Range(.Inspect), 0, 0)
     vm.def_private(c, "initialize", .Range(.Initialize), 2, 3)
     vm.def_private(c, "initialize_copy", .Range(.Copy), 1, 1)
-    vm.def_primitive("range_sequence", .Range(.Sequence))
     vm.def_primitive("range_float_bits", .Range(.FloatBits))
     vm.def_primitive("range_bits_float", .Range(.BitsFloat))
     vm.def_primitive("range_float_size", .Range(.FloatSize))
@@ -227,7 +226,7 @@ class Range
     unless block_given?
       argv = missing ? [] : [by]
       if Numeric === by && ((Numeric === b && (e.nil? || Numeric === e)) || (b.nil? && Numeric === e))
-        return Primitive.range_sequence(self, __callee__, argv)
+        return Library__.arithmetic_sequence(self, __callee__, argv, b, e, by, Primitive.range_exclusive(self))
       end
       raise ArgumentError, "#step for non-numeric beginless ranges is meaningless" if b.nil?
       return to_enum(__callee__, *argv)
@@ -289,7 +288,7 @@ class Range
     Primitive.range_check_string(b)
     raise ArgumentError, "step can't be 0" if Numeric === b && Numeric === by && by == 0
     if Numeric === by && ((Numeric === b && (e.nil? || Numeric === e)) || (b.nil? && Numeric === e))
-      return Primitive.range_sequence(self, :%, [by])
+      return Library__.arithmetic_sequence(self, :%, [by], b, e, by, Primitive.range_exclusive(self))
     end
     raise ArgumentError, "#step for non-numeric beginless ranges is meaningless" if b.nil?
     to_enum(:%, by)
@@ -599,14 +598,6 @@ pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         if n < -0x7ff0_0000_0000_0000 || n > 0x7ff0_0000_0000_0000 { return .Nil }
         return .Flo(std.f64.from_bits(if n < 0 { (-n).to_u64() | 0x8000_0000_0000_0000 } else { n.to_u64() }))
     }
-    if f is .Sequence {
-        let out = vm.heap.new_object(Cls.ARITHMETIC_SEQUENCE)
-        vm.root(out)
-        vm.ivar_set(out, vm.symbols.intern("object"), me)
-        vm.ivar_set(out, vm.symbols.intern("method"), first)
-        vm.ivar_set(out, vm.symbols.intern("args"), vm.arg(args, 1))
-        return out
-    }
     if f is .Initialize || f is .Copy {
         range_check_frozen(mut vm, me)?
         if vm.heap.body(me) is .Range(_) { fail vm.name_error(Cls.NAME_ERROR, "'initialize' called twice", Id.INITIALIZE, me) }
@@ -638,7 +629,7 @@ pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
     }
     let r = match vm.heap.body(me) { .Range(r) => vm.heap.ranges[r], _ => RRange { first: .Nil, last: .Nil, exclusive: false } }
     match f {
-        .Allocate | .Initialize | .Copy | .Sequence | .FloatBits | .BitsFloat | .FloatSize | .FloatAt | .CheckString => .Nil,
+        .Allocate | .Initialize | .Copy | .FloatBits | .BitsFloat | .FloatSize | .FloatAt | .CheckString => .Nil,
         .First => r.first,
         .Last => r.last,
         .IsExclusive => Val.bool(r.exclusive),

@@ -63,3 +63,11 @@ test "marshal validates struct member names before reading their values" {
         ])?
     }
 }
+
+test "a clone of String is dumped and loaded with its class" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("StrClone = String.clone; s = Marshal.load(Marshal.dump(StrClone.new(\"abc\"))); p s, s.class; begin; Marshal.load(\"\\x04\\bC:\\nArray\\\"\\babc\"); rescue ArgumentError => e; p e.message; end", "\"abc\"\nStrClone\n\"dump format error (user class)\"\n"),
+        ])?
+    }
+}

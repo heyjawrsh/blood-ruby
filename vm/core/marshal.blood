@@ -116,7 +116,8 @@ pub fn MarshalFn.run(f: MarshalFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .Reclass => {
             let .Obj(id) = me else { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
             let .Obj(class) = vm.arg(args, 0) else { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
-            if !vm.inherits(class, vm.class_of(me)) { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
+            // `String.clone` makes strings without inheriting from `String`.
+            if vm.heap.classes[vm.class_at(class)].alloc != vm.heap.classes[vm.class_at(vm.class_of(me))].alloc { fail vm.raise(Cls.ARGUMENT_ERROR, "dump format error (user class)") }
             vm.heap.slots[id].class = class
             me
         },

@@ -355,26 +355,15 @@ class Enumerator
   class ArithmeticSequence < Enumerator
     class << self
       undef_method :new
+      def allocate = raise(TypeError, "allocator undefined for #{self}")
     end
 
-    # `Numeric#step` makes its sequences with `allocate` and this.
-    def __numeric_setup(first, last, step, words, options)
-      Library__.set_up_sequence(self, first, :step, options.empty? ? words : words + [options], first, last, step, false)
-    end
-    private :__numeric_setup
-
-    def __made
-      Library__.set_up_sequence(self, @object, @method, @args, @object.begin, @object.end, @args.empty? ? 1 : @args[0], @object.exclude_end?) unless @ready
-    end
-    private :__made
-
-    def begin = (__made; @first)
-    def end = (__made; @last)
-    def step = (__made; @step)
-    def exclude_end? = (__made; @exclude)
+    def begin = @first
+    def end = @last
+    def step = @step
+    def exclude_end? = @exclude
 
     def first(count = (none = true; nil))
-      __made
       if none
         return @first if @first.nil? || @last.nil?
         order = Primitive.order(@step <=> 0, @step, 0)
@@ -405,7 +394,6 @@ class Enumerator
     end
 
     def last(count = (none = true; nil))
-      __made
       raise RangeError, "cannot get the last element of endless arithmetic sequence" if @last.nil?
       steps = Library__.whole_steps(@first, @last, @step)
       return none ? nil : [] if steps < 0
@@ -428,7 +416,6 @@ class Enumerator
     end
 
     def size
-      __made
       if Library__.float_sequence?(@first, @last, @step)
         steps = Library__.float_steps(*Library__.float_ends(@first, @last, @step), @exclude)
         raise FloatDomainError, "NaN" if Float === steps && steps.nan?
@@ -444,7 +431,6 @@ class Enumerator
 
     def each
       return self unless block_given?
-      __made
       if Library__.float_sequence?(@first, @last, @step) && !(Complex === @step)
         first, last, step = Library__.float_ends(@first, @last, @step)
         steps = Library__.float_steps(first, last, step, @exclude)
@@ -477,13 +463,12 @@ class Enumerator
     end
 
     def ==(other)
-      __made
       ArithmeticSequence === other && @first == other.begin && @last == other.end && @step == other.step && @exclude == other.exclude_end?
     end
     alias === ==
     alias eql? ==
 
-    def hash = (__made; [ArithmeticSequence, @first, @last, @step, @exclude].hash)
+    def hash = [ArithmeticSequence, @first, @last, @step, @exclude].hash
     def rewind
       @look = @stop = @fiber = @feed = nil
       self
@@ -493,7 +478,6 @@ class Enumerator
     def clone(freeze: nil) = dup
 
     def inspect
-      __made
       from = Range === @receiver ? "(#{@receiver})" : @receiver.to_s
       String.new << "(#{from}.#{@name}#{@words.empty? ? "" : "(#{@words.map { |word| Hash === word ? word.map { |key, value| "#{key}: #{value}" }.join(", ") : word.inspect }.join(", ")})"})"
     end
@@ -843,10 +827,7 @@ module Library__
   # For `Numeric#step`, `Range#step` and `Range#%`: `(receiver.name(*words))` counts from `first` to `last`.
   # Keyword arguments are a hash in `words`.
   def self.arithmetic_sequence(receiver, name, words, first, last, step, exclude)
-    set_up_sequence(Primitive.allocate_plain(Enumerator::ArithmeticSequence), receiver, name, words, first, last, step, exclude)
-  end
-
-  def self.set_up_sequence(made, receiver, name, words, first, last, step, exclude)
+    made = Primitive.allocate_plain(Enumerator::ArithmeticSequence)
     { receiver: receiver, name: name, words: words, first: first, last: last, step: step, exclude: exclude, ready: true, object: made, method: :each, args: [], options: {} }.each do |key, value|
       Primitive.hidden_set(made, key, value)
     end
