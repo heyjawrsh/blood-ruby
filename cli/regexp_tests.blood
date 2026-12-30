@@ -1,0 +1,53 @@
+/// Regexp literals, `=~`, `$~` and its relatives, and `Regexp`: pairs of a program and the output CRuby
+/// 4.1.0 gives.
+namespace ruby.cli
+
+test "a match sets the variables that belong to it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print 'xabcy' =~ /(b)(q)?(c)/, $$~.inspect, $$1, $$2.inspect, $$3, $$4.inspect, $$&, $$`, $$', $$+", "2#<MatchData \"bc\" 1:\"b\" 2:nil 3:\"c\">bnilcnilbcxayc"),
+            ("'ab' =~ /(b)(q)?/; print defined?($$1), defined?($$2).inspect, defined?($$&), defined?($$~); $$~ = nil; print $$&.inspect, defined?($$&).inspect", "global-variablenilglobal-variableglobal-variablenilnil"),
+            ("begin; $$~ = 3; rescue TypeError => e; print e.message; end", "wrong argument type Integer (expected MatchData)"),
+            ("/(?<year>\\d+)-(?<month>\\d+)?/ =~ 'in 1995-'; print year, month.inspect; /(?<year>x)/ =~ 'y'; print year.inspect", "1995nilnil"),
+            ("print 'éa' =~ /a/, 'a' !~ /b/, nil =~ /a/, /a/ =~ nil, :sym =~ /m/, (/(?<v>a)|(?<v>b)/.match('b'))[:v]", "1true2b"),
+            ("case 'abc' when /x/, /b(c)/ then print $$1 end; case :sym when /(m)/ then print $$1 end", "cm"),
+            ("$$_ = 'hello'; print 1 if /e(l)/; print $$1; print 2 if /#{'zz'}/; print $$1.inspect", "1lnil"),
+            ("alias $$last $$~; alias $$whole $$&; 'q' =~ /q/; print $$last.inspect, $$whole", "#<MatchData \"q\">q"),
+        ])?
+    }
+}
+
+test "blocks share the last match of their method, and other methods do not see it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def f = 'in' =~ /i/; 'out' =~ /o/; f; print $$&; [1].each { 'block' =~ /b/ }; print $$&", "ob"),
+            ("def f; 'x' =~ /x/; get = proc { $$& }; set = proc { 'zz' =~ /z/ }; set.call; [get.call, $$&]; end; print f, $$~.inspect", "[\"z\", \"z\"]nil"),
+            ("def f; yield; $$~; end; print f { 'k' =~ /k/ }.inspect, $$&", "nilk"),
+            ("l = -> { 'l' =~ /l/ }; 'o' =~ /o/; l.call; print $$&; class A; 'c' =~ /c/; print $$&; end; print $$&", "lcl"),
+            ("begin; 'e' =~ /e/; raise 'x'; rescue; print $$&; end", "e"),
+        ])?
+    }
+}
+
+test "regexp literals" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print 2.times.map { /a/.object_id }.uniq.size, /a/.equal?(/a/), /a/.frozen?, 3.times.map { |i| /#{i}/o }", "1falsetrue[/0/, /0/, /0/]"),
+            ("print /a#{/b/i}c/x.inspect, %r{/}.inspect, /a/n.inspect, /x/mix.inspect, /é/.inspect", "/a(?i-mx:b)c/x/\\///a/n/x/mix/é/"),
+            ("print /a.b/m, /(?i:x)/, /(?i:x)y/, /(?mi)x/, /(?-i)a(?i)/i", "(?m-ix:a.b)(?i-mx:x)(?-mix:(?i:x)y)(?mi-x:x)(?-mix:a(?i))"),
+            ("x = '('; begin; /#{x}/; rescue RegexpError => e; print e.message; end", "end pattern with unmatched parenthesis: /(/"),
+            ("print [/a/ == /a/, /a/ == /a/i, { /a/ => 1 }[/a/], [/a/, /a/].uniq]", "[true, false, 1, [/a/]]"),
+        ])?
+    }
+}
+
+test "a search that cannot be done raises, and is not a miss" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; \"\\xff\" =~ /a/; rescue ArgumentError => e; print e.message; end", "invalid byte sequence in UTF-8"),
+            ("begin; 'é'.b =~ /é/; rescue Encoding::CompatibilityError => e; print e.message; end", "incompatible encoding regexp match (UTF-8 regexp with BINARY (ASCII-8BIT) string)"),
+            ("begin; Regexp.allocate =~ 'a'; rescue TypeError => e; print e.message; end", "uninitialized Regexp"),
+            ("begin; /a/ =~ 3; rescue TypeError => e; print e.message; end", "no implicit conversion of Integer into String"),
+        ])?
+    }
+}

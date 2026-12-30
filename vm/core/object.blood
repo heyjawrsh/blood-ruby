@@ -1,5 +1,4 @@
-/// Methods that every object has: `BasicObject`, the public part of `Kernel`, and `nil`, `true` and
-/// `false`.
+/// Methods that every object has: `BasicObject` and the public part of `Kernel`.
 namespace ruby.vm
 
 @derive(Copy)
@@ -8,7 +7,6 @@ pub enum ObjectFn {
     Class, SingletonClass, Freeze, IsFrozen, IsNil, CaseEqual, Compare, NoMatch, Hash, Inspect, ToS, IsA, InstanceOf, RespondTo
     RespondToMissing, Dup, Clone, InitializeCopy, InitializeDup, Extend, Method, Methods, SingletonMethods, IvarGet, IvarSet, IvarDefined
     IvarNames, IvarRemove, DefineSingleton, Itself
-    NilInspect, NilToA, NilToH, ToI, ToF, And, Or, Xor
 }
 
 pub fn ObjectFn.define(mut vm: Vm) {
@@ -66,23 +64,9 @@ pub fn ObjectFn.define(mut vm: Vm) {
     vm.def(k, "remove_instance_variable", .Object(.IvarRemove), 1, 1)
     vm.def(k, "define_singleton_method", .Object(.DefineSingleton), 1, 2)
     vm.def(k, "itself", .Object(.Itself), 0, 0)
-
-    vm.def(Cls.NIL_CLASS, "inspect", .Object(.NilInspect), 0, 0)
-    vm.def(Cls.NIL_CLASS, "to_a", .Object(.NilToA), 0, 0)
-    vm.def(Cls.NIL_CLASS, "to_h", .Object(.NilToH), 0, 0)
-    vm.def(Cls.NIL_CLASS, "to_i", .Object(.ToI), 0, 0)
-    vm.def(Cls.NIL_CLASS, "to_f", .Object(.ToF), 0, 0)
-    for class in [Cls.NIL_CLASS, Cls.TRUE_CLASS, Cls.FALSE_CLASS] {
-        vm.def(class, "to_s", .Object(.ToS), 0, 0)
-        vm.def(class, "&", .Object(.And), 1, 1)
-        vm.def(class, "|", .Object(.Or), 1, 1)
-        vm.def(class, "^", .Object(.Xor), 1, 1)
-        vm.def(class, "===", .Object(.Same), 1, 1)
-        vm.def(class, "==", .Object(.Same), 1, 1)
-    }
-    vm.def_alias(Cls.TRUE_CLASS, "inspect", "to_s")
-    vm.def_alias(Cls.FALSE_CLASS, "inspect", "to_s")
 }
+
+pub const OBJECT_RUBY: str = ""
 
 pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -143,7 +127,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .IsNil => Val.bool(me is .Nil),
         .CaseEqual => Val.bool(me.same(first) || vm.equal(me, first)?),
         .Compare => if me.same(first) || vm.equal(me, first)? { .Int(0) } else { .Nil },
-        .NoMatch => Val.bool(me is .Nil || !vm.call(me, Id.MATCH, [first])?.truthy()),
+        .NoMatch => Val.bool(!vm.call(me, Id.MATCH, [first])?.truthy()),
         .Hash => {
             // `Int` of the full 64 bits would need big numbers now and then, so drop some.
             .Int((vm.default_hash(me)? >> 2).to_i64())
@@ -151,11 +135,6 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Inspect => object_inspect(mut vm, me)?,
         .ToS => {
             if me.same(vm.main) { return vm.new_str("main") }
-            if me is .Nil | .True | .False {
-                let s = vm.new_bytes(vm.quick_to_s(me) ?? [])
-                vm.heap.freeze(s)
-                return s
-            }
             vm.new_bytes(vm.any_to_s(me))
         },
         .IsA | .InstanceOf => {
@@ -243,14 +222,6 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             define_method(mut vm, class, args, .Public)?
         },
         .Itself => me,
-        .NilInspect => vm.new_str("nil"),
-        .NilToA => vm.new_array([]),
-        .NilToH => vm.new_hash(),
-        .ToI => .Int(0),
-        .ToF => .Flo(0.0),
-        .And => Val.bool(me.truthy() && first.truthy()),
-        .Or => Val.bool(me.truthy() || first.truthy()),
-        .Xor => Val.bool(me.truthy() != first.truthy()),
     }
 }
 

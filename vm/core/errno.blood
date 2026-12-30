@@ -1,0 +1,239 @@
+/// `SystemCallError` and the classes in `Errno`, with the numbers and texts of macOS.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ErrnoFn { Initialize, Errno, CaseEq }
+
+pub fn ErrnoFn.define(mut vm: Vm) {
+    let c = Cls.SYSTEM_CALL_ERROR
+    vm.def_private(c, "initialize", .Errno(.Initialize), 0, NONE)
+    vm.def(c, "errno", .Errno(.Errno), 0, 0)
+    vm.def_single(c, "===", .Errno(.CaseEq), 1, 1)
+    let number = vm.symbols.intern("Errno")
+    for (name, code, _) in SYSTEM_ERRORS {
+        let class = vm.new_class(c)
+        vm.set_const(Cls.ERRNO, vm.symbols.intern(name), .Obj(class))
+        vm.set_const(class, number, .Int(code))
+    }
+    let nothing = vm.own_const(Cls.ERRNO, vm.symbols.intern("NOERROR"))
+    if nothing is .Some(k) { for name in OTHER_SYSTEMS { vm.set_const(Cls.ERRNO, vm.symbols.intern(name), k.val) } }
+    for (name, same) in [("EWOULDBLOCK", "EAGAIN"), ("ELAST", "ENOTCAPABLE")] {
+        let known = vm.own_const(Cls.ERRNO, vm.symbols.intern(same))
+        if known is .Some(k) { vm.set_const(Cls.ERRNO, vm.symbols.intern(name), k.val) }
+    }
+}
+
+pub const ERRNO_RUBY: str = ""
+
+pub fn ErrnoFn.run(f: ErrnoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    match f {
+        .Initialize => initialize(mut vm, me, args)?,
+        .Errno => if vm.heap.body(me) is .Exception(x) { vm.heap.exceptions[x].detail.or_nil() } else { .Nil },
+        .CaseEq => {
+            let e = vm.arg(args, 0)
+            let .Obj(class) = me else { return .False }
+            if !vm.is_a(e, Cls.SYSTEM_CALL_ERROR) {
+                if !vm.responds(e, vm.symbols.intern("errno"))? { return .False }
+            } else if class == Cls.SYSTEM_CALL_ERROR {
+                return .True
+            }
+            let number = vm.call(e, vm.symbols.intern("errno"), [])?
+            vm.root(number)
+            Val.bool(vm.equal(number, errno_of(mut vm, class))?)
+        },
+    }
+}
+
+/// The constant `Errno` that a class or something around it has.
+priv fn errno_of(mut vm: Vm, class: u32) -> Val {
+    if vm.find_const(class, vm.symbols.intern("Errno"), true) is .Some(k) { k.val } else { .Nil }
+}
+
+/// The class for an error number: `SystemCallError` itself when there is none.
+priv fn errno_class(mut vm: Vm, code: i64) -> u32 {
+    for (name, number, _) in SYSTEM_ERRORS {
+        if number != code { continue }
+        if vm.own_const(Cls.ERRNO, vm.symbols.intern(name)) is .Some(k) && k.val is .Obj(id) { return id }
+    }
+    Cls.SYSTEM_CALL_ERROR
+}
+
+priv fn errno_text(code: i64) -> str {
+    for (_, number, text) in SYSTEM_ERRORS { if number == code { return text.clone() } }
+    "Unknown error: $code"
+}
+
+/// `SystemCallError.new` picks the class by the number. The classes in `Errno` know theirs.
+priv fn initialize(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Unwind } {
+    let class = vm.class_of(me)
+    let general = class == Cls.SYSTEM_CALL_ERROR
+    let most: u32 = if general { 3 } else { 2 }
+    let least: u32 = if general { 1 } else { 0 }
+    if args.count < least || args.count > most { fail vm.wrong_arguments(args.count, least, most) }
+    let message = vm.arg(args, 0)
+    let number: Val = .Nil
+    if general {
+        number = vm.arg(args, 1)
+        if args.count == 1 && message is .Int(_) {
+            number = message
+            message = .Nil
+        }
+        if !(number is .Nil) {
+            let code = vm.to_i64(number)?
+            number = .Int(code)
+            if me is .Obj(id) && vm.heap.slots[id].flags & Flag.SINGLETON == 0 { vm.heap.slots[id].class = errno_class(mut vm, code) }
+        }
+    } else {
+        number = .Int(vm.to_i32(errno_of(mut vm, class))?)
+    }
+    let out = std.bytes.of_str(if number is .Int(code) { errno_text(code) } else { "unknown error" })
+    if !(message is .Nil) {
+        let text = vm.bytes_of(vm.to_str(message)?)
+        let place = vm.arg(args, most - 1)
+        if !(place is .Nil) {
+            out.push_str(" @ ")
+            out.push_bytes(vm.bytes_of(vm.to_s(place)?))
+        }
+        out.push_str(" - ")
+        out.push_bytes(text)
+    }
+    let v = vm.new_bytes(out)
+    if vm.heap.body(me) is .Exception(x) {
+        vm.heap.exceptions[x].message = v
+        vm.heap.exceptions[x].detail = number
+    }
+    .Nil
+}
+
+/// An error of the operating system, by its name in `Errno`: `fail vm.system_error("ENOENT", path)`. The
+/// message is CRuby's, with `detail` after it unless that is empty.
+pub fn Vm.system_error(mut vm: Vm, name: str, detail: str) -> Unwind {
+    for (known, code, text) in SYSTEM_ERRORS {
+        if known != name { continue }
+        let u = vm.raise(errno_class(mut vm, code), if detail == "" { text } else { "$text - $detail" })
+        if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(code) }
+        return u
+    }
+    vm.raise(Cls.SYSTEM_CALL_ERROR, "unknown error - $detail")
+}
+
+/// Name, number and text.
+priv const SYSTEM_ERRORS: [(str, i64, str); 108] = [
+    ("NOERROR", 0, "Undefined error: 0"),
+    ("EPERM", 1, "Operation not permitted"),
+    ("ENOENT", 2, "No such file or directory"),
+    ("ESRCH", 3, "No such process"),
+    ("EINTR", 4, "Interrupted system call"),
+    ("EIO", 5, "Input/output error"),
+    ("ENXIO", 6, "Device not configured"),
+    ("E2BIG", 7, "Argument list too long"),
+    ("ENOEXEC", 8, "Exec format error"),
+    ("EBADF", 9, "Bad file descriptor"),
+    ("ECHILD", 10, "No child processes"),
+    ("EDEADLK", 11, "Resource deadlock avoided"),
+    ("ENOMEM", 12, "Cannot allocate memory"),
+    ("EACCES", 13, "Permission denied"),
+    ("EFAULT", 14, "Bad address"),
+    ("ENOTBLK", 15, "Block device required"),
+    ("EBUSY", 16, "Resource busy"),
+    ("EEXIST", 17, "File exists"),
+    ("EXDEV", 18, "Cross-device link"),
+    ("ENODEV", 19, "Operation not supported by device"),
+    ("ENOTDIR", 20, "Not a directory"),
+    ("EISDIR", 21, "Is a directory"),
+    ("EINVAL", 22, "Invalid argument"),
+    ("ENFILE", 23, "Too many open files in system"),
+    ("EMFILE", 24, "Too many open files"),
+    ("ENOTTY", 25, "Inappropriate ioctl for device"),
+    ("ETXTBSY", 26, "Text file busy"),
+    ("EFBIG", 27, "File too large"),
+    ("ENOSPC", 28, "No space left on device"),
+    ("ESPIPE", 29, "Illegal seek"),
+    ("EROFS", 30, "Read-only file system"),
+    ("EMLINK", 31, "Too many links"),
+    ("EPIPE", 32, "Broken pipe"),
+    ("EDOM", 33, "Numerical argument out of domain"),
+    ("ERANGE", 34, "Result too large"),
+    ("EAGAIN", 35, "Resource temporarily unavailable"),
+    ("EINPROGRESS", 36, "Operation now in progress"),
+    ("EALREADY", 37, "Operation already in progress"),
+    ("ENOTSOCK", 38, "Socket operation on non-socket"),
+    ("EDESTADDRREQ", 39, "Destination address required"),
+    ("EMSGSIZE", 40, "Message too long"),
+    ("EPROTOTYPE", 41, "Protocol wrong type for socket"),
+    ("ENOPROTOOPT", 42, "Protocol not available"),
+    ("EPROTONOSUPPORT", 43, "Protocol not supported"),
+    ("ESOCKTNOSUPPORT", 44, "Socket type not supported"),
+    ("ENOTSUP", 45, "Operation not supported"),
+    ("EPFNOSUPPORT", 46, "Protocol family not supported"),
+    ("EAFNOSUPPORT", 47, "Address family not supported by protocol family"),
+    ("EADDRINUSE", 48, "Address already in use"),
+    ("EADDRNOTAVAIL", 49, "Can't assign requested address"),
+    ("ENETDOWN", 50, "Network is down"),
+    ("ENETUNREACH", 51, "Network is unreachable"),
+    ("ENETRESET", 52, "Network dropped connection on reset"),
+    ("ECONNABORTED", 53, "Software caused connection abort"),
+    ("ECONNRESET", 54, "Connection reset by peer"),
+    ("ENOBUFS", 55, "No buffer space available"),
+    ("EISCONN", 56, "Socket is already connected"),
+    ("ENOTCONN", 57, "Socket is not connected"),
+    ("ESHUTDOWN", 58, "Can't send after socket shutdown"),
+    ("ETOOMANYREFS", 59, "Too many references: can't splice"),
+    ("ETIMEDOUT", 60, "Operation timed out"),
+    ("ECONNREFUSED", 61, "Connection refused"),
+    ("ELOOP", 62, "Too many levels of symbolic links"),
+    ("ENAMETOOLONG", 63, "File name too long"),
+    ("EHOSTDOWN", 64, "Host is down"),
+    ("EHOSTUNREACH", 65, "No route to host"),
+    ("ENOTEMPTY", 66, "Directory not empty"),
+    ("EPROCLIM", 67, "Too many processes"),
+    ("EUSERS", 68, "Too many users"),
+    ("EDQUOT", 69, "Disc quota exceeded"),
+    ("ESTALE", 70, "Stale NFS file handle"),
+    ("EREMOTE", 71, "Too many levels of remote in path"),
+    ("EBADRPC", 72, "RPC struct is bad"),
+    ("ERPCMISMATCH", 73, "RPC version wrong"),
+    ("EPROGUNAVAIL", 74, "RPC prog. not avail"),
+    ("EPROGMISMATCH", 75, "Program version wrong"),
+    ("EPROCUNAVAIL", 76, "Bad procedure for program"),
+    ("ENOLCK", 77, "No locks available"),
+    ("ENOSYS", 78, "Function not implemented"),
+    ("EFTYPE", 79, "Inappropriate file type or format"),
+    ("EAUTH", 80, "Authentication error"),
+    ("ENEEDAUTH", 81, "Need authenticator"),
+    ("EPWROFF", 82, "Device power is off"),
+    ("EDEVERR", 83, "Device error"),
+    ("EOVERFLOW", 84, "Value too large to be stored in data type"),
+    ("EBADEXEC", 85, "Bad executable (or shared library)"),
+    ("EBADARCH", 86, "Bad CPU type in executable"),
+    ("ESHLIBVERS", 87, "Shared library version mismatch"),
+    ("EBADMACHO", 88, "Malformed Mach-o file"),
+    ("ECANCELED", 89, "Operation canceled"),
+    ("EIDRM", 90, "Identifier removed"),
+    ("ENOMSG", 91, "No message of desired type"),
+    ("EILSEQ", 92, "Illegal byte sequence"),
+    ("ENOATTR", 93, "Attribute not found"),
+    ("EBADMSG", 94, "Bad message"),
+    ("EMULTIHOP", 95, "EMULTIHOP (Reserved)"),
+    ("ENODATA", 96, "No message available on STREAM"),
+    ("ENOLINK", 97, "ENOLINK (Reserved)"),
+    ("ENOSR", 98, "No STREAM resources"),
+    ("ENOSTR", 99, "Not a STREAM"),
+    ("EPROTO", 100, "Protocol error"),
+    ("ETIME", 101, "STREAM ioctl timeout"),
+    ("EOPNOTSUPP", 102, "Operation not supported on socket"),
+    ("ENOPOLICY", 103, "Policy not found"),
+    ("ENOTRECOVERABLE", 104, "State not recoverable"),
+    ("EOWNERDEAD", 105, "Previous owner died"),
+    ("EQFULL", 106, "Interface output queue is full"),
+    ("ENOTCAPABLE", 107, "Capabilities insufficient"),
+]
+
+/// Names that other systems have. They are all `NOERROR` here.
+priv const OTHER_SYSTEMS: [str; 48] = [
+    "EADV", "EBADE", "EBADFD", "EBADR", "EBADRQC", "EBADSLT", "EBFONT", "ECAPMODE", "ECHRNG", "ECOMM", "EDEADLOCK", "EDOOFUS", "EDOTDOT", "EHWPOISON"
+    "EIPSEC", "EISNAM", "EKEYEXPIRED", "EKEYREJECTED", "EKEYREVOKED", "EL2HLT", "EL2NSYNC", "EL3HLT", "EL3RST", "ELIBACC", "ELIBBAD", "ELIBEXEC"
+    "ELIBMAX", "ELIBSCN", "ELNRNG", "EMEDIUMTYPE", "ENAVAIL", "ENOANO", "ENOCSI", "ENOKEY", "ENOMEDIUM", "ENONET", "ENOPKG", "ENOTNAM", "ENOTUNIQ"
+    "EREMCHG", "EREMOTEIO", "ERESTART", "ERFKILL", "ESRMNT", "ESTRPIPE", "EUCLEAN", "EUNATCH", "EXFULL"
+]

@@ -1,17 +1,13 @@
-/// `Enumerable` and `Enumerator`, in Ruby on top of `each`.
+/// `Enumerable`, in Ruby on top of `each`.
 namespace ruby.vm
 
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum EnumerableFn { Todo }
+
+pub fn EnumerableFn.define(mut vm: Vm) {}
+
 pub const ENUMERABLE_RUBY: str = r##"
-module Kernel
-  def to_enum(method = :each, *args, &size)
-    enum = Enumerator.allocate
-    enum.__send__(:setup, self, Primitive.to_symbol(method), args, size)
-    enum
-  end
-
-  alias enum_for to_enum
-end
-
 module Enumerable
   # `each` can yield several values: `|*item|` with `item.size == 1 ? item[0] : item` makes one of
   # them, as `each_entry` does.
@@ -448,104 +444,10 @@ module Enumerable
   alias reduce inject
   alias member? include?
 end
-
-class Enumerator
-  def initialize(size = nil, &block)
-    raise ArgumentError, "no block given" unless block
-    setup(Generator.new(block), :each, [], size)
-  end
-
-  def setup(object, method, args, size)
-    @object = object
-    @method = method
-    @args = args
-    @size = size
-    self
-  end
-  private :setup
-
-  def each(*more, &block)
-    return self unless block
-    @object.__send__(@method, *@args, *more, &block)
-  end
-
-  def size
-    Proc === @size ? @object.instance_exec(&@size) : @size
-  end
-
-  def with_index(offset = 0)
-    return to_enum(:with_index, offset) unless block_given?
-    at = (offset || 0) - 1
-    each { |*item| yield((item.size == 1 ? item[0] : item), at += 1) }
-  end
-
-  def each_with_index(&block)
-    return to_enum(:each_with_index) unless block
-    with_index(0, &block)
-  end
-
-  def with_object(memo)
-    return to_enum(:with_object, memo) unless block_given?
-    each { |*item| yield((item.size == 1 ? item[0] : item), memo) }
-    memo
-  end
-
-  def next
-    @buffer ||= to_a
-    @at ||= 0
-    raise StopIteration, "iteration reached an end" if @at >= @buffer.size
-    @at += 1
-    @buffer[@at - 1]
-  end
-
-  def peek
-    @buffer ||= to_a
-    raise StopIteration, "iteration reached an end" if (@at || 0) >= @buffer.size
-    @buffer[@at || 0]
-  end
-
-  def rewind
-    @buffer = @at = nil
-    self
-  end
-
-  def inspect
-    text = @args.empty? ? "" : "(#{@args.map(&:inspect).join(", ")})"
-    "#<Enumerator: #{@object.inspect}:#{@method}#{text}>"
-  end
-
-
-  class Generator
-    def initialize(block)
-      @block = block
-    end
-
-    def each(*args, &block)
-      @block.call(Yielder.new(block), *args)
-    end
-
-    def inspect
-      Primitive.default_inspect(self)
-    end
-  end
-
-  class Yielder
-    def initialize(block)
-      @block = block
-    end
-
-    def yield(*args)
-      @block.call(*args)
-    end
-
-    def <<(value)
-      @block.call(value)
-      self
-    end
-
-    def to_proc
-      method(:yield).to_proc
-    end
-  end
-end
 "##
+
+pub fn EnumerableFn.run(f: EnumerableFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

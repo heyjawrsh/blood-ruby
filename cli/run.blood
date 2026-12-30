@@ -50,9 +50,20 @@ priv layer Live: ruby.vm.Host needs { ruby.libc.Native, std.sys.Clock, std.sys.R
         }
     }
 
-    fn pid() -> i64 { ruby.libc.Native.getpid().to_i64() }
+    fn process_id(which: ruby.vm.IdKind) -> i64 {
+        match which {
+            .Process => ruby.libc.Native.getpid().to_i64(),
+            .Parent => ruby.libc.Native.getppid().to_i64(),
+            .User => ruby.libc.Native.getuid().to_i64(),
+            .EffectiveUser => ruby.libc.Native.geteuid().to_i64(),
+            .Group => ruby.libc.Native.getgid().to_i64(),
+            .EffectiveGroup => ruby.libc.Native.getegid().to_i64(),
+        }
+    }
 
-    fn parent_pid() -> i64 { ruby.libc.Native.getppid().to_i64() }
+    fn cpu_time() -> i64 { ruby.libc.Native.clock().saturating_mul(1000) }
+
+    fn zone_name(at: i64) -> Vec<u8> { ruby.libc.zone_name(at.div_floor(1_000_000_000)) }
 
     fn zone_offset(at: i64) -> i64 { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at }) catch { std.sys.IoError { .. } => 0 } }
 }

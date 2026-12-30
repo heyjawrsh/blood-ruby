@@ -1,0 +1,16 @@
+/// `Time`. Still to be written. `Host` has the clock and the time zone.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum TimeFn { Todo }
+
+pub fn TimeFn.define(mut vm: Vm) {}
+
+pub const TIME_RUBY: str = ""
+
+pub fn TimeFn.run(f: TimeFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

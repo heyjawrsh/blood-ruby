@@ -312,9 +312,31 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
 
         .SourceEncodingNode => g.unsupported(mut vm, "__ENCODING__", want),
-        .RegularExpressionNode(_) | .InterpolatedRegularExpressionNode(_) | .MatchLastLineNode(_) | .InterpolatedMatchLastLineNode(_)
-            | .MatchWriteNode(_) => g.unsupported(mut vm, "Regexp", want),
-        .BackReferenceReadNode(_) | .NumberedReferenceReadNode(_) => g.constant(.Nil, want),
+        .RegularExpressionNode(n) => if want { g.regexp(mut vm, t, id, n.unescaped) },
+        .InterpolatedRegularExpressionNode(n) => {
+            g.interpolated_regexp(mut vm, t, id, n.parts)?
+            g.drop_unless(want)
+        },
+        .MatchLastLineNode(n) => {
+            g.regexp(mut vm, t, id, n.unescaped)
+            g.match_last_line(mut vm)
+            g.drop_unless(want)
+        },
+        .InterpolatedMatchLastLineNode(n) => {
+            g.interpolated_regexp(mut vm, t, id, n.parts)?
+            g.match_last_line(mut vm)
+            g.drop_unless(want)
+        },
+        .MatchWriteNode(n) => {
+            g.expr(mut vm, t, n.call, want)?
+            for target in t.tree.nodes(n.targets) {
+                let .LocalVariableTargetNode(l) = t.tree.node(target) else { continue }
+                g.push(.LastNamed(g.name(l.name)))
+                g.assign(mut vm, t, target)?
+            }
+        },
+        .BackReferenceReadNode(n) => g.constant(.GetGlobal(g.name(n.name)), want),
+        .NumberedReferenceReadNode(n) => g.constant(.LastGroup(n.number), want),
         .XStringNode(_) | .InterpolatedXStringNode(_) => g.unsupported(mut vm, "a command in backquotes", want),
         // Parts of other nodes, compiled with those. They are never an expression of their own.
         .AlternationPatternNode(_) | .ArgumentsNode(_) | .ArrayPatternNode(_) | .AssocNode(_) | .AssocSplatNode(_)
@@ -396,6 +418,54 @@ priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, par
     let n = list.len().to_u32()
     g.emit(.Concat(n))
     g.unit.depth = g.unit.depth - n + 1
+}
+
+/// Pushes a regexp literal, which is one object however often it runs.
+priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, source: ruby.syntax.Text) {
+    let flags = t.tree.flags(id)
+    let encoding: ruby.text.Encoding = if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_BINARY_ENCODING) { .Binary } else { .Utf8 }
+    let bits = regexp_bits(flags)
+    match try vm.new_regexp(t.tree.text(source), literal_options(bits), encoding) {
+        .Ok(re) => g.literal(mut vm, re),
+        .Err(_) => {
+            // The parser lets a few patterns through that the engine refuses: raises when it runs.
+            let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(source).to_vec(), encoding })
+            g.literal(mut vm, s)
+            g.at_node(t, id)
+            g.emit(.NewRegexp(bits))
+        },
+    }
+}
+
+/// The flags of a regexp node that make up its options.
+priv fn regexp_bits(flags: ruby.syntax.Flags) -> u32 {
+    let bits: u32 = 0
+    for bit in [
+        ruby.syntax.RegularExpressionFlags.IGNORE_CASE, ruby.syntax.RegularExpressionFlags.MULTI_LINE, ruby.syntax.RegularExpressionFlags.EXTENDED,
+        ruby.syntax.RegularExpressionFlags.UTF_8, ruby.syntax.RegularExpressionFlags.ASCII_8BIT,
+    ] { if flags.has(bit) { bits |= bit.to_u32() } }
+    bits
+}
+
+priv fn Gen.interpolated_regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, parts: ruby.syntax.NodeList) fails { TooDeep } {
+    let done = g.label()
+    let once = t.tree.flags(id).has(ruby.syntax.RegularExpressionFlags.ONCE)
+    let literal = vm.literals.len().to_u32()
+    if once {
+        vm.literals.push(.Undef)
+        g.emit(.Once { literal, to: done })
+    }
+    g.interpolated(mut vm, t, parts)?
+    g.at_node(t, id)
+    g.emit(.NewRegexp(regexp_bits(t.tree.flags(id))))
+    if once { g.emit(.KeepOnce(literal)) }
+    g.bind(done)
+}
+
+/// `if /re/`: the regexp on top against `$_`.
+priv fn Gen.match_last_line(mut g: Gen, mut vm: Vm) {
+    g.push(.GetGlobal(Id.LAST_LINE))
+    g.send(mut vm, Id.MATCH, 1)
 }
 
 priv fn Gen.string_part(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId) fails { TooDeep } {

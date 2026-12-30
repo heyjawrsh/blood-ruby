@@ -84,6 +84,8 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def_private(main, "private", .Module(.MainPrivate), 0, NONE)
 }
 
+pub const MODULE_RUBY: str = ""
+
 pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let class = match me { .Obj(id) => id, _ => Cls.OBJECT }

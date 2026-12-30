@@ -1,51 +1,42 @@
-/// `Kernel` functions: the methods called without a receiver.
+/// `Kernel` functions that steer the program: `raise`, `catch`, `loop`, `proc` and the like. Those that
+/// convert are in `kernel_convert.blood`, those that print in `kernel_output.blood`, and those about the
+/// process, such as `exit` and `sleep`, in `process.blood`.
 namespace ruby.vm
 
 @derive(Copy)
 pub enum KernelFn {
-    Print, Puts, P, Raise, BlockGiven, Proc, Lambda, Exit, ExitNow, Abort, AtExit, Throw, Integer, Float, String, Array, Format, Caller
-    MethodName, CalledName, Require, Warn, Sleep, Binding
+    Raise, BlockGiven, Proc, Lambda, Throw, Caller, MethodName, CalledName, Require
 }
 
 pub fn KernelFn.define(mut vm: Vm) {
-    let k = Cls.KERNEL
-    vm.function("print", .Kernel(.Print), 0, NONE)
-    vm.function("puts", .Kernel(.Puts), 0, NONE)
-    vm.function("p", .Kernel(.P), 0, NONE)
-    vm.function("raise", .Kernel(.Raise), 0, 3)
-    vm.function("fail", .Kernel(.Raise), 0, 3)
+    vm.function_keywords("raise", .Kernel(.Raise), 0, 3)
+    vm.function_keywords("fail", .Kernel(.Raise), 0, 3)
     vm.function("block_given?", .Kernel(.BlockGiven), 0, 0)
     vm.function("proc", .Kernel(.Proc), 0, 0)
     vm.function("lambda", .Kernel(.Lambda), 0, 0)
-    vm.function("exit", .Kernel(.Exit), 0, 1)
-    vm.function("exit!", .Kernel(.ExitNow), 0, 1)
-    vm.function("abort", .Kernel(.Abort), 0, 1)
-    vm.function("at_exit", .Kernel(.AtExit), 0, 0)
     vm.function("throw", .Kernel(.Throw), 1, 2)
-    vm.function("Integer", .Kernel(.Integer), 1, 2)
-    vm.function("Float", .Kernel(.Float), 1, 1)
-    vm.function("String", .Kernel(.String), 1, 1)
-    vm.function("Array", .Kernel(.Array), 1, 1)
-    vm.function("format", .Kernel(.Format), 1, NONE)
-    vm.function("sprintf", .Kernel(.Format), 1, NONE)
     vm.function("caller", .Kernel(.Caller), 0, 2)
     vm.function("__method__", .Kernel(.MethodName), 0, 0)
     vm.function("__callee__", .Kernel(.CalledName), 0, 0)
     vm.function("require", .Kernel(.Require), 1, 1)
     vm.function("require_relative", .Kernel(.Require), 1, 1)
-    vm.function("warn", .Kernel(.Warn), 0, NONE)
-    vm.function("sleep", .Kernel(.Sleep), 0, 1)
-    for name in ["raise", "fail", "warn", "Integer", "Float"] {
-        let id = vm.symbols.intern(name)
-        vm.methods[vm.search_method(k, id, 0).method].keywords = true
-        vm.methods[vm.search_method(vm.singleton_class(.Obj(k)), id, 0).method].keywords = true
-    }
 }
 
 /// A `Kernel` function: a private method of every object, and a method of `Kernel` itself.
-pub fn Vm.function(mut vm: Vm, name: str, native: Native, min: u32, max: u32) {
-    vm.def_private(Cls.KERNEL, name, native, min, max)
-    vm.def_single(Cls.KERNEL, name, native, min, max)
+pub fn Vm.function(mut vm: Vm, name: str, native: Native, min: u32, max: u32) { vm.def_function(Cls.KERNEL, name, native, min, max) }
+
+/// What `module_function` makes: `Math.sqrt(2)`, and `sqrt(2)` where `Math` is included.
+pub fn Vm.def_function(mut vm: Vm, module: u32, name: str, native: Native, min: u32, max: u32) {
+    vm.def_private(module, name, native, min, max)
+    vm.def_single(module, name, native, min, max)
+}
+
+/// The same for a function that takes keywords, as with `def_keywords`.
+pub fn Vm.function_keywords(mut vm: Vm, name: str, native: Native, min: u32, max: u32) {
+    vm.function(name, native, min, max)
+    let id = vm.symbols.intern(name)
+    vm.methods[vm.search_method(Cls.KERNEL, id, 0).method].keywords = true
+    vm.methods[vm.search_method(vm.singleton_class(.Obj(Cls.KERNEL)), id, 0).method].keywords = true
 }
 
 pub const KERNEL_RUBY: str = r##"
@@ -66,38 +57,7 @@ module Kernel
     yield tag
   end
 
-  def Hash(value)
-    return {} if value.nil? || value == []
-    return value if Hash === value
-    table = value.to_hash if value.respond_to?(:to_hash)
-    raise TypeError, "can't convert #{value.class} into Hash" if table.nil?
-    Hash === table ? table : Primitive.to_hash(value)
-  end
-
-  def printf(*args)
-    return if args.empty?
-    out = String === args[0] ? $stdout : args.shift
-    out.write(format(*args))
-    nil
-  end
-
-  def putc(char)
-    $stdout.putc(char)
-  end
-
-  # Without the line breaks that the library puts into long values.
-  def pp(*values)
-    values.each { |value| $stdout.puts(value.inspect) }
-    values.size > 1 ? values : values[0]
-  end
-
-  module_function :loop, :catch, :Hash, :printf, :putc
-  private :pp
-
-  def display(out = $stdout)
-    out.write(self)
-    nil
-  end
+  module_function :loop, :catch
 
   def tap
     yield self
@@ -114,47 +74,11 @@ module Kernel
     yield self
   end
 end
-
-class IO
-  def printf(*args)
-    write(format(*args)) unless args.empty?
-    nil
-  end
-
-  def putc(char)
-    write(String === char ? char[0] : (Primitive.to_long(char) & 255).chr)
-    char
-  end
-end
 "##
 
 pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let first = vm.arg(args, 0)
     match f {
-        .Print => {
-            let list = vm.args_from(args, 0)
-            if list.is_empty() { list.push(vm.get_global(vm.symbols.intern("$$_"))) }
-            for v in list {
-                let s = vm.to_s(v)?
-                vm.write_to(Id.STDOUT, vm.bytes_of(s))?
-            }
-            .Nil
-        },
-        .Puts => {
-            let out: Vec<u8> = []
-            if args.count == 0 { out.push('\n') }
-            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
-            vm.write_to(Id.STDOUT, out)?
-            .Nil
-        },
-        .P => {
-            for v in vm.args_from(args, 0) {
-                let text = vm.inspect(v)?
-                text.push('\n')
-                vm.write_to(Id.STDOUT, text)?
-            }
-            match args.count { 0 => .Nil, 1 => first, _ => vm.new_array(vm.args_from(args, 0)) }
-        },
         .Raise => raise(mut vm, args)?,
         .BlockGiven => Val.bool(!(vm.method_block() is .None)),
         .Proc | .Lambda => {
@@ -167,38 +91,6 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             p
         },
-        .Exit | .ExitNow => {
-            let status: i64 = match first {
-                .True | .Undef => 0,
-                .False => 1,
-                .Nil => if args.count == 0 { 0 } else { vm.to_i64(first)? },
-                _ => vm.to_i64(first)?,
-            }
-            if f is .ExitNow { fail Unwind.Fatal(status.to_u8()) }
-            let u = vm.raise(Cls.SYSTEM_EXIT, "exit")
-            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(status) }
-            fail u
-        },
-        .Abort => {
-            let message = "exit"
-            if args.count > 0 {
-                let s = vm.to_str(first)?
-                message = std.text.from_utf8_lossy(vm.bytes_of(s))
-                vm.write_to(Id.STDERR, "$message\n")?
-            } else {
-                let e = vm.current_error()
-                if !(e is .Nil) { vm.write_to(Id.STDERR, vm.full_message(e)?)? }
-            }
-            let u = vm.raise(Cls.SYSTEM_EXIT, message)
-            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(1) }
-            fail u
-        },
-        .AtExit => {
-            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "called without block") }
-            let p = vm.block_val(args.block)
-            vm.at_exit.push(p)
-            p
-        },
         .Throw => {
             let val = vm.arg(args, 1)
             if catch_frame(vm, first) is .Some(serial) { fail Unwind.Return { serial, val } }
@@ -209,31 +101,6 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 vm.heap.exceptions[x].receiver = val
             }
             fail u
-        },
-        .Integer => {
-            let result: Result<Val, Unwind> = try integer_function(mut vm, args)
-            quietly(mut vm, args, result)?
-        },
-        .Float => {
-            let result: Result<Val, Unwind> = try float_function(mut vm, args)
-            quietly(mut vm, args, result)?
-        },
-        .String => {
-            let text = vm.string_or_undef(first)?
-            if !(text is .Undef) { return text }
-            if first is .Obj(_) && !vm.responds(first, Id.TO_S)? {
-                let class = vm.class_text(vm.class_of(first))
-                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into String")
-            }
-            vm.to_s(first)?
-        },
-        .Array => {
-            let list = vm.array_or_undef(first)?
-            if list is .Undef { vm.to_a_splat(first)? } else { list }
-        },
-        .Format => {
-            let format = vm.to_str(first)?
-            vm.format(format, vm.args_from(args, 1))?
         },
         .Caller => {
             let lines: Vec<Val> = []
@@ -254,28 +121,6 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         // Libraries are not there yet. The ones that are part of the core need no loading.
         .Require => .False,
-        .Warn => {
-            if vm.verbose is .Nil { return .Nil }
-            let out: Vec<u8> = []
-            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
-            vm.write_to(Id.STDERR, out)?
-            .Nil
-        },
-        .Sleep => {
-            vm.flush()
-            if args.count == 0 || first is .Nil { fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "sleep without a time is not supported yet") }
-            if !vm.is_real(first) {
-                let class = vm.class_text(vm.class_of(first))
-                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
-            }
-            let seconds = vm.real_to_float(first)
-            if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
-            if !(seconds < 1.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
-            let start = Host.ticks()
-            Host.sleep((seconds * 1.0e9).to_i64())
-            .Int((Host.ticks() - start + 500_000_000) / 1_000_000_000)
-        },
-        .Binding => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "binding is not supported yet"),
     }
 }
 
@@ -337,94 +182,4 @@ priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
         vm.set_trace(e)
     }
     fail Unwind.Raise(e)
-}
-
-/// Adds the lines `puts v` prints.
-pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unwind } {
-    let list = if vm.heap.body(v) is .String(_) { Val.Undef } else { vm.array_or_undef(v)? }
-    if vm.heap.body(list) is .Array(a) {
-        if !vm.start_visit(list, list)? {
-            out.push_str("[...]\n")
-            return
-        }
-        vm.root(list)
-        let i: u64 = 0
-        let result: Result<(), Unwind> = try {
-            while i < vm.heap.arrays[a].len() {
-                put_line(mut vm, vm.heap.arrays[a].get(i), mut out)?
-                i += 1
-            }
-        }
-        vm.end_visit()
-        result?
-        return
-    }
-    let s = vm.to_s(v)?
-    let bytes = vm.bytes_of(s)
-    out.push_bytes(bytes)
-    if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { out.push('\n') }
-}
-
-/// Writes to the object in `$stdout` or `$stderr`.
-pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Unwind } {
-    let io = vm.get_global(name)
-    if io is .Obj(id) && vm.heap.slots[id].class == Cls.IO && vm.is_native(Cls.IO, Id.WRITE) {
-        if io_target(mut vm, io) is .Int(2) { vm.write_err(bytes) } else { vm.write_out(bytes) }
-        return
-    }
-    let s = vm.new_bytes(bytes.to_vec())
-    let _ = vm.call(io, Id.WRITE, [s])?
-}
-
-priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    let v = vm.arg(args, 0)
-    let base: i32 = 0
-    if args.count > 1 && !(vm.arg(args, 1) is .Nil) {
-        base = vm.to_i32(vm.arg(args, 1))?.to_i32()
-        v = vm.string_or_undef(v)?
-        if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value") }
-    }
-    if vm.is_integer(v) { return v }
-    if v is .Flo(_) { return vm.to_integer(v)? }
-    if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Integer") }
-    if !(vm.heap.body(v) is .String(_)) {
-        // An error in `to_int` does not count here.
-        let whole: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_INT)
-        if whole is .Ok(.Some(n)) && vm.is_integer(n) { return n }
-        let text = vm.string_or_undef(v)?
-        if text is .Undef {
-            let n = vm.check_call(v, Id.TO_I)?
-            if n is .Some(n) && vm.is_integer(n) { return n }
-            if n is .Some(n) { fail vm.wrong_conversion(v, Id.TO_I, "Integer", n) }
-            let class = vm.type_text(v)
-            fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Integer")
-        }
-        v = text
-    }
-    let .String(s) = vm.heap.body(v) else { return .Nil }
-    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => fail vm.ruby_error(e) }
-    vm.int_val(n)
-}
-
-priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    let v = vm.arg(args, 0)
-    if vm.is_real(v) { return .Flo(vm.real_to_float(v)) }
-    if vm.heap.body(v) is .String(s) {
-        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
-    }
-    if v is .Obj(_) && vm.is_a(v, Cls.NUMERIC) && vm.check_call(v, Id.TO_F)? is .Some(x) && x is .Flo(_) { return x }
-    let class = vm.type_text(v)
-    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Float")
-}
-
-/// `Integer` and `Float` with `exception: false`: `nil` instead of an error.
-priv fn quietly(mut vm: Vm, args: Args, result: Result<Val, Unwind>) -> Val fails { Unwind } {
-    let loud = vm.named(args, ["exception"])?[0]
-    match result {
-        .Ok(v) => v,
-        .Err(u) => {
-            if u is .Raise(e) && vm.is_a(e, Cls.STANDARD_ERROR) && loud is .False { return .Nil }
-            fail u
-        },
-    }
 }

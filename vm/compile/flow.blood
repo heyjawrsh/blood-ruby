@@ -328,6 +328,12 @@ priv fn Gen.defined_check(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id
             g.defined_name(.Global, g.name(n.name), no)
             "global-variable"
         },
+        .BackReferenceReadNode(_) | .NumberedReferenceReadNode(_) => {
+            // Only when the group took part in the last match.
+            g.expr(mut vm, t, id, true)?
+            g.take(.JumpUnless(no), 1)
+            "global-variable"
+        },
         .ClassVariableReadNode(n) => {
             g.defined_name(.Cvar, g.name(n.name), no)
             "class variable"

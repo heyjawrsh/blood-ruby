@@ -1,0 +1,16 @@
+/// `Binding` and `Kernel#binding`. Still to be written.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum BindingFn { Todo }
+
+pub fn BindingFn.define(mut vm: Vm) {}
+
+pub const BINDING_RUBY: str = ""
+
+pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

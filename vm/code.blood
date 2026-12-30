@@ -70,6 +70,8 @@ pub enum Op {
     JumpIfNil(u32)
     /// `Undef` on top: drops it and jumps.
     JumpIfUndef(u32)
+    /// `/#{x}/o`: when the literal is there already, pushes it and jumps. `KeepOnce` puts it there.
+    Once { literal: u32, to: u32 }
     /// At the start of every loop body: a point where the collector may run.
     Safepoint
 
@@ -120,6 +122,14 @@ pub enum Op {
     Concat(u32)
     /// Makes the string on top a symbol.
     Intern
+    /// Makes the string on top a `Regexp`, with the options of a literal: `RegularExpressionFlags`.
+    NewRegexp(u32)
+    /// Stores the top value as a literal, and leaves it.
+    KeepOnce(u32)
+    /// `$1` and up: a group of `$~` by number.
+    LastGroup(u32)
+    /// A group of `$~` by name, for the variables that `/(?<name>)/ =~ x` sets.
+    LastNamed(u32)
     /// `-> { }`
     Lambda(u32)
     /// Takes the array on top (or what `to_ary` makes of it) apart, so that its first `before`

@@ -35,7 +35,7 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     define_natives(mut vm)
     vm.set_constants()
     vm.set_globals(options)
-    for part in PRELUDE { vm.load_prelude(part.0, part.1) }
+    for part in PRELUDE { if part.1 != "" { vm.load_prelude(part.0, part.1) } }
     vm.booted = true
     vm.basics_changed = false
 }

@@ -1,55 +1,101 @@
-/// The list of core classes with natives. Each has a file with its own enum of methods. To add a
-/// class, add it here in the three places.
+/// The list of core classes. Each has a file with an enum of its natives and a Ruby part, and every file
+/// is in all four lists here, so writing a class needs no change to this one.
 namespace ruby.vm
 
 /// A method written in Blood: the class file it is in, and which one there.
 @derive(Copy)
 pub enum Native {
     Array(ArrayFn)
+    Binding(BindingFn)
     Class(ClassFn)
     Comparable(ComparableFn)
     Complex(ComplexFn)
+    Data(DataFn)
+    Encoding(EncodingFn)
+    Enumerable(EnumerableFn)
+    Enumerator(EnumeratorFn)
+    Env(EnvFn)
+    Errno(ErrnoFn)
     Exception(ExceptionFn)
     Float(FloatFn)
+    Gc(GcFn)
     Hash(HashFn)
     Integer(IntegerFn)
     Io(IoFn)
     Kernel(KernelFn)
+    KernelConvert(KernelConvertFn)
+    KernelOutput(KernelOutputFn)
+    Marshal(MarshalFn)
+    MatchData(MatchDataFn)
+    Math(MathFn)
+    Method(MethodFn)
     Module(ModuleFn)
+    Nil(NilFn)
+    Numeric(NumericFn)
     Object(ObjectFn)
+    ObjectSpace(ObjectSpaceFn)
     Pattern(PatternFn)
     Primitive(PrimitiveFn)
     Proc(ProcFn)
+    Process(ProcessFn)
     Random(RandomFn)
     Range(RangeFn)
     Rational(RationalFn)
+    Regexp(RegexpFn)
+    Set(SetFn)
+    Signal(SignalFn)
     String(StringFn)
+    Struct(StructFn)
     Symbol(SymbolFn)
+    Time(TimeFn)
 }
 
 /// Runs a native. Gives its value, or `Undef` when it has started a frame that will give it.
 pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     match n {
         .Array(f) => f.run(mut vm, args)?,
+        .Binding(f) => f.run(mut vm, args)?,
         .Class(f) => f.run(mut vm, args)?,
         .Comparable(f) => f.run(mut vm, args)?,
         .Complex(f) => f.run(mut vm, args)?,
+        .Data(f) => f.run(mut vm, args)?,
+        .Encoding(f) => f.run(mut vm, args)?,
+        .Enumerable(f) => f.run(mut vm, args)?,
+        .Enumerator(f) => f.run(mut vm, args)?,
+        .Env(f) => f.run(mut vm, args)?,
+        .Errno(f) => f.run(mut vm, args)?,
         .Exception(f) => f.run(mut vm, args)?,
         .Float(f) => f.run(mut vm, args)?,
+        .Gc(f) => f.run(mut vm, args)?,
         .Hash(f) => f.run(mut vm, args)?,
         .Integer(f) => f.run(mut vm, args)?,
         .Io(f) => f.run(mut vm, args)?,
         .Kernel(f) => f.run(mut vm, args)?,
+        .KernelConvert(f) => f.run(mut vm, args)?,
+        .KernelOutput(f) => f.run(mut vm, args)?,
+        .Marshal(f) => f.run(mut vm, args)?,
+        .MatchData(f) => f.run(mut vm, args)?,
+        .Math(f) => f.run(mut vm, args)?,
+        .Method(f) => f.run(mut vm, args)?,
         .Module(f) => f.run(mut vm, args)?,
+        .Nil(f) => f.run(mut vm, args)?,
+        .Numeric(f) => f.run(mut vm, args)?,
         .Object(f) => f.run(mut vm, args)?,
+        .ObjectSpace(f) => f.run(mut vm, args)?,
         .Pattern(f) => f.run(mut vm, args)?,
         .Primitive(f) => f.run(mut vm, args)?,
         .Proc(f) => f.run(mut vm, args)?,
+        .Process(f) => f.run(mut vm, args)?,
         .Random(f) => f.run(mut vm, args)?,
         .Range(f) => f.run(mut vm, args)?,
         .Rational(f) => f.run(mut vm, args)?,
+        .Regexp(f) => f.run(mut vm, args)?,
+        .Set(f) => f.run(mut vm, args)?,
+        .Signal(f) => f.run(mut vm, args)?,
         .String(f) => f.run(mut vm, args)?,
+        .Struct(f) => f.run(mut vm, args)?,
         .Symbol(f) => f.run(mut vm, args)?,
+        .Time(f) => f.run(mut vm, args)?,
     }
 }
 
@@ -57,37 +103,93 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
 priv fn define_natives(mut vm: Vm) {
     ObjectFn.define(mut vm)
     KernelFn.define(mut vm)
+    KernelConvertFn.define(mut vm)
+    KernelOutputFn.define(mut vm)
     ModuleFn.define(mut vm)
     ClassFn.define(mut vm)
     ComparableFn.define(mut vm)
+    NumericFn.define(mut vm)
     IntegerFn.define(mut vm)
     FloatFn.define(mut vm)
     RationalFn.define(mut vm)
     ComplexFn.define(mut vm)
     StringFn.define(mut vm)
     SymbolFn.define(mut vm)
-    ArrayFn.define(mut vm)
-    HashFn.define(mut vm)
-    RandomFn.define(mut vm)
-    RangeFn.define(mut vm)
-    ProcFn.define(mut vm)
     ExceptionFn.define(mut vm)
+    ArrayFn.define(mut vm)
+    BindingFn.define(mut vm)
+    DataFn.define(mut vm)
+    EncodingFn.define(mut vm)
+    EnumerableFn.define(mut vm)
+    EnumeratorFn.define(mut vm)
+    EnvFn.define(mut vm)
+    ErrnoFn.define(mut vm)
+    GcFn.define(mut vm)
+    HashFn.define(mut vm)
     IoFn.define(mut vm)
+    MarshalFn.define(mut vm)
+    MatchDataFn.define(mut vm)
+    MathFn.define(mut vm)
+    MethodFn.define(mut vm)
+    NilFn.define(mut vm)
+    ObjectSpaceFn.define(mut vm)
     PatternFn.define(mut vm)
     PrimitiveFn.define(mut vm)
+    ProcFn.define(mut vm)
+    ProcessFn.define(mut vm)
+    RandomFn.define(mut vm)
+    RangeFn.define(mut vm)
+    RegexpFn.define(mut vm)
+    SetFn.define(mut vm)
+    SignalFn.define(mut vm)
+    StructFn.define(mut vm)
+    TimeFn.define(mut vm)
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
-priv const PRELUDE: [(str, str); 9] = [
+priv const PRELUDE: [(str, str); 42] = [
     ("<internal:kernel>", KERNEL_RUBY),
+    ("<internal:kernel_convert>", KERNEL_CONVERT_RUBY),
+    ("<internal:kernel_output>", KERNEL_OUTPUT_RUBY),
+    ("<internal:object>", OBJECT_RUBY),
+    ("<internal:module>", MODULE_RUBY),
     ("<internal:comparable>", COMPARABLE_RUBY),
     ("<internal:enumerable>", ENUMERABLE_RUBY),
-    ("<internal:integer>", INTEGER_RUBY),
+    ("<internal:enumerator>", ENUMERATOR_RUBY),
+    ("<internal:numeric>", NUMERIC_RUBY),
     ("<internal:array>", ARRAY_RUBY),
-    ("<internal:hash>", HASH_RUBY),
-    ("<internal:range>", RANGE_RUBY),
-    ("<internal:proc>", PROC_RUBY),
+    ("<internal:binding>", BINDING_RUBY),
+    ("<internal:complex>", COMPLEX_RUBY),
+    ("<internal:data>", DATA_RUBY),
+    ("<internal:encoding>", ENCODING_RUBY),
     ("<internal:env>", ENV_RUBY),
+    ("<internal:errno>", ERRNO_RUBY),
+    ("<internal:exception>", EXCEPTION_RUBY),
+    ("<internal:float>", FLOAT_RUBY),
+    ("<internal:gc>", GC_RUBY),
+    ("<internal:hash>", HASH_RUBY),
+    ("<internal:integer>", INTEGER_RUBY),
+    ("<internal:io>", IO_RUBY),
+    ("<internal:marshal>", MARSHAL_RUBY),
+    ("<internal:match_data>", MATCH_DATA_RUBY),
+    ("<internal:math>", MATH_RUBY),
+    ("<internal:method>", METHOD_RUBY),
+    ("<internal:nil>", NIL_RUBY),
+    ("<internal:object_space>", OBJECT_SPACE_RUBY),
+    ("<internal:pattern>", PATTERN_RUBY),
+    ("<internal:primitive>", PRIMITIVE_RUBY),
+    ("<internal:proc>", PROC_RUBY),
+    ("<internal:process>", PROCESS_RUBY),
+    ("<internal:random>", RANDOM_RUBY),
+    ("<internal:range>", RANGE_RUBY),
+    ("<internal:rational>", RATIONAL_RUBY),
+    ("<internal:regexp>", REGEXP_RUBY),
+    ("<internal:set>", SET_RUBY),
+    ("<internal:signal>", SIGNAL_RUBY),
+    ("<internal:string>", STRING_RUBY),
+    ("<internal:struct>", STRUCT_RUBY),
+    ("<internal:symbol>", SYMBOL_RUBY),
+    ("<internal:time>", TIME_RUBY),
 ]
 
 // Defining methods. `min` and `max` count the arguments, and `max` is `NONE` when there is no

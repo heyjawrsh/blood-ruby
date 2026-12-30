@@ -27,7 +27,7 @@ pub fn Vm.hash_code(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
         // 0.0 and -0.0 are eql? to themselves only, but NaN never finds itself anyway.
         .Flo(f) => return mix_code(0x666c6f, f.to_bits()),
         .Obj(id) => {
-            if vm.is_native(vm.heap.slots[id].class, Id.HASH) { return vm.builtin_hash(v, id)? }
+            if vm.is_builtin(id, Id.HASH) { return vm.builtin_hash(v, id)? }
         },
     }
     let r = vm.call(v, Id.HASH, [])?
@@ -38,6 +38,17 @@ pub fn Vm.hash_code(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind } {
             0
         },
     }
+}
+
+/// Whether `name` (`hash` or `eql?`) of object `id` is one that `builtin_hash` and `builtin_eql` know.
+/// Core classes with other data have natives of their own, and those have to be called.
+priv fn Vm.is_builtin(mut vm: Vm, id: u32, name: u32) -> bool {
+    let entry = vm.find_method(vm.heap.slots[id].class, name)
+    if !entry.found() { return false }
+    let m = vm.methods[entry.method]
+    if !(m.body is .Native(_)) { return false }
+    m.owner == Cls.KERNEL
+        || vm.heap.slots[id].body is .String(_) | .Big(_) | .Array(_) | .Hash(_) | .Range(_) | .Rational(_) | .Complex(_)
 }
 
 /// `hash` of the core classes that define it.
@@ -105,7 +116,7 @@ pub fn Vm.start_visit(mut vm: Vm, a: Val, b: Val) -> bool fails { Unwind } {
 
 priv const MAX_VISITS: u64 = 10_000
 
-pub fn Vm.end_visit(mut vm: Vm) { vm.visiting.truncate(vm.visiting.len() - 1) }
+pub fn Vm.end_visit(mut vm: Vm) { vm.visiting.truncate(vm.visiting.len().saturating_sub(1)) }
 
 /// `a == b`
 pub fn Vm.equal(mut vm: Vm, a: Val, b: Val) -> bool needs { Host } fails { Unwind } {
@@ -124,7 +135,7 @@ pub fn same_text(a: RString, b: RString) -> bool {
 pub fn Vm.eql(mut vm: Vm, a: Val, b: Val) -> bool needs { Host } fails { Unwind } {
     if a.same(b) { return true }
     let .Obj(id) = a else { return false }
-    if !vm.is_native(vm.heap.slots[id].class, Id.EQL_P) { return vm.call(a, Id.EQL_P, [b])?.truthy() }
+    if !vm.is_builtin(id, Id.EQL_P) { return vm.call(a, Id.EQL_P, [b])?.truthy() }
     vm.builtin_eql(a, b)?
 }
 

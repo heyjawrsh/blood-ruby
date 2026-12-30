@@ -1,0 +1,127 @@
+/// `Kernel` functions that print, and `Warning`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum KernelOutputFn { Print, Puts, P, Warn }
+
+pub fn KernelOutputFn.define(mut vm: Vm) {
+    vm.function("print", .KernelOutput(.Print), 0, NONE)
+    vm.function("puts", .KernelOutput(.Puts), 0, NONE)
+    vm.function("p", .KernelOutput(.P), 0, NONE)
+    vm.function_keywords("warn", .KernelOutput(.Warn), 0, NONE)
+}
+
+pub const KERNEL_OUTPUT_RUBY: str = r##"
+module Kernel
+  def printf(*args)
+    return if args.empty?
+    out = String === args[0] ? $stdout : args.shift
+    out.write(format(*args))
+    nil
+  end
+
+  def putc(char)
+    $stdout.putc(char)
+  end
+
+  # Without the line breaks that the library puts into long values.
+  def pp(*values)
+    values.each { |value| $stdout.puts(value.inspect) }
+    values.size > 1 ? values : values[0]
+  end
+
+  module_function :printf, :putc
+  private :pp
+
+  def display(out = $stdout)
+    out.write(self)
+    nil
+  end
+end
+
+class IO
+  def printf(*args)
+    write(format(*args)) unless args.empty?
+    nil
+  end
+
+  def putc(char)
+    write(String === char ? char[0] : (Primitive.to_long(char) & 255).chr)
+    char
+  end
+end
+"##
+
+pub fn KernelOutputFn.run(f: KernelOutputFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    match f {
+        .Print => {
+            let list = vm.args_from(args, 0)
+            if list.is_empty() { list.push(vm.get_global(vm.symbols.intern("$$_"))) }
+            for v in list {
+                let s = vm.to_s(v)?
+                vm.write_to(Id.STDOUT, vm.bytes_of(s))?
+            }
+            .Nil
+        },
+        .Puts => {
+            let out: Vec<u8> = []
+            if args.count == 0 { out.push('\n') }
+            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+            vm.write_to(Id.STDOUT, out)?
+            .Nil
+        },
+        .P => {
+            for v in vm.args_from(args, 0) {
+                let text = vm.inspect(v)?
+                text.push('\n')
+                vm.write_to(Id.STDOUT, text)?
+            }
+            match args.count { 0 => .Nil, 1 => first, _ => vm.new_array(vm.args_from(args, 0)) }
+        },
+        .Warn => {
+            if vm.verbose is .Nil { return .Nil }
+            let out: Vec<u8> = []
+            for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
+            vm.write_to(Id.STDERR, out)?
+            .Nil
+        },
+    }
+}
+
+/// Adds the lines `puts v` prints.
+pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unwind } {
+    let list = if vm.heap.body(v) is .String(_) { Val.Undef } else { vm.array_or_undef(v)? }
+    if vm.heap.body(list) is .Array(a) {
+        if !vm.start_visit(list, list)? {
+            out.push_str("[...]\n")
+            return
+        }
+        vm.root(list)
+        let i: u64 = 0
+        let result: Result<(), Unwind> = try {
+            while i < vm.heap.arrays[a].len() {
+                put_line(mut vm, vm.heap.arrays[a].get(i), mut out)?
+                i += 1
+            }
+        }
+        vm.end_visit()
+        result?
+        return
+    }
+    let s = vm.to_s(v)?
+    let bytes = vm.bytes_of(s)
+    out.push_bytes(bytes)
+    if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { out.push('\n') }
+}
+
+/// Writes to the object in `$stdout` or `$stderr`.
+pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Unwind } {
+    let io = vm.get_global(name)
+    if io is .Obj(id) && vm.heap.slots[id].class == Cls.IO && vm.is_native(Cls.IO, Id.WRITE) {
+        if io_target(mut vm, io) is .Int(2) { vm.write_err(bytes) } else { vm.write_out(bytes) }
+        return
+    }
+    let s = vm.new_bytes(bytes.to_vec())
+    let _ = vm.call(io, Id.WRITE, [s])?
+}

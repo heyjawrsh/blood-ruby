@@ -1,0 +1,70 @@
+/// `Encoding`, for the encodings of `ruby.text`. The objects and the way to them are here, the rest of
+/// the class is still to be written.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum EncodingFn { Name, Inspect, Find, External }
+
+pub fn EncodingFn.define(mut vm: Vm) {
+    let c = Cls.ENCODING
+    vm.def(c, "name", .Encoding(.Name), 0, 0)
+    vm.def(c, "to_s", .Encoding(.Name), 0, 0)
+    vm.def(c, "inspect", .Encoding(.Inspect), 0, 0)
+    vm.def_single(c, "find", .Encoding(.Find), 1, 1)
+    vm.def_single(c, "default_external", .Encoding(.External), 0, 0)
+    // In the order of `encoding_number`.
+    for names in [["UTF_8", "CP65001", ""], ["US_ASCII", "ASCII", "ANSI_X3_4_1968"], ["ASCII_8BIT", "BINARY", ""]] {
+        let e = vm.heap.new_object(c)
+        vm.ivar_set(e, vm.symbols.intern("number"), .Int(vm.encodings.len().to_i64()))
+        vm.heap.freeze(e)
+        vm.encodings.push(e)
+        for name in names { if name != "" { vm.set_const(c, vm.symbols.intern(name), e) } }
+    }
+}
+
+pub const ENCODING_RUBY: str = ""
+
+pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let encoding = vm.encoding_of(vm.recv(args)) ?? .Binary
+    match f {
+        .Name => vm.new_ascii(std.bytes.of_str(encoding_name(encoding))),
+        .Inspect => vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}>")),
+        .Find => vm.encoding_val(vm.to_encoding(vm.arg(args, 0))?),
+        .External => vm.encoding_val(.Utf8),
+    }
+}
+
+/// The name of an encoding. Messages have `encoding.label()` instead.
+pub fn encoding_name(encoding: ruby.text.Encoding) -> str {
+    match encoding { .Utf8 => "UTF-8", .UsAscii => "US-ASCII", .Binary => "ASCII-8BIT" }
+}
+
+/// The `Encoding` object of an encoding.
+pub fn Vm.encoding_val(vm: Vm, encoding: ruby.text.Encoding) -> Val {
+    vm.encodings[match encoding { .Utf8 => 0u64, .UsAscii => 1, .Binary => 2 }]
+}
+
+/// The encoding that an `Encoding` object stands for.
+pub fn Vm.encoding_of(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
+    if !vm.is_a(v, Cls.ENCODING) { return .None }
+    match vm.ivar_get(v, vm.symbols.intern("number")) {
+        .Int(0) => .Some(.Utf8),
+        .Int(1) => .Some(.UsAscii),
+        .Int(2) => .Some(.Binary),
+        _ => .None,
+    }
+}
+
+/// An encoding argument: an `Encoding` or the name of one, in any case.
+pub fn Vm.to_encoding(mut vm: Vm, v: Val) -> ruby.text.Encoding needs { Host } fails { Unwind } {
+    if vm.encoding_of(v) is .Some(e) { return e }
+    let name = std.text.from_utf8_lossy(vm.bytes_of(vm.to_str(v)?))
+    let small: Vec<u8> = []
+    for b in std.bytes.of_str(name) { small.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    match std.text.from_utf8_lossy(small) {
+        "utf-8" | "cp65001" | "locale" | "external" | "filesystem" => .Utf8,
+        "us-ascii" | "ascii" | "ansi_x3.4-1968" | "646" => .UsAscii,
+        "ascii-8bit" | "binary" => .Binary,
+        _ => fail vm.raise(Cls.ARGUMENT_ERROR, "unknown encoding name - $name"),
+    }
+}

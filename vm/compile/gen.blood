@@ -295,6 +295,7 @@ pub fn Gen.finish(mut g: Gen, mut vm: Vm) -> u32 {
             .JumpIfNil(l) => .JumpIfNil(target(unit.labels, start, l)),
             .JumpIfUndef(l) => .JumpIfUndef(target(unit.labels, start, l)),
             .Given { slot, to } => .Given { slot, to: target(unit.labels, start, to) },
+            .Once { literal, to } => .Once { literal, to: target(unit.labels, start, to) },
             .At(d) => .At(d + locals),
             .Cut(d) => .Cut(d + locals),
             .Trim(d) => .Trim(d + locals),

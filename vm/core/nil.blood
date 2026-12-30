@@ -1,0 +1,49 @@
+/// `NilClass`, `TrueClass` and `FalseClass`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum NilFn { Inspect, ToS, ToA, ToH, ToI, ToF, And, Or, Xor, Same, Match }
+
+pub fn NilFn.define(mut vm: Vm) {
+    let c = Cls.NIL_CLASS
+    vm.def(c, "inspect", .Nil(.Inspect), 0, 0)
+    vm.def(c, "to_a", .Nil(.ToA), 0, 0)
+    vm.def(c, "to_h", .Nil(.ToH), 0, 0)
+    vm.def(c, "to_i", .Nil(.ToI), 0, 0)
+    vm.def(c, "to_f", .Nil(.ToF), 0, 0)
+    vm.def(c, "=~", .Nil(.Match), 1, 1)
+    for class in [c, Cls.TRUE_CLASS, Cls.FALSE_CLASS] {
+        vm.def(class, "to_s", .Nil(.ToS), 0, 0)
+        vm.def(class, "&", .Nil(.And), 1, 1)
+        vm.def(class, "|", .Nil(.Or), 1, 1)
+        vm.def(class, "^", .Nil(.Xor), 1, 1)
+        vm.def(class, "===", .Nil(.Same), 1, 1)
+        vm.def(class, "==", .Nil(.Same), 1, 1)
+    }
+    vm.def_alias(Cls.TRUE_CLASS, "inspect", "to_s")
+    vm.def_alias(Cls.FALSE_CLASS, "inspect", "to_s")
+}
+
+pub const NIL_RUBY: str = ""
+
+pub fn NilFn.run(f: NilFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Inspect => vm.new_str("nil"),
+        .ToS => {
+            let s = vm.to_s(me)?
+            vm.heap.freeze(s)
+            s
+        },
+        .ToA => vm.new_array([]),
+        .ToH => vm.new_hash(),
+        .ToI => .Int(0),
+        .ToF => .Flo(0.0),
+        .And => Val.bool(me.truthy() && first.truthy()),
+        .Or => Val.bool(me.truthy() || first.truthy()),
+        .Xor => Val.bool(me.truthy() != first.truthy()),
+        .Same => Val.bool(me.same(first)),
+        .Match => .Nil,
+    }
+}

@@ -1,0 +1,16 @@
+/// `GC`. Still to be written. `vm.request_collection()` starts a collection.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum GcFn { Todo }
+
+pub fn GcFn.define(mut vm: Vm) {}
+
+pub const GC_RUBY: str = ""
+
+pub fn GcFn.run(f: GcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

@@ -1,0 +1,14 @@
+/// `SystemCallError` and `Errno`: pairs of a program and the output CRuby 4.1.0 gives.
+namespace ruby.cli
+
+test "system errors know their number, class and text" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print Errno::ENOENT.new.message, Errno::ENOENT.new('x', 'f').message, Errno::ENOENT::Errno, Errno::ENOENT.new.errno", "No such file or directoryNo such file or directory @ f - x22"),
+            ("print SystemCallError.new('d', 13).inspect, SystemCallError.new('q', 9999).message, SystemCallError.new('u').errno.inspect", "#<Errno::EACCES: Permission denied - d>Unknown error: 9999 - qnil"),
+            ("begin; raise SystemCallError.new('x', 2); rescue Errno::EACCES; print 1; rescue Errno::ENOENT; print 2; end", "2"),
+            ("print Errno::EWOULDBLOCK, Errno::EADV, Errno.constants.size, SystemCallError === Errno::EPERM.new", "Errno::EAGAINErrno::NOERROR158true"),
+            ("begin; rand(1.0..Float::INFINITY); rescue Errno::EDOM => e; print e.message; end", "Numerical argument out of domain"),
+        ])?
+    }
+}

@@ -1,0 +1,63 @@
+/// `Symbol`. Most methods do what those of the name as a string do.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum SymbolFn { Match, ToS, Name, Inspect, ToSym, ToProc, Length, Compare, Equal, Aref, Succ, Upcase, Downcase, Capitalize, IsEmpty, Hash, StartWith, EndWith }
+
+pub fn SymbolFn.define(mut vm: Vm) {
+    let c = Cls.SYMBOL
+    vm.def(c, "to_s", .Symbol(.ToS), 0, 0)
+    vm.def(c, "id2name", .Symbol(.ToS), 0, 0)
+    vm.def(c, "name", .Symbol(.Name), 0, 0)
+    vm.def(c, "inspect", .Symbol(.Inspect), 0, 0)
+    vm.def(c, "to_sym", .Symbol(.ToSym), 0, 0)
+    vm.def(c, "to_proc", .Symbol(.ToProc), 0, 0)
+    vm.def(c, "length", .Symbol(.Length), 0, 0)
+    vm.def(c, "size", .Symbol(.Length), 0, 0)
+    vm.def(c, "<=>", .Symbol(.Compare), 1, 1)
+    vm.def(c, "==", .Symbol(.Equal), 1, 1)
+    vm.def(c, "===", .Symbol(.Equal), 1, 1)
+    vm.def(c, "=~", .Symbol(.Match), 1, 1)
+    vm.def(c, "[]", .Symbol(.Aref), 1, 2)
+    vm.def(c, "succ", .Symbol(.Succ), 0, 0)
+    vm.def(c, "upcase", .Symbol(.Upcase), 0, 0)
+    vm.def(c, "downcase", .Symbol(.Downcase), 0, 0)
+    vm.def(c, "capitalize", .Symbol(.Capitalize), 0, 0)
+    vm.def(c, "empty?", .Symbol(.IsEmpty), 0, 0)
+    vm.def(c, "hash", .Symbol(.Hash), 0, 0)
+    vm.def(c, "start_with?", .Symbol(.StartWith), 0, NONE)
+    vm.def(c, "end_with?", .Symbol(.EndWith), 0, NONE)
+}
+
+pub const SYMBOL_RUBY: str = ""
+
+pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let id = if me is .Sym(id) { id } else { 0 }
+    let other = vm.arg(args, 0)
+    match f {
+        .ToS | .Name => {
+            // Frozen since 4.1.
+            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
+            vm.heap.freeze(s)
+            s
+        },
+        .Inspect => vm.new_bytes(inspect_symbol(vm.symbols.name(id))),
+        .ToSym => me,
+        .ToProc => vm.block_val(vm.to_block(me)?),
+        .Compare => if other is .Sym(o) { order_value(.Some(std.bytes.cmp(vm.symbols.name(id), vm.symbols.name(o)))) } else { .Nil },
+        .Equal => Val.bool(me.same(other)),
+        .Hash => .Int((symbol_code(id) >> 2).to_i64()),
+        .Match | .Length | .Aref | .Succ | .Upcase | .Downcase | .Capitalize | .IsEmpty | .StartWith | .EndWith => {
+            // The same as for the string of the name.
+            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
+            vm.ex.stack[args.at] = s
+            let same: StringFn = match f {
+                .Match => .Match, .Length => .Length, .Aref => .Aref, .Succ => .Succ, .Upcase => .Upcase, .Downcase => .Downcase, .Capitalize => .Capitalize,
+                .IsEmpty => .IsEmpty, .StartWith => .StartWith, _ => .EndWith,
+            }
+            let r = same.run(mut vm, args)?
+            if f is .Succ | .Upcase | .Downcase | .Capitalize { .Sym(vm.symbols.intern(vm.bytes_of(r))) } else { r }
+        },
+    }
+}

@@ -1,0 +1,11 @@
+/// `Encoding`: pairs of a program and the output CRuby 4.1.0 gives.
+namespace ruby.cli
+
+test "strings have an encoding object" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print 'é'.encoding, 'a'.b.encoding.inspect, 1.to_s.encoding.name, 'a'.encoding.equal?(Encoding::UTF_8)", "UTF-8#<Encoding:BINARY (ASCII-8BIT)>US-ASCIItrue"),
+            ("print Encoding.find('Binary').name, 'é'.dup.force_encoding('ascii').size; begin; Encoding.find('zz'); rescue ArgumentError => e; print e.message; end", "ASCII-8BIT2unknown encoding name - zz"),
+        ])?
+    }
+}

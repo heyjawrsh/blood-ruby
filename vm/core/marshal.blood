@@ -1,0 +1,16 @@
+/// `Marshal`. Still to be written.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum MarshalFn { Todo }
+
+pub fn MarshalFn.define(mut vm: Vm) {}
+
+pub const MARSHAL_RUBY: str = ""
+
+pub fn MarshalFn.run(f: MarshalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

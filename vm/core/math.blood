@@ -1,0 +1,16 @@
+/// `Math`. Still to be written. `Host.math` has the functions of the C library.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum MathFn { Todo }
+
+pub fn MathFn.define(mut vm: Vm) {}
+
+pub const MATH_RUBY: str = ""
+
+pub fn MathFn.run(f: MathFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

@@ -8,7 +8,7 @@ Package {
         symbols: [
             "pow", "cbrt", "exp", "log", "log1p", "log2", "log10", "expm1", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh"
             "tanh", "asinh", "acosh", "atanh", "hypot", "erf", "erfc", "tgamma", "lgamma"
-            "getpid", "getppid"
+            "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "clock", "localtime_r", "strftime"
         ]
     }
 }

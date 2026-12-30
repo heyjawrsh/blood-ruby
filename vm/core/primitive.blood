@@ -3,7 +3,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum PrimitiveFn { ToLong, ToInt, ToArray, ToString, ToHash, ToSymbol, CheckFrozen, Order, DefaultInspect, TypeName }
+pub enum PrimitiveFn { ToLong, ToInt, ToArray, ToString, ToHash, ToSymbol, CheckFrozen, Order, DefaultInspect, TypeName, StartVisit, EndVisit }
 
 pub fn PrimitiveFn.define(mut vm: Vm) {
     // An integer argument that has to fit 64 bits, such as a count or an index.
@@ -21,9 +21,15 @@ pub fn PrimitiveFn.define(mut vm: Vm) {
     vm.def_primitive("order", .Primitive(.Order))
     // How messages name the type of a value: `nil`, `true`, `false` or its class.
     vm.def_primitive("type_name", .Primitive(.TypeName))
+    // `Primitive.start_visit(a, b)` before looking into both, `Primitive.end_visit(nil)` after, in an
+    // `ensure`. False when they are being looked into already: then `end_visit` must not run.
+    vm.def_primitive("start_visit", .Primitive(.StartVisit))
+    vm.def_primitive("end_visit", .Primitive(.EndVisit))
     // What `inspect` gives unless redefined.
     vm.def_primitive("default_inspect", .Primitive(.DefaultInspect))
 }
+
+pub const PRIMITIVE_RUBY: str = ""
 
 pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -42,6 +48,11 @@ pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .TypeName => {
             let name = vm.type_text(me)
             vm.new_str(name)
+        },
+        .StartVisit => Val.bool(vm.start_visit(me, vm.arg(args, 0))?),
+        .EndVisit => {
+            vm.end_visit()
+            .Nil
         },
         .DefaultInspect => vm.new_bytes(vm.any_to_s(me)),
     }

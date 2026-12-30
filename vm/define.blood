@@ -307,6 +307,8 @@ pub fn Vm.get_global(mut vm: Vm, name: u32) -> Val {
             let e = vm.current_error()
             if e is .Nil { .Nil } else { vm.backtrace_of(e) }
         },
+        Id.LAST_MATCH => vm.last_match(),
+        Id.MATCHED | Id.PRE_MATCH | Id.POST_MATCH | Id.LAST_GROUP => vm.match_global(id),
         _ => vm.globals.get_cloned(id) ?? .Nil,
     }
 }
@@ -318,6 +320,13 @@ pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unw
             if !(val is .Nil) && !(vm.heap.body(val) is .Exception(_)) { fail vm.raise(Cls.TYPE_ERROR, "assigning non-exception to $$!") }
             let top = vm.ex.frames.len() - 1
             vm.ex.frames[top].err = val
+        },
+        Id.LAST_MATCH => {
+            if !(val is .Nil) && vm.match_count(val) == 0 {
+                let class = vm.type_text(val)
+                fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected MatchData)")
+            }
+            vm.set_match(val)
         },
         Id.STDOUT | Id.STDERR => {
             if !vm.responds(val, Id.WRITE)? {
@@ -366,7 +375,8 @@ pub fn Vm.defined(mut vm: Vm, what: DefinedKind, name: u32) -> bool {
     let scope = vm.ex.frames[top].scope
     match what {
         .Ivar => !(vm.ivar_get(vm.frame_self(), name) is .Undef),
-        .Global => vm.global_aliases.contains(name) || vm.globals.contains(name) || name == Id.ERRINFO || name == Id.ERRAT,
+        .Global => vm.global_aliases.contains(name) || vm.globals.contains(name)
+            || name == Id.ERRINFO || name == Id.ERRAT || name == Id.LAST_MATCH,
         .Cvar => vm.cvar_owner(vm.cvar_base(scope), name) is .Some(_),
         .Const => vm.find_scoped_const(scope, name) is .Some(_),
         .Yield => !(vm.method_block() is .None),

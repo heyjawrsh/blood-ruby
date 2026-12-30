@@ -1,0 +1,16 @@
+/// `ObjectSpace` with `WeakMap` and `WeakKeyMap`. Still to be written.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum ObjectSpaceFn { Todo }
+
+pub fn ObjectSpaceFn.define(mut vm: Vm) {}
+
+pub const OBJECT_SPACE_RUBY: str = ""
+
+pub fn ObjectSpaceFn.run(f: ObjectSpaceFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

@@ -1,0 +1,271 @@
+/// `Regexp`. Compiling, searching and `$~` are in `vm/regexp.blood`; this has the methods. The basics
+/// are here, the rest of the class is still to be written.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum RegexpFn { Initialize, Match, CaseEq, MatchM, IsMatch, Source, Options, ToS, Inspect, Equal, Hash, LastMatch, Escape }
+
+pub fn RegexpFn.define(mut vm: Vm) {
+    let c = Cls.REGEXP
+    vm.def_single(c, "compile", .Class(.New), 0, NONE)
+    vm.def_single(c, "last_match", .Regexp(.LastMatch), 0, 1)
+    vm.def_single(c, "escape", .Regexp(.Escape), 1, 1)
+    vm.def_single(c, "quote", .Regexp(.Escape), 1, 1)
+    vm.def_private(c, "initialize", .Regexp(.Initialize), 1, 2)
+    vm.def(c, "=~", .Regexp(.Match), 1, 1)
+    vm.def(c, "===", .Regexp(.CaseEq), 1, 1)
+    vm.def(c, "match", .Regexp(.MatchM), 1, 2)
+    vm.def(c, "match?", .Regexp(.IsMatch), 1, 2)
+    vm.def(c, "source", .Regexp(.Source), 0, 0)
+    vm.def(c, "options", .Regexp(.Options), 0, 0)
+    vm.def(c, "to_s", .Regexp(.ToS), 0, 0)
+    vm.def(c, "inspect", .Regexp(.Inspect), 0, 0)
+    vm.def(c, "==", .Regexp(.Equal), 1, 1)
+    vm.def(c, "eql?", .Regexp(.Equal), 1, 1)
+    vm.def(c, "hash", .Regexp(.Hash), 0, 0)
+    let bits: [(str, i64); 5] = [("IGNORECASE", 1), ("EXTENDED", 2), ("MULTILINE", 4), ("FIXEDENCODING", 16), ("NOENCODING", 32)]
+    for (name, bit) in bits { vm.set_const(c, vm.symbols.intern(name), .Int(bit)) }
+}
+
+pub const REGEXP_RUBY: str = ""
+
+pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let other = vm.arg(args, 0)
+    match f {
+        .Initialize => {
+            vm.check_frozen(me)?
+            if vm.is_regexp(me) { fail vm.raise(Cls.TYPE_ERROR, "already initialized regexp") }
+            let source: Vec<u8> = []
+            let options = ruby.regex.Options {}
+            let encoding: ruby.text.Encoding = .Utf8
+            let from = vm.data_at(other)
+            if from != NONE && vm.heap.data[from] is .Regexp(r) {
+                source = r.source.clone()
+                options = r.options
+                encoding = text_encoding(r.encoding)
+                if args.count > 1 { vm.warn("flags ignored") }
+            } else {
+                if args.count > 1 { options = regexp_options(mut vm, vm.arg(args, 1))? }
+                if vm.heap.body(vm.to_str(other)?) is .String(s) {
+                    source = vm.heap.strings[s].bytes.clone()
+                    encoding = vm.heap.strings[s].encoding
+                }
+            }
+            let re = vm.compile_regexp(source, options, encoding)?
+            vm.set_data(me, .Regexp(re))
+            if vm.class_of(me) == Cls.REGEXP { vm.heap.freeze(me) }
+            .Nil
+        },
+        .Match => {
+            let str = regexp_operand(mut vm, other)?
+            if str is .Nil {
+                vm.set_match(.Nil)
+                return .Nil
+            }
+            let m = vm.search_match(me, vm.subject(str), 0, .Forward)?
+            let .Some((at, _)) = vm.match_group(m, 0) else { return .Nil }
+            if vm.heap.body(str) is .String(s) { .Int(vm.heap.strings[s].chars_before(at).to_i64()) } else { .Nil }
+        },
+        .CaseEq => {
+            let str = if other is .Nil { Val.Undef } else if other is .Sym(_) { regexp_operand(mut vm, other)? } else { vm.string_or_undef(other)? }
+            if str is .Undef {
+                vm.set_match(.Nil)
+                return .False
+            }
+            Val.bool(!(vm.search_match(me, vm.subject(str), 0, .Forward)? is .Nil))
+        },
+        .MatchM | .IsMatch => {
+            vm.check_regexp(me)?
+            let position = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
+            let str = regexp_operand(mut vm, other)?
+            let from: Option<u64> = .None
+            if vm.heap.body(str) is .String(s) {
+                let count = vm.heap.strings[s].char_count().to_i64()
+                if position < 0 { position += count }
+                if position >= 0 && position <= count { from = .Some(vm.heap.strings[s].byte_at(position.to_u64())) }
+            }
+            if f is .IsMatch {
+                let .Some(start) = from else { return .False }
+                return Val.bool(vm.search(me, vm.subject(str), start, .Forward)?)
+            }
+            let .Some(start) = from else {
+                vm.set_match(.Nil)
+                return .Nil
+            }
+            let m = vm.search_match(me, vm.subject(str), start, .Forward)?
+            if m is .Nil || args.block is .None { return m }
+            vm.then_block(args, args.block, [m], false, .None, .Undef, NONE)?
+        },
+        .LastMatch => {
+            let m = vm.last_match()
+            if args.count == 0 || m is .Nil { return m }
+            let i = match_index(mut vm, m, other)?
+            if i is .Some(n) { vm.match_text(m, n) } else { .Nil }
+        },
+        .Escape => {
+            let str = regexp_operand(mut vm, other)?
+            if str is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
+            vm.quote_regexp(str)
+        },
+        .Source | .Options | .ToS | .Inspect | .Hash => {
+            vm.check_regexp(me)?
+            let at = vm.data_at(me)
+            let .Regexp(r) = vm.heap.data[at] else { return .Nil }
+            let encoding = text_encoding(r.encoding)
+            match f {
+                .Source => {
+                    let v = vm.heap.new_string(Cls.STRING, RString { bytes: r.source.clone(), encoding })
+                    vm.heap.freeze(v)
+                    v
+                },
+                .Options => .Int(option_bits(r)),
+                .ToS => {
+                    let bytes = regexp_to_s(r)
+                    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+                },
+                .Hash => {
+                    let code: u64 = option_bits(r).to_u64()
+                    for b in r.source { code = mix_code(code, b.to_u64()) }
+                    .Int((code >> 2).to_i64())
+                },
+                _ => {
+                    let bytes: Vec<u8> = ['/']
+                    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding))
+                    bytes.push('/')
+                    bytes.push_bytes(option_letters(r.options))
+                    if r.options.no_encoding { bytes.push('n') }
+                    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+                },
+            }
+        },
+        .Equal => {
+            if !vm.is_regexp(me) || !vm.is_regexp(other) { return Val.bool(me.same(other)) }
+            if vm.heap.data[vm.data_at(me)] is .Regexp(a) && vm.heap.data[vm.data_at(other)] is .Regexp(b) {
+                return Val.bool(option_bits(a) == option_bits(b) && a.encoding == b.encoding && std.bytes.eq(a.source, b.source))
+            }
+            .False
+        },
+    }
+}
+
+/// The string to match: `nil` stays, a symbol gives its name.
+pub fn regexp_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if v is .Nil { return v }
+    if v is .Sym(name) { return vm.new_ascii(vm.symbols.name(name).to_vec()) }
+    vm.to_str(v)?
+}
+
+/// The second argument of `Regexp.new`.
+priv fn regexp_options(mut vm: Vm, v: Val) -> ruby.regex.Options fails { Unwind } {
+    let options = ruby.regex.Options {}
+    if v is .Int(bits) {
+        options.ignore_case = bits & 1 != 0
+        options.extended = bits & 2 != 0
+        options.multiline = bits & 4 != 0
+        options.fixed_encoding = bits & 16 != 0
+        options.no_encoding = bits & 32 != 0
+        return options
+    }
+    if vm.heap.body(v) is .String(s) {
+        for c in vm.heap.strings[s].bytes {
+            match c {
+                'i' => options.ignore_case = true,
+                'x' => options.extended = true,
+                'm' => options.multiline = true,
+                _ => {
+                    let text = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+                    fail vm.raise(Cls.ARGUMENT_ERROR, "unknown regexp option: $text")
+                },
+            }
+        }
+        return options
+    }
+    options.ignore_case = v.truthy()
+    options
+}
+
+/// What `options` gives.
+priv fn option_bits(r: ruby.regex.Regex) -> i64 {
+    let bits: i64 = 0
+    if r.options.ignore_case { bits += 1 }
+    if r.options.extended { bits += 2 }
+    if r.options.multiline { bits += 4 }
+    if r.fixed { bits += 16 }
+    if r.options.no_encoding { bits += 32 }
+    bits
+}
+
+/// `(?-mix:source)`. Options that the source sets for all of itself come out to the front.
+priv fn regexp_to_s(r: ruby.regex.Regex) -> Vec<u8> {
+    let options = r.options
+    let source = r.source.view_of()
+    let from: u64 = 0
+    let to = source.len()
+    // `(?i)` in front sets options for the rest, and there can be several.
+    while to - from >= 4 && source[from] == '(' && source[from + 1] == '?' {
+        let at = from + 2
+        let on = true
+        while at < to {
+            match source[at] {
+                '-' if on => on = false,
+                'i' => options.ignore_case = on,
+                'x' => options.extended = on,
+                'm' => options.multiline = on,
+                _ => break,
+            }
+            at += 1
+        }
+        if at < to && source[at] == ')' {
+            from = at + 1
+            continue
+        }
+        // `(?i:...)` only when the group is the whole pattern: its inside has to be a pattern too.
+        let whole = false
+        if at < to && source[at] == ':' && source[to - 1] == ')' {
+            whole = (try ruby.regex.Regex.compile(source[at + 1..to - 1], options, r.encoding)).ok() is .Some(_)
+        }
+        if whole {
+            from = at + 1
+            to -= 1
+        } else {
+            options = r.options
+            from = 0
+            to = source.len()
+        }
+        break
+    }
+    let out: Vec<u8> = b"(?"
+    out.push_bytes(option_letters(options))
+    let off = ruby.regex.Options { ignore_case: !options.ignore_case, multiline: !options.multiline, extended: !options.extended }
+    let letters = option_letters(off)
+    if !letters.is_empty() {
+        out.push('-')
+        out.push_bytes(letters)
+    }
+    out.push(':')
+    out.push_bytes(ruby.regex.Regex.escape_source(source[from..to], r.encoding))
+    out.push(')')
+    out
+}
+
+/// A string as the source of a pattern that matches just it.
+pub fn Vm.quote_regexp(mut vm: Vm, str: Val) -> Val {
+    let .String(s) = vm.heap.body(str) else { return str }
+    let bytes: Vec<u8> = []
+    for c in vm.heap.strings[s].bytes {
+        let letter: u8 = match c {
+            '\t' => 't',
+            '\n' => 'n',
+            '\r' => 'r',
+            12 => 'f',
+            11 => 'v',
+            '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' | ' ' => c,
+            _ => 0,
+        }
+        if letter != 0 { bytes.push('\\') }
+        bytes.push(if letter == 0 { c } else { letter })
+    }
+    let encoding = if ruby.text.is_ascii(bytes) { ruby.text.Encoding.UsAscii } else { vm.heap.strings[s].encoding }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}

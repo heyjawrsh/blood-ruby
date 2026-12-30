@@ -108,6 +108,8 @@ pub fn RandomFn.define(mut vm: Vm) {
     vm.function("rand", .Random(.KernelRand), 0, 1)
 }
 
+pub const RANDOM_RUBY: str = ""
+
 pub fn RandomFn.run(f: RandomFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
@@ -273,7 +275,7 @@ priv fn random_below(mut vm: Vm, from: Val, most: Val) -> Val needs { Host } fai
         return v
     }
     if most is .Flo(f) {
-        if !f.is_finite() { fail vm.raise(Cls.ARGUMENT_ERROR, OUT_OF_DOMAIN) }
+        if !f.is_finite() { fail vm.system_error("EDOM", "") }
         if f < 0.0 { fail invalid_limit(mut vm, most)? }
         return .Flo(random_unit(mut vm, from, false) * (if f > 0.0 { f } else { 1.0 }))
     }
@@ -283,12 +285,9 @@ priv fn random_below(mut vm: Vm, from: Val, most: Val) -> Val needs { Host } fai
     random_integer(mut vm, from, vm.int_arith(.Sub, n, .Int(1))?)
 }
 
-// `Errno::EDOM` in CRuby. There are no `Errno` classes yet.
-priv const OUT_OF_DOMAIN: str = "Numerical argument out of domain"
-
 /// A number in a range of numbers, or `nil` when there is none.
 priv fn random_in(mut vm: Vm, from: Val, range: RRange) -> Val fails { Unwind } {
-    if !vm.is_real(range.first) || !vm.is_real(range.last) { fail vm.raise(Cls.ARGUMENT_ERROR, OUT_OF_DOMAIN) }
+    if !vm.is_real(range.first) || !vm.is_real(range.last) { fail vm.system_error("EDOM", "") }
     if vm.is_integer(range.first) && vm.is_integer(range.last) {
         let most = vm.int_arith(.Sub, range.last, range.first)?
         if range.exclusive { most = vm.int_arith(.Sub, most, .Int(1))? }
@@ -296,7 +295,15 @@ priv fn random_in(mut vm: Vm, from: Val, range: RRange) -> Val fails { Unwind } 
         return vm.int_arith(.Add, range.first, random_integer(mut vm, from, most))?
     }
     let low = vm.real_to_float(range.first)
-    let width = vm.real_to_float(range.last) - low
+    let high = vm.real_to_float(range.last)
+    if !low.is_finite() || !high.is_finite() { fail vm.system_error("EDOM", "") }
+    let width = high - low
+    if !width.is_finite() {
+        // Too wide for a float: at half the size, from the middle.
+        if low > high { return .Nil }
+        let half = high / 2.0 - low / 2.0
+        return .Flo((random_unit(mut vm, from, !range.exclusive) - 0.5) * half * 2.0 + (high / 2.0 + low / 2.0))
+    }
     if width < 0.0 || (width == 0.0 && range.exclusive) { return .Nil }
     .Flo(low + random_unit(mut vm, from, !range.exclusive) * width)
 }

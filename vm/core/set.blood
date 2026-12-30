@@ -1,0 +1,16 @@
+/// `Set`, which is part of the core since 4.0. Still to be written.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum SetFn { Todo }
+
+pub fn SetFn.define(mut vm: Vm) {}
+
+pub const SET_RUBY: str = ""
+
+pub fn SetFn.run(f: SetFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

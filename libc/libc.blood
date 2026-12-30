@@ -30,4 +30,36 @@ pub shareable extern service Native {
     fn lgamma(x: f64) -> f64 = "lgamma"
     fn getpid() -> i32 = "getpid"
     fn getppid() -> i32 = "getppid"
+    fn getuid() -> u32 = "getuid"
+    fn geteuid() -> u32 = "geteuid"
+    fn getgid() -> u32 = "getgid"
+    fn getegid() -> u32 = "getegid"
+    /// Processor time in units of `CLOCKS_PER_SEC`, which POSIX sets to a million.
+    fn clock() -> i64 = "clock"
+    fn localtime_r(mut seconds: i64, mut tm: Tm) -> i64 = "localtime_r"
+    /// `format` is the C string itself, up to seven bytes of it.
+    fn strftime(mut out: ShortText, max: u64, mut format: i64, mut tm: Tm) -> u64 = "strftime"
+}
+
+/// `struct tm`, as words.
+@derive(Copy)
+@repr(C)
+pub struct Tm { words: [i64; 7] }
+
+@derive(Copy)
+@repr(C)
+pub struct ShortText { words: [i64; 8] }
+
+/// The name of the local time zone at a time in seconds since 1970. Empty when there is none.
+pub fn zone_name(seconds: i64) -> Vec<u8> needs { Native } {
+    let at = seconds
+    let tm = Tm { words: [0; 7] }
+    if Native.localtime_r(mut at, mut tm) == 0 { return [] }
+    let out = ShortText { words: [0; 8] }
+    // "%Z"
+    let format: i64 = 0x5a25
+    let size = Native.strftime(mut out, 64, mut format, mut tm)
+    let name: Vec<u8> = []
+    for i in 0..size { name.push(((out.words[i / 8] >> ((i % 8) * 8).to_i64()) & 255).to_u8()) }
+    name
 }

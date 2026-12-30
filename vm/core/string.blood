@@ -1,4 +1,4 @@
-/// `String` and `Symbol`: the most used methods. Positions count characters in UTF-8 strings and
+/// `String`: the most used methods. Positions count characters in UTF-8 strings and
 /// bytes in others.
 namespace ruby.vm
 
@@ -8,6 +8,7 @@ pub enum StringFn {
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
     Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Oct, Encoding, Tr
     IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
+    ForceEncoding, B
 }
 
 pub fn StringFn.define(mut vm: Vm) {
@@ -77,8 +78,13 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def(c, "getbyte", .String(.Getbyte), 1, 1)
     vm.def(c, "prepend", .String(.Prepend), 0, NONE)
     vm.def(c, "clear", .String(.Clear), 0, 0)
+    vm.def(c, "encoding", .String(.Encoding), 0, 0)
+    vm.def(c, "force_encoding", .String(.ForceEncoding), 1, 1)
+    vm.def(c, "b", .String(.B), 0, 0)
     vm.def_primitive("string_all_digits", .String(.AllDigits))
 }
+
+pub const STRING_RUBY: str = ""
 
 pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -330,7 +336,14 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.heap.strings[s].bytes.clear()
             me
         },
-        .ToC | .ToR | .Encoding | .Tr | .Insert | .Delete | .Squeeze | .Count | .Sub | .Gsub => {
+        .Encoding => vm.encoding_val(vm.heap.strings[s].encoding),
+        .ForceEncoding => {
+            vm.check_frozen(me)?
+            vm.heap.strings[s].encoding = vm.to_encoding(other)?
+            me
+        },
+        .B => vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: .Binary }),
+        .ToC | .ToR | .Tr | .Insert | .Delete | .Squeeze | .Count | .Sub | .Gsub => {
             fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "this String method is not supported yet")
         },
     }
@@ -537,63 +550,3 @@ pub fn string_succ(from: [u8]) -> Vec<u8> {
 }
 
 priv fn alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
-
-// Symbol.
-
-@derive(Copy)
-pub enum SymbolFn { ToS, Name, Inspect, ToSym, ToProc, Length, Compare, Equal, Aref, Succ, Upcase, Downcase, Capitalize, IsEmpty, Hash, StartWith, EndWith }
-
-pub fn SymbolFn.define(mut vm: Vm) {
-    let c = Cls.SYMBOL
-    vm.def(c, "to_s", .Symbol(.ToS), 0, 0)
-    vm.def(c, "id2name", .Symbol(.ToS), 0, 0)
-    vm.def(c, "name", .Symbol(.Name), 0, 0)
-    vm.def(c, "inspect", .Symbol(.Inspect), 0, 0)
-    vm.def(c, "to_sym", .Symbol(.ToSym), 0, 0)
-    vm.def(c, "to_proc", .Symbol(.ToProc), 0, 0)
-    vm.def(c, "length", .Symbol(.Length), 0, 0)
-    vm.def(c, "size", .Symbol(.Length), 0, 0)
-    vm.def(c, "<=>", .Symbol(.Compare), 1, 1)
-    vm.def(c, "==", .Symbol(.Equal), 1, 1)
-    vm.def(c, "===", .Symbol(.Equal), 1, 1)
-    vm.def(c, "[]", .Symbol(.Aref), 1, 2)
-    vm.def(c, "succ", .Symbol(.Succ), 0, 0)
-    vm.def(c, "upcase", .Symbol(.Upcase), 0, 0)
-    vm.def(c, "downcase", .Symbol(.Downcase), 0, 0)
-    vm.def(c, "capitalize", .Symbol(.Capitalize), 0, 0)
-    vm.def(c, "empty?", .Symbol(.IsEmpty), 0, 0)
-    vm.def(c, "hash", .Symbol(.Hash), 0, 0)
-    vm.def(c, "start_with?", .Symbol(.StartWith), 0, NONE)
-    vm.def(c, "end_with?", .Symbol(.EndWith), 0, NONE)
-}
-
-pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    let me = vm.recv(args)
-    let id = if me is .Sym(id) { id } else { 0 }
-    let other = vm.arg(args, 0)
-    match f {
-        .ToS | .Name => {
-            // Frozen since 4.1.
-            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
-            vm.heap.freeze(s)
-            s
-        },
-        .Inspect => vm.new_bytes(inspect_symbol(vm.symbols.name(id))),
-        .ToSym => me,
-        .ToProc => vm.block_val(vm.to_block(me)?),
-        .Compare => if other is .Sym(o) { order_value(.Some(std.bytes.cmp(vm.symbols.name(id), vm.symbols.name(o)))) } else { .Nil },
-        .Equal => Val.bool(me.same(other)),
-        .Hash => .Int((symbol_code(id) >> 2).to_i64()),
-        .Length | .Aref | .Succ | .Upcase | .Downcase | .Capitalize | .IsEmpty | .StartWith | .EndWith => {
-            // The same as for the string of the name.
-            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
-            vm.ex.stack[args.at] = s
-            let same: StringFn = match f {
-                .Length => .Length, .Aref => .Aref, .Succ => .Succ, .Upcase => .Upcase, .Downcase => .Downcase, .Capitalize => .Capitalize,
-                .IsEmpty => .IsEmpty, .StartWith => .StartWith, _ => .EndWith,
-            }
-            let r = same.run(mut vm, args)?
-            if f is .Succ | .Upcase | .Downcase | .Capitalize { .Sym(vm.symbols.intern(vm.bytes_of(r))) } else { r }
-        },
-    }
-}

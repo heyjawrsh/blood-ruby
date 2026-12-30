@@ -1,28 +1,16 @@
-/// Blood data that objects can carry besides instance variables: `vm.set_data(v, .Random(...))`
-/// puts it there. A class whose state is Ruby values only does not need this: hidden instance
-/// variables do.
+/// `Data`. Still to be written. (Blood data in objects is in `vm/data.blood`.)
 namespace ruby.vm
 
-/// What an object made in `allocate` can carry. Never put a `Val` in here, the collector does not
-/// look: values go in hidden instance variables.
-pub enum RData {
-    None
-    Random(Twister)
-}
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum DataFn { Todo }
 
-/// Where the data of `v` is in `vm.heap.data`, or `NONE`. Read it there with `match`.
-pub fn Vm.data_at(vm: Vm, v: Val) -> u32 { if vm.heap.body(v) is .Object(o) { vm.heap.objects[o].data } else { NONE } }
+pub fn DataFn.define(mut vm: Vm) {}
 
-/// Gives an object data, in place of what it had. Only for objects without a body of their own.
-pub fn Vm.set_data(mut vm: Vm, v: Val, move d: RData) {
-    let .Object(o) = vm.heap.body(v) else { return }
-    if vm.heap.objects[o].data == NONE { vm.heap.objects[o].data = vm.heap.new_data() }
-    vm.heap.data[vm.heap.objects[o].data] = d
-}
+pub const DATA_RUBY: str = ""
 
-/// Takes the data out to change it. Put it back with `set_data`. `None` when there is none.
-pub fn Vm.take_data(mut vm: Vm, v: Val) -> RData {
-    let at = vm.data_at(v)
-    if at == NONE { return .None }
-    std.mem.replace(mut vm.heap.data[at], .None)
+pub fn DataFn.run(f: DataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
 }

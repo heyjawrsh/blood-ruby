@@ -91,6 +91,8 @@ pub struct Heap {
     /// Collect once `debt` reaches this. 0 collects at every safepoint.
     pub limit: u64
     pub stress: bool
+    /// `GC.disable`: nothing is collected.
+    pub paused: bool
     /// Collections so far.
     pub runs: u64
 }
@@ -120,7 +122,7 @@ pub fn Heap.new(stress: bool) -> Heap {
     Heap {
         slots: [], objects: [], classes: [], strings: [], arrays: [], hashes: [], ranges: [], procs: [], envs: [],
         exceptions: [], bigs: [], pairs: [], methods: [], pendings: [], data: [], side_ivars: Map.new(), object_ids: Map.new(),
-        next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, runs: 0,
+        next_object_id: 8, free: FreeLists {}, gray: [], debt: 0, limit: if stress { 0 } else { FIRST_LIMIT }, stress, paused: false, runs: 0,
     }
 }
 
@@ -321,6 +323,7 @@ pub fn Heap.trace(mut h: Heap) {
                 reach_id(mut h.slots, mut h.gray, h.envs[at].parent)
                 reach(mut h.slots, mut h.gray, h.envs[at].self_val)
                 if h.envs[at].block is .Obj(b) { reach_id(mut h.slots, mut h.gray, b) }
+                reach_id(mut h.slots, mut h.gray, h.envs[at].last_match)
             },
             .Exception(at) => {
                 reach(mut h.slots, mut h.gray, h.exceptions[at].message)

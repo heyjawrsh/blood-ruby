@@ -1,0 +1,113 @@
+/// `Kernel` functions that convert: `Integer()`, `Float()`, `format` and so on. `Rational()` and
+/// `Complex()` are in the files of those classes.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum KernelConvertFn { Integer, Float, String, Array, Format }
+
+pub fn KernelConvertFn.define(mut vm: Vm) {
+    vm.function_keywords("Integer", .KernelConvert(.Integer), 1, 2)
+    vm.function_keywords("Float", .KernelConvert(.Float), 1, 1)
+    vm.function("String", .KernelConvert(.String), 1, 1)
+    vm.function("Array", .KernelConvert(.Array), 1, 1)
+    vm.function("format", .KernelConvert(.Format), 1, NONE)
+    vm.function("sprintf", .KernelConvert(.Format), 1, NONE)
+}
+
+pub const KERNEL_CONVERT_RUBY: str = r##"
+module Kernel
+  def Hash(value)
+    return {} if value.nil? || value == []
+    return value if Hash === value
+    table = value.to_hash if value.respond_to?(:to_hash)
+    raise TypeError, "can't convert #{value.class} into Hash" if table.nil?
+    Hash === table ? table : Primitive.to_hash(value)
+  end
+
+  module_function :Hash
+end
+"##
+
+pub fn KernelConvertFn.run(f: KernelConvertFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    match f {
+        .Integer => {
+            let result: Result<Val, Unwind> = try integer_function(mut vm, args)
+            quietly(mut vm, args, result)?
+        },
+        .Float => {
+            let result: Result<Val, Unwind> = try float_function(mut vm, args)
+            quietly(mut vm, args, result)?
+        },
+        .String => {
+            let text = vm.string_or_undef(first)?
+            if !(text is .Undef) { return text }
+            if first is .Obj(_) && !vm.responds(first, Id.TO_S)? {
+                let class = vm.class_text(vm.class_of(first))
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into String")
+            }
+            vm.to_s(first)?
+        },
+        .Array => {
+            let list = vm.array_or_undef(first)?
+            if list is .Undef { vm.to_a_splat(first)? } else { list }
+        },
+        .Format => {
+            let format = vm.to_str(first)?
+            vm.format(format, vm.args_from(args, 1))?
+        },
+    }
+}
+
+priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let v = vm.arg(args, 0)
+    let base: i32 = 0
+    if args.count > 1 && !(vm.arg(args, 1) is .Nil) {
+        base = vm.to_i32(vm.arg(args, 1))?.to_i32()
+        v = vm.string_or_undef(v)?
+        if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value") }
+    }
+    if vm.is_integer(v) { return v }
+    if v is .Flo(_) { return vm.to_integer(v)? }
+    if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Integer") }
+    if !(vm.heap.body(v) is .String(_)) {
+        // An error in `to_int` does not count here.
+        let whole: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_INT)
+        if whole is .Ok(.Some(n)) && vm.is_integer(n) { return n }
+        let text = vm.string_or_undef(v)?
+        if text is .Undef {
+            let n = vm.check_call(v, Id.TO_I)?
+            if n is .Some(n) && vm.is_integer(n) { return n }
+            if n is .Some(n) { fail vm.wrong_conversion(v, Id.TO_I, "Integer", n) }
+            let class = vm.type_text(v)
+            fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Integer")
+        }
+        v = text
+    }
+    let .String(s) = vm.heap.body(v) else { return .Nil }
+    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => fail vm.ruby_error(e) }
+    vm.int_val(n)
+}
+
+priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let v = vm.arg(args, 0)
+    if vm.is_real(v) { return .Flo(vm.real_to_float(v)) }
+    if vm.heap.body(v) is .String(s) {
+        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
+    }
+    if v is .Obj(_) && vm.is_a(v, Cls.NUMERIC) && vm.check_call(v, Id.TO_F)? is .Some(x) && x is .Flo(_) { return x }
+    let class = vm.type_text(v)
+    fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Float")
+}
+
+/// `Integer` and `Float` with `exception: false`: `nil` instead of an error.
+priv fn quietly(mut vm: Vm, args: Args, result: Result<Val, Unwind>) -> Val fails { Unwind } {
+    let loud = vm.named(args, ["exception"])?[0]
+    match result {
+        .Ok(v) => v,
+        .Err(u) => {
+            if u is .Raise(e) && vm.is_a(e, Cls.STANDARD_ERROR) && loud is .False { return .Nil }
+            fail u
+        },
+    }
+}

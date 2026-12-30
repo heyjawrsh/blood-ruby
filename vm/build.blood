@@ -79,6 +79,25 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
                 vm.set_top(.Sym(id))
             }
         },
+        .NewRegexp(flags) => {
+            if vm.heap.body(vm.top()) is .String(s) {
+                let source = vm.heap.strings[s].bytes.clone()
+                let re = vm.new_regexp(source, literal_options(flags), vm.heap.strings[s].encoding)?
+                vm.set_top(re)
+            }
+        },
+        .KeepOnce(literal) => vm.literals[literal] = vm.top(),
+        .LastGroup(i) => {
+            let m = vm.last_match()
+            let v = vm.match_text(m, i.to_u64())
+            vm.push(v)
+        },
+        .LastNamed(name) => {
+            let m = vm.last_match()
+            let v: Val = .Nil
+            if !(m is .Nil) && vm.named_group(m, vm.symbols.name(name).to_vec()) is .Some(i) { v = vm.match_text(m, i) }
+            vm.push(v)
+        },
         .Expand { before, after, splat } => {
             let list = vm.array_or_undef(vm.top())?
             let items: Vec<Val> = if vm.heap.body(list) is .Array(a) { vm.heap.arrays[a].view().to_vec() } else { [vm.top()] }
@@ -140,6 +159,17 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             vm.set_top(Val.bool(yes))
         },
         _ => {},
+    }
+}
+
+/// The options of a regexp literal, from the flags the parser gives it.
+pub fn literal_options(flags: u32) -> ruby.regex.Options {
+    ruby.regex.Options {
+        ignore_case: flags & ruby.syntax.RegularExpressionFlags.IGNORE_CASE.to_u32() != 0,
+        multiline: flags & ruby.syntax.RegularExpressionFlags.MULTI_LINE.to_u32() != 0,
+        extended: flags & ruby.syntax.RegularExpressionFlags.EXTENDED.to_u32() != 0,
+        fixed_encoding: flags & ruby.syntax.RegularExpressionFlags.UTF_8.to_u32() != 0,
+        no_encoding: flags & ruby.syntax.RegularExpressionFlags.ASCII_8BIT.to_u32() != 0,
     }
 }
 

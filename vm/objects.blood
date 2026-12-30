@@ -278,6 +278,7 @@ pub struct REnv {
     pub method: u32
     pub pos: u32
     pub scope: u32
+    pub last_match: u32
 }
 
 /// A method taken from an object. `receiver` is `Undef` in an `UnboundMethod`.

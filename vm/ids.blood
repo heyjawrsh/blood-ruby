@@ -134,8 +134,14 @@ pub const Id.PROGRAM_NAME: u32 = 124
 pub const Id.EMPTY_P: u32 = 125
 pub const Id.INCLUDE_P: u32 = 126
 pub const Id.NAN_P: u32 = 127
+pub const Id.LAST_MATCH: u32 = 128
+pub const Id.MATCHED: u32 = 129
+pub const Id.PRE_MATCH: u32 = 130
+pub const Id.POST_MATCH: u32 = 131
+pub const Id.LAST_GROUP: u32 = 132
+pub const Id.LAST_LINE: u32 = 133
 
-priv const KNOWN_NAMES: [str; 128] = [
+priv const KNOWN_NAMES: [str; 134] = [
     "initialize",
     "method_missing",
     "respond_to?",
@@ -264,6 +270,12 @@ priv const KNOWN_NAMES: [str; 128] = [
     "empty?",
     "include?",
     "nan?",
+    "$$~",
+    "$$&",
+    "$$`",
+    "$$'",
+    "$$+",
+    "$$_",
 ]
 
 /// Object ids of classes and modules, such as `Cls.STRING`.

@@ -40,7 +40,7 @@ test "everything reachable survives, through every kind of object" {
     let error = h.new_exception(0, RException.new(hash))
     let held = h.new_pending(.Raise(error))
     let env = h.new_env(REnv {
-        vals: [held], code: 0, parent: NONE, self_val: .Nil, block: .None, serial: 0, flags: 0, method: NONE, pos: 0, scope: 0,
+        vals: [held], code: 0, parent: NONE, self_val: .Nil, block: .None, serial: 0, flags: 0, method: NONE, pos: 0, scope: 0, last_match: NONE,
     })
     let id = if env is .Obj(id) { id } else { NONE }
     let block = h.new_proc(0, RProc { kind: .Block { code: 0, env: id }, self_val: .Nil, lambda: false, scope: 0 })

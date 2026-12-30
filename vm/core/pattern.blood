@@ -58,6 +58,8 @@ priv fn mismatch_text(mut vm: Vm, m: Mismatch) -> Vec<u8> needs { Host } fails {
 
 pub fn PatternFn.define(mut vm: Vm) { let _ = vm.booted }
 
+pub const PATTERN_RUBY: str = ""
+
 pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let i = if vm.arg(args, 0) is .Int(i) { i } else { 0 }

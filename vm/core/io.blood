@@ -20,6 +20,8 @@ pub fn IoFn.define(mut vm: Vm) {
     vm.def(c, "sync=", .Io(.Sync), 1, 1)
 }
 
+pub const IO_RUBY: str = ""
+
 pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let number = vm.ivar_get(me, vm.symbols.intern("fileno"))

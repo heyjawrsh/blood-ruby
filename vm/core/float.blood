@@ -58,6 +58,8 @@ pub fn FloatFn.define(mut vm: Vm) {
     vm.set_const(Cls.MATH, vm.symbols.intern("E"), .Flo(std.f64.E))
 }
 
+pub const FLOAT_RUBY: str = ""
+
 pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let x = if me is .Flo(x) { x } else { 0.0 }

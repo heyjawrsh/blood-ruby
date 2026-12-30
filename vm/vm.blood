@@ -18,10 +18,16 @@ pub service Host {
     fn zone_offset(at: i64) -> i64;
     /// A function of the C library. `y` is only for those that take two arguments.
     fn math(f: MathOp, x: f64, y: f64) -> f64;
-    /// The number of this process, and of the one that started it.
-    fn pid() -> i64;
-    fn parent_pid() -> i64;
+    /// The number of this process, of its user and the like.
+    fn process_id(which: IdKind) -> i64;
+    /// Processor time that this process has used, in nanoseconds.
+    fn cpu_time() -> i64;
+    /// The short name of the local time zone, such as `CET`, at a time in nanoseconds since 1970.
+    fn zone_name(at: i64) -> Vec<u8>;
 }
+
+@derive(Copy, Eq)
+pub enum IdKind { Process, Parent, User, EffectiveUser, Group, EffectiveGroup }
 
 /// Functions whose last bit depends on the C library, under their C names. `Gamma` is `tgamma`, and
 /// `Lgamma` gives the logarithm without the sign. `sqrt` is not here: `x.sqrt()` is exact.
@@ -80,8 +86,12 @@ pub struct Vm {
     pub held: Vec<Val>
     /// Why the last pattern did not match.
     pub mismatch: Mismatch
+    /// The groups of the last search, with the working memory of the engine.
+    pub scratch: ruby.regex.Scratch
     /// Compound objects that `inspect`, `==` or `hash` is in the middle of.
     pub visiting: Vec<(u32, u32)>
+    /// The `Encoding` objects. See `vm.encoding_val`.
+    pub encodings: Vec<Val>
     /// The last number `IO#fileno` gave out.
     pub next_fileno: i64
 }
@@ -110,7 +120,8 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
-        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None, visiting: [], next_fileno: 4,
+        output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
+        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], next_fileno: 4,
     }
     vm.boot(options)
     vm
@@ -220,8 +231,12 @@ pub fn Vm.flush(mut vm: Vm) needs { Host } {
 @inline
 pub fn Vm.safepoint(mut vm: Vm) { if vm.heap.debt >= vm.heap.limit { vm.collect() } }
 
+/// Makes the next safepoint collect, which is as soon as the native has returned.
+pub fn Vm.request_collection(mut vm: Vm) { vm.heap.debt = std.num.max(vm.heap.debt, vm.heap.limit) }
+
 @inline(never)
 priv fn Vm.collect(mut vm: Vm) {
+    if vm.heap.paused { return }
     vm.heap.mark_all(vm.ex.stack)
     vm.heap.mark_all(vm.held)
     for f in vm.ex.frames {
@@ -229,9 +244,11 @@ priv fn Vm.collect(mut vm: Vm) {
         if f.flags & FrameFlag.PARENT_ENV != 0 { vm.heap.mark_id(f.parent) }
         vm.heap.mark_block(f.block)
         vm.heap.mark(f.err)
+        vm.heap.mark_id(f.last_match)
     }
     vm.heap.mark_all(vm.literals)
     vm.heap.mark_all(vm.at_exit)
+    vm.heap.mark_all(vm.encodings)
     vm.heap.mark(vm.main)
     vm.heap.mark(vm.last_error)
     let (a, b) = vm.mismatch.values()

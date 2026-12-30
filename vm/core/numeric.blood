@@ -1,0 +1,77 @@
+/// `Numeric`: what numbers of every kind share, and what subclasses of it get.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum NumericFn { Plus, Negate, ToC }
+
+pub fn NumericFn.define(mut vm: Vm) {
+    let c = Cls.NUMERIC
+    vm.def(c, "+@", .Numeric(.Plus), 0, 0)
+    vm.def(c, "-@", .Numeric(.Negate), 0, 0)
+    vm.def(c, "to_c", .Numeric(.ToC), 0, 0)
+}
+
+pub const NUMERIC_RUBY: str = r##"
+class Numeric
+  def to_int
+    self.to_i
+  end
+
+  def integer?
+    false
+  end
+
+  def zero?
+    self == 0
+  end
+
+  def positive?
+    self > 0
+  end
+
+  def negative?
+    self < 0
+  end
+
+  def nonzero?
+    zero? ? nil : self
+  end
+
+  def coerce(other)
+    return [other, self] if other.class == self.class
+    [Float(other), Float(self)]
+  end
+
+  def step(limit = nil, step = nil, by: nil, to: nil)
+    limit = to unless to.nil?
+    step = by unless by.nil?
+    step = 1 if step.nil?
+    raise ArgumentError, "step can't be 0" if step == 0
+    return to_enum(:step, limit, step) unless block_given?
+    if Float === self || Float === limit || Float === step
+      n = ((limit - self) / step.to_f + 1e-9).floor
+      i = 0
+      while i <= n
+        yield self + i * step.to_f
+        i += 1
+      end
+    else
+      i = self
+      while limit.nil? || (step > 0 ? i <= limit : i >= limit)
+        yield i
+        i += step
+      end
+    end
+    self
+  end
+end
+"##
+
+pub fn NumericFn.run(f: NumericFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    match f {
+        .Plus => me,
+        .Negate => vm.coerced(.Int(0), me, Id.SUB, true)?,
+        .ToC => vm.heap.new_complex(me, .Int(0)),
+    }
+}

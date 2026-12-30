@@ -50,6 +50,8 @@ priv fn init_keywords(mut vm: Vm, class: u32, f: ExceptionFn, max: u32) {
     })
 }
 
+pub const EXCEPTION_RUBY: str = ""
+
 pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)

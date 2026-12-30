@@ -4,9 +4,9 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum IntegerFn {
-    Add, Sub, Mul, Div, Mod, Pow, Negate, Plus, Equal, Lt, Le, Gt, Ge, Compare, And, Or, Xor, Invert, Shl, Shr, Aref, ToS, ToI, ToF, ToR
+    Add, Sub, Mul, Div, Mod, Pow, Negate, Equal, Lt, Le, Gt, Ge, Compare, And, Or, Xor, Invert, Shl, Shr, Aref, ToS, ToI, ToF, ToR
     Hash, Succ, Pred, Abs, Size, IntDiv, DivMod, Remainder, FDiv, IsZero, IsEven, IsOdd, Chr, Coerce, BitLength, Gcd, Lcm, Sqrt, IsInteger, Digits
-    ToC, Eql, Round(ruby.num.Rounding)
+    Eql, Round(ruby.num.Rounding)
 }
 
 pub fn IntegerFn.define(mut vm: Vm) {
@@ -20,7 +20,6 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "**", .Integer(.Pow), 1, 1)
     vm.def(c, "pow", .Integer(.Pow), 1, 2)
     vm.def(c, "-@", .Integer(.Negate), 0, 0)
-    vm.def(Cls.NUMERIC, "+@", .Integer(.Plus), 0, 0)
     vm.def(c, "==", .Integer(.Equal), 1, 1)
     vm.def(c, "===", .Integer(.Equal), 1, 1)
     vm.def(c, "<", .Integer(.Lt), 1, 1)
@@ -41,7 +40,6 @@ pub fn IntegerFn.define(mut vm: Vm) {
     vm.def(c, "to_int", .Integer(.ToI), 0, 0)
     vm.def(c, "to_f", .Integer(.ToF), 0, 0)
     vm.def(c, "to_r", .Integer(.ToR), 0, 0)
-    vm.def(Cls.NUMERIC, "to_c", .Integer(.ToC), 0, 0)
     vm.def(c, "eql?", .Integer(.Eql), 1, 1)
     vm.def(c, "hash", .Integer(.Hash), 0, 0)
     vm.def(c, "succ", .Integer(.Succ), 0, 0)
@@ -109,72 +107,6 @@ class Integer
     self
   end
 end
-
-class Numeric
-  def to_int
-    self.to_i
-  end
-
-  def integer?
-    false
-  end
-
-  def zero?
-    self == 0
-  end
-
-  def positive?
-    self > 0
-  end
-
-  def negative?
-    self < 0
-  end
-
-  def nonzero?
-    zero? ? nil : self
-  end
-
-  def coerce(other)
-    return [other, self] if other.class == self.class
-    [Float(other), Float(self)]
-  end
-
-  def step(limit = nil, step = nil, by: nil, to: nil)
-    limit = to unless to.nil?
-    step = by unless by.nil?
-    step = 1 if step.nil?
-    raise ArgumentError, "step can't be 0" if step == 0
-    return to_enum(:step, limit, step) unless block_given?
-    if Float === self || Float === limit || Float === step
-      n = ((limit - self) / step.to_f + 1e-9).floor
-      i = 0
-      while i <= n
-        yield self + i * step.to_f
-        i += 1
-      end
-    else
-      i = self
-      while limit.nil? || (step > 0 ? i <= limit : i >= limit)
-        yield i
-        i += step
-      end
-    end
-    self
-  end
-end
-
-class Complex
-  def to_i
-    raise RangeError, "can't convert #{self} into Integer" unless imaginary.eql?(0)
-    real.to_i
-  end
-
-  def to_f
-    raise RangeError, "can't convert #{self} into Float" unless imaginary.eql?(0)
-    real.to_f
-  end
-end
 "##
 
 pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
@@ -196,7 +128,6 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
             vm.int_val(result)
         },
         .Negate => vm.int_arith(.Sub, .Int(0), me)?,
-        .Plus => me,
         .Equal => {
             if vm.is_real(other) { return Val.bool(vm.real_compare(me, other)? is .Some(.Equal)) }
             Val.bool(!(other is .Nil | .True | .False | .Sym(_)) && !(vm.heap.body(other) is .String(_)) && vm.call(other, Id.EQ, [me])?.truthy())
@@ -241,7 +172,6 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .ToI => me,
         .ToF => .Flo(vm.int_to_float(me)),
         .ToR => vm.heap.new_rational(me, .Int(1)),
-        .ToC => vm.heap.new_complex(me, .Int(0)),
         .Eql => Val.bool(me.same(other) || vm.builtin_eql(me, other)?),
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
         .Succ => vm.int_arith(.Add, me, .Int(1))?,

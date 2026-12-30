@@ -1,0 +1,13 @@
+/// `MatchData`: pairs of a program and the output CRuby 4.1.0 gives.
+namespace ruby.cli
+
+test "groups by number and by name" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("m = /(?<a>.)(?<b>.)?/.match('éx'); print m[:a], m['b'], m[0], m[-1], m[5].inspect, m.captures, m.names, m.begin(0), m.end(0), m.begin(:b)", "éxéxxnil[\"é\", \"x\"][\"a\", \"b\"]021"),
+            ("m = /b/.match('abc'); print m.pre_match, m.post_match, m.size, m.string, m.string.frozen?, m.regexp.inspect", "ac1abctrue/b/"),
+            ("begin; /(?<a>.)/.match('x')[:c]; rescue IndexError => e; print e.message; end", "undefined group name reference: c"),
+            ("s = +'abc'; m = /b/.match(s); s << 'z'; print m.string, m.post_match", "abcc"),
+        ])?
+    }
+}

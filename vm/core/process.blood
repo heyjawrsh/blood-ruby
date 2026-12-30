@@ -1,0 +1,68 @@
+/// `Process`, `Process::Status`, and the `Kernel` functions about the process: `exit`, `abort`, `at_exit`,
+/// `sleep`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ProcessFn { Exit, ExitNow, Abort, AtExit, Sleep }
+
+pub fn ProcessFn.define(mut vm: Vm) {
+    vm.function("exit", .Process(.Exit), 0, 1)
+    vm.function("exit!", .Process(.ExitNow), 0, 1)
+    vm.function("abort", .Process(.Abort), 0, 1)
+    vm.function("at_exit", .Process(.AtExit), 0, 0)
+    vm.function("sleep", .Process(.Sleep), 0, 1)
+}
+
+pub const PROCESS_RUBY: str = ""
+
+pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    match f {
+        .Exit | .ExitNow => {
+            let status: i64 = match first {
+                .True | .Undef => 0,
+                .False => 1,
+                .Nil => if args.count == 0 { 0 } else { vm.to_i64(first)? },
+                _ => vm.to_i64(first)?,
+            }
+            if f is .ExitNow { fail Unwind.Fatal(status.to_u8()) }
+            let u = vm.raise(Cls.SYSTEM_EXIT, "exit")
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(status) }
+            fail u
+        },
+        .Abort => {
+            let message = "exit"
+            if args.count > 0 {
+                let s = vm.to_str(first)?
+                message = std.text.from_utf8_lossy(vm.bytes_of(s))
+                vm.write_to(Id.STDERR, "$message\n")?
+            } else {
+                let e = vm.current_error()
+                if !(e is .Nil) { vm.write_to(Id.STDERR, vm.full_message(e)?)? }
+            }
+            let u = vm.raise(Cls.SYSTEM_EXIT, message)
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = .Int(1) }
+            fail u
+        },
+        .AtExit => {
+            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "called without block") }
+            let p = vm.block_val(args.block)
+            vm.at_exit.push(p)
+            p
+        },
+        .Sleep => {
+            vm.flush()
+            if args.count == 0 || first is .Nil { fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "sleep without a time is not supported yet") }
+            if !vm.is_real(first) {
+                let class = vm.class_text(vm.class_of(first))
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into time interval")
+            }
+            let seconds = vm.real_to_float(first)
+            if seconds < 0.0 { fail vm.raise(Cls.ARGUMENT_ERROR, "time interval must not be negative") }
+            if !(seconds < 1.0e9) { fail vm.raise(Cls.RANGE_ERROR, "time interval too long") }
+            let start = Host.ticks()
+            Host.sleep((seconds * 1.0e9).to_i64())
+            .Int((Host.ticks() - start + 500_000_000) / 1_000_000_000)
+        },
+    }
+}

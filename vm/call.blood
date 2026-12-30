@@ -31,7 +31,7 @@ priv fn Vm.push_frame(mut vm: Vm, f: Frame) fails { Unwind } {
 priv fn plain_frame(code: Code, id: u32, at: u64, ret: u64, flags: u32) -> Frame {
     Frame {
         pc: code.start, base: at.to_u32() + 1, ret: ret.to_u32(), code: id, flags, env: NONE, parent: NONE, method: NONE, pos: 0, scope: NONE,
-        native: NONE, block: .None, serial: 0, err: .Undef,
+        native: NONE, block: .None, serial: 0, err: .Undef, last_match: NONE,
     }
 }
 
@@ -315,7 +315,7 @@ pub fn Vm.enter_block(
     let code = NONE
     let frame = Frame {
         pc: 0, base: at.to_u32() + 1, ret: ret.to_u32(), code: 0, flags: FrameFlag.BLOCK, env: NONE, parent: NONE, method: NONE, pos: 0,
-        scope: NONE, native: NONE, block: block_arg, serial: 0, err: .Undef,
+        scope: NONE, native: NONE, block: block_arg, serial: 0, err: .Undef, last_match: NONE,
     }
     match block {
         .None => fail vm.jump_error("no block given (yield)", "noreason", .Nil),

@@ -1,0 +1,208 @@
+/// `Method` and `UnboundMethod`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum MethodFn { Call, ToProc, Name, OriginalName, Owner, Receiver, Arity, Unbind, Bind, Inspect, Equal, Parameters, Hash }
+
+pub fn MethodFn.define(mut vm: Vm) {
+    let m = Cls.METHOD
+    for name in ["call", "===", "[]"] { vm.def_keywords(m, name, .Method(.Call), 0, NONE) }
+    vm.def(m, "to_proc", .Method(.ToProc), 0, 0)
+    vm.def(m, "receiver", .Method(.Receiver), 0, 0)
+    vm.def(m, "unbind", .Method(.Unbind), 0, 0)
+    vm.def(Cls.UNBOUND_METHOD, "bind", .Method(.Bind), 1, 1)
+    for class in [m, Cls.UNBOUND_METHOD] {
+        vm.def(class, "name", .Method(.Name), 0, 0)
+        vm.def(class, "original_name", .Method(.OriginalName), 0, 0)
+        vm.def(class, "owner", .Method(.Owner), 0, 0)
+        vm.def(class, "arity", .Method(.Arity), 0, 0)
+        vm.def(class, "parameters", .Method(.Parameters), 0, 0)
+        vm.def(class, "inspect", .Method(.Inspect), 0, 0)
+        vm.def(class, "to_s", .Method(.Inspect), 0, 0)
+        vm.def(class, "==", .Method(.Equal), 1, 1)
+        vm.def(class, "eql?", .Method(.Equal), 1, 1)
+        vm.def(class, "hash", .Method(.Hash), 0, 0)
+    }
+}
+
+pub const METHOD_RUBY: str = r##"
+class Method
+  def curry(count = nil)
+    to_proc.curry(count)
+  end
+
+  def >>(other)
+    to_proc >> other
+  end
+
+  def <<(other)
+    to_proc << other
+  end
+end
+"##
+
+pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    match f {
+        .Call => {
+            let m = method_of(vm, me)
+            let at = vm.ex.stack.len()
+            vm.ex.stack.push(m.receiver)
+            if !m.entry.found() {
+                vm.ex.stack.push(.Sym(m.name))
+                for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
+                vm.dispatch(Id.METHOD_MISSING, at, args.count + 1, Call.OWN, args.block)?
+            } else {
+                for v in vm.args_from(args, 0) { vm.ex.stack.push(v) }
+                if args.keywords { vm.ex.stack.push(vm.keywords(args)) }
+                vm.invoke(m.entry, at, args.count + (if args.keywords { 1u32 } else { 0 }), args.keywords, args.block)?
+            }
+            vm.move_result(at, args.at)
+            vm.passed_on(args)
+        },
+        .ToProc => vm.block_val(vm.to_block(me)?),
+        .Name => .Sym(method_of(vm, me).name),
+        .Owner => {
+            let m = method_of(vm, me)
+            .Obj(if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class })
+        },
+        .Receiver => method_of(vm, me).receiver,
+        .Arity => .Int(vm.entry_arity(method_of(vm, me).entry)),
+        .Parameters => vm.entry_parameters(method_of(vm, me).entry),
+        .Unbind => {
+            let m = method_of(vm, me)
+            vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, ..m })
+        },
+        .Bind => {
+            let m = method_of(vm, me)
+            let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
+            if !vm.is_module(.Obj(owner)) && !vm.is_a(first, owner) {
+                let class = vm.class_text(owner)
+                fail vm.raise(Cls.TYPE_ERROR, "bind argument must be an instance of $class")
+            }
+            vm.heap.new_method(Cls.METHOD, RMethod { receiver: first, ..m })
+        },
+        .Equal => {
+            let .Method(_) = vm.heap.body(first) else { return .False }
+            let m = method_of(vm, me)
+            let o = method_of(vm, first)
+            Val.bool(m.receiver.same(o.receiver) && m.entry.method == o.entry.method && vm.class_of(me) == vm.class_of(first))
+        },
+        .Hash => {
+            let m = method_of(vm, me)
+            let on: u64 = if m.receiver is .Obj(id) { id.to_u64() } else { vm.hash_code(m.receiver)? }
+            .Int((mix_code(mix_code(5, on), m.entry.method.to_u64()) >> 2).to_i64())
+        },
+        .Inspect => vm.new_bytes(method_inspect(mut vm, me)?),
+        .OriginalName => {
+            let m = method_of(vm, me)
+            .Sym(if m.entry.found() { vm.methods[m.entry.method].name } else { m.name })
+        },
+    }
+}
+
+/// `#<Method: Integer(Comparable)#between?(min, max) file:line>`
+priv fn method_inspect(mut vm: Vm, me: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    let m = method_of(vm, me)
+    let out: Vec<u8> = b"#<"
+    out.push_bytes(vm.class_name(vm.class_of(me)))
+    out.push_str(": ")
+    let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
+    let single = vm.heap.body(.Obj(owner)) is .Class(at) && vm.heap.classes[at].kind is .Singleton
+    if m.receiver is .Undef {
+        out.push_bytes(vm.class_name(owner))
+    } else if single {
+        out.push_bytes(vm.inspect(m.receiver)?)
+    } else {
+        let class = vm.real_class(m.class)
+        out.push_bytes(vm.class_name(class))
+        if class != owner {
+            out.push('(')
+            out.push_bytes(vm.class_name(owner))
+            out.push(')')
+        }
+    }
+    out.push(if single && !(m.receiver is .Undef) { '.' } else { '#' })
+    out.push_bytes(vm.symbols.name(m.name))
+    if m.entry.found() && vm.methods[m.entry.method].name != m.name {
+        out.push('(')
+        out.push_bytes(vm.symbols.name(vm.methods[m.entry.method].name))
+        out.push(')')
+    }
+    out.push('(')
+    let first = true
+    for pair in vm.list_items(vm.entry_parameters(m.entry)) {
+        let parts = vm.list_items(pair)
+        if !first { out.push_str(", ") }
+        first = false
+        let kind = if parts[0] is .Sym(s) { vm.symbols.text(s) } else { "" }
+        let name = if parts.len() > 1 && parts[1] is .Sym(s) { vm.symbols.text(s) } else { "" }
+        let shown = if name == "" { "_" } else { name }
+        out.push_str(match kind {
+            "req" => shown,
+            "opt" => "$shown=...",
+            "rest" => if name == "*" { name } else { "*$name" },
+            "keyreq" => "$name:",
+            "key" => "$name: ...",
+            "keyrest" => if name == "**" { name } else { "**$name" },
+            "block" => if name == "&" { name } else { "&$name" },
+            _ => "**nil",
+        })
+    }
+    // `(...)` takes everything on.
+    if std.bytes.ends_with(out, b"*, **, &") {
+        out.truncate(out.len() - 8)
+        out.push_str("...")
+    }
+    out.push(')')
+    if m.entry.found() && vm.method_code(m.entry) is .Some(code) && !vm.codes[code].internal {
+        out.push(' ')
+        out.push_bytes(vm.files[vm.codes[code].file])
+        out.push(':')
+        out.push_u64(vm.codes[code].line.to_u64())
+    }
+    out.push('>')
+    out
+}
+
+/// The code of a method written in Ruby.
+priv fn Vm.method_code(vm: Vm, entry: Entry) -> Option<u32> {
+    if !entry.found() { return .None }
+    match vm.methods[entry.method].body {
+        .Code { code, .. } => .Some(code),
+        .Proc(p) => if vm.heap.slots[p].body is .Proc(at) && vm.heap.procs[at].kind is .Block { code, .. } { .Some(code) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn method_of(vm: Vm, v: Val) -> RMethod {
+    if vm.heap.body(v) is .Method(m) { vm.heap.methods[m] } else { RMethod { receiver: .Nil, class: Cls.OBJECT, name: 0, entry: Entry.MISSING } }
+}
+
+/// The number `arity` gives for a method. Core methods that take a varying number say -1, whatever
+/// they need, because most are written in C in CRuby.
+pub fn Vm.entry_arity(vm: Vm, entry: Entry) -> i64 {
+    if vm.method_code(entry) is .Some(code) {
+        let n = vm.codes[code].params.arity(true)
+        return if n < 0 && vm.codes[code].internal { -1 } else { n }
+    }
+    if !entry.found() { return -1 }
+    let m = vm.methods[entry.method]
+    match m.body {
+        .Native(_) => if m.min == m.max { m.min.to_i64() } else { -1 },
+        .Writer(_) => 1,
+        .Proc(_) => -1,
+        _ => 0,
+    }
+}
+
+/// What `Method#parameters` gives.
+priv fn Vm.entry_parameters(mut vm: Vm, entry: Entry) -> Val {
+    if vm.method_code(entry) is .Some(code) && !vm.codes[code].internal { return vm.parameter_list(code, true) }
+    let n = vm.entry_arity(entry)
+    if n < 0 { return vm.new_array([vm.new_array([vm.sym("rest")])]) }
+    let list: Vec<Val> = []
+    for _ in 0..n { list.push(vm.new_array([vm.sym("req")])) }
+    vm.new_array(list)
+}

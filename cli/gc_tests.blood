@@ -1,0 +1,3 @@
+/// Tests for `vm/core/gc.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
+/// `docs/builtins.md`.
+namespace ruby.cli

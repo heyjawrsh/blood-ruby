@@ -1,0 +1,16 @@
+/// `Signal` and `trap`. Still to be written.
+namespace ruby.vm
+
+/// `Todo` keeps the place until there is a native.
+@derive(Copy)
+pub enum SignalFn { Todo }
+
+pub fn SignalFn.define(mut vm: Vm) {}
+
+pub const SIGNAL_RUBY: str = ""
+
+pub fn SignalFn.run(f: SignalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    match f {
+        .Todo => vm.to_s(vm.recv(args))?,
+    }
+}

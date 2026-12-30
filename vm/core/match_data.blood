@@ -1,0 +1,116 @@
+/// `MatchData`. Its layout and how to make one are in `vm/regexp.blood`. The basics are here, the rest
+/// of the class is still to be written.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum MatchDataFn { Aref, Size, ToS, ToA, Captures, Names, PreMatch, PostMatch, Begin, End, Str, Regexp, Inspect }
+
+pub fn MatchDataFn.define(mut vm: Vm) {
+    let c = Cls.MATCH_DATA
+    vm.def(c, "[]", .MatchData(.Aref), 1, 2)
+    vm.def(c, "size", .MatchData(.Size), 0, 0)
+    vm.def(c, "length", .MatchData(.Size), 0, 0)
+    vm.def(c, "to_s", .MatchData(.ToS), 0, 0)
+    vm.def(c, "to_a", .MatchData(.ToA), 0, 0)
+    vm.def(c, "captures", .MatchData(.Captures), 0, 0)
+    vm.def(c, "deconstruct", .MatchData(.Captures), 0, 0)
+    vm.def(c, "names", .MatchData(.Names), 0, 0)
+    vm.def(c, "pre_match", .MatchData(.PreMatch), 0, 0)
+    vm.def(c, "post_match", .MatchData(.PostMatch), 0, 0)
+    vm.def(c, "begin", .MatchData(.Begin), 1, 1)
+    vm.def(c, "end", .MatchData(.End), 1, 1)
+    vm.def(c, "string", .MatchData(.Str), 0, 0)
+    vm.def(c, "regexp", .MatchData(.Regexp), 0, 0)
+    vm.def(c, "inspect", .MatchData(.Inspect), 0, 0)
+}
+
+pub const MATCH_DATA_RUBY: str = ""
+
+pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    let count = vm.match_count(me)
+    match f {
+        .Aref => {
+            if args.count == 1 && !(vm.heap.body(first) is .Range(_)) {
+                let i = match_index(mut vm, me, first)?
+                return if i is .Some(n) { vm.match_text(me, n) } else { .Nil }
+            }
+            let .Some((start, n)) = vm.span(args, count)? else { return .Nil }
+            match_list(mut vm, me, start, start + n)
+        },
+        .Size => .Int(count.to_i64()),
+        .ToS => vm.match_text(me, 0),
+        .ToA => match_list(mut vm, me, 0, count),
+        .Captures => match_list(mut vm, me, 1, count),
+        .Names => {
+            let names: Vec<Vec<u8>> = []
+            let re = vm.data_at(vm.match_regexp(me))
+            if re != NONE && vm.heap.data[re] is .Regexp(r) { for n in r.names { names.push(n.name.clone()) } }
+            let out: Vec<Val> = []
+            for n in names { out.push(vm.new_bytes(n.clone())) }
+            vm.new_array(out)
+        },
+        .PreMatch | .PostMatch => {
+            let .Some((from, to)) = vm.match_group(me, 0) else { return .Nil }
+            let str = vm.match_string(me)
+            let .String(s) = vm.heap.body(str) else { return .Nil }
+            let end = vm.heap.strings[s].bytes.len()
+            if f is .PreMatch { vm.byte_slice(str, 0, from) } else { vm.byte_slice(str, to, end) }
+        },
+        .Begin | .End => {
+            let i = match_index(mut vm, me, first)?
+            if i is .None || (i is .Some(n) && n >= count) {
+                let n = vm.to_i64(first)?
+                fail vm.raise(Cls.INDEX_ERROR, "index $n out of matches")
+            }
+            let .Some((from, to)) = vm.match_group(me, i ?? 0) else { return .Nil }
+            let .String(s) = vm.heap.body(vm.match_string(me)) else { return .Nil }
+            .Int(vm.heap.strings[s].chars_before(if f is .Begin { from } else { to }).to_i64())
+        },
+        .Str => vm.match_string(me),
+        .Regexp => vm.match_regexp(me),
+        .Inspect => {
+            let out: Vec<u8> = b"#<"
+            out.push_bytes(vm.class_name(vm.class_of(me)))
+            let labels: Vec<Vec<u8>> = []
+            for i in 0..count { labels.push(std.bytes.of_str("$i")) }
+            let re = vm.data_at(vm.match_regexp(me))
+            if re != NONE && vm.heap.data[re] is .Regexp(r) {
+                for n in r.names { for k in n.numbers { if k.to_u64() < count { labels[k] = n.name.clone() } } }
+            }
+            for i in 0..count {
+                out.push(' ')
+                if i > 0 {
+                    out.push_bytes(labels[i])
+                    out.push(':')
+                }
+                out.push_bytes(vm.simple_inspect(vm.match_text(me, i)) ?? [])
+            }
+            out.push('>')
+            vm.new_bytes(out)
+        },
+    }
+}
+
+/// The group that `v` means: a number, which can count from the end, or a name. `.None` when the number
+/// is outside. Raises `IndexError` for a name that the pattern does not have.
+pub fn match_index(mut vm: Vm, m: Val, v: Val) -> Option<u64> needs { Host } fails { Unwind } {
+    let name: Vec<u8> = []
+    if v is .Sym(s) { name = vm.symbols.name(s).to_vec() } else if vm.heap.body(v) is .String(s) { name = vm.heap.strings[s].bytes.clone() } else {
+        let i = vm.to_i32(v)?
+        let count = vm.match_count(m).to_i64()
+        if i < 0 { i += count }
+        return if i < 0 || i >= count { .None } else { .Some(i.to_u64()) }
+    }
+    if vm.named_group(m, name) is .Some(i) { return .Some(i) }
+    let text = std.text.from_utf8_lossy(name)
+    fail vm.raise(Cls.INDEX_ERROR, "undefined group name reference: $text")
+}
+
+/// The texts of the groups `from..to` as an array.
+priv fn match_list(mut vm: Vm, m: Val, from: u64, to: u64) -> Val {
+    let out: Vec<Val> = []
+    for i in from..std.num.max(from, to) { out.push(vm.match_text(m, i)) }
+    vm.new_array(out)
+}

@@ -32,6 +32,9 @@ pub struct Frame {
     pub serial: u64
     /// `$!` as set by a `rescue` in this frame. `Undef` when it is the caller's.
     pub err: Val
+    /// `$~`, a `MatchData` object, or `NONE` for `nil`. Only counts in the frame of a method, body or
+    /// program, and only while the variables are on the stack. See `vm/regexp.blood`.
+    pub last_match: u32
 }
 
 /// Bits of `Frame.flags` and `REnv.flags`.
@@ -280,6 +283,12 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     }
                 },
                 .Safepoint => vm.safepoint(),
+                .Once { literal, to } => {
+                    if !(vm.literals[literal] is .Undef) {
+                        vm.push(vm.literals[literal])
+                        pc = to
+                    }
+                },
 
                 .Send(site) => {
                     // The common case in line: the same class as last time, a Ruby method with plain
@@ -296,7 +305,7 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                                 pc: s.start, base: at.to_u32() + 1, ret: at.to_u32(), code: s.code, flags: FrameFlag.METHOD, env: NONE,
                                 parent: NONE, method: s.entry.method, pos: s.entry.pos, scope: s.scope, native: NONE,
                                 block: if s.block == NONE { .None } else { .Lit { code: s.block, frame: top.to_u32() } }, serial: vm.serial,
-                                err: .Undef,
+                                err: .Undef, last_match: NONE,
                             })
                             pc = s.start
                             base = at + 1
@@ -707,7 +716,7 @@ pub fn Vm.capture(mut vm: Vm, index: u64) -> u32 {
         let vals = vm.ex.stack.view_of()[from..to].to_vec()
         let env = vm.heap.new_env(REnv {
             vals, code: f.code, parent, self_val: vm.ex.stack[from - 1], block, serial: f.serial, flags: f.flags & ~FrameFlag.LAST,
-            method: f.method, pos: f.pos, scope: f.scope,
+            method: f.method, pos: f.pos, scope: f.scope, last_match: f.last_match,
         })
         vm.ex.frames[at].env = if env is .Obj(id) { id } else { NONE }
     }

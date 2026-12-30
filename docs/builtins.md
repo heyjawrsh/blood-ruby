@@ -6,6 +6,11 @@ that keeps Blood data in its objects, see `vm/core/random.blood`.
 
 CRuby 4.1.0 decides what is right. Run it and look, for error messages too: many changed in 4.1.
 
+**You write in two files: `vm/core/<class>.blood` and `cli/<class>_tests.blood`.** Both exist already for
+every class, and the class file is entered everywhere it has to be. When you need something that is not
+there, or something in another file is wrong, **stop on that point and report the exact line you need**:
+the file, the signature, and why. Never edit a shared file. Go on with the methods that do not need it.
+
 ## The one decision: Blood or Ruby
 
 Every method of a core class is written in one of two ways.
@@ -57,14 +62,29 @@ pub fn ArrayFn.run(f: ArrayFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
                                                         // 5. `priv fn` helpers
 ```
 
-A new file has to be entered in `vm/core/native.blood`, in alphabetical order: in `enum Native`, in
-`Native.run`, in `define_natives`, and in `PRELUDE` if it has a Ruby part. That file is the only one
-that all authors share, so keep changes there to those lines.
+A class that nobody has started yet has a file with one native, `Todo`, which only keeps the place. Put
+your first native there instead. An empty `ARRAY_RUBY` is fine too.
 
-`Cls.ARRAY` and the like are in `vm/ids.blood`. When a native has to name a class that is not there
-(to make an object of it, say), add it at the end of the list: a `Cls` constant with the next number,
-and a `KnownClass` line, and count up the length of `KNOWN_CLASSES`. A class that only the prelude
-uses needs none of that, `class Foo` is enough.
+`Cls.ARRAY` and the like are in `vm/ids.blood`, with every class and exception of the core, nested ones
+such as `Cls.PROCESS_STATUS` and `Cls.LAZY` too. A class that only the prelude uses needs no number,
+`class Foo` is enough.
+
+Where things are when the name does not say it:
+
+| | |
+|---|---|
+| `kernel.blood` | `raise`, `catch`, `loop`, `proc`, `caller`, `tap` |
+| `kernel_convert.blood` | `Integer()`, `Float()`, `String()`, `Array()`, `Hash()`, `format` |
+| `kernel_output.blood` | `puts`, `p`, `print`, `pp`, `warn`, and the module `Warning` |
+| `process.blood` | `Process`, `exit`, `abort`, `at_exit`, `sleep` |
+| `signal.blood` | `Signal`, `trap` |
+| `object.blood` | methods of every object: `dup`, `send`, `inspect`, `instance_variable_get` |
+| `nil.blood` | `nil`, `true` and `false` |
+| `method.blood` | `Method` and `UnboundMethod` |
+| `enumerator.blood` | `Enumerator` and the classes in it, `to_enum` |
+| `errno.blood` | `SystemCallError` and `Errno`, complete |
+| `binding.blood` | `Binding`, `Kernel#binding` |
+| `rational.blood`, `complex.blood` | also `Rational()` and `Complex()` |
 
 ### Defining natives
 
@@ -74,9 +94,12 @@ uses needs none of that, `class Foo` is enough.
 | `vm.def_private(...)` | a private one, such as `initialize` |
 | `vm.def_single(...)` | a method of the class itself: `Array.[]` |
 | `vm.def_keywords(...)` | a public method that takes keywords |
+| `vm.def_keywords(vm.singleton_class(.Obj(class)), ...)` | the same for a method of the class itself |
 | `vm.def_alias(class, new, old)` | a second name |
 | `vm.def_primitive(name, native)` | `Primitive.name(...)`, for the prelude only |
-| `vm.function(name, native, min, max)` | a `Kernel` function such as `puts` |
+| `vm.def_function(module, name, native, min, max)` | a module function: `Math.sqrt`, and `sqrt` where `Math` is included |
+| `vm.function(name, native, min, max)`, `vm.function_keywords(...)` | the same for `Kernel`, such as `puts` |
+| `vm.set_const(class, vm.symbols.intern("PI"), v)` | a constant |
 
 `min` and `max` count the positional arguments. `max` is `NONE` when there is no limit. The
 interpreter has checked them before your native runs.
@@ -166,10 +189,12 @@ or raises the `TypeError` that CRuby raises.
 ### Making values
 
 `vm.new_str("text")`, `vm.new_bytes(bytes)`, `vm.new_array(items)`, `vm.new_hash()`,
-`vm.hash_set(hash, key, value)?`, `vm.new_range(first, last, exclusive)?`, `vm.sym("name")`,
-`vm.big(n)` for a `BigInt`. With a class or encoding of your own choice: `vm.heap.new_string(class,
-RString { bytes, encoding })`, `vm.heap.new_array(class, RArray.from_vec(items))`,
-`vm.heap.new_object(class)`.
+`vm.hash_set(hash, key, value)?`, `vm.new_range(first, last, exclusive)?`, `vm.sym("name")`. With a
+class or encoding of your own choice: `vm.heap.new_string(class, RString { bytes, encoding })`,
+`vm.heap.new_array(class, RArray.from_vec(items))`, `vm.heap.new_object(class)`.
+
+`vm.new_str` and `vm.new_bytes` make UTF-8 strings. `vm.new_ascii(bytes)` makes a US-ASCII one when the
+bytes allow it, as CRuby does for `to_s` of numbers and for much of `inspect`.
 
 Before making something whose size comes from the program, check it against `RString.MAX_LEN` or
 `RArray.MAX_LEN` and raise `ArgumentError`. Running out of memory cannot be rescued.
@@ -188,6 +213,8 @@ fail vm.raise(Cls.ARGUMENT_ERROR, "negative argument")
 | `fail vm.wrong_arguments(given, min, max)` | `ArgumentError`, when the count depends on more than `min` and `max` |
 | `fail vm.name_error(Cls.NAME_ERROR, message, name, receiver)` | `NameError` and `NoMethodError` |
 | `fail vm.not_comparable(a, b, "comparator returned nil")` | "comparison of A with B failed" |
+| `fail vm.system_error("ENOENT", detail)` | an error in `Errno`, with its text |
+| `catch { e => fail vm.ruby_error(e) }` | what `ruby.num` and `ruby.text` fail with, as the exception it stands for |
 | `vm.type_text(v)`, `vm.short_text(v)` | how messages name a value: see their comments |
 
 `KeyError` with its `key` and `receiver` is easiest from the prelude.
@@ -282,7 +309,7 @@ Ordinary Ruby, with these differences:
 - Prelude methods do not show in backtraces, as C methods do not in CRuby.
 - Programs can see every method you define, with `private_methods` for example. A helper gets two
   underscores and is private: `def __split_where`. For anything called often, a primitive is better.
-- Regular expressions and `eval` do not work there.
+- `$~ = match` sets the caller's `$~`, not one of the method's own. `eval` does not work there.
 
 For all classes (`vm/core/primitive.blood`):
 
@@ -294,6 +321,24 @@ For all classes (`vm/core/primitive.blood`):
 | `Primitive.check_frozen(self)` | raises `FrozenError` |
 | `Primitive.order(a <=> b, a, b)` | -1, 0 or 1, or raises because they do not compare |
 | `Primitive.type_name(v)` | `nil`, `true`, `false` or the class, for messages |
+| `Primitive.default_inspect(v)` | `#<Class:0x...>` |
+| `Primitive.start_visit(a, b)`, `end_visit(nil)` | for methods that go into nested values, see below |
+
+A class whose objects can contain themselves (`Struct`, `Set`) has to notice in `inspect`, `==`, `eql?`
+and `hash`:
+
+```ruby
+def inspect
+  return "#<Set: {...}>" unless Primitive.start_visit(self, self)
+  begin
+    ...
+  ensure
+    Primitive.end_visit(nil)
+  end
+end
+```
+
+For `==`, visit `self` and `other`. `end_visit` only runs after a `start_visit` that gave true.
 
 The shape of a method that takes a block:
 
@@ -324,35 +369,139 @@ alias filter select
 
 - **Ruby values only**: hidden instance variables, set in `initialize` in the prelude. `Enumerator`
   does this. Allocation, `dup`, subclasses and the collector work without any effort.
-- **Blood data**, such as the state of a random generator or a compiled pattern: add a variant to
-  `RData` in `vm/core/data.blood`. `vm.set_data(v, .Random(...))` stores it, `vm.heap.data[at]` with
-  `vm.data_at(v)` reads it, `vm.take_data(v)` takes it out to change it. No `Val` may be in it. Those
-  go in hidden instance variables next to it.
+- **Blood data**, such as the state of a random generator or a compiled pattern: a variant of `RData`
+  in `vm/data.blood`. `vm.set_data(v, .Random(...))` stores it, `vm.heap.data[at]` with `vm.data_at(v)`
+  reads it, `vm.take_data(v)` takes it out to change it. No `Val` may be in it. Those go in hidden
+  instance variables next to it. `Random`, `Regexp` and `MatchData` have a variant. If you need another
+  one, report it.
+
+A `hash` and `eql?` of your own, native or not, is all it takes for your objects to work as hash keys.
 
 Neither needs a change to the heap. If you think you need a new `Body`, ask the owner of the VM.
 
-## Numbers and text
+## Numbers
 
-`vm/number.blood` is the only place that knows how big integers and rationals are computed, and
-`vm/text.blood` the only place that formats floats, parses numbers and knows UTF-8. Call what is there.
-When something is missing, add it there and not in the class file: these two will be replaced by the
-packages `ruby.num` and `ruby.text`.
+The arithmetic is in the package `ruby.num`: exact integers of any size, rounding, conversion to and
+from floats. `blood map --sig num` lists it. `vm/number.blood` connects it to values:
+
+| | |
+|---|---|
+| `vm.int_of(v)`, `vm.int_val(n)` | an integer value as a `ruby.num.Int`, and back. Small ones cost nothing extra |
+| `vm.num_val(n)` | a `ruby.num.Num`, which can be an integer, float or rational |
+| `vm.int_arith(.Add, a, b)?`, `vm.int_compare(a, b)` | integers only |
+| `vm.number_arith(.Add, a, b, Id.ADD)?` | any numbers, with `coerce` for the rest |
+| `vm.real_compare(a, b)?` | integers, floats and rationals. `.None` with NaN |
+| `vm.is_integer(v)`, `vm.is_real(v)`, `vm.is_negative(v)` | |
+| `vm.int_to_float(v)`, `vm.real_to_float(v)` | rounded as CRuby does |
+| `vm.int_text(v, 10)` | the digits, as `str` |
+| `vm.ratio(v)`, `vm.reduced_rational(n, d)` | a rational's two halves, and making one |
+| `vm.rounding(args, how)?` | the arguments of `round`, `floor`, `ceil`, `truncate` |
+| `Host.math(.Sin, x, 0.0)` | the functions of the C library, for the same last bit as CRuby. `x.sqrt()` is exact |
+
+Most of `ruby.num` can fail with a `RubyError`, which `vm.ruby_error` turns into the exception:
+
+```blood
+let root = vm.int_of(me).isqrt() catch { e => fail vm.ruby_error(e) }
+vm.int_val(root)
+```
+
+## Text and encodings
+
+Text is in the package `ruby.text` (`blood map --sig text`): `Float#to_s`, `inspect` and `dump`, parsing
+numbers, `format`, validity. `vm/text.blood` connects it: `inspect_string(s)`, `inspect_symbol(name)`,
+`inspect_key(name)` and `vm.format(format, args)?`.
+
+`RString.encoding` is a `ruby.text.Encoding`: `.Utf8`, `.UsAscii` or `.Binary`.
+
+| | |
+|---|---|
+| `vm.append(mut out, v)?` | adds string `v` to an `RString`. Picks the common encoding, or raises `Encoding::CompatibilityError` |
+| `vm.encoding_val(e)`, `vm.encoding_of(v)` | the `Encoding` object of an encoding, and back |
+| `vm.to_encoding(v)?` | an encoding argument, an object or a name |
+| `s.char_count()`, `s.byte_at(i)`, `s.chars_before(at)` | characters to bytes and back, on an `RString` |
+
+## Regular expressions
+
+The engine is the package `ruby.regex`, and `vm/regexp.blood` is all you need of it. A native that
+searches:
+
+```blood
+let subject = vm.subject(str)                      // `str` is a string. Convert it first.
+if !vm.search(re, subject, 0, .Forward)? { return .Nil }
+let whole = vm.group(0)                            // Some((start, end)), in bytes
+let first = vm.group(1)                            // .None when group 1 took no part
+```
+
+- `re` is a `Regexp` value. `vm.check_regexp(v)?` raises the usual `TypeError` for anything else.
+- The third argument is the byte to start from: 0, or the end of the match before. `.Forward` finds the
+  first match from there on, `.Backward` the last one that starts there or earlier (`rindex`), `.Here`
+  one that starts exactly there (`start_with?`). After an empty match, go on one
+  *character* later.
+- `vm.group` tells about the last search only. Read what you need before the next one, and before
+  anything that can run Ruby code.
+- `false` always means "no match". A search that cannot be done raises: a string that is not valid in
+  its encoding, encodings that do not go together, or a pattern that takes too many steps
+  (`Regexp::TimeoutError`). Pass that on with `?`.
+- `subject` looks through the whole string once, to know whether it is ASCII. Make it once and use it
+  for all searches in that string. It is good for as long as the string does not change.
+- For a pattern argument that is a string, search for the bytes with `find_bytes`. When it has to be a
+  pattern: `vm.quote_regexp(str)` gives the source, `vm.new_regexp(source, options, encoding)?` the
+  `Regexp`.
+
+**`$~`.** Methods that match have to set it, also to `nil` when there was no match:
+
+```blood
+let m = if found { vm.new_match(re, subject) } else { Val.Nil }
+vm.set_match(m)
+```
+
+`vm.search_match(re, subject, from, .Forward)?` is search, `new_match` and `set_match` in one, and gives
+the match or `nil`. `set_match` always sets the `$~` of the program code that called, however many
+natives and prelude methods are in between. `$1`, `$&` and the like follow from it. `vm.last_match()`
+reads it.
+
+`new_match` keeps the string, so it copies one that is not frozen. When you make many matches in one
+string, as `scan` and `gsub` with a block do, freeze a copy first and search in that.
+
+A method with a block that needs `$~` in the block (`gsub`, `scan`): let a primitive find all the matches
+and return them as an array, then walk it in the prelude with `$~ = match` before each `yield`. Set it
+once more after the last one, because the block can match something too.
+
+To read a match: `vm.match_text(m, i)` (a new string or `nil`), `vm.match_group(m, i)` (start and end in
+bytes), `vm.match_count(m)`, `vm.match_string(m)`, `vm.match_regexp(m)`, `vm.named_group(m, name)`, and
+`match_index(mut vm, m, v)?` for an argument that is a number or a name. The names of a pattern are in
+`names` of the `ruby.regex.Regex` that `vm.heap.data[vm.data_at(re)]` holds as `.Regexp`.
 
 ## The outside
 
 `ruby.vm` cannot reach the operating system. What it needs is in `service Host` in `vm/vm.blood`:
-output, random bytes, the time. A new need is a new function there, and its implementation in
-`layer Live` in `cli/run.blood`. Print with `vm.write_out(bytes)`, not `Host.write`: it is buffered.
+output, random bytes, the clocks, the time zone, the numbers of the process and its user, math. If you
+need more, report it. Print with `vm.write_out(bytes)`, not `Host.write`: it is buffered.
+
+`GC.start` is `vm.request_collection()`, `GC.disable` sets `vm.heap.paused`, and `vm.heap.runs` counts
+collections.
 
 ## Testing
 
 1. `scripts/build.sh`, then `scripts/compare.sh FILE` runs a Ruby program with CRuby and with ours,
    plain and with GC stress, and shows what differs.
 2. Tests are pairs of a program and its output in `cli/<class>_tests.blood`. `check_programs` runs each
-   twice, the second time with GC stress. In a Blood string `$$` is a dollar sign and `\"` a quote.
-3. `$(mise where ruby@4.1.0)/bin/ruby scripts/check_cases.rb cli/array_tests.blood` checks that CRuby
-   gives the outputs written there.
-4. `scripts/check.sh` before a commit.
+   twice, the second time with GC stress. In a Blood string `$$` is a dollar sign, `\"` a quote and `\\` a
+   backslash. Copy the frame around `check_programs` from `cli/errno_tests.blood`.
+3. The tests of one class alone:
+
+   ```sh
+   ~/.blood/bin/blood test cli/array_tests.blood
+   ```
+
+   A file without a test in it yet is an "unknown test target".
+4. When one fails, this says which program and what it printed. It runs CRuby too, so it also finds
+   outputs that were written down wrong:
+
+   ```sh
+   $(mise where ruby@4.1.0)/bin/ruby scripts/check_cases.rb cli/array_tests.blood
+   ```
+5. `scripts/check.sh` before a commit.
 
 To find what is missing or wrong in a class, let every method meet every kind of argument, in both:
 
