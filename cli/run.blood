@@ -227,6 +227,10 @@ priv layer Live: ruby.vm.Host needs { ruby.libc.Native, std.sys.Clock, std.sys.R
         let _ = ruby.libc.Native.kill(pid.to_i32(), signal) catch { e => fail failure(e) }
     }
 
+    fn process_op(op: ruby.vm.ProcessOp, a: i64, b: i64, c: i64) -> Vec<i64> fails { ruby.vm.OsError } {
+        ask_process(op, a, b, c) catch { e => fail failure(e) }
+    }
+
     fn watch_signals(caught: [i32]) -> (i32, Vec<i32>) {
         let queue = ruby.libc.Native.kqueue() catch { std.os.Errno { .. } => return (-1, []) }
         // Not for programs that this one starts.
@@ -300,6 +304,45 @@ priv fn listen(queue: i32, signal: i32, on: bool) needs { ruby.libc.Native } {
 }
 
 priv const NO_EVENTS: ruby.libc.EventBatch = ruby.libc.EventBatch { items: [ruby.libc.Event { ident: 0, filter: 0, flags: 0, extra: 0, data: 0, user: 0 }; 32] }
+
+priv fn ask_process(op: ruby.vm.ProcessOp, a: i64, b: i64, c: i64) -> Vec<i64> needs { ruby.libc.Native } fails { std.os.Errno } {
+    let which = a.to_i32()
+    let other = b.to_i32()
+    match op {
+        .Group => [ruby.libc.Native.getpgid(which)?.to_i64()],
+        .SetGroup => [ruby.libc.Native.setpgid(which, other)?.to_i64()],
+        .Session => [ruby.libc.Native.getsid(which)?.to_i64()],
+        .NewSession => [ruby.libc.Native.setsid()?.to_i64()],
+        // -1 is an answer too, so a mistake does not show.
+        .Priority => [ruby.libc.Native.getpriority(which, (b & 0xffff_ffff).to_u32()).to_i64()],
+        .SetPriority => [ruby.libc.Native.setpriority(which, (b & 0xffff_ffff).to_u32(), c.to_i32())?.to_i64()],
+        .Limit => {
+            let limit = ruby.libc.Limit { soft: 0, hard: 0 }
+            let _ = ruby.libc.Native.getrlimit(which, mut limit)?
+            [limit.soft.to_i64(), limit.hard.to_i64()]
+        },
+        .SetLimit => {
+            let _ = ruby.libc.Native.setrlimit(which, ruby.libc.Limit { soft: b.to_u64(), hard: c.to_u64() })?
+            []
+        },
+        .Times => {
+            let none = ruby.libc.TimeSpec { seconds: 0, nanoseconds: 0 }
+            let usage = ruby.libc.Usage { user: none, system: none, rest: [0; 14] }
+            let _ = ruby.libc.Native.getrusage(which, mut usage)?
+            [micros(usage.user), micros(usage.system)]
+        },
+        .Groups => {
+            let groups = ruby.libc.Groups { items: [0; 64] }
+            let n = ruby.libc.Native.getgroups(64, mut groups)?
+            let list: Vec<i64> = []
+            for i in 0..n.to_u64() { list.push(groups.items[i].to_i64()) }
+            list
+        },
+    }
+}
+
+/// A `struct timeval`, whose second word has 32 bits that count.
+priv fn micros(t: ruby.libc.TimeSpec) -> i64 { t.seconds * 1_000_000 + (t.nanoseconds & 0xffff_ffff) }
 
 priv fn failure(e: std.os.Errno) -> ruby.vm.OsError { ruby.vm.OsError { code: e.code } }
 

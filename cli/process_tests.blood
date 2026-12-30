@@ -21,3 +21,23 @@ test "a fork is a second process" {
         ])?
     }
 }
+
+test "nothing leaves the block of a fork" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def w = (Process.wait; print $$?.exitstatus, \" \"); STDERR.reopen(File::NULL); begin; fork { exit 3 }; rescue SystemExit; print \"caught\"; end; w; begin; fork { raise SystemExit }; ensure; print $$$$ == Process.pid; end; w", "3 true0 "),
+            ("def w = (Process.wait; print $$?.exitstatus, \" \"); STDERR.reopen(File::NULL); r, o = IO.pipe; fork { at_exit { o.write \"end\" }; exit 5 }; w; o.close; print r.read; [1].each { fork { next }; w }; fork { exit! 9 }; w; fork { Thread.new { sleep }; 1 }; w; pid = fork; if pid.nil? then exit 6 end; w", "5 end0 9 0 6 "),
+            ("def w = (Process.wait; print $$?.exitstatus, \" \"); STDERR.reopen(File::NULL); r, $$stderr = IO.pipe; catch(:x) { fork { throw :x }; w }; def m; fork { return 1 }; w; end; m; fork { break }; w; fork { raise \"a\" }; w; $$stderr.close; print r.read", "1 1 1 1 -e:1:in 'fork': unexpected throw\n-e:1:in 'fork': unexpected return\n-e:1:in 'fork': unexpected break\n-e:1:in 'block in <main>': a (RuntimeError)\n	from -e:1:in 'Kernel#fork'\n	from -e:1:in '<main>'\n"),
+            ("fork { Process.kill(:TERM, $$$$); sleep }; Process.wait; print $$?.termsig; fork { raise SignalException, \"HUP\" }; Process.wait; print $$?.termsig", "151"),
+        ])?
+    }
+}
+
+test "a process has a group, a session, limits and times" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p Process.getpgid(0) == Process.getpgrp, Process.getsid.class, Process.getpriority(Process::PRIO_PROCESS, 0), Process.times.class, Process::Tms.members; fork { Process.setsid; exit(Process.getsid == $$$$ ? 3 : 4) }; Process.wait; p $$?.exitstatus", "true\nInteger\n0\nProcess::Tms\n[:utime, :stime, :cutime, :cstime]\n3\n"),
+            ("def t; p yield; rescue SystemCallError, ArgumentError => e; p e.class, e.message; end; t { Process.setrlimit(:NOFILE, 200, 4000) }; t { Process.getrlimit(:NOFILE) }; t { Process.getrlimit(:XX) }; t { Process.getrlimit(77) }; t { Process.setrlimit(:NOFILE, 100, 50) }", "nil\n[200, 4000]\nArgumentError\n\"invalid resource name: XX\"\nErrno::EINVAL\n\"Invalid argument - getrlimit\"\nErrno::EINVAL\n\"Invalid argument - setrlimit\"\n"),
+        ])?
+    }
+}

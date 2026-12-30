@@ -10,6 +10,7 @@ Package {
             "open", "close", "read", "write", "lseek", "isatty", "dup", "dup2", "pipe", "fcntl", "flock", "fsync", "ftruncate", "fchmod"
             "poll", "stat", "lstat", "fstat", "unlink", "rmdir", "mkdir", "rename", "link", "symlink", "chmod", "truncate", "chdir"
             "mkfifo", "access", "readlink", "__getdirentries64", "getcwd", "umask", "utimes", "fork", "execve", "waitpid", "kill"
+            "getpgid", "setpgid", "getsid", "setsid", "getpriority", "setpriority", "getrlimit", "setrlimit", "getrusage", "getgroups$$DARWIN_EXTSN"
             "signal", "pthread_sigmask", "sigpending", "kqueue", "kevent", "_exit", "pow", "cbrt", "exp", "expm1", "log", "log1p", "log2", "log10"
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "hypot", "erf"
             "erfc", "tgamma", "lgamma", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "clock", "localtime_r", "strftime"

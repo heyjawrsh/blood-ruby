@@ -47,6 +47,20 @@ module GC
     end
     def total_time = 0
     def verify_internal_consistency = nil
+
+    # Objects never move, so there is nothing to make compact.
+    def compact
+      Primitive.gc_start(nil)
+      latest_compact_info
+    end
+
+    def latest_compact_info = { considered: {}, moved: {}, moved_up: {}, moved_down: {} }
+    def verify_compaction_references(toward: nil, double_heap: false, expand_heap: false) = compact
+    def auto_compact = @auto_compact || false
+
+    def auto_compact=(on)
+      @auto_compact = on ? true : false
+    end
   end
 
   module Profiler

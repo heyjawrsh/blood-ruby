@@ -42,6 +42,16 @@ pub shareable extern service Native {
     fn execve(@ptr path: [u8], @ptr args: [u64], @ptr environment: [u64]) -> i32 fails { std.os.Errno } = "execve"
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn getpgid(pid: i32) -> i32 fails { std.os.Errno } = "getpgid"
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn getpriority(which: i32, who: u32) -> i32 = "getpriority"
+    fn setpriority(which: i32, who: u32, priority: i32) -> i32 fails { std.os.Errno } = "setpriority"
+    fn getrlimit(which: i32, mut out: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(which: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn getrusage(who: i32, mut out: Usage) -> i32 fails { std.os.Errno } = "getrusage"
+    fn getgroups(room: i32, mut out: Groups) -> i32 fails { std.os.Errno } = "getgroups$$DARWIN_EXTSN"
     /// `handler` is 0 for the default and 1 to ignore the signal.
     fn signal(signal: i32, handler: u64) -> u64 = "signal"
     // A `sigset_t` has 32 bits here, signal `n` is bit `n - 1`.
@@ -119,6 +129,20 @@ pub struct Pipe { pub read: i32, pub write: i32 }
 @derive(Copy)
 @repr(C)
 pub struct SignalSet { pub bits: u32 }
+
+/// `struct rlimit`.
+@derive(Copy)
+@repr(C)
+pub struct Limit { pub soft: u64, pub hard: u64 }
+
+/// `struct rusage`: the time spent in the program and in the system, as two `struct timeval`, and more.
+@derive(Copy)
+@repr(C)
+pub struct Usage { pub user: TimeSpec, pub system: TimeSpec, pub rest: [i64; 14] }
+
+@derive(Copy)
+@repr(C)
+pub struct Groups { pub items: [u32; 64] }
 
 /// A `struct kevent`.
 @derive(Copy)

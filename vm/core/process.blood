@@ -7,7 +7,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum ProcessFn {
-    Exit, ExitNow, Abort, AtExit, Sleep, ProcessId(IdKind), Kill, Fork, Exec, Wait, Dup, CloseFile, Clock, CpuTime, StatusOf, FlushAll, WriteFile, ReadFile, LastStatus, SetSignals
+    Exit, ExitNow, Abort, AtExit, Sleep, ProcessId(IdKind), Kill, Fork, Exec, Wait, Dup, CloseFile, Clock, CpuTime, StatusOf, FlushAll, WriteFile, ReadFile, LastStatus, SetSignals, EndHere, Ask(ProcessOp)
 }
 
 pub fn ProcessFn.define(mut vm: Vm) {
@@ -28,6 +28,8 @@ pub fn ProcessFn.define(mut vm: Vm) {
     // The nanoseconds for `sleep`, `nil` for ever.
     vm.def_primitive("sleep_time", .Process(.Sleep))
     vm.def_primitive("process_fork", .Process(.Fork))
+    // The method that asks is the last one to run: when it ends, so does the program.
+    vm.def_primitive("process_last", .Process(.EndHere))
     vm.def_primitive("process_exec", .Process(.Exec))
     vm.def_primitive("process_wait", .Process(.Wait))
     vm.def_primitive("process_dup", .Process(.Dup))
@@ -38,6 +40,13 @@ pub fn ProcessFn.define(mut vm: Vm) {
     vm.def_primitive("process_flush", .Process(.FlushAll))
     vm.def_primitive("process_write", .Process(.WriteFile))
     vm.def_primitive("process_read", .Process(.ReadFile))
+    // Each takes three integers and gives an array.
+    let questions: [(str, ProcessOp); 10] = [
+        ("process_group", .Group), ("process_set_group", .SetGroup), ("process_session", .Session), ("process_new_session", .NewSession),
+        ("process_priority", .Priority), ("process_set_priority", .SetPriority), ("process_limit", .Limit), ("process_set_limit", .SetLimit),
+        ("process_times", .Times), ("process_groups", .Groups),
+    ]
+    for (name, op) in questions { vm.def_primitive(name, .Process(.Ask(op))) }
 }
 
 pub const PROCESS_RUBY: str = r##"
@@ -50,7 +59,21 @@ module Process
   CLOCK_UPTIME_RAW = 8
   CLOCK_PROCESS_CPUTIME_ID = 12
   CLOCK_THREAD_CPUTIME_ID = 16
+  CLOCK_MONOTONIC_RAW_APPROX = 5
+  CLOCK_UPTIME_RAW_APPROX = 9
   RLIM_INFINITY = 9223372036854775807
+  RLIM_SAVED_CUR = RLIM_INFINITY
+  RLIM_SAVED_MAX = RLIM_INFINITY
+  RLIMIT_CPU = 0
+  RLIMIT_FSIZE = 1
+  RLIMIT_DATA = 2
+  RLIMIT_STACK = 3
+  RLIMIT_CORE = 4
+  RLIMIT_AS = 5
+  RLIMIT_RSS = 5
+  RLIMIT_MEMLOCK = 6
+  RLIMIT_NPROC = 7
+  RLIMIT_NOFILE = 8
   PRIO_PROCESS = 0
   PRIO_PGRP = 1
   PRIO_USER = 2
@@ -87,7 +110,21 @@ module Process
     end
   end
 
-  Tms = Struct.new(:utime, :stime, :cutime, :cstime) if false
+  class Tms
+    def initialize(utime = nil, stime = nil, cutime = nil, cstime = nil)
+      @utime, @stime, @cutime, @cstime = utime, stime, cutime, cstime
+    end
+
+    def utime = @utime
+    def stime = @stime
+    def cutime = @cutime
+    def cstime = @cstime
+    def to_a = [@utime, @stime, @cutime, @cstime]
+    alias deconstruct to_a
+    def inspect = "#<struct Process::Tms utime=#{@utime.inspect}, stime=#{@stime.inspect}, cutime=#{@cutime.inspect}, cstime=#{@cstime.inspect}>"
+    alias to_s inspect
+    def self.members = %i[utime stime cutime cstime]
+  end
 
   class << self
     def wait(pid = -1, flags = 0)
@@ -133,6 +170,51 @@ module Process
       else raise ArgumentError, "unexpected unit: #{unit}"
       end
     end
+
+    def getpgid(pid) = Primitive.process_group(Primitive.to_int(pid), 0, 0)[0]
+    def getpgrp = getpgid(0)
+    def setpgid(pid, group) = Primitive.process_set_group(Primitive.to_int(pid), Primitive.to_int(group), 0)[0]
+    def setpgrp = setpgid(0, 0)
+    def getsid(pid = 0) = Primitive.process_session(Primitive.to_int(pid), 0, 0)[0]
+    def setsid = Primitive.process_new_session(0, 0, 0)[0]
+    def getpriority(kind, id) = Primitive.process_priority(Primitive.to_int(kind), Primitive.to_int(id), 0)[0]
+    def setpriority(kind, id, priority) = Primitive.process_set_priority(Primitive.to_int(kind), Primitive.to_int(id), Primitive.to_int(priority))[0]
+
+    def getrlimit(resource)
+      Primitive.process_limit(__resource(resource), 0, 0)
+    rescue Errno::EINVAL
+      raise Errno::EINVAL, "getrlimit"
+    end
+
+    def setrlimit(resource, soft, hard = soft)
+      Primitive.process_set_limit(__resource(resource), __limit(soft), __limit(hard))
+      nil
+    rescue SystemCallError => e
+      raise e.class, "setrlimit"
+    end
+
+    def __resource(resource)
+      return Primitive.to_int(resource) unless Symbol === resource || String === resource
+      name = "RLIMIT_#{resource}"
+      raise ArgumentError, "invalid resource name: #{resource}" unless const_defined?(name)
+      const_get(name)
+    end
+
+    def __limit(limit)
+      return Primitive.to_long(limit) unless Symbol === limit || String === limit
+      return RLIM_INFINITY if %w[INFINITY SAVED_MAX SAVED_CUR].include?(limit.to_s)
+      raise ArgumentError, "invalid resource value: #{limit}"
+    end
+    private :__resource, :__limit
+
+    def times
+      own = Primitive.process_times(0, 0, 0)
+      children = Primitive.process_times(-1, 0, 0)
+      Tms.new(*(own + children).map { |n| n / 1_000_000.0 })
+    end
+
+    def groups = Primitive.process_groups(0, 0, 0)
+    def maxgroups = 16
 
     def clock_getres(clock, unit = :float_second)
       Primitive.process_clock(clock)
@@ -275,7 +357,8 @@ module Kernel
     Primitive.process_flush(nil)
     pid = Primitive.process_fork(nil)
     return pid == 0 ? nil : pid unless pid == 0 && block_given?
-    status = 0
+    # Nothing leaves the block: the child ends with it. Not where natives wait for the block's value.
+    return yield if Primitive.process_last(nil)
     begin
       yield
     ensure
@@ -418,6 +501,14 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
         },
         .ProcessId(kind) => .Int(Host.process_id(kind)),
         .LastStatus => vm.child_status,
+        .Ask(op) => {
+            let a = vm.to_i64(me)?
+            let b = vm.to_i64(first)?
+            let c = vm.to_i64(vm.arg(args, 1))?
+            let out: Vec<Val> = []
+            for n in Host.process_op(op, a, b, c) catch { e => fail vm.os_error(e, []) } { out.push(.Int(n)) }
+            vm.new_array(out)
+        },
         .Kill => {
             let signal = vm.to_signal(first)?
             for v in vm.args_from(args, 1) {
@@ -437,6 +528,12 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
                 vm.watch_signals()
             }
             .Int(pid)
+        },
+        .EndHere => {
+            if vm.nesting > 0 { return .False }
+            let top = vm.ex.frames.len() - 1
+            vm.ex.frames[top].flags |= FrameFlag.LAST
+            .True
         },
         .FlushAll => {
             vm.flush()

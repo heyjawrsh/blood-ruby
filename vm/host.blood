@@ -73,6 +73,8 @@ pub service Host {
     /// none yet, and the status as the system codes it.
     fn wait_child(pid: i64, flags: i32) -> (i64, i32) fails { OsError };
     fn send_signal(pid: i64, signal: i32) fails { OsError };
+    /// Questions about processes and changes to them, see `ProcessOp`.
+    fn process_op(op: ProcessOp, a: i64, b: i64, c: i64) -> Vec<i64> fails { OsError };
     /// Starts to catch these signals. Gives the descriptor that collects them, and those that are there already.
     fn watch_signals(caught: [i32]) -> (i32, Vec<i32>);
     /// What a signal does to this process from now on.
@@ -129,4 +131,27 @@ pub enum IdKind { Process, Parent, User, EffectiveUser, Group, EffectiveGroup }
 pub enum MathOp {
     Pow, Cbrt, Exp, Expm1, Log, Log1p, Log2, Log10, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Hypot, Erf, Erfc
     Gamma, Lgamma
+}
+/// What `Host.process_op` can do, with its three values and what it gives.
+@derive(Copy, Eq)
+pub enum ProcessOp {
+    /// Process: its group.
+    Group
+    /// Process and group.
+    SetGroup
+    /// Process: its session.
+    Session
+    NewSession
+    /// Kind and number: how nice.
+    Priority
+    /// Kind, number and how nice.
+    SetPriority
+    /// Resource: the soft and the hard limit.
+    Limit
+    /// Resource, soft and hard limit.
+    SetLimit
+    /// 0 for this process, -1 for its children: microseconds in the program and in the system.
+    Times
+    /// The groups of the user.
+    Groups
 }

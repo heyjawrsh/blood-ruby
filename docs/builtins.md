@@ -78,6 +78,7 @@ Where things are when the name does not say it:
 | `kernel_output.blood` | `puts`, `p`, `print`, `pp`, `warn`, and the module `Warning` |
 | `process.blood` | `Process`, `exit`, `abort`, `at_exit`, `sleep`, `spawn`, `system`, backquotes, `fork`, `IO.popen` |
 | `signal.blood` | `Signal`, `trap` |
+| `thread.blood`, `fiber.blood`, `ractor.blood` | `Thread`, `Mutex`, `Queue`, `ConditionVariable`; `Fiber`; `Ractor` |
 | `load.blood` | `require`, `load`, `autoload`, `__dir__`, `trace_var` |
 | `file.blood`, `dir.blood`, `argf.blood` | `File`, `File::Stat`, `FileTest`, `Dir`; `ARGF`, `gets`, `open` |
 | `object.blood` | methods of every object: `dup`, `send`, `inspect`, `instance_variable_get` |
@@ -326,6 +327,12 @@ For all classes (`vm/core/primitive.blood`):
 | `Primitive.default_inspect(v)` | `#<Class:0x...>` |
 | `Primitive.start_visit(a, b)`, `end_visit(nil)` | for methods that go into nested values, see below |
 
+`Library__` is a module of helpers for the prelude that programs cannot see. Add yours with `module
+Library__; def self.name ...; end` in the file of your class. One that others need too:
+`Library__.arithmetic_sequence(receiver, :step, words, first, last, step, exclude_end)` gives the
+`Enumerator::ArithmeticSequence` for `Numeric#step`, `Range#step` and `Range#%` without a block. `words` are
+the arguments as the program wrote them, for `inspect`.
+
 A class whose objects can contain themselves (`Struct`, `Set`) has to notice in `inspect`, `==`, `eql?`
 and `hash`:
 
@@ -479,6 +486,17 @@ bytes), `vm.match_count(m)`, `vm.match_string(m)`, `vm.match_regexp(m)`, `vm.nam
 `ruby.vm` cannot reach the operating system. What it needs is in `service Host` in `vm/host.blood`:
 output, random bytes, the clocks, the time zone, the numbers of the process and its user, math. If you
 need more, report it. Print with `vm.write_out(bytes)`, not `Host.write`: it is buffered.
+
+Files, processes and signals are there too, but use what is made of them in `vm/files.blood`,
+`vm/path.blood` and `vm/signals.blood`: `vm.file_to_write(io)?`, `vm.write_bytes(f, bytes)?`,
+`vm.read_line(...)`, `vm.to_path(v)?`, `vm.os_error(e, detail)`.
+
+**A native that has to wait** for a file, a process or a time must let other threads run meanwhile.
+`vm.wait_again(Wait { fd, write })?` or `Wait { until: vm.now() + nanoseconds }` stops the native, and
+**runs it again from its start** when the time has come. So call it before the native changes anything,
+and look first whether there is still a reason to wait. In the prelude, `Primitive.thread_block(nanoseconds
+or nil, false)` waits, and goes on after it. Threads only switch where something waits or in the
+program's own code, so what a prelude method does between two waits happens in one piece.
 
 `GC.start` is `vm.request_collection()`, `GC.disable` sets `vm.heap.paused`, and `vm.heap.runs` counts
 collections.

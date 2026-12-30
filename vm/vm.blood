@@ -208,9 +208,28 @@ pub fn Vm.run_top(mut vm: Vm, code: u32) -> Val needs { Host } fails { Unwind } 
     vm.run()?
 }
 
+/// Whether the frame with this number is a `catch`.
+priv fn Vm.is_catch(vm: Vm, serial: u64) -> bool {
+    for f in vm.ex.frames { if f.serial == serial { return vm.codes[f.code].internal && vm.symbols.name(vm.codes[f.code].name).eq(b"catch") } }
+    false
+}
+
 /// What happens once the program itself is over: `at_exit` blocks, then the error message.
 priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs { Host } {
     let last = outcome
+    // Only the block of `fork` can be left like this.
+    let jump: str = match outcome {
+        .Err(.Break { .. }) => "break",
+        .Err(.Return { serial, .. }) => if vm.is_catch(serial) { "throw" } else { "return" },
+        _ => "",
+    }
+    let end_text: str = ""
+    if jump != "" {
+        if !vm.ex.frames.is_empty() { vm.pc = vm.ex.frames[vm.ex.frames.len() - 1].pc }
+        let (file, line) = vm.place()
+        let path = if file == NONE { "" } else { std.text.from_utf8_lossy(vm.files[file]) }
+        end_text = "$path:$line:in 'fork': unexpected $jump\n"
+    }
     // `trap("EXIT")` comes before the `at_exit` blocks.
     if vm.traps.get_cloned(0) is .Some(handler) && vm.heap.body(handler) is .Proc(_) { vm.at_exit.push(handler) }
     while true {
@@ -251,8 +270,11 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         .Ok(_) => 0,
         .Err(.Raise(e)) => vm.report_uncaught(e),
         .Err(.Fatal(status)) => status,
-        // A jump whose target has gone would have been raised as an error.
-        .Err(.Break { .. }) | .Err(.Return { .. }) | .Err(.Wait) | .Err(.Back) => 0,
+        .Err(.Break { .. }) | .Err(.Return { .. }) => {
+            if (try vm.write_to(Id.STDERR, end_text)) is .Err(_) { vm.write_err(std.bytes.of_str(end_text)) }
+            1
+        },
+        .Err(.Wait) | .Err(.Back) => 0,
     }
 }
 

@@ -9,3 +9,11 @@ test "collection is asked for, switched off and counted" {
         ])?
     }
 }
+
+test "compaction has nothing to do" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p GC.compact.class, GC.auto_compact, GC.latest_compact_info.keys, GC.disable, GC.disable, GC.enable, GC.start, GC.count.class", "Hash\nfalse\n[:considered, :moved, :moved_up, :moved_down]\nfalse\ntrue\ntrue\nnil\nInteger\n"),
+        ])?
+    }
+}
