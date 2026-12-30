@@ -1,0 +1,123 @@
+/// `String#undump`, the inverse of [[dump]]. Follows `str_undump` in CRuby 4.1.0's `string.c`.
+namespace ruby.text
+
+/// Why a string cannot be undumped. CRuby raises a `RuntimeError` with this message.
+pub struct UndumpError {
+    pub message: str
+}
+
+priv fn undump_error(move message: str) -> UndumpError { UndumpError { message } }
+
+priv fn not_wrapped() -> UndumpError {
+    undump_error("invalid dumped string; not wrapped with '\"' nor '\"...\".force_encoding(\"...\")' form")
+}
+
+/// `String#undump`: the bytes and their encoding, which an `\u` escape or a `force_encoding` behind the
+/// text can change.
+pub fn undump(bytes: [u8], encoding: Encoding) -> (Vec<u8>, Encoding) fails { UndumpError } {
+    if !is_ascii(bytes) { fail undump_error("non-ASCII character detected") }
+    if bytes.find_byte(0, bytes.len(), 0) < bytes.len() { fail undump_error("string contains null byte") }
+    if bytes.len() < 2 || bytes[0] != '"' { fail not_wrapped() }
+    let out: Vec<u8> = []
+    // Whether there was an `\u`, and whether there was an `\x` above ASCII. They exclude each other.
+    let unicode = false
+    let binary = false
+    let at: u64 = 1
+    loop {
+        let c = byte_or_nul(bytes, at)
+        at += 1
+        if c == 0 { fail undump_error("unterminated dumped string") }
+        if c == '"' { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let escape = byte_or_nul(bytes, at)
+        at += 1
+        match escape {
+            0 => fail undump_error("invalid escape"),
+            '\\' | '"' | '#' => out.push_byte(escape),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'f' => out.push_byte(12),
+            'v' => out.push_byte(11),
+            'b' => out.push_byte(8),
+            'a' => out.push_byte(7),
+            'e' => out.push_byte(27),
+            'u' => {
+                if binary { fail undump_error("hex escape and Unicode escape are mixed") }
+                unicode = true
+                at = undump_unicode(mut out, bytes, at)?
+            },
+            'x' => {
+                let (value, count) = scan_hex(bytes, at, 2)
+                if count != 2 { fail undump_error("invalid hex escape") }
+                if value >= 0x80 {
+                    if unicode { fail undump_error("hex escape and Unicode escape are mixed") }
+                    binary = true
+                }
+                out.push_byte(value.to_u8())
+                at += 2
+            },
+            _ => {
+                out.push_byte('\\')
+                out.push_byte(escape)
+            },
+        }
+    }
+    if at == bytes.len() { return (out, if unicode { .Utf8 } else { encoding }) }
+    let rest = bytes[at..]
+    if rest.starts_with(b".dup") { rest = rest[4..] }
+    let call = b".force_encoding(\""
+    if !rest.starts_with(call) || rest.len() == call.len() { fail not_wrapped() }
+    if unicode { fail undump_error("dumped string contained Unicode escape but used force_encoding") }
+    let name = rest[call.len()..]
+    let end = name.find_byte(0, name.len(), '"')
+    if end + 2 != name.len() || name[end + 1] != ')' { fail not_wrapped() }
+    let .Some(named) = Encoding.named(name[0..end]) else {
+        fail undump_error("dumped string has unknown encoding name")
+    };
+    (out, named)
+}
+
+/// Appends what an `\u` escape stands for; `start` is behind the `u`. Answers where the escape ends.
+priv fn undump_unicode(mut out: Vec<u8>, bytes: [u8], start: u64) -> u64 fails { UndumpError } {
+    if byte_or_nul(bytes, start) != '{' {
+        let (c, count) = scan_hex(bytes, start, 4)
+        if count != 4 { fail undump_error("invalid Unicode escape") }
+        push_scalar(mut out, c)?
+        return start + 4
+    }
+    let at = start + 1
+    loop {
+        let next = byte_or_nul(bytes, at)
+        if next == 0 { fail undump_error("unterminated Unicode escape") }
+        if next == '}' { return at + 1 }
+        if is_space(next) {
+            at += 1
+            continue
+        }
+        let (c, count) = scan_hex(bytes, at, 7)
+        if count == 0 || count > 6 { fail undump_error("invalid Unicode escape") }
+        push_scalar(mut out, c)?
+        at += count
+    }
+}
+
+priv fn push_scalar(mut out: Vec<u8>, c: u32) fails { UndumpError } {
+    if c > 0x10ffff { fail undump_error("invalid Unicode codepoint (too large)") }
+    if c >= 0xd800 && c <= 0xdfff { fail undump_error("invalid Unicode codepoint") }
+    push_code_point(mut out, c)
+}
+
+/// The value of up to `limit` hex digits, no more than 7, and how many there were.
+priv fn scan_hex(bytes: [u8], start: u64, limit: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let count: u64 = 0
+    while count < limit && digit_of(byte_or_nul(bytes, start + count)) < 16 {
+        value = value * 16 + digit_of(bytes[start + count]).to_u32()
+        count += 1
+    };
+    (value, count)
+}

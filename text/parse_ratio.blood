@@ -1,0 +1,467 @@
+/// `String#to_r`, `String#to_c`, `Kernel#Rational` and `Kernel#Complex` on text. The scanners follow
+/// `parse_rat` in `rational.c`, `read_comp` in `complex.c` and `rb_int_parse_cstr` in `bignum.c` of
+/// CRuby 4.1.0, which do not agree with each other on underscores and half-finished numbers.
+namespace ruby.text
+
+/// A Complex read from text. Each part is an Integer, a Float or a Rational.
+pub struct ComplexParts {
+    pub re: ruby.num.Num
+    pub im: ruby.num.Num
+}
+
+/// `String#to_r`: reads as far as the text is a number, `0/1` when it is not one. The answer is a
+/// Rational, but CRuby gives the Float `0.0` when the exponent is below any it can compute with. Fails
+/// for a zero denominator and for exponents that are too large.
+pub fn string_to_r(bytes: [u8]) -> ruby.num.Num fails { ruby.num.RubyError } {
+    let value = scan_ratio(bytes, false, true)? ?? .Rational { num: .Small(0), den: .Small(1) }
+    if value is .Float(x) && x != 0.0 { fail ruby.num.RubyError.new(.FloatDomain, "Infinity") }
+    value
+}
+
+/// `Kernel#Rational(string)`: the whole text must be a number, spaces around it aside. The answer is a
+/// numerator and a denominator. Pass `exception: false` as `raises`: then text that is not a number
+/// gives `.None`, but CRuby still raises for an exponent that is too large.
+pub fn string_to_rational(bytes: [u8], encoding: Encoding, raises: bool)
+    -> Option<(ruby.num.Int, ruby.num.Int)> fails { ruby.num.RubyError }
+{
+    match scan_ratio(bytes, true, raises)? {
+        .Some(.Rational { num, den }) => .Some((num.clone(), den.clone())),
+        .Some(.Float(x)) if x == 0.0 => .Some((.Small(0), .Small(1))),
+        .Some(_) => {
+            if raises { fail ruby.num.RubyError.new(.FloatDomain, "Infinity") }
+            .None
+        },
+        .None => {
+            if raises { fail not_convertible(bytes, encoding) }
+            .None
+        },
+    }
+}
+
+/// `String#to_c`: reads as far as the text is a number, `0+0i` when it is not one. Fails for a zero
+/// denominator and for a fraction whose exponent is too large.
+pub fn string_to_c(bytes: [u8]) -> ComplexParts fails { ruby.num.RubyError } {
+    let end = bytes.find_byte(0, bytes.len(), 0)
+    let (value, _) = scan_complex(bytes[0..end], false)?
+    value
+}
+
+/// `Kernel#Complex(string)`: the whole text must be a number, spaces around it aside. Pass
+/// `exception: false` as `raises`: then text that is not a number gives `.None`, but CRuby still raises
+/// for a zero denominator and an exponent that is too large.
+pub fn string_to_complex(bytes: [u8], encoding: Encoding, raises: bool)
+    -> Option<ComplexParts> fails { ruby.num.RubyError }
+{
+    if bytes.find_byte(0, bytes.len(), 0) < bytes.len() {
+        if raises { fail ruby.num.RubyError.new(.Argument, "string contains null byte") }
+        return .None
+    }
+    let (value, whole) = scan_complex(bytes, true)?
+    if whole {
+        // `Complex()` drops an imaginary part that is exactly zero, even a Rational one.
+        if value.im is .Rational { num, .. } && num.is_zero() { value.im = .Int(.Small(0)) }
+        return .Some(value)
+    }
+    if raises { fail not_convertible(bytes, encoding) }
+    .None
+}
+
+/// `Complex#inspect`, such as `(1+2i)` or `((1/2)-Infinity*i)`.
+pub fn complex_inspect(x: ComplexParts) -> Vec<u8> {
+    let out: Vec<u8> = ['(']
+    push_part(mut out, x.re)
+    let negative = match x.im {
+        .Int(n) => n.is_negative(),
+        .Float(f) => !f.is_nan() && (f.to_bits() >> 63) != 0,
+        .Rational { num, .. } => num.is_negative(),
+        .Complex { .. } => false,
+    }
+    out.push_byte(if negative { '-' } else { '+' })
+    push_part(mut out, if negative { negated(x.im) } else { x.im.clone() })
+    if digit_of(out[out.len() - 1]) > 9 { out.push_byte('*') }
+    out.push_str("i)")
+    out
+}
+
+/// Appends the `inspect` of a number.
+priv fn push_part(mut out: Vec<u8>, x: ruby.num.Num) {
+    match x {
+        .Int(n) => push_decimal(mut out, n),
+        .Float(f) => push_float(mut out, f),
+        .Rational { num, den } => {
+            out.push_byte('(')
+            push_decimal(mut out, num)
+            out.push_byte('/')
+            push_decimal(mut out, den)
+            out.push_byte(')')
+        },
+        .Complex { re, im } => out.push_bytes(complex_inspect(ComplexParts { re: .Float(re), im: .Float(im) })),
+    }
+}
+
+priv fn push_decimal(mut out: Vec<u8>, x: ruby.num.Int) {
+    match x {
+        .Small(n) => out.push_i64(n),
+        .Big(b) => out.push_str(b.to_str()),
+    }
+}
+
+priv fn negated(x: ruby.num.Num) -> ruby.num.Num {
+    match x {
+        .Int(n) => .Int(n.neg()),
+        .Float(f) => .Float(-f),
+        .Rational { num, den } => .Rational { num: num.neg(), den: den.clone() },
+        .Complex { re, im } => .Complex { re: -re, im: -im },
+    }
+}
+
+priv fn not_convertible(bytes: [u8], encoding: Encoding) -> ruby.num.RubyError {
+    let message: Vec<u8> = std.bytes.of_str("invalid value for convert(): ")
+    push_inspect(mut message, bytes, encoding)
+    ruby.num.RubyError { class: .Argument, message }
+}
+
+// --- Rational ---
+
+/// Digits with single underscores between them.
+priv struct DigitRun {
+    value: ruby.num.Int
+    /// How many digits there are, zeros in front included.
+    count: u64
+    end: u64
+}
+
+/// Reads decimal digits at `start`. An underscore behind leading zeros is taken even when no digit
+/// follows, so `0_.5` is 0.5 while `1_.5` is 1.
+priv fn scan_digit_run(text: [u8], start: u64) -> Option<DigitRun> {
+    let at = start
+    let zeros: u64 = 0
+    if byte_or_nul(text, at) == '0' && at + 1 < text.len() {
+        let underscores: u64 = 0
+        loop {
+            let next = byte_or_nul(text, at + 1)
+            let last = next == 0 || is_space(next)
+            if text[at] == '0' {
+                if last { break }
+                zeros += 1
+                underscores = 0
+            } else if text[at] == '_' {
+                underscores += 1
+                if underscores >= 2 || last { break }
+            } else {
+                break
+            }
+            at += 1
+        }
+    }
+    if digit_of(byte_or_nul(text, at)) > 9 {
+        return if zeros > 0 { .Some(DigitRun { value: .Small(0), count: zeros, end: at }) } else { .None }
+    }
+    let digits: str = ""
+    let end = at
+    let pending = false
+    loop {
+        let c = byte_or_nul(text, at)
+        at += 1
+        if c == '_' {
+            if pending { break }
+            pending = true
+        } else if digit_of(c) < 10 {
+            pending = false
+            digits.push_byte(c & 127)
+            end = at
+        } else {
+            break
+        }
+    }
+    let count = zeros + digits.len()
+    let value = std.bigint.BigInt.parse_radix(digits, 10) catch { std.Malformed { .. } => return .None }
+    .Some(DigitRun { value: ruby.num.Int.from_big(value), count, end })
+}
+
+/// A number without a sign: its digits as one integer, and how many places to move the point left.
+priv struct Decimal {
+    digits: ruby.num.Int
+    places: ruby.num.Int
+    end: u64
+}
+
+priv fn scan_decimal(text: [u8], start: u64) -> Option<Decimal> fails { ruby.num.RubyError } {
+    let at = start
+    let digits: ruby.num.Int = .Small(0)
+    let fraction: ruby.num.Int = .Small(0)
+    let found = false
+    if at < text.len() && text[at] != '.' {
+        let .Some(whole) = scan_digit_run(text, at) else { return .None }
+        at = whole.end
+        digits = whole.value.clone()
+        found = true
+    }
+    if byte_or_nul(text, at) == '.' {
+        at += 1
+        let .Some(part) = scan_digit_run(text, at) else {
+            return if found { .Some(Decimal { digits, places: .Small(0), end: at }) } else { .None }
+        }
+        at = part.end
+        fraction = ruby.num.Int.from_u64(part.count)
+        digits = ruby.num.Int.add(digits.mul(power_of_ten(fraction)?)?, part.value)
+        found = true
+    }
+    if !found { return .None }
+    let places = fraction.clone()
+    let letter = byte_or_nul(text, at) | 32
+    if letter == 'r' {
+        at += 1
+    } else if letter == 'e' {
+        let sign = byte_or_nul(text, at + 1)
+        let after = if sign == '+' || sign == '-' { at + 2 } else { at + 1 }
+        if scan_digit_run(text, after) is .Some(exponent) {
+            at = exponent.end
+            places = if sign == '-' { fraction.add(exponent.value) } else { fraction.sub(exponent.value) }
+        }
+    }
+    .Some(Decimal { digits, places, end: at })
+}
+
+/// `10 ** n` for `n >= 0`.
+priv fn power_of_ten(n: ruby.num.Int) -> ruby.num.Int fails { ruby.num.RubyError } {
+    match ruby.num.Int.pow(.Small(10), n)? {
+        .Int(x) => x.clone(),
+        _ => .Small(1),
+    }
+}
+
+/// CRuby computes with a power of ten only while its exponent is a Fixnum.
+priv fn is_power(n: ruby.num.Int) -> bool { n is .Small(x) && x >= -(1i64 << 62) && x < (1i64 << 62) }
+
+/// Reads a Rational, or an infinite or zero Float when the exponent is out of all bounds. `strict` asks
+/// for the whole text. `.None` means there is no number, or a zero denominator when `raises` is off.
+priv fn scan_ratio(text: [u8], strict: bool, raises: bool) -> Option<ruby.num.Num> fails { ruby.num.RubyError } {
+    let at = skip_spaces(text, 0)
+    let sign = byte_or_nul(text, at)
+    if sign == '+' || sign == '-' { at += 1 }
+    let negative = sign == '-'
+    let .Some(top) = scan_decimal(text, at)? else { return .None }
+    let num = top.digits.clone()
+    let den: ruby.num.Int = .Small(1)
+    let places = top.places.clone()
+    at = top.end
+    if byte_or_nul(text, at) == '/' {
+        match scan_decimal(text, at + 1)? {
+            .Some(bottom) => {
+                if strict && skip_spaces(text, bottom.end) != text.len() { return .None }
+                if bottom.digits.is_zero() {
+                    if raises { fail ruby.num.RubyError.zero_division() }
+                    return .None
+                }
+                den = bottom.digits.clone()
+                places = places.sub(bottom.places)
+                reduce(mut num, mut den)?
+            },
+            .None => if strict { return .None },
+        }
+    } else if strict && skip_spaces(text, at) != text.len() {
+        return .None
+    }
+    if !places.is_zero() {
+        if !is_power(places) {
+            let size: f64 = if places.is_negative() { std.f64.INFINITY } else { 0.0 }
+            return .Some(.Float(if negative { -size } else { size }))
+        }
+        let power = power_of_ten(places.abs())?
+        if places.is_negative() { num = num.mul(power)? } else { den = den.mul(power)? }
+        reduce(mut num, mut den)?
+    }
+    .Some(.Rational { num: if negative { num.neg() } else { num }, den })
+}
+
+/// Divides both by their greatest common divisor.
+priv fn reduce(mut num: ruby.num.Int, mut den: ruby.num.Int) fails { ruby.num.RubyError } {
+    let common = num.gcd(den)
+    if common is .Small(1) { return }
+    num = num.div(common)?
+    den = den.div(common)?
+}
+
+priv fn skip_spaces(text: [u8], start: u64) -> u64 {
+    let at = start
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    at
+}
+
+// --- Complex ---
+
+/// Reads the text of a Complex. `copy` gets the characters of each number, without underscores and
+/// sometimes with an unfinished exponent, and the numbers are read from there.
+priv struct ComplexScan {
+    text: Vec<u8>
+    at: u64
+    strict: bool
+    copy: Vec<u8>
+}
+
+priv fn ComplexScan.peek(s: ComplexScan) -> u8 { byte_or_nul(s.text, s.at) }
+
+/// Copies the next byte.
+priv fn ComplexScan.take(mut s: ComplexScan) {
+    s.copy.push_byte(s.peek())
+    s.at += 1
+}
+
+priv fn ComplexScan.take_sign(mut s: ComplexScan) -> u8 {
+    let sign = s.peek()
+    if sign != '+' && sign != '-' { return 0 }
+    s.take()
+    sign
+}
+
+/// Drops the last byte of the copy. This is what CRuby does when digits are missing, no matter how much
+/// it has copied by then.
+priv fn ComplexScan.drop_last(mut s: ComplexScan) {
+    if s.copy.len() > 0 { s.copy.truncate(s.copy.len() - 1) }
+}
+
+/// Whether there were digits. After an underscore that belongs to nothing, reading goes on at the digit
+/// before it, which ends the number.
+priv fn ComplexScan.take_digits(mut s: ComplexScan) -> bool {
+    if digit_of(s.peek()) > 9 { return false }
+    let pending = false
+    loop {
+        let c = s.peek()
+        if c == '_' {
+            if pending {
+                if s.strict { return false }
+                break
+            }
+            pending = true
+            s.at += 1
+        } else if digit_of(c) < 10 {
+            s.take()
+            pending = false
+        } else {
+            break
+        }
+    }
+    if pending {
+        s.at -= 1
+        while s.at > 0 && s.peek() == '_' { s.at -= 1 }
+    }
+    true
+}
+
+/// A number with an optional fraction, exponent and denominator.
+priv fn ComplexScan.take_number(mut s: ComplexScan) -> bool {
+    if s.peek() != '.' && !s.take_digits() { return false }
+    if s.peek() == '.' {
+        s.take()
+        if !s.take_digits() {
+            s.drop_last()
+            return false
+        }
+    }
+    if (s.peek() | 32) == 'e' {
+        s.take()
+        s.take_sign()
+        if !s.take_digits() {
+            s.drop_last()
+            return false
+        }
+    }
+    if s.peek() == '/' {
+        s.take()
+        if !s.take_digits() {
+            s.drop_last()
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the imaginary unit comes next, which is then read.
+priv fn ComplexScan.take_unit(mut s: ComplexScan) -> bool {
+    let letter = s.peek() | 32
+    if letter != 'i' && letter != 'j' { return false }
+    s.at += 1
+    true
+}
+
+/// The number in the copy, which starts a new one.
+priv fn ComplexScan.number(mut s: ComplexScan) -> ruby.num.Num fails { ruby.num.RubyError } {
+    let copy = std.mem.take(mut s.copy)
+    if copy.contains('/') { return string_to_r(copy)? }
+    if copy.contains('.') || copy.contains('e') || copy.contains('E') { return .Float(string_to_f(copy)) }
+    .Int(string_to_i(copy, 10)?)
+}
+
+/// Reads text without NUL bytes. The second answer tells whether it was a Complex from start to end;
+/// without `strict` the end does not matter.
+priv fn scan_complex(text: [u8], strict: bool) -> (ComplexParts, bool) fails { ruby.num.RubyError } {
+    let s = ComplexScan { text: text.to_vec(), at: skip_spaces(text, 0), strict, copy: [] }
+    let (value, complete) = s.value()?;
+    (value, complete && (!strict || skip_spaces(text, s.at) == text.len()))
+}
+
+priv fn unit(sign: u8) -> ruby.num.Num { .Int(.Small(if sign == '-' { -1 } else { 1 })) }
+
+priv fn ComplexScan.value(mut s: ComplexScan) -> (ComplexParts, bool) fails { ruby.num.RubyError } {
+    let zero: ruby.num.Num = .Int(.Small(0))
+    let sign = s.take_sign()
+    if s.take_unit() { return (ComplexParts { re: zero, im: unit(sign) }, true) }
+    let complete = s.take_number()
+    let first = s.number()?
+    if !complete { return (ComplexParts { re: first, im: zero }, false) }
+    if s.take_unit() { return (ComplexParts { re: zero, im: first }, true) }
+    if s.peek() == '@' {
+        s.at += 1
+        s.take_sign()
+        let angle_complete = s.take_number()
+        if s.copy.len() == 0 || digit_of(s.copy[s.copy.len() - 1]) > 9 {
+            return (ComplexParts { re: first, im: zero }, false)
+        }
+        return (polar(first, s.number()?), angle_complete)
+    }
+    let second_sign = s.take_sign()
+    if second_sign == 0 { return (ComplexParts { re: first, im: zero }, true) }
+    if s.take_unit() { return (ComplexParts { re: first, im: unit(second_sign) }, true) }
+    if !s.take_number() { return (ComplexParts { re: first, im: zero }, false) }
+    // CRuby reads the number before it looks for the unit, so `1+1/0` raises.
+    let second = s.number()?
+    if !s.take_unit() { return (ComplexParts { re: first, im: zero }, false) };
+    (ComplexParts { re: first, im: second }, true)
+}
+
+priv const HALF_PI: f64 = 1.5707963267948966
+priv const PI: f64 = 3.141592653589793
+
+/// `f_complex_polar_real`: exact where a Float angle is on an axis.
+priv fn polar(radius: ruby.num.Num, angle: ruby.num.Num) -> ComplexParts {
+    let zero: ruby.num.Num = .Float(0.0)
+    let turn = to_float(angle)
+    if is_zero(radius) || is_zero(angle) { return ComplexParts { re: radius.clone(), im: zero } }
+    if angle is .Float(_) {
+        if turn == PI { return ComplexParts { re: negated(radius), im: zero } }
+        if turn == HALF_PI { return ComplexParts { re: zero, im: radius.clone() } }
+        if turn == HALF_PI + PI { return ComplexParts { re: zero, im: negated(radius) } }
+    }
+    let size = to_float(radius)
+    ComplexParts { re: .Float(size * ruby.num.libm_cos(turn)), im: .Float(size * ruby.num.libm_sin(turn)) }
+}
+
+priv fn is_zero(x: ruby.num.Num) -> bool {
+    match x {
+        .Int(n) => n.is_zero(),
+        .Float(f) => f == 0.0,
+        .Rational { num, .. } => num.is_zero(),
+        .Complex { re, im } => re == 0.0 && im == 0.0,
+    }
+}
+
+/// `to_f` of a real number.
+priv fn to_float(x: ruby.num.Num) -> f64 {
+    match x {
+        .Int(n) => n.to_f(),
+        .Float(f) => f,
+        .Rational { num, den } => num.fdiv(den),
+        .Complex { re, .. } => re,
+    }
+}

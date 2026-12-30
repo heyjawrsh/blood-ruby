@@ -38,8 +38,8 @@ class Harvest < Prism::Visitor
   def visit_symbol_node(node) = (@strings[node.unescaped.b] = true)
 end
 
-FILES = Dir["#{SOURCE}/test/ruby/test_{integer,integer_comb,bignum,numeric,float,sprintf,sprintf_comb,string,symbol,m17n,m17n_comb,rational,literal}.rb"] +
-        Dir["#{SOURCE}/spec/ruby/core/{integer,float,string,kernel,symbol}/{,shared/,fixtures/}*.rb"]
+FILES = Dir["#{SOURCE}/test/ruby/test_{integer,integer_comb,bignum,numeric,float,sprintf,sprintf_comb,string,symbol,m17n,m17n_comb,rational,rational2,complex,complex2,literal}.rb"] +
+        Dir["#{SOURCE}/spec/ruby/core/{integer,float,string,kernel,symbol,rational,complex}/{,shared/,fixtures/}*.rb"]
 harvest = Harvest.new
 FILES.sort.each { |path| Prism.parse_file(path).value.accept(harvest) }
 H_INTS = harvest.ints.keys.select { _1.bit_length < 5000 }.freeze
@@ -388,6 +388,92 @@ op("ssucc") do
     15_000.times { puts "ssucc #{e} #{hex(R.rand(3) == 0 ? rand_text : Array.new(R.rand(1..6)) { SUCC_PIECES.sample(random: R) }.join)}" }
   end
 end
+# Characters that matter to normalization, by what they do.
+"".unicode_normalize # Loads the tables.
+NORMAL_POOLS = [
+  UnicodeNormalize::DECOMPOSITION_TABLE.keys, UnicodeNormalize::KOMPATIBLE_TABLE.keys, UnicodeNormalize::CLASS_TABLE.keys, UnicodeNormalize::CLASS_TABLE.keys,
+  UnicodeNormalize::COMPOSITION_TABLE.keys.map { _1[0] }.uniq, UnicodeNormalize::COMPOSITION_TABLE.keys.map { _1[1] }.uniq, UnicodeNormalize::COMPOSITION_TABLE.keys,
+  [*"\u1100".."\u1113"], [*"\u1161".."\u1176"], [*"\u11a7".."\u11c3"], [0xac00, 0xac01, 0xac1c, 0xd788, 0xd7a3, 0xd7a4].pack("U*").chars, ["a", "e", "o", " ", "x", "日"]
+].freeze
+FORMS = %w[nfc nfd nfkc nfkd].freeze
+
+def rand_normal
+  pools = NORMAL_POOLS.sample(R.rand(1..4), random: R)
+  text = Array.new(R.rand(1..(R.rand(3) == 0 ? 40 : 7))) { R.rand(12) == 0 ? [R.rand(0xac00..0xd7a3)].pack("U") : pools.sample(random: R).sample(random: R) }.join
+  text = text.unicode_normalize(FORMS.sample(random: R).to_sym) if R.rand(3) == 0
+  text = text.b
+  text.insert(R.rand(0..text.bytesize), ["\xff", "\x80", "\xcc", "\xe1\xbc"].sample(random: R).b) if R.rand(40) == 0
+  text
+end
+
+%w[snorm snormq].each do |name|
+  op(name) do
+    (FORMS + (EXTRA ? ["NFC", "foo", "é", ""] : [])).each do |f|
+      ENCODINGS.each { |e| ["", "a", "é", "\xff", "a\u0301", "\u0344\xff"].each { |t| puts "#{name} #{f} #{e} #{hex(t.b)}" } }
+    end
+    FORMS.each do |f|
+      H_STRINGS.each { puts "#{name} #{f} utf8 #{hex(_1)}" }
+      40_000.times { puts "#{name} #{f} utf8 #{hex(R.rand(10) == 0 ? rand_text : rand_normal)}" }
+      a = UnicodeNormalize::CLASS_TABLE.keys # Long runs to put in order.
+      10.times { puts "#{name} #{f} utf8 #{hex("e#{Array.new(R.rand(30..400)) { a.sample(random: R) }.join}b".b)}" }
+    end
+  end
+end
+
+RATIO_PIECES = (%w[0 1 2 7 10 12 0.5 .5 1. 00 / / / . _ __ e E e2 e-3 e+1 r R + - i j I J @ @ x 1/2 3/4 1.5 e400 e-400 0/5 1/0 3.141592653589793 1.5707963267948966 4.71238898038469] + [" ", "\n", "\0", "é", "\xff"]).map(&:b).freeze
+RATIOS = %w[1/0 0/0 1/0.0 0/3 -0/3 1e400 1e-400 -1e-400 1e99999999999 0e99999999999 -1e-99999999999 1/3e99999999999 1e99999999999999999999999 -1e-99999999999999999999999 0e999999999999999999999999 1e4611686018427387903 1e4611686018427387904
+            1e4611686018427387905 1e-4611686018427387903 1e-4611686018427387904 1e-4611686018427387905 0_.5 0_/2 1.0_e5 1.5_e5 0__1 1.0__5 0_ 0_x 1.00 1.0_0e2 .0_e1 00.50_ 1/2e 1r/2 1/2r 1.5/2.5 1/-2 1/+2 1.0e-2/3e-1 1e_1 1.r 1.e5 1/x 1/0x 1.0r5
+            1@2 1@0 0@1 1/2@3 1@1/2 1.0@2 2@3.141592653589793 1/3@3.141592653589793 2@1.5707963267948966 1.5@4.71238898038469 1@-3.141592653589793 1@ 1@x 1@1x 1@1/ 1@1e 1/0i 1+1/0i 1@1/0 1_0+2_0i 1_i 1.i 1ei 1e+ 1e+i 1+ 1+-i 1+2jj i1 ii -i +J
+            1/2/3 1e2/3 1/3e2 1e400i -0.0 -0i -0.0i 1e999999999999999999999999/2 1e-99999999999999999999999999/2 1e400@1 1@1e400 -0.0@1 0.0@1 0/5@1 1/3@0 1_@2 1@2_ 1@2__3 1/2_ 1/_2 1/0__1 1/05__ 1/1__+i 1._5+i].map(&:b).freeze
+
+def rand_ratio(complex)
+  case R.rand(complex ? 6 : 5)
+  when 0 then rand_number
+  when 1 then RATIOS.sample(random: R)
+  when 2 then Array.new(R.rand(1..6)) { RATIO_PIECES.sample(random: R) }.join
+  when 3 # A run of characters that are nearly always wrong somewhere.
+    Array.new(R.rand(1..9)) { "0011259__../eE+-rij@ "[R.rand(21)] }.join
+  when 4
+    "#{["", "-", "+", " "].sample(random: R)}#{rand_part}#{"/#{rand_part}" if R.rand(2) == 0}#{["", " ", "x", "_"].sample(random: R) if R.rand(4) == 0}"
+  else
+    sign = -> { ["", "-", "+"].sample(random: R) }
+    a, b = rand_part, rand_part
+    ["#{sign[]}#{a}+#{b}i", "#{sign[]}#{a}-#{b}i", "#{sign[]}#{a}i", "#{sign[]}#{a}@#{sign[]}#{b}", "#{sign[]}#{a}/#{R.rand(1..99)}-#{b}/#{R.rand(1..99)}j"].sample(random: R)
+  end.b
+end
+
+# A number without a sign, whose exponent stays small enough to compute with.
+def rand_part
+  s = R.rand(3) == 0 ? rand_int.abs.to_s : R.rand(1000).to_s
+  s += ".#{R.rand(10**R.rand(1..20)).to_s.rjust(R.rand(1..20), "0")}" if R.rand(3) == 0
+  s = s.dup.insert(R.rand(1..s.size), "_") if R.rand(6) == 0
+  s += "e#{R.rand(-40..40)}" if R.rand(4) == 0
+  s
+end
+
+{ "stor" => false, "krat" => false, "stoc" => true, "kcomp" => true, "kratf" => false, "kcompf" => true }.each do |name, complex|
+  next if name.end_with?("f") && !EXTRA
+  op(name) do
+    # An exponent in the millions takes CRuby minutes.
+    emit = ->(s) { puts "#{name} #{hex(s)}" unless s.delete("_").scan(/[eE][-+]?(\d+)/n).any? { |d,| d.to_i.between?(20_000, 2**35) } }
+    (NUMBERS + H_STRINGS + RATIOS).each(&emit)
+    RATIO_PIECES.repeated_permutation(3) { emit[_1.join] }
+    60_000.times { emit[rand_ratio(complex)] }
+  end
+end
+
+UNDUMP_PIECES = (%w[a \\n \\r \\t \\f \\v \\b \\a \\e \\\\ \\" \\# # \\q \\0 \\x41 \\xff \\xFF \\x4 \\xg \\u3042 \\u00e9 \\u12 \\ud800 \\udfff \\ue000 \\u{41} \\u{1F600} \\u{} \\u{110000} \\u{10ffff} \\u{d800} \\u{0000041} \\u{41 \\u \\x \\ " u { } 0] + [" ", "\n", "\\u{41 42}", "\\u{ 41  }", "\\u{41\t42", "\0", "é", "\xff"]).map(&:b).freeze
+UNDUMP_ENDS = ['"', '"', '"', '"', "", '".dup', '".dup.force_encoding("UTF-8")', '".force_encoding("ASCII-8BIT")', '".force_encoding("us-ascii")', '".force_encoding("nope")', '".force_encoding("")', '".force_encoding("UTF-8"', '".force_encoding("UTF-8")x', '".force_encoding(")', '".force_encoding("', '".force_encoding("UTF-8"x)', '".dup.dup.force_encoding("UTF-8")', '"x'].map(&:b).freeze
+op("sundump") do
+  ENCODINGS.each do |e|
+    H_STRINGS.each { |s| puts "sundump #{e} #{hex(s)}", "sundump #{e} #{hex("\"#{s}\"".b)}", "sundump #{e} #{hex(s.dup.force_encoding("UTF-8").dump.b)}" }
+    UNDUMP_ENDS.each { |t| ["", "a", "\\u0041", "\\xff"].each { |s| puts "sundump #{e} #{hex("\"#{s}#{t}".b)}" } }
+    UNDUMP_PIECES.repeated_permutation(2) { |pair| puts "sundump #{e} #{hex("\"#{pair.join}\"".b)}" }
+    (0..255).each { |b| puts "sundump #{e} #{hex("\"\\".b + b.chr.b + "41\"")}", "sundump #{e} #{hex([b].pack("C"))}", "sundump #{e} #{hex([b, 34].pack("C*"))}" }
+    [Encoding::UTF_8, Encoding::US_ASCII, Encoding::BINARY].each { |from| 5_000.times { puts "sundump #{e} #{hex(rand_string.dup.force_encoding(from).dump.b)}" } }
+    20_000.times { puts "sundump #{e} #{hex((R.rand(20) == 0 ? "" : '"').b + Array.new(R.rand(0..5)) { UNDUMP_PIECES.sample(random: R) }.join + UNDUMP_ENDS.sample(random: R))}" }
+  end
+end
 op("fmt") do
   FORMATS.each do |f|
     FLAGS.product(WIDTHS.sample(4, random: R), PRECISIONS.sample(5, random: R)) do |flag, width, precision|
@@ -512,4 +598,22 @@ op("casesweep") do
   ENCODINGS.each { |e| [*0..255].repeated_permutation(2) { |pair| CASE_METHODS.each { |m| puts "scase #{m} #{e} - #{hex(pair.pack("C*"))}" } } }
 end
 
-(ONLY.empty? ? GENERATORS.keys - %w[sweep casesweep] : ONLY).each { GENERATORS.fetch(_1).call }
+# Every code point in every form, alone and in front of and behind a few others, every pair of combining
+# characters and `undump` of every code point: 25 million cases, so it only runs when named.
+op("normsweep") do
+  each = ->(&block) { (0..0x10ffff).each { |c| block[[c].pack("U")] unless (0xd800..0xdfff).cover?(c) } }
+  FORMS.each do |f|
+    each.() { |c| x = hex(c.b); puts "snorm #{f} utf8 #{x}", "snormq #{f} utf8 #{x}" }
+    each.() { |c| puts "snorm #{f} utf8 #{hex("a\u0301#{c}\u0327".b)}" }
+    each.() { |c| puts "snorm #{f} utf8 #{hex("\u1100#{c}\u11a8\u0300".b)}" }
+  end
+  marks = (UnicodeNormalize::CLASS_TABLE.keys + UnicodeNormalize::COMPOSITION_TABLE.keys.map { _1[1] }).uniq
+  marks.repeated_permutation(2) { |a, b| x = hex("e#{a}#{b}".b); puts "snorm nfc utf8 #{x}", "snorm nfd utf8 #{x}", "snormq nfc utf8 #{x}" }
+  starts = UnicodeNormalize::COMPOSITION_TABLE.keys.map { _1[0] }.uniq + UnicodeNormalize::DECOMPOSITION_TABLE.keys
+  starts.product(UnicodeNormalize::COMPOSITION_TABLE.keys.map { _1[1] }.uniq) { |a, b| puts "snorm nfc utf8 #{hex((a + b).b)}" }
+  ENCODINGS.each { |e| [*0..255].repeated_permutation(2) { |pair| puts "snorm nfkc #{e} #{hex(pair.pack("C*"))}" } }
+  each.() { |c| puts "sundump utf8 #{hex(c.dump.b)}", "sundump binary #{hex(c.b.dump.b)}" }
+  (0..0x110010).each { |c| puts "sundump ascii #{hex("\"\\u{#{c.to_s(16)}}\"")}" }
+end
+
+(ONLY.empty? ? GENERATORS.keys - %w[sweep casesweep normsweep] : ONLY).each { GENERATORS.fetch(_1).call }
