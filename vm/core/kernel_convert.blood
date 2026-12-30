@@ -1,82 +1,240 @@
-/// `Kernel` functions that convert: `Integer()`, `Float()`, `format` and so on. `Rational()` and
-/// `Complex()` are in the files of those classes.
+/// Kernel conversions and formatting, using the numeric classes and ruby.text for their data.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum KernelConvertFn { Integer, Float, String, Array, Format }
+pub enum KernelConvertFn { Integer, Float, String, Array, Hash, Rational, Format }
 
 pub fn KernelConvertFn.define(mut vm: Vm) {
-    vm.function_keywords("Integer", .KernelConvert(.Integer), 1, 2)
-    vm.function_keywords("Float", .KernelConvert(.Float), 1, 1)
-    vm.function("String", .KernelConvert(.String), 1, 1)
-    vm.function("Array", .KernelConvert(.Array), 1, 1)
-    vm.function("format", .KernelConvert(.Format), 1, NONE)
-    vm.function("sprintf", .KernelConvert(.Format), 1, NONE)
+    vm.def_primitive("kernel_integer", .KernelConvert(.Integer))
+    vm.def_primitive("kernel_float", .KernelConvert(.Float))
+    vm.def_primitive("kernel_string", .KernelConvert(.String))
+    vm.def_primitive("kernel_array", .KernelConvert(.Array))
+    vm.def_primitive("kernel_hash", .KernelConvert(.Hash))
+    vm.def_primitive("kernel_format", .KernelConvert(.Format))
+    vm.def_primitive("kernel_rational", .KernelConvert(.Rational))
 }
 
 pub const KERNEL_CONVERT_RUBY: str = r##"
 module Kernel
-  def Hash(value)
-    return {} if value.nil? || value == []
-    return value if Hash === value
-    table = value.to_hash if value.respond_to?(:to_hash)
-    raise TypeError, "can't convert #{value.class} into Hash" if table.nil?
-    Hash === table ? table : Primitive.to_hash(value)
+  def Integer(arg, base = (missing = true; nil), exception: true)
+    missing ? Primitive.kernel_integer(self, arg, exception: exception) : Primitive.kernel_integer(self, arg, base, exception: exception)
   end
 
-  module_function :Hash
+  def Float(arg, exception: true)
+    Primitive.kernel_float(self, arg, exception: exception)
+  end
+
+  def String(value)
+    Primitive.kernel_string(self, value)
+  end
+
+  def Array(value)
+    Primitive.kernel_array(self, value)
+  end
+
+  def Hash(value)
+    Primitive.kernel_hash(self, value)
+  end
+
+  def format(*args)
+    Primitive.kernel_format(self, args)
+  end
+
+  def sprintf(*args)
+    Primitive.kernel_format(self, args)
+  end
+
+  def Rational(*args, exception: true)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+    unless exception.equal?(true) || exception.equal?(false)
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
+    begin
+      args[0] = args[0].to_r if args.size == 2 && Float === args[0] && !args[1].nil?
+      if args.size == 2 && Numeric === args[0] && !(Numeric === args[1]) && !args[1].respond_to?(:to_r, true) && !args[1].respond_to?(:to_int, true) && !(String === args[1]) && !args[1].nil?
+        raise TypeError, "not an integer"
+      end
+      if args.size == 2 && (Complex === args[0] || Complex === args[1] || (Numeric === args[0] && Numeric === args[1] && (!(Integer === args[0] || Float === args[0] || Rational === args[0]) || !(Integer === args[1] || Float === args[1] || Rational === args[1]))))
+        a = args[0]
+        b = args[1]
+        a = Rational(a, exception: exception) unless Numeric === a
+        b = Rational(b, exception: exception) unless Numeric === b
+        return nil if a.nil? || b.nil?
+        a = a.real if Complex === a && !a.imaginary.is_a?(Float) && a.imaginary == 0
+        b = b.real if Complex === b && !b.imaginary.is_a?(Float) && b.imaginary == 0
+        if Complex === a || Complex === b || !(Integer === a || Float === a || Rational === a) || !(Integer === b || Float === b || Rational === b)
+          a = a.to_r if Integer === a || Float === a
+          b = b.to_r if Float === b
+          return a / b
+        end
+      end
+      args.size == 1 ? Primitive.kernel_rational(self, args[0], exception: exception) : Primitive.kernel_rational(self, args[0], args[1], exception: exception)
+    rescue Exception => error
+      raise if exception || ZeroDivisionError === error || FloatDomainError === error
+      nil
+    end
+  end
+
+  def Complex(*args, exception: true)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+    unless exception.equal?(true) || exception.equal?(false)
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
+    return args[0] if args.size == 1 && Complex === args[0]
+    begin
+      return nil if !exception && args.size == 2 && Complex === args[1] && args[1].imaginary.is_a?(Float) && args[1].imaginary == 0
+      a = args[0]
+      b = args.size == 2 ? args[1] : 0
+      raise TypeError, "can't convert nil into Complex" if a.nil? || b.nil?
+      a = __complex_string(a) if String === a
+      b = __complex_string(b) if String === b
+      a = a.real if Complex === a && a.imaginary == 0 && (!a.imaginary.is_a?(Float) || (!(String === args[0]) && !(Complex === b && b.imaginary != 0)))
+      b = b.real if Complex === b && b.imaginary == 0 && (!b.imaginary.is_a?(Float) || (!(String === args[1]) && !(Complex === a && a.imaginary != 0)))
+      return a if Complex === a && !b.is_a?(Float) && b == 0
+      if args.size == 1 && !(Numeric === a)
+        unless a.respond_to?(:to_c, true)
+          raise TypeError, "can't convert #{Primitive.type_name(a)} into Complex"
+        end
+        c = a.to_c
+        unless Complex === c
+          raise TypeError, "can't convert #{a.class} into Complex (#{a.class}#to_c gives #{Primitive.type_name(c)})"
+        end
+        return c
+      end
+      return a + b * Complex::I if Numeric === a && Numeric === b && (!a.real? || !b.real?)
+      return nil if !exception && args.size == 2 && !(Integer === b || Float === b || Rational === b)
+      Complex.rect(a, b)
+    rescue Exception
+      raise if args.size == 2 && !(Numeric === a) && !(String === args[0]) && !a.nil? && (Integer === b || Float === b || Rational === b)
+      raise if exception
+      nil
+    end
+  end
+
+  private
+  def __complex_string(value)
+    number = '(?:[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?|\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:/[0-9](?:_?[0-9])*)?'
+    text = value.strip
+    real = 0
+    imag = 0
+    if /\A[+-]?#{number}\z/.match?(text)
+      real = __complex_number(text)
+    elsif /\A([+-]?#{number})@([+-]?#{number})\z/ =~ text
+      return Complex.polar(__complex_number($1), __complex_number($2))
+    elsif /\A([+-]?#{number})([+-](?:#{number})?)[iIjJ]\z/ =~ text
+      real = __complex_number($1)
+      part = $2
+      imag = part == '+' ? 1 : (part == '-' ? -1 : __complex_number(part))
+    elsif /\A([+-]?(?:#{number})?)[iIjJ]\z/ =~ text
+      part = $1
+      imag = part == '' || part == '+' ? 1 : (part == '-' ? -1 : __complex_number(part))
+    else
+      raise ArgumentError, "invalid value for convert(): #{value.inspect}"
+    end
+    Complex.rect(real, imag)
+  end
+
+  def __complex_number(text)
+    return Rational(text) if text.include?('/')
+    return Float(text) if text.include?('.') || text.include?('e') || text.include?('E')
+    Integer(text, 10)
+  end
+
+  module_function :Integer, :Float, :String, :Array, :Hash, :Rational, :Complex, :format, :sprintf
 end
 "##
 
-pub fn KernelConvertFn.run(f: KernelConvertFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+pub fn KernelConvertFn.run(f: KernelConvertFn, mut vm: Vm, incoming: Args) -> Val needs { Host } fails { Unwind } {
+    // Primitive calls carry the keyword hash as their last positional argument.
+    let args = if f is .Integer | .Float | .Rational { Args { count: incoming.count - 1, keywords: true, ..incoming } } else { incoming }
     let first = vm.arg(args, 0)
     match f {
         .Integer => {
-            let result: Result<Val, Unwind> = try integer_function(mut vm, args)
-            quietly(mut vm, args, result)?
+            let loud = convert_exception(mut vm, args)?
+            integer_function(mut vm, args, loud)?
         },
         .Float => {
+            let loud = convert_exception(mut vm, args)?
             let result: Result<Val, Unwind> = try float_function(mut vm, args)
-            quietly(mut vm, args, result)?
+            quietly(mut vm, loud, result)?
         },
         .String => {
             let text = vm.string_or_undef(first)?
             if !(text is .Undef) { return text }
-            if first is .Obj(_) && !vm.responds(first, Id.TO_S)? {
-                let class = vm.class_text(vm.class_of(first))
-                fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into String")
+            if first is .Sym(_) && vm.is_native(vm.dispatch_class(first), Id.TO_S) {
+                let out = vm.to_s(first)?
+                if out is .Obj(id) { vm.heap.slots[id].flags |= Flag.FROZEN }
+                return out
             }
-            vm.to_s(first)?
+            if vm.responds(first, Id.TO_S)? {
+                let out = vm.call(first, Id.TO_S, [])?
+                if vm.heap.body(out) is .String(at) {
+                    let method = vm.find_method(vm.dispatch_class(first), Id.TO_S)
+                    if method.found() && vm.methods[method.method].body is .Native(.Object(.ToS)) { vm.heap.strings[at].encoding = .Binary }
+                    if vm.heap.body(first) is .Class(_) && vm.is_native(vm.dispatch_class(first), Id.TO_S) && ruby.text.is_ascii(vm.heap.strings[at].bytes) { vm.heap.strings[at].encoding = .UsAscii }
+                    return out
+                }
+                fail vm.wrong_conversion(first, Id.TO_S, "String", out)
+            }
+            let class = vm.type_text(first)
+            fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into String")
         },
         .Array => {
             let list = vm.array_or_undef(first)?
             if list is .Undef { vm.to_a_splat(first)? } else { list }
         },
+        .Rational => {
+            RationalFn.Make.run(mut vm, args)?
+        },
+        .Hash => {
+            if first is .Nil { return vm.new_hash() }
+            let table = vm.hash_or_undef(first)?
+            if !(table is .Undef) { return table }
+            if vm.heap.body(first) is .Array(a) && vm.heap.arrays[a].len() == 0 { return vm.new_hash() }
+            let class = vm.type_text(first)
+            fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Hash")
+        },
         .Format => {
-            let format = vm.to_str(first)?
-            vm.format(format, vm.args_from(args, 1))?
+            let values = vm.list_items(first)
+            if values.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "too few arguments") }
+            let format = vm.to_str(values[0])?
+            vm.format(format, values.view_of()[1..])?
         },
     }
 }
 
-priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+priv fn integer_function(mut vm: Vm, args: Args, loud: bool) -> Val needs { Host } fails { Unwind } {
     let v = vm.arg(args, 0)
     let base: i32 = 0
-    if args.count > 1 && !(vm.arg(args, 1) is .Nil) {
+    if args.count > 1 {
         base = vm.to_i32(vm.arg(args, 1))?.to_i32()
-        v = vm.string_or_undef(v)?
-        if v is .Undef { fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value") }
+        if base != 0 { v = vm.string_or_undef(v)? }
+        if v is .Undef {
+            if !loud { return .Nil }
+            fail vm.raise(Cls.ARGUMENT_ERROR, "base specified for non string value")
+        }
     }
     if vm.is_integer(v) { return v }
-    if v is .Flo(_) { return vm.to_integer(v)? }
+    if v is .Flo(x) {
+        if !loud && !x.is_finite() { return .Nil }
+        return vm.to_integer(v)?
+    }
+    if v is .Nil && !loud { return .Nil }
     if v is .Nil { fail vm.raise(Cls.TYPE_ERROR, "can't convert nil into Integer") }
     if !(vm.heap.body(v) is .String(_)) {
         // An error in `to_int` does not count here.
         let whole: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_INT)
         if whole is .Ok(.Some(n)) && vm.is_integer(n) { return n }
+        if whole is .Ok(.Some(n)) { vm.root(n) }
         let text = vm.string_or_undef(v)?
         if text is .Undef {
-            let n = vm.check_call(v, Id.TO_I)?
+            let converted: Result<Option<Val>, Unwind> = try vm.check_call(v, Id.TO_I)
+            if !loud {
+                if converted is .Ok(.Some(n)) && vm.is_integer(n) { return n }
+                if whole is .Ok(.Some(n)) && !(n is .Nil) { fail vm.wrong_conversion(v, Id.TO_INT, "Integer", n) }
+                return .Nil
+            }
+            let n = converted?
             if n is .Some(n) && vm.is_integer(n) { return n }
             if n is .Some(n) { fail vm.wrong_conversion(v, Id.TO_I, "Integer", n) }
             let class = vm.type_text(v)
@@ -85,7 +243,10 @@ priv fn integer_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         v = text
     }
     let .String(s) = vm.heap.body(v) else { return .Nil }
-    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => fail vm.ruby_error(e) }
+    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => {
+        if !loud && !std.bytes.starts_with(e.message, b"invalid radix ") { return .Nil }
+        fail vm.ruby_error(e)
+    } }
     vm.int_val(n)
 }
 
@@ -95,19 +256,29 @@ priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unw
     if vm.heap.body(v) is .String(s) {
         return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
     }
-    if v is .Obj(_) && vm.is_a(v, Cls.NUMERIC) && vm.check_call(v, Id.TO_F)? is .Some(x) && x is .Flo(_) { return x }
+    if vm.check_call(v, Id.TO_F)? is .Some(x) {
+        if x is .Flo(_) { return x }
+        fail vm.wrong_conversion(v, Id.TO_F, "Float", x)
+    }
     let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "can't convert $class into Float")
 }
 
-/// `Integer` and `Float` with `exception: false`: `nil` instead of an error.
-priv fn quietly(mut vm: Vm, args: Args, result: Result<Val, Unwind>) -> Val fails { Unwind } {
-    let loud = vm.named(args, ["exception"])?[0]
+/// Float conversion failures are suppressed only after keyword validation.
+priv fn quietly(mut vm: Vm, loud: bool, result: Result<Val, Unwind>) -> Val fails { Unwind } {
     match result {
         .Ok(v) => v,
         .Err(u) => {
-            if u is .Raise(e) && vm.is_a(e, Cls.STANDARD_ERROR) && loud is .False { return .Nil }
+            if u is .Raise(_) && !loud { return .Nil }
             fail u
         },
     }
+}
+
+priv fn convert_exception(mut vm: Vm, args: Args) -> bool needs { Host } fails { Unwind } {
+    let value = vm.named(args, ["exception"])?[0]
+    if value is .Undef | .True { return true }
+    if value is .False { return false }
+    let shown = std.text.from_utf8_lossy(vm.inspect(value)?)
+    fail vm.raise(Cls.ARGUMENT_ERROR, "expected true or false as exception: $shown")
 }

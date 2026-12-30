@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum NilFn { Inspect, ToS, ToA, ToH, ToI, ToF, And, Or, Xor, Same, Match }
+pub enum NilFn { Inspect, ToS, ToA, ToH, ToI, ToF, And, Or, Xor, Same, CaseEqual, Match }
 
 pub fn NilFn.define(mut vm: Vm) {
     let c = Cls.NIL_CLASS
@@ -11,31 +11,46 @@ pub fn NilFn.define(mut vm: Vm) {
     vm.def(c, "to_h", .Nil(.ToH), 0, 0)
     vm.def(c, "to_i", .Nil(.ToI), 0, 0)
     vm.def(c, "to_f", .Nil(.ToF), 0, 0)
+    vm.def(c, "nil?", .Object(.IsNil), 0, 0)
     vm.def(c, "=~", .Nil(.Match), 1, 1)
     for class in [c, Cls.TRUE_CLASS, Cls.FALSE_CLASS] {
         vm.def(class, "to_s", .Nil(.ToS), 0, 0)
         vm.def(class, "&", .Nil(.And), 1, 1)
         vm.def(class, "|", .Nil(.Or), 1, 1)
         vm.def(class, "^", .Nil(.Xor), 1, 1)
-        vm.def(class, "===", .Nil(.Same), 1, 1)
+        vm.def(class, "===", .Nil(.CaseEqual), 1, 1)
         vm.def(class, "==", .Nil(.Same), 1, 1)
+        let text = if class == c { "" } else { if class == Cls.TRUE_CLASS { "true" } else { "false" } }
+        let s = vm.new_ascii(std.bytes.of_str(text))
+        vm.heap.freeze(s)
+        vm.ivar_set(.Obj(class), vm.symbols.intern("nil_to_s"), s)
     }
     vm.def_alias(Cls.TRUE_CLASS, "inspect", "to_s")
     vm.def_alias(Cls.FALSE_CLASS, "inspect", "to_s")
 }
 
-pub const NIL_RUBY: str = ""
+pub const NIL_RUBY: str = r##"
+class NilClass
+  def to_r
+    0r
+  end
+
+  def rationalize(eps = nil)
+    0r
+  end
+
+  def to_c
+    0i
+  end
+end
+"##
 
 pub fn NilFn.run(f: NilFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
     match f {
-        .Inspect => vm.new_str("nil"),
-        .ToS => {
-            let s = vm.to_s(me)?
-            vm.heap.freeze(s)
-            s
-        },
+        .Inspect => vm.new_ascii(b"nil"),
+        .ToS => vm.ivar_get(.Obj(vm.class_of(me)), vm.symbols.intern("nil_to_s")),
         .ToA => vm.new_array([]),
         .ToH => vm.new_hash(),
         .ToI => .Int(0),
@@ -44,6 +59,7 @@ pub fn NilFn.run(f: NilFn, mut vm: Vm, args: Args) -> Val needs { Host } fails {
         .Or => Val.bool(me.truthy() || first.truthy()),
         .Xor => Val.bool(me.truthy() != first.truthy()),
         .Same => Val.bool(me.same(first)),
+        .CaseEqual => Val.bool(me.same(first) || vm.equal(me, first)?),
         .Match => .Nil,
     }
 }

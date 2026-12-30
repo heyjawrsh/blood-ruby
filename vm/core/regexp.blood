@@ -1,9 +1,9 @@
-/// `Regexp`. Compiling, searching and `$~` are in `vm/regexp.blood`; this has the methods. The basics
-/// are here, the rest of the class is still to be written.
+/// `Regexp`: construction, metadata, conversion and the Ruby block interface.
+/// Compiling, searching and frame-local `$~` are in `vm/regexp.blood`.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum RegexpFn { Initialize, Match, CaseEq, MatchM, IsMatch, Source, Options, ToS, Inspect, Equal, Hash, LastMatch, Escape }
+pub enum RegexpFn { Initialize, Match, CaseEq, MatchM, IsMatch, Source, Options, ToS, Inspect, Equal, Hash, LastMatch, Escape, Copy, Casefold, Fixed, Encoding, Names, NamedCaptures, Timeout, SetTimeout, GlobalTimeout, TryConvert, Linear, Union, MatchLast }
 
 pub fn RegexpFn.define(mut vm: Vm) {
     let c = Cls.REGEXP
@@ -11,7 +11,26 @@ pub fn RegexpFn.define(mut vm: Vm) {
     vm.def_single(c, "last_match", .Regexp(.LastMatch), 0, 1)
     vm.def_single(c, "escape", .Regexp(.Escape), 1, 1)
     vm.def_single(c, "quote", .Regexp(.Escape), 1, 1)
-    vm.def_private(c, "initialize", .Regexp(.Initialize), 1, 2)
+    vm.def_keywords(c, "initialize", .Regexp(.Initialize), 1, 2)
+    vm.def_private(c, "initialize_copy", .Regexp(.Copy), 1, 1)
+    vm.def(c, "casefold?", .Regexp(.Casefold), 0, 0)
+    vm.def(c, "fixed_encoding?", .Regexp(.Fixed), 0, 0)
+    vm.def(c, "encoding", .Regexp(.Encoding), 0, 0)
+    vm.def(c, "names", .Regexp(.Names), 0, 0)
+    vm.def(c, "named_captures", .Regexp(.NamedCaptures), 0, 0)
+    vm.def(c, "timeout", .Regexp(.Timeout), 0, 0)
+    vm.def(c, "~", .Regexp(.MatchLast), 0, 0)
+    vm.def_primitive("regexp_match", .Regexp(.MatchM))
+    vm.def_primitive("regexp_union", .Regexp(.Union))
+    vm.def_primitive("regexp_escape", .Regexp(.Escape))
+    vm.def_primitive("regexp_last_match", .Regexp(.LastMatch))
+    vm.def_primitive("regexp_convert", .Regexp(.TryConvert))
+    vm.def_primitive("regexp_timeout", .Regexp(.GlobalTimeout))
+    vm.def_primitive("regexp_set_timeout", .Regexp(.SetTimeout))
+    vm.def_single(c, "try_convert", .Regexp(.TryConvert), 1, 1)
+    vm.def_keywords(vm.singleton_class(.Obj(c)), "linear_time?", .Regexp(.Linear), 1, 2)
+    vm.def_single(c, "timeout", .Regexp(.GlobalTimeout), 0, 0)
+    vm.def_single(c, "timeout=", .Regexp(.SetTimeout), 1, 1)
     vm.def(c, "=~", .Regexp(.Match), 1, 1)
     vm.def(c, "===", .Regexp(.CaseEq), 1, 1)
     vm.def(c, "match", .Regexp(.MatchM), 1, 2)
@@ -27,19 +46,61 @@ pub fn RegexpFn.define(mut vm: Vm) {
     for (name, bit) in bits { vm.set_const(c, vm.symbols.intern(name), .Int(bit)) }
 }
 
-pub const REGEXP_RUBY: str = ""
+pub const REGEXP_RUBY: str = r##"
+class Regexp
+  private :initialize
+  def self.compile(*args, **kw, &block)
+    new(*args, **kw, &block)
+  end
+  def self.escape(value)
+    Primitive.regexp_escape(self, value)
+  end
+  def self.quote(value)
+    Primitive.regexp_escape(self, value)
+  end
+  def self.try_convert(value)
+    Primitive.regexp_convert(self, value)
+  end
+  def self.timeout
+    Primitive.regexp_timeout(self)
+  end
+  def self.timeout=(value)
+    Primitive.regexp_set_timeout(self, value)
+  end
+  def self.last_match(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? Primitive.regexp_last_match(self) : Primitive.regexp_last_match(self, args[0])
+  end
+  class << self
+    alias __linear_time? linear_time?
+    private :__linear_time?
+  end
+  def self.linear_time?(*args, **kw)
+    __linear_time?(*args, **kw)
+  end
+  def self.union(*args)
+    Primitive.regexp_union(self, args)
+  end
+  def match(*args)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
+    m = args.size == 1 ? Primitive.regexp_match(self, args[0]) : Primitive.regexp_match(self, args[0], args[1])
+    return m unless m && block_given?
+    yield m
+  end
+end
+"##
 
 pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let other = vm.arg(args, 0)
     match f {
         .Initialize => {
-            vm.check_frozen(me)?
-            if vm.is_regexp(me) { fail vm.raise(Cls.TYPE_ERROR, "already initialized regexp") }
+            let keywords = vm.named(args, ["timeout"])?
             let source: Vec<u8> = []
             let options = ruby.regex.Options {}
             let encoding: ruby.text.Encoding = .Utf8
             let from = vm.data_at(other)
+            if vm.is_a(other, Cls.REGEXP) { vm.check_regexp(other)? }
             if from != NONE && vm.heap.data[from] is .Regexp(r) {
                 source = r.source.clone()
                 options = r.options
@@ -52,10 +113,14 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     encoding = vm.heap.strings[s].encoding
                 }
             }
+            regexp_check_frozen(mut vm, me)?
+            if vm.is_regexp(me) { fail vm.raise(Cls.TYPE_ERROR, "already initialized regexp") }
             let re = vm.compile_regexp(source, options, encoding)?
             vm.set_data(me, .Regexp(re))
             if vm.class_of(me) == Cls.REGEXP { vm.heap.freeze(me) }
-            .Nil
+            let timeout = regexp_timeout(mut vm, keywords[0].or_nil())?
+            vm.ivar_set(me, vm.symbols.intern("timeout"), timeout)
+            me
         },
         .Match => {
             let str = regexp_operand(mut vm, other)?
@@ -83,6 +148,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if vm.heap.body(str) is .String(s) {
                 let count = vm.heap.strings[s].char_count().to_i64()
                 if position < 0 { position += count }
+                if f is .MatchM && position > count { position = count }
                 if position >= 0 && position <= count { from = .Some(vm.heap.strings[s].byte_at(position.to_u64())) }
             }
             if f is .IsMatch {
@@ -94,8 +160,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 return .Nil
             }
             let m = vm.search_match(me, vm.subject(str), start, .Forward)?
-            if m is .Nil || args.block is .None { return m }
-            vm.then_block(args, args.block, [m], false, .None, .Undef, NONE)?
+            m
         },
         .LastMatch => {
             let m = vm.last_match()
@@ -106,9 +171,13 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Escape => {
             let str = regexp_operand(mut vm, other)?
             if str is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
+            if vm.heap.body(str) is .String(s) && pattern_encoding(vm.heap.strings[s].encoding).code_range(vm.heap.strings[s].bytes) is .Broken {
+                fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+            }
             vm.quote_regexp(str)
         },
         .Source | .Options | .ToS | .Inspect | .Hash => {
+            if f is .Inspect && !vm.is_regexp(me) { return vm.heap.new_string(Cls.STRING, RString { bytes: vm.any_to_s(me), encoding: .Binary }) }
             vm.check_regexp(me)?
             let at = vm.data_at(me)
             let .Regexp(r) = vm.heap.data[at] else { return .Nil }
@@ -116,7 +185,6 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             match f {
                 .Source => {
                     let v = vm.heap.new_string(Cls.STRING, RString { bytes: r.source.clone(), encoding })
-                    vm.heap.freeze(v)
                     v
                 },
                 .Options => .Int(option_bits(r)),
@@ -125,24 +193,88 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
                 },
                 .Hash => {
-                    let code: u64 = option_bits(r).to_u64()
+                    let code: u64 = (option_bits(r) & ~32).to_u64()
                     for b in r.source { code = mix_code(code, b.to_u64()) }
                     .Int((code >> 2).to_i64())
                 },
                 _ => {
-                    let bytes: Vec<u8> = ['/']
-                    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding))
-                    bytes.push('/')
-                    bytes.push_bytes(option_letters(r.options))
-                    if r.options.no_encoding { bytes.push('n') }
+                    let bytes = regexp_description(r)
                     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
                 },
             }
         },
+        .Copy => {
+            if me.same(other) { return me }
+            regexp_check_frozen(mut vm, me)?
+            if vm.class_of(me) != vm.class_of(other) { fail vm.raise(Cls.TYPE_ERROR, "initialize_copy should take same class object") }
+            vm.check_regexp(other)?
+            vm.set_data(me, vm.heap.data[vm.data_at(other)].clone())
+            vm.ivar_set(me, vm.symbols.intern("timeout"), vm.ivar_get(other, vm.symbols.intern("timeout")).or_nil())
+            if vm.class_of(me) == Cls.REGEXP { vm.heap.freeze(me) }
+            me
+        },
+        .MatchLast => {
+            let line = vm.get_global(Id.LAST_LINE)
+            if !(vm.heap.body(line) is .String(_)) { vm.set_match(.Nil); return .Nil }
+            let m = vm.search_match(me, vm.subject(line), 0, .Forward)?
+            if vm.match_group(m, 0) is .Some((at, _)) && vm.heap.body(line) is .String(s) { .Int(vm.heap.strings[s].chars_before(at).to_i64()) } else { .Nil }
+        },
+        .Casefold | .Fixed | .Encoding | .Names | .NamedCaptures | .Timeout => {
+            if f is .Fixed && !vm.is_regexp(me) { return .False }
+            if f is .Encoding && !vm.is_regexp(me) { return vm.encoding_val(.Binary) }
+            vm.check_regexp(me)?
+            if f is .Timeout { return vm.ivar_get(me, vm.symbols.intern("timeout")).or_nil() }
+            let .Regexp(r) = vm.heap.data[vm.data_at(me)] else { return .Nil }
+            if f is .Casefold { return Val.bool(r.options.ignore_case) }
+            if f is .Fixed { return Val.bool(r.fixed) }
+            if f is .Encoding { return vm.encoding_val(text_encoding(r.encoding)) }
+            let names = r.names.clone()
+            let encoding = text_encoding(r.encoding)
+            if f is .Names {
+                let out: Vec<Val> = []
+                for name in names { out.push(vm.heap.new_string(Cls.STRING, RString { bytes: name.name.clone(), encoding })) }
+                return vm.new_array(out)
+            }
+            let out = vm.new_hash()
+            vm.root(out)
+            for name in names {
+                let key = vm.heap.new_string(Cls.STRING, RString { bytes: name.name.clone(), encoding: .Binary })
+                vm.root(key)
+                let numbers: Vec<Val> = []
+                for n in name.numbers { numbers.push(.Int(n.to_i64())) }
+                let value = vm.new_array(numbers)
+                vm.hash_set(out, key, value)?
+            }
+            out
+        },
+        .GlobalTimeout => vm.ivar_get(.Obj(Cls.REGEXP), vm.symbols.intern("timeout")).or_nil(),
+        .SetTimeout => {
+            let t = regexp_timeout(mut vm, other)?
+            vm.ivar_set(.Obj(Cls.REGEXP), vm.symbols.intern("timeout"), t)
+            other
+        },
+        .TryConvert => regexp_convert(mut vm, other)?,
+        .Union => regexp_union(mut vm, vm.list_items(other))?,
+        .Linear => {
+            let _ = vm.named(args, ["timeout"])?
+            let re = if vm.is_a(other, Cls.REGEXP) { vm.check_regexp(other)?; other } else {
+                let options = if args.count > 1 { regexp_options(mut vm, vm.arg(args, 1))? } else { ruby.regex.Options {} }
+                let str = vm.to_str(other)?
+                let .String(s) = vm.heap.body(str) else { return .False }
+                vm.new_regexp(vm.heap.strings[s].bytes.clone(), options, vm.heap.strings[s].encoding)?
+            }
+            let .Regexp(r) = vm.heap.data[vm.data_at(re)] else { return .False }
+            // shortcut: source inspection cannot classify every compiled pattern; replace with an engine linear-time query when exposed.
+            let text = std.text.from_utf8_lossy(r.source)
+            Val.bool(!text.contains("\\1") && !text.contains("\\k") && !text.contains("\\g") && !text.contains("(?~") && !text.contains("(?(") )
+        },
         .Equal => {
-            if !vm.is_regexp(me) || !vm.is_regexp(other) { return Val.bool(me.same(other)) }
+            if me.same(other) { return .True }
+            if !vm.is_a(other, Cls.REGEXP) { return .False }
+            vm.check_regexp(me)?
+            vm.check_regexp(other)?
             if vm.heap.data[vm.data_at(me)] is .Regexp(a) && vm.heap.data[vm.data_at(other)] is .Regexp(b) {
-                return Val.bool(option_bits(a) == option_bits(b) && a.encoding == b.encoding && std.bytes.eq(a.source, b.source))
+                return Val.bool((option_bits(a) & ~32) == (option_bits(b) & ~32) && a.encoding == b.encoding && std.bytes.eq(a.source, b.source))
             }
             .False
         },
@@ -157,9 +289,14 @@ pub fn regexp_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind }
 }
 
 /// The second argument of `Regexp.new`.
-priv fn regexp_options(mut vm: Vm, v: Val) -> ruby.regex.Options fails { Unwind } {
+priv fn regexp_options(mut vm: Vm, v: Val) -> ruby.regex.Options needs { Host } fails { Unwind } {
     let options = ruby.regex.Options {}
     if v is .Int(bits) {
+        if bits < -4611686018427387904 || bits > 4611686018427387903 {
+            options.ignore_case = true
+            return options
+        }
+        let _ = vm.to_i32(v)?
         options.ignore_case = bits & 1 != 0
         options.extended = bits & 2 != 0
         options.multiline = bits & 4 != 0
@@ -167,7 +304,8 @@ priv fn regexp_options(mut vm: Vm, v: Val) -> ruby.regex.Options fails { Unwind 
         options.no_encoding = bits & 32 != 0
         return options
     }
-    if vm.heap.body(v) is .String(s) {
+    let string = vm.string_or_undef(v)?
+    if vm.heap.body(string) is .String(s) {
         for c in vm.heap.strings[s].bytes {
             match c {
                 'i' => options.ignore_case = true,
@@ -245,6 +383,20 @@ priv fn regexp_to_s(r: ruby.regex.Regex) -> Vec<u8> {
     }
     out.push(':')
     out.push_bytes(ruby.regex.Regex.escape_source(source[from..to], r.encoding))
+    if options.extended {
+        let comment = false
+        let escaped = false
+        let in_class = false
+        for c in source[from..to] {
+            if escaped { escaped = false; continue }
+            if c == '\\' { escaped = true; continue }
+            if comment { if c == '\n' { comment = false }; continue }
+            if c == '[' { in_class = true }
+            if c == ']' { in_class = false }
+            if c == '#' && !in_class { comment = true }
+        }
+        if comment { out.push('\n') }
+    }
     out.push(')')
     out
 }
@@ -267,5 +419,123 @@ pub fn Vm.quote_regexp(mut vm: Vm, str: Val) -> Val {
         bytes.push(if letter == 0 { c } else { letter })
     }
     let encoding = if ruby.text.is_ascii(bytes) { ruby.text.Encoding.UsAscii } else { vm.heap.strings[s].encoding }
-    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+    let class = if bytes.len() == vm.heap.strings[s].bytes.len() { vm.class_of(str) } else { Cls.STRING }
+    vm.heap.new_string(class, RString { bytes, encoding })
+}
+
+priv fn regexp_convert(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if vm.is_a(v, Cls.REGEXP) { return v }
+    let name = vm.symbols.intern("to_regexp")
+    if vm.check_call(v, name)? is .Some(r) {
+        vm.root(r)
+        if r is .Nil || vm.is_a(r, Cls.REGEXP) { return r }
+        fail vm.wrong_conversion(v, name, "Regexp", r)
+    }
+    .Nil
+}
+
+priv fn regexp_timeout(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    if v is .Nil { return .Nil }
+    let x = if v is .Flo(f) { f } else if vm.is_integer(v) { vm.int_to_float(v) } else {
+        if v is .Nil | .True | .False || vm.heap.body(v) is .String(_) {
+            fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of ${vm.type_text(v)} into Float")
+        }
+        let .Some(result) = vm.check_call(v, Id.TO_F)? else {
+            fail vm.raise(Cls.TYPE_ERROR, "can't convert ${vm.type_text(v)} into Float")
+        }
+        let .Flo(f) = result else { fail vm.wrong_conversion(v, Id.TO_F, "Float", result) }
+        f
+    }
+    if !(x > 0.0) {
+        let text = std.text.from_utf8_lossy(vm.bytes_of(vm.to_s(v)?))
+        fail vm.raise(Cls.ARGUMENT_ERROR, "invalid timeout: $text")
+    }
+    if x >= 18446744073.709553 { return .Flo(18446744073.709553) }
+    let ns = (x * 1000000000.0).floor()
+    if ns == 0.0 { return .Nil }
+    .Flo(ns / 1000000000.0)
+}
+
+priv fn regexp_union(mut vm: Vm, move items: Vec<Val>) -> Val needs { Host } fails { Unwind } {
+    if items.len() == 1 {
+        let ary = vm.array_or_undef(items[0])?
+        if !(ary is .Undef) { items = vm.list_items(ary) }
+    }
+    for item in items { vm.root(item) }
+    if items.is_empty() { return vm.new_regexp(b"(?!)", ruby.regex.Options {}, .Utf8)? }
+    if items.len() == 1 {
+        let re = regexp_convert(mut vm, items[0])?
+        if !(re is .Nil) { return re }
+        let text = regexp_quote_operand(mut vm, items[0])?
+        let quoted = vm.quote_regexp(text)
+        let .String(s) = vm.heap.body(quoted) else { return .Nil }
+        return vm.new_regexp(vm.heap.strings[s].bytes.clone(), ruby.regex.Options {}, vm.heap.strings[s].encoding)?
+    }
+    let source: Vec<u8> = []
+    let fixed: Option<ruby.text.Encoding> = .None
+    for i in 0..items.len() {
+        if i > 0 { source.push('|') }
+        let v = items[i]
+        let re = regexp_convert(mut vm, v)?
+        let bytes: Vec<u8> = []
+        let enc: ruby.text.Encoding = .UsAscii
+        let is_fixed = false
+        if !(re is .Nil) {
+            vm.check_regexp(re)?
+            let .Regexp(r) = vm.heap.data[vm.data_at(re)] else { return .Nil }
+            bytes = regexp_to_s(r)
+            enc = text_encoding(r.encoding)
+            is_fixed = r.fixed
+        } else {
+            let text = vm.to_str(v)?
+            let text = regexp_quote_operand(mut vm, text)?
+            let .String(s) = vm.heap.body(text) else { return .Nil }
+            enc = vm.heap.strings[s].encoding
+            is_fixed = !ruby.text.is_ascii(vm.heap.strings[s].bytes)
+            let quoted = vm.quote_regexp(text)
+            bytes = vm.bytes_of(quoted)
+        }
+        if is_fixed {
+            if fixed is .Some(old) && old != enc {
+                fail vm.raise(Cls.ARGUMENT_ERROR, "incompatible encodings: ${regexp_encoding_name(old)} and ${regexp_encoding_name(enc)}")
+            }
+            fixed = .Some(enc)
+        }
+        if source.len() > RString.MAX_LEN - std.num.min(bytes.len(), RString.MAX_LEN) { fail vm.raise(Cls.ARGUMENT_ERROR, "regexp too big") }
+        source.push_bytes(bytes)
+    }
+    vm.new_regexp(source, ruby.regex.Options {}, fixed ?? .Binary)?
+}
+
+priv fn regexp_encoding_name(e: ruby.text.Encoding) -> str {
+    if e is .Binary { "ASCII-8BIT" } else { e.label() }
+}
+
+priv fn regexp_quote_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    let text = regexp_operand(mut vm, v)?
+    if text is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
+    if vm.heap.body(text) is .String(s) && pattern_encoding(vm.heap.strings[s].encoding).code_range(vm.heap.strings[s].bytes) is .Broken {
+        fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+    }
+    text
+}
+
+priv fn regexp_check_frozen(mut vm: Vm, me: Val) fails { Unwind } {
+    if !vm.heap.is_frozen(me) { return }
+    if vm.is_regexp(me) && vm.heap.data[vm.data_at(me)] is .Regexp(r) {
+        let text = std.text.from_utf8_lossy(regexp_description(r))
+        let error = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen ${vm.class_text(vm.class_of(me))}: $text")
+        if error is .Raise(e) && vm.heap.body(e) is .Exception(at) { vm.heap.exceptions[at].receiver = me }
+        fail error
+    }
+    vm.check_frozen(me)?
+}
+
+priv fn regexp_description(r: ruby.regex.Regex) -> Vec<u8> {
+    let bytes: Vec<u8> = ['/']
+    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding))
+    bytes.push('/')
+    bytes.push_bytes(option_letters(r.options))
+    if r.options.no_encoding { bytes.push('n') }
+    bytes
 }

@@ -1,3 +1,50 @@
-/// Tests for `vm/core/data.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
-/// `docs/builtins.md`.
+/// Data conformance cases, with expected output from CRuby 4.1.0.
 namespace ruby.cli
+
+test "data construction and immutable slots" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("C=Data.define(:a,:b); x=C.new(1,2); print [C.members,x.members,x.a,x.b,x.frozen?,x.instance_variables,C.respond_to?(:define)].inspect", "[[:a, :b], [:a, :b], 1, 2, true, [], false]"),
+            ("C=Data.define(:a,:b); print [C[1,2],C.new(a:1,b:2),C.new(**{\"a\"=>1,\"b\"=>2}),C.new({x:1},2)].inspect", "[#<data C a=1, b=2>, #<data C a=1, b=2>, #<data C a=1, b=2>, #<data C a={x: 1}, b=2>]"),
+            ("C=Data.define; x=C.new; print [x.inspect,x.frozen?,x.to_h,x.deconstruct,x.with.equal?(x)].inspect", "[\"#<data C>\", true, {}, [], true]"),
+            ("C=Data.define(:a); D=Class.new(C); x=D[3]; print [x.class,x.a,x.members,x.frozen?,D.members].inspect", "[D, 3, [:a], true, [:a]]"),
+            ("C=Data.define(:a,:b) { def initialize(a:,b:10); super(a:a*2,b:b); end; def sum; a+b; end }; print [C[3],C[3].sum,C[3].with(a:4)].inspect", "[#<data C a=6, b=10>, 16, #<data C a=8, b=10>]"),
+            ("C=Data.define(:a); a=[]; x=C[a]; a<<1; print [x.a,x.frozen?,a.frozen?,x.dup.frozen?,x.clone(freeze:false).frozen?].inspect", "[[1], true, false, true, true]"),
+        ])?
+    }
+}
+
+test "data validates definitions and initialization" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [\"a-b=\", \"1=\", \"+=\", \"a\\t=\", \"a==\", \"[]=\"].map { |name| Data.define(name).members }.inspect", "[[:\"a-b=\"], [:\"1=\"], [:\"+=\"], [:\"a\\t=\"], [:\"a==\"], [:[]=]]"),
+            ("[[:a,:a],[\"a\",:a],[:\"a=\"],[nil],[2]].each { |args| begin; Data.define(*args); rescue => e; print [e.class,e.message].inspect; end }", "[ArgumentError, \"duplicate member: a\"][ArgumentError, \"duplicate member: a\"][ArgumentError, \"invalid data member: a=\"][TypeError, \"nil is not a symbol nor a string\"][TypeError, \"2 is not a symbol nor a string\"]"),
+            ("C=Data.define(:a,:b); [[],[1],[1,2,3]].each { |args| begin; C.new(*args); rescue=>e; print [e.class,e.message].inspect; end }; [{a:1},{z:3},{a:1,b:2,z:3},{}].each { |kw| begin; C.new(**kw); rescue=>e; print [e.class,e.message].inspect; end }", "[ArgumentError, \"missing keywords: :a, :b\"][ArgumentError, \"missing keyword: :b\"][ArgumentError, \"wrong number of arguments (given 3, expected 0..2)\"][ArgumentError, \"missing keyword: :b\"][ArgumentError, \"missing keywords: :a, :b\"][ArgumentError, \"unknown keyword: :z\"][ArgumentError, \"missing keywords: :a, :b\"]"),
+            ("C=Data.define(:a); x=C.allocate; begin; x.send(:initialize,{}); rescue=>e; print [e.message,x.a,x.frozen?].inspect; end; y=C.allocate; print [y.send(:initialize,{a:3}),y.a,y.frozen?].inspect", "[\"missing keyword: :a\", nil, true][nil, 3, true]"),
+            ("C=Data.define(:a); x=C[1]; [:initialize,:initialize_copy].each { |m| begin; x.send(m,2); rescue=>e; print [e.class,e.message,e.receiver.equal?(x)].inspect; end }", "[FrozenError, \"can't modify frozen C: #<data C a=1>\", true][FrozenError, \"can't modify frozen C: #<data C a=1>\", true]"),
+            ("C=Data.define(:a); x=C.allocate; begin; x.send(:initialize_copy,Object.new); rescue=>e; print [e.class,e.message,x.frozen?].inspect; end", "[TypeError, \"initialize_copy should take same class object\", false]"),
+        ])?
+    }
+}
+
+test "data projections and updates" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("C=Data.define(:a,:b); x=C[1,2]; print [x.to_h,x.to_h{|k,v|[k.to_s,v*2]},x.deconstruct,x.deconstruct_keys(nil),x.deconstruct_keys([\"a\",:b]),x.deconstruct_keys([:a,:z]),x.deconstruct_keys([:a,:b,:z])].inspect", "[{a: 1, b: 2}, {\"a\" => 2, \"b\" => 4}, [1, 2], {a: 1, b: 2}, {\"a\" => 1, b: 2}, {a: 1}, {}]"),
+            ("C=Data.define(:a); x=C[1]; [nil,1,[],[1],[1,2,3]].each { |v| begin; x.to_h { v }; rescue=>e; print [e.class,e.message].inspect; end }; print(x.to_h { break :done })", "[TypeError, \"wrong element type nil (expected array)\"][TypeError, \"wrong element type Integer (expected array)\"][ArgumentError, \"element has wrong array length (expected 2, was 0)\"][ArgumentError, \"element has wrong array length (expected 2, was 1)\"][ArgumentError, \"element has wrong array length (expected 2, was 3)\"]done"),
+            ("C=Data.define(:a); x=C[1]; print [x.with.equal?(x),x.with(**{}).equal?(x),x.with(a:2),x.with(a:1).equal?(x)].inspect; begin; x.with(z:1); rescue=>e; print [e.class,e.message].inspect; end; begin; x.with({a:2}); rescue=>e; print [e.class,e.message].inspect; end", "[true, true, #<data C a=2>, false][ArgumentError, \"unknown keyword: :z\"][ArgumentError, \"wrong number of arguments (given 1, expected 0)\"]"),
+            ("C=Data.define(:a,:b); o=Object.new; def o.to_str; 20.times { Object.new }; \"a\"; end; x=C.new(**{o=>3,b:4}); print [x,x.deconstruct_keys([o])].inspect", "[#<data C a=3, b=4>, {\"a\" => 3}]"),
+        ])?
+    }
+}
+
+test "data equality recursion and representations" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("C=Data.define(:a,:b); x=C[1,2]; print [x==C[1,2],x==C[1.0,2],x.eql?(C[1.0,2]),x==Data.define(:a,:b)[1,2],x.hash==C[1,2].hash,{x=>3}[C[1,2]]].inspect", "[true, true, false, false, true, 3]"),
+            ("C=Data.define(:a); a=[]; b=[]; x=C[a]; y=C[b]; a<<x; b<<y; print [x.inspect,x==y,x.eql?(y),x.hash==y.hash].inspect", "[\"#<data C a=[#<data C:...>]>\", true, true, true]"),
+            ("C=Data.define(:a,:\"b?\",:\"x y\"); x=C[\"hi\",2,3]; print [x.inspect,x.to_s,x.inspect.encoding,x.inspect.frozen?].inspect", "[\"#<data C a=\\\"hi\\\", :b?=2, :\\\"x y\\\"=3>\", \"#<data C a=\\\"hi\\\", :b?=2, :\\\"x y\\\"=3>\", #<Encoding:BINARY (ASCII-8BIT)>, false]"),
+            ("C=Data.define(:a); x=C[\"é\"]; print [x.inspect,x.inspect.encoding,x.inspect.frozen?,C.new(1).inspect.encoding].inspect", "[\"#<data C a=\\\"é\\\">\", #<Encoding:UTF-8>, false, #<Encoding:BINARY (ASCII-8BIT)>]"),
+        ])?
+    }
+}

@@ -51,3 +51,28 @@ test "a search that cannot be done raises, and is not a miss" {
         ])?
     }
 }
+
+test "regexp construction, metadata and union" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print Regexp.new('a', 2**62).options, Regexp.new('a', -(2**62)-1).options; begin; Regexp.new('a', 2**32); rescue => e; print e.class, ':', e.message; end", "11RangeError:integer 4294967296 too big to convert to 'int'"),
+            ("r = Regexp.new('a', 'im', timeout: 0.25); print [r.source, r.source.frozen?, r.options, r.casefold?, r.fixed_encoding?, r.encoding.name, r.timeout, r.frozen?]", "[\"a\", false, 5, true, false, \"US-ASCII\", 0.25, true]"),
+            ("r = /(?<a>x)(?<b>y)(?<a>z)/; print r.names, r.named_captures, r.named_captures.keys.map { |s| s.encoding.name }", "[\"a\", \"b\"]{\"a\" => [1, 3], \"b\" => [2]}[\"ASCII-8BIT\", \"ASCII-8BIT\"]"),
+            ("print Regexp.union.inspect, Regexp.union(['a.b', /c/i]).inspect; r = /a/; print Regexp.union(r).equal?(r), Regexp.try_convert(r).equal?(r), Regexp.try_convert('a').inspect", "/(?!)//a\\.b|(?i-mx:c)/truetruenil"),
+            ("Regexp.timeout = 1; r = Regexp.new('a', timeout: 0.5); print [Regexp.timeout, r.timeout, Regexp.new(r).timeout, r.dup.timeout, r.dup.frozen?]; Regexp.timeout = nil", "[1.0, 0.5, nil, 0.5, true]"),
+            ("print [/a/ == /a/n, /a/.eql?(/a/n), /a/.hash == /a/n.hash]; print Regexp.new('#', 'x').to_s.inspect", "[true, true, true]\"(?x-mi:#\\n)\""),
+        ])?
+    }
+}
+
+test "regexp blocks and bad arguments" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print /a/.match('cat') { |m| [m[0], $$&, Regexp.last_match.equal?(m)] }; print /x/.match('cat') { raise }; print /a/.match?('cat'), $$~.inspect", "[\"a\", \"a\", true]truenil"),
+            ("print Regexp.new('a', timeout: 1e-12).timeout.inspect; r = Regexp.allocate; begin; r.send(:initialize, 'a', timeout: 0); rescue => e; print [e.message, r.frozen?, r.source]; end", "nil[\"invalid timeout: 0\", true, \"a\"]"),
+            ("print /x*/.match('a', 50).inspect, /x*/.match?('a', 50); print Regexp.union(:sym); begin; Regexp.union(:sym, 'a'); rescue => e; print e.message; end", "#<MatchData \"\">false(?-mix:sym)no implicit conversion of Symbol into String"),
+            ("[0, -1, false, '1'].each { |t| begin; Regexp.new('a', timeout: t); rescue => e; print e.class, ':', e.message, ';'; end }", "ArgumentError:invalid timeout: 0;ArgumentError:invalid timeout: -1;TypeError:no implicit conversion of false into Float;TypeError:no implicit conversion of String into Float;"),
+            ("r = /a/; begin; r.send(:initialize, 'b'); rescue => e; print e.class, ':', e.message; end; print r.dup, r.clone, r.source.frozen?", "FrozenError:can't modify frozen Regexp: /a/(?-mix:a)(?-mix:a)false"),
+        ])?
+    }
+}

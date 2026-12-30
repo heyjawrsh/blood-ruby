@@ -4,7 +4,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum StringFn {
-    Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
+    Encode, Unpack, Unpack1, Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
     Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Oct, Encoding, Tr
     IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
@@ -13,6 +13,9 @@ pub enum StringFn {
 
 pub fn StringFn.define(mut vm: Vm) {
     let c = Cls.STRING
+    vm.def_primitive("string_encode", .String(.Encode))
+    vm.def_keywords(c, "unpack1", .String(.Unpack1), 1, 1)
+    vm.def_primitive("string_unpack", .String(.Unpack))
     vm.def_primitive("string_initialize", .String(.Initialize))
     vm.def_primitive("string_try_convert", .String(.TryConvert))
     vm.def(c, "insert", .String(.Insert), 2, 2)
@@ -146,6 +149,68 @@ pub fn StringFn.define(mut vm: Vm) {
 
 pub const STRING_RUBY: str = r##"
 class String
+  def encode(destination = (missing = true; encoding), source = nil, **options)
+    __encode(destination, source, options, false, missing)
+  end
+
+  def encode!(destination = (missing = true; encoding), source = nil, **options)
+    Primitive.check_frozen(self)
+    __encode(destination, source, options, true, missing)
+  end
+
+  def __encode(destination, source, options, inplace, missing)
+    invalid = options[:invalid]
+    undefine = options[:undef]
+    raise ArgumentError, 'unknown value for invalid character option' unless invalid.nil? || invalid == :replace
+    raise ArgumentError, 'unknown value for undefined character option' unless undefine.nil? || undefine == :replace
+    xml = options[:xml]
+    unless xml.nil? || xml == :text || xml == :attr
+      message = 'unexpected value for xml option'
+      message += ": #{xml}" if xml.is_a?(Symbol)
+      raise ArgumentError, message
+    end
+    replacement = options[:replace]
+    replacement = Primitive.to_string(replacement) unless replacement.nil?
+    begin
+      Primitive.string_encode(self, destination, source, invalid == :replace, undefine == :replace || (!replacement.nil? && invalid != :replace), replacement, xml, options[:universal_newline], options[:crlf_newline], options[:cr_newline], inplace)
+    rescue Encoding::UndefinedConversionError
+      fallback = options[:fallback]
+      raise unless fallback && fallback.respond_to?(:[])
+      text = source.nil? ? self : dup.force_encoding(source)
+      converted = ''.force_encoding(destination)
+      text.each_char do |char|
+        begin
+          piece = Primitive.string_encode(char, destination, nil, invalid == :replace, false, replacement, nil, nil, nil, nil, false)
+        rescue Encoding::UndefinedConversionError
+          piece = fallback[char]
+          raise if piece.nil?
+          piece = Primitive.to_string(piece).encode(destination)
+        end
+        converted << piece
+      end
+      converted = Primitive.string_encode(converted, destination, nil, false, false, nil, xml, options[:universal_newline], options[:crlf_newline], options[:cr_newline], false)
+      inplace ? replace(converted) : converted
+    end
+  end
+  private :__encode
+
+  def unpack(format, offset: 0)
+    return Primitive.string_unpack(self, format, offset) unless block_given?
+    format = Primitive.to_string(format)
+    offset = Primitive.to_long(offset)
+    offset += bytesize if offset < 0
+    raise ArgumentError, 'offset outside of string' if offset < 0 || offset > bytesize
+    state = [offset, 0, -1, offset]
+    size = bytesize
+    format_size = format.bytesize
+    while pair = Primitive.string_unpack(self, format, offset, state)
+      yield pair[0]
+      raise RuntimeError, 'string modified' if bytesize != size
+      raise RuntimeError, 'format string modified' if format.bytesize != format_size
+    end
+    nil
+  end
+
   def self.try_convert(value)
     Primitive.string_try_convert(value)
   end
@@ -438,6 +503,10 @@ class String
       return to_enum(:each_line, *args) if no_chomp
       return to_enum(:each_line, *args, chomp: chomp)
     end
+    if separator.nil?
+      yield self
+      return self
+    end
     Primitive.string_lines(self, separator, chomp).each { |line| yield line }
     self
   end
@@ -502,6 +571,8 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     let other = vm.arg(args, 0)
     match f {
         .TryConvert | .BitInteger => .Nil,
+        .Encode => string_encode(mut vm, me, s, args)?,
+        .Unpack | .Unpack1 => string_unpack(mut vm, s, args, f is .Unpack1)?,
         .Freeze => { vm.heap.freeze(me)
             me },
         .Initialize | .Replace => {
@@ -521,7 +592,9 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .DeletePrefix | .DeletePrefixSelf => {
             if f is .DeletePrefixSelf { vm.check_frozen(me)? }
-            let prefix = vm.bytes_of(vm.to_str(other)?)
+            let value = vm.to_str(other)?
+            string_check_encoding(mut vm, s, value)?
+            let prefix = vm.bytes_of(value)
             // `to_str` can have changed the receiver, so look at it only now.
             let found = std.bytes.starts_with(vm.heap.strings[s].bytes, prefix)
             let rest = vm.heap.strings[s].bytes.view_of()[(if found { prefix.len() } else { 0 })..].to_vec()
@@ -543,10 +616,14 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.check_frozen(me)?
             let added = RString { bytes: [], encoding: vm.heap.strings[s].encoding }
             for v in vm.args_from(args, 0) {
-                if v is .Int(code) && !(f is .Prepend) {
+                if vm.is_integer(v) && !(f is .Prepend) {
+                    let .Int(code) = v else { fail vm.raise(Cls.RANGE_ERROR, "bignum out of char range") }
                     let most: i64 = if added.encoding is .Utf8 { 0x10ffff } else { 255 }
                     if code < 0 || code > most { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
-                    if added.encoding is .Utf8 { let _ = added.bytes.push_scalar(code.to_u32()) } else {
+                    if added.encoding is .Utf8 {
+                        if code >= 0xd800 && code <= 0xdfff { let hex: Vec<u8> = []; hex.push_hex(code.to_u64(), 0, .Upper); fail vm.raise(Cls.RANGE_ERROR, "invalid codepoint 0x${std.text.from_utf8_lossy(hex)} in UTF-8") }
+                        let _ = added.bytes.push_scalar(code.to_u32())
+                    } else {
                         if added.encoding is .UsAscii && code >= 128 { added.encoding = .Binary }
                         added.bytes.push(code.to_u8())
                     }
@@ -562,6 +639,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     .Err(e) => fail vm.ruby_error(e),
                 }
             }
+            if added.bytes.len() > RString.MAX_LEN - vm.heap.strings[s].bytes.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "string size too big") }
             if f is .Prepend {
                 added.bytes.push_bytes(vm.heap.strings[s].bytes)
                 vm.heap.strings[s].bytes = added.bytes
@@ -576,11 +654,12 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             Val.bool(vm.call(other, Id.EQ, [me])?.truthy())
         },
         .Compare => {
+            let other = vm.string_or_undef(other)?
             if vm.heap.body(other) is .String(o) { return order_value(.Some(std.bytes.cmp(vm.heap.strings[s].bytes, vm.heap.strings[o].bytes))) }
             .Nil
         },
         .Match => {
-            if vm.heap.body(other) is .String(_) { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type String (expected Regexp)") }
+            if vm.heap.body(other) is .String(_) { fail vm.raise(Cls.TYPE_ERROR, "type mismatch: String given") }
             vm.call(other, Id.MATCH, [me])?
         },
         .Aref | .Slice => string_slice(mut vm, s, args)?,
@@ -644,6 +723,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let names: Vec<Vec<u8>> = []
             for v in vm.args_from(args, 0) { names.push(if v is .Sym(n) { vm.symbols.name(n).to_vec() } else { [] }) }
             let options = ruby.text.CaseOptions.parse(names, method) catch { e => fail vm.ruby_error(e) }
+            if f is .Capitalize && vm.heap.strings[s].bytes.is_empty() { return me }
             let inplace = f is .UpcaseSelf | .DowncaseSelf | .CapitalizeSelf | .SwapcaseSelf
             if inplace { vm.check_frozen(me)? }
             let mapped = ruby.text.map_case(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, method, options) catch { e => fail vm.ruby_error(e) }
@@ -670,7 +750,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: vm.heap.strings[s].encoding })
         },
         .Dup => vm.copy_literal(me),
-        .UPlus => if vm.heap.is_frozen(me) { vm.copy_literal(me) } else { me },
+        .UPlus => if vm.heap.is_frozen(me) || (me is .Obj(id) && vm.heap.slots[id].flags & Flag.LITERAL != 0) { vm.heap.new_string(vm.class_of(me), RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }) } else { me },
         .UMinus => {
             if vm.heap.is_frozen(me) { return me }
             let copy = vm.copy_literal(me)
@@ -792,6 +872,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .DeleteSuffix | .DeleteSuffixSelf => {
             if f is .DeleteSuffixSelf { vm.check_frozen(me)? }
             let suffix = vm.to_str(other)?
+            if vm.heap.body(suffix) is .String(p) && !ruby.text.is_valid(vm.heap.strings[p].bytes, vm.heap.strings[p].encoding) { return if f is .DeleteSuffixSelf { .Nil } else { vm.copy_literal(me) } }
             string_check_encoding(mut vm, s, suffix)?
             let part = vm.bytes_of(suffix)
             let n = vm.heap.strings[s].bytes.len()
@@ -870,8 +951,19 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Chop | .ChopSelf => {
             if f is .ChopSelf { vm.check_frozen(me)? }
-            let n = vm.heap.strings[s].char_count()
-            let end = if n == 0 { 0 } else { vm.heap.strings[s].byte_at(n - 1) }
+            let n = vm.heap.strings[s].bytes.len()
+            let end: u64 = 0
+            let at: u64 = 0
+            while at < n {
+                end = at
+                let size = vm.heap.strings[s].char_len(at)
+                if size == 1 && vm.heap.strings[s].encoding is .Utf8 {
+                    let first = vm.heap.strings[s].bytes[at]
+                    let expected: u64 = if first >= 194 && first < 224 { 2 } else if first >= 224 && first < 240 { 3 } else if first >= 240 && first < 245 { 4 } else { 1 }
+                    while size < expected && at + size < n && vm.heap.strings[s].bytes[at + size] & 192 == 128 { size += 1 }
+                }
+                at += size
+            }
             if end > 0 && vm.heap.strings[s].bytes[end] == 10 && vm.heap.strings[s].bytes[end - 1] == 13 { end -= 1 }
             if f is .Chop { return vm.byte_slice(me, 0, end) }
             if n == 0 { return .Nil }
@@ -1141,10 +1233,9 @@ priv fn string_slice(mut vm: Vm, s: u32, args: Args) -> Val needs { Host } fails
 }
 
 priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
-    vm.check_frozen(me)?
     let first = vm.arg(args, 0)
     let v = vm.arg(args, args.count - 1)
-    let with = vm.to_str(v)?
+    let with: Val = .Undef
     let from: u64 = 0
     let to: u64 = 0
     if vm.is_regexp(first) {
@@ -1154,6 +1245,7 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         let group: Option<u64> = if args.count == 3 { if vm.arg(args, 1) is .Int(n) && n < 0 && n + vm.match_count(m).to_i64() <= 0 { .None } else { match_index(mut vm, m, vm.arg(args, 1))? } } else { .Some(0) }
         let span: Option<(u64, u64)> = if group is .Some(g) { vm.match_group(m, g) } else { .None }
         let .Some((a, b)) = span else {
+            if group is .Some(g) { fail vm.raise(Cls.INDEX_ERROR, "regexp group $g not matched") }
             let index = vm.to_i64(vm.arg(args, 1))?
             fail vm.raise(Cls.INDEX_ERROR, "index $index out of regexp")
         }
@@ -1171,7 +1263,7 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         if args.count == 2 && vm.heap.body(first) is .Range(r) {
             let span = vm.range_span(vm.heap.ranges[r], count)?
             let .Some((a, b)) = span else {
-                let text = std.text.from_utf8_lossy(vm.quick_inspect(first))
+                let text = std.text.from_utf8_lossy(vm.inspect(first)?)
                 fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
             }
             start = a.to_i64()
@@ -1179,7 +1271,11 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         } else {
             start = vm.to_i64(first)?
             if args.count == 3 { n = vm.to_i64(vm.arg(args, 1))? }
+            vm.check_frozen(me)?
             if n < 0 { fail vm.raise(Cls.INDEX_ERROR, "negative length $n") }
+            with = vm.to_str(v)?
+            string_check_encoding(mut vm, s, with)?
+            count = vm.heap.strings[s].char_count()
             let original = start
             if start < 0 { start += count.to_i64() }
             if start < 0 || start > count.to_i64() { fail vm.raise(Cls.INDEX_ERROR, "index $original out of string") }
@@ -1187,6 +1283,8 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         from = vm.heap.strings[s].byte_at(start.to_u64())
         to = vm.heap.strings[s].byte_at(start.to_u64() + std.num.min(n.to_u64(), count - start.to_u64()))
     }
+    vm.check_frozen(me)?
+    if with is .Undef { with = vm.to_str(v)? }
     string_check_encoding(mut vm, s, with)?
     let .String(p) = vm.heap.body(with) else { return .Nil }
     let replacement = vm.heap.strings[p]
@@ -1381,7 +1479,10 @@ priv fn StringSet.pick(set: StringSet, index: u64) -> Option<u32> {
 priv fn string_charset(f: StringFn, mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
     if args.count == 1 && f is .Tr | .TrSelf { return string_tr_pairs(f, mut vm, me, s, vm.arg(args, 0))? }
     let inplace = f is .StripSelf | .LstripSelf | .RstripSelf | .DeleteSelf | .SqueezeSelf | .TrSelf | .TrSSelf
-    if inplace { vm.check_frozen(me)? }
+    if inplace && f is .StripSelf | .LstripSelf | .RstripSelf | .SqueezeSelf { vm.check_frozen(me)? }
+    let converted: Vec<Val> = []
+    if f is .Tr | .TrSelf | .TrS | .TrSSelf { for i in 0..args.count { converted.push(vm.to_str(vm.arg(args, i))?) } }
+    if vm.heap.strings[s].bytes.is_empty() && f is .Tr | .TrSelf | .TrS | .TrSSelf | .Delete | .DeleteSelf { return if inplace { .Nil } else { vm.copy_literal(me) } }
     let trans = f is .Tr | .TrSelf | .TrS | .TrSSelf
     let squeezing = f is .Squeeze | .SqueezeSelf | .TrS | .TrSSelf
     let stripping = f is .Strip | .StripSelf | .Lstrip | .LstripSelf | .Rstrip | .RstripSelf
@@ -1411,20 +1512,31 @@ priv fn string_charset(f: StringFn, mut vm: Vm, me: Val, s: u32, args: Args) -> 
     let sets: Vec<StringSet> = []
     let encoding = vm.heap.strings[s].encoding
     for i in 0..args.count {
-        let v = vm.to_str(vm.arg(args, i))?
+        let v = if trans { converted[i.to_u64()] } else { vm.to_str(vm.arg(args, i))? }
         string_check_encoding(mut vm, s, v)?
         let .String(p) = vm.heap.body(v) else { continue }
         if trans { encoding = ruby.text.join_encoding(vm.heap.strings[s].bytes, encoding, vm.heap.strings[p].bytes, vm.heap.strings[p].encoding) catch { e => fail vm.ruby_error(e) } }
+        if trans && i == 1 && sets[0].ranges.is_empty() {
+            if inplace { vm.check_frozen(me)? }
+            if !ruby.text.is_valid(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${vm.heap.strings[s].encoding.label()}") }
+            return if inplace { .Nil } else { vm.copy_literal(me) }
+        }
         let bytes = vm.heap.strings[p].bytes.clone()
         let enc = vm.heap.strings[p].encoding
         sets.push(string_set(mut vm, bytes, enc, !(trans && i == 1))?)
     }
+    if inplace { vm.check_frozen(me)? }
     let chars: Vec<(u32, u64, u64)> = []
+    let prefix_done = f is .Rstrip | .RstripSelf
     let at: u64 = 0
     while at < vm.heap.strings[s].bytes.len() {
         let decoded = ruby.text.char_at(vm.heap.strings[s].bytes, at, vm.heap.strings[s].encoding)
-        let (c, n): (u32, u64) = if decoded is .Some(pair) { pair } else if vm.heap.strings[s].encoding is .UsAscii && !stripping { (vm.heap.strings[s].bytes[at].to_u32(), 1) } else {
-            fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${vm.heap.strings[s].encoding.label()}")
+        let (c, n): (u32, u64) = if decoded is .Some(pair) { pair } else if trans && !squeezing && vm.heap.strings[s].encoding is .UsAscii && ruby.text.is_ascii(vm.bytes_of(converted[0])) && ruby.text.is_ascii(vm.bytes_of(converted[1])) { (vm.heap.strings[s].bytes[at].to_u32(), 1) } else {
+            if prefix_done && f is .Lstrip | .LstripSelf { chars.push((vm.heap.strings[s].bytes[at].to_u32(), at, at + 1)); at += 1; continue }
+            fail vm.raise(if stripping && prefix_done { Cls.COMPATIBILITY_ERROR } else { Cls.ARGUMENT_ERROR }, "invalid byte sequence in ${vm.heap.strings[s].encoding.label()}")
+        }
+        if stripping && !prefix_done {
+            for set in sets { if !set.contains(c) { prefix_done = true } }
         }
         chars.push((c, at, at + n))
         at += n
@@ -1450,13 +1562,18 @@ priv fn string_charset(f: StringFn, mut vm: Vm, me: Val, s: u32, args: Args) -> 
     for i in low..high {
         let (c, a, b) = chars[i]
         let hit = selected[i]
+        if trans && squeezing && c >= 256 && sets[0].complement {
+            let wide = false
+            for (a, b) in sets[0].ranges { if a >= 256 || b >= 256 { wide = true } }
+            if !wide { hit = false }
+        }
         if hit { count += 1 }
         if !stripping && !trans && !squeezing && !(f is .Count) && hit { changed = true
             continue }
         let replacement: Option<u32> = .Some(c)
         if trans && hit {
             replacement = sets[1].pick(if sets[0].complement { std.u64.MAX } else { sets[0].position(c) ?? 0 })
-            if replacement != .Some(c) { changed = true }
+            changed = true
         }
         if squeezing && hit && previous == replacement { changed = true
             continue }
@@ -1722,4 +1839,430 @@ priv fn string_split(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
     out.push(vm.byte_slice(me, last, len))
     if limit == 0 { while !out.is_empty() && vm.bytes_of(out[out.len() - 1]).is_empty() { out.truncate(out.len() - 1) } }
     vm.new_array(out)
+}
+
+// Unpacking owns its byte buffers; no Ruby calls occur after argument conversion.
+priv fn string_unpack(mut vm: Vm, s: u32, args: Args, single: bool) -> Val needs { Host } fails { Unwind } {
+    let fmt = vm.bytes_of(vm.to_str(vm.arg(args, 0))?)
+    let block_state = if !single { vm.arg(args, 2) } else { Val.Nil }
+    let block_mode = vm.heap.body(block_state) is .Array(_)
+    let kw = if single { vm.named(args, ["offset"])?[0] } else { vm.arg(args, 1) }
+    let offset = if kw is .Undef { 0 } else { vm.to_i64(kw)? }
+    let bytes = vm.heap.strings[s].bytes.clone()
+    if offset < 0 { offset += bytes.len().to_i64() }
+    if offset < 0 || offset.to_u64() > bytes.len() { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "offset outside of string") }
+    let at = offset.to_u64()
+    let base = at
+    let pos: u64 = 0
+    let remaining: i64 = -1
+    if vm.heap.body(block_state) is .Array(a) {
+        if vm.heap.arrays[a].get(0) is .Int(n) { at = n.to_u64() }
+        if vm.heap.arrays[a].get(1) is .Int(n) { pos = n.to_u64() }
+        if vm.heap.arrays[a].get(2) is .Int(n) { remaining = n }
+        if vm.heap.arrays[a].get(3) is .Int(n) { base = n.to_u64() }
+    }
+    let out: Vec<Val> = []
+    while pos < fmt.len() {
+        if !out.is_empty() && (single || block_mode) { break }
+        let directive = pos
+        let t = fmt[pos]
+        pos += 1
+        if t == '#' { while pos < fmt.len() && fmt[pos] != '\n' { pos += 1 }; continue }
+        if t == ' ' || (t >= 9 && t <= 13) { continue }
+        let native = false
+        let endian: u8 = 0
+        let alignment = (t == 'x' || t == '@') && pos < fmt.len() && fmt[pos] == '!'
+        if alignment { pos += 1 }
+        while !alignment && pos < fmt.len() && (fmt[pos] == '!' || fmt[pos] == '_' || fmt[pos] == '<' || fmt[pos] == '>') {
+            let m = fmt[pos]
+            pos += 1
+            if !"sSiIlLqQjJ".contains(std.text.from_utf8_lossy([t])) { let modifier = std.text.from_utf8_lossy([m]); fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "'$modifier' allowed only after types sSiIlLqQjJ") }
+            if m == '!' || m == '_' { native = true } else {
+                if endian != 0 { fail string_unpack_raise(mut vm, Cls.RANGE_ERROR, "Can't use both '<' and '>'") }
+                endian = m
+            }
+        }
+        let star = pos < fmt.len() && fmt[pos] == '*'
+        let count: u64 = if t == '@' && pos < fmt.len() { 0 } else { 1 }
+        if star && alignment { fail string_unpack_unknown(mut vm, "alignment", 42, fmt) }
+        if star { pos += 1; count = bytes.len() - at } else if pos < fmt.len() && fmt[pos] >= '0' && fmt[pos] <= '9' {
+            count = 0
+            while pos < fmt.len() && fmt[pos] >= '0' && fmt[pos] <= '9' {
+                let digit = (fmt[pos] - '0').to_u64()
+                if count > ((if alignment { std.u64.MAX } else { std.i64.MAX.to_u64() }) - digit) / 10 { fail string_unpack_raise(mut vm, Cls.RANGE_ERROR, if alignment { "invalid alignment" } else { "pack length too big" }) }
+                count = count * 10 + digit
+                pos += 1
+            }
+        } else if alignment {
+            if pos == fmt.len() { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "missing alignment") }
+            let k = fmt[pos]
+            pos += 1
+            count = string_unpack_width(k, false)
+            let aligned_endian: u8 = 0
+            while pos < fmt.len() && (fmt[pos] == '!' || fmt[pos] == '_' || fmt[pos] == '<' || fmt[pos] == '>') {
+                let m = fmt[pos]
+                pos += 1
+                if !"sSiIlLqQjJ".contains(std.text.from_utf8_lossy([k])) { let modifier = std.text.from_utf8_lossy([m]); fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "'$modifier' allowed only after types sSiIlLqQjJ") }
+                if m == '!' || m == '_' { count = string_unpack_width(k, true) } else {
+                    if aligned_endian != 0 { fail string_unpack_raise(mut vm, Cls.RANGE_ERROR, "Can't use both '<' and '>'") }
+                    aligned_endian = m
+                }
+            }
+            if aligned_endian != 0 { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "endian modifier is not allowed for alignment") }
+            if count == 0 { fail string_unpack_unknown(mut vm, "alignment", k, fmt) }
+        }
+        let resumed = remaining >= 0
+        if remaining >= 0 { count = remaining.to_u64(); remaining = -1 }
+        if vm.heap.body(block_state) is .Array(a) { vm.heap.arrays[a].set(1, .Int(pos.to_i64())); vm.heap.arrays[a].set(2, .Int(-1)) }
+        if alignment {
+            if count == 0 { fail string_unpack_raise(mut vm, Cls.RANGE_ERROR, "invalid alignment") }
+            if count > std.i64.MAX.to_u64() { fail string_unpack_raise(mut vm, Cls.RANGE_ERROR, "alignment too big") }
+            let relative = at.to_i64() - (if t == '@' { 0 } else { base.to_i64() })
+            count = (count - relative.rem_floor(count.to_i64()).to_u64()) % count
+        }
+        if t == 'x' || t == 'X' || t == '@' {
+            let target = if alignment || t == 'x' { at.saturating_add(count) } else if t == '@' { count } else { at.saturating_sub(count) }
+            if target > bytes.len() || (t == 'X' && count > at) { let name = std.text.from_utf8_lossy([t]); fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "$name outside of string") }
+            at = target
+            continue
+        }
+        if t == '^' { out.push(.Int(at.to_i64())); continue }
+        if "aAZbBhH".contains(std.text.from_utf8_lossy([t])) {
+            let text: Vec<u8> = []
+            let encoding: ruby.text.Encoding = .Binary
+            if "aAZ".contains(std.text.from_utf8_lossy([t])) {
+                count = std.num.min(count, bytes.len() - at)
+                let stop = at + count
+                let end = stop
+                if t == 'A' { while end > at && (bytes[end - 1] == 0 || bytes[end - 1] == 32) { end -= 1 } }
+                if t == 'Z' { end = at; while end < stop && bytes[end] != 0 { end += 1 } }
+                text = bytes.view_of()[at..end].to_vec()
+                at = if t == 'Z' && star { std.num.min(end + 1, bytes.len()) } else { stop }
+            } else {
+                encoding = .UsAscii
+                let bits: u64 = if t == 'b' || t == 'B' { 1 } else { 4 }
+                let per = 8 / bits
+                count = if star { (bytes.len() - at) * per } else { std.num.min(count, (bytes.len() - at) * per) }
+                if count > RString.MAX_LEN { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "argument too big") }
+                for i in 0..count {
+                    let shift = (if t == 'b' || t == 'h' { i % per } else { per - 1 - i % per }) * bits
+                    let n = (bytes[at + i / per].to_u64() >> shift) & ((1u64 << bits) - 1)
+                    text.push(if bits == 1 { 48 + n.to_u8() } else { b"0123456789abcdef"[n] })
+                }
+                at += (count + per - 1) / per
+            }
+            out.push(vm.heap.new_string(Cls.STRING, RString { bytes: text, encoding }))
+            continue
+        }
+        if "mMu".contains(std.text.from_utf8_lossy([t])) {
+            let text: Vec<u8> = []
+            if t == 'm' {
+                let chunk: Vec<u8> = []
+                let padded = false
+                while at < bytes.len() {
+                    let c = bytes[at]
+                    if c == '=' && (chunk.len() >= 2 || count == 0) { padded = true; break }
+                    let n = string_unpack_b64(c)
+                    at += 1
+                    if n < 0 { if count == 0 { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "invalid base64") }; continue }
+                    chunk.push(n.to_u8())
+                    if chunk.len() == 4 {
+                        text.push((chunk[0] << 2) | (chunk[1] >> 4))
+                        text.push((chunk[1] << 4) | (chunk[2] >> 2))
+                        text.push((chunk[2] << 6) | chunk[3])
+                        chunk.clear()
+                    }
+                }
+                if count == 0 {
+                    let left = bytes.len() - at
+                    if (chunk.len() != 0 && !padded) || (padded && !((chunk.len() == 2 && left == 2 && bytes[at + 1] == '=' && chunk[1] & 15 == 0) || (chunk.len() == 3 && left == 1 && chunk[2] & 3 == 0))) { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "invalid base64") }
+                }
+                if chunk.len() >= 2 { text.push((chunk[0] << 2) | (chunk[1] >> 4)) }
+                if chunk.len() >= 3 { text.push((chunk[1] << 4) | (chunk[2] >> 2)) }
+            } else if t == 'M' {
+                let last = at
+                while at < bytes.len() {
+                    if bytes[at] == '=' {
+                        at += 1
+                        if at == bytes.len() { break }
+                        if bytes[at] == '\r' && at + 1 < bytes.len() && bytes[at + 1] == '\n' { at += 1 }
+                        if bytes[at] != '\n' {
+                            let a = string_unpack_hex(bytes[at])
+                            if a < 0 { break }
+                            at += 1
+                            if at == bytes.len() { break }
+                            let b = string_unpack_hex(bytes[at])
+                            if b < 0 { break }
+                            text.push((a * 16 + b).to_u8())
+                        }
+                    } else { text.push(bytes[at]) }
+                    at += 1
+                    last = at
+                }
+                text.push_bytes(bytes.view_of()[last..])
+            } else {
+                let maximum = (bytes.len() - at) / 4 * 3 + (bytes.len() - at) % 4 * 3 / 4
+                while at < bytes.len() && bytes[at] > 32 && bytes[at] < 97 {
+                    let n = std.num.min(((bytes[at] - 32) & 63).to_u64(), maximum - text.len())
+                    at += 1
+                    let done: u64 = 0
+                    while done < n {
+                        let group: Vec<u8> = []
+                        for _ in 0..4u64 {
+                            let c: u8 = 0
+                            if at < bytes.len() && bytes[at] >= 32 && bytes[at] < 97 { c = (bytes[at] - 32) & 63; at += 1 }
+                            group.push(c)
+                        }
+                        let decoded: Vec<u8> = [(group[0] << 2) | (group[1] >> 4), (group[1] << 4) | (group[2] >> 2), (group[2] << 6) | group[3]]
+                        let take = std.num.min(3, n - done)
+                        text.push_bytes(decoded.view_of()[0..take])
+                        done += take
+                    }
+                    if at < bytes.len() && bytes[at] != '\r' && bytes[at] != '\n' { at += 1 }
+                    if at < bytes.len() && bytes[at] == '\r' { at += 1 }
+                    if at < bytes.len() && bytes[at] == '\n' { at += 1 }
+                }
+            }
+            out.push(vm.heap.new_string(Cls.STRING, RString { bytes: text, encoding: .Binary }))
+            continue
+        }
+        let width = string_unpack_width(t, native)
+        if width == 0 && !"UwrR".contains(std.text.from_utf8_lossy([t])) {
+            if t == '%' { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "% is not supported") }
+            fail string_unpack_unknown(mut vm, "unpack", t, fmt)
+        }
+        if width > 0 && star && !resumed { count /= width }
+        if t == 'p' { count = std.num.min(count, (bytes.len() - at) / 8) }
+        if t == 'P' { count = if bytes.len() - at >= 8 { 1 } else { 0 } }
+        if (block_mode || single) && width > 0 { count = std.num.min(count, (bytes.len() - at) / width) }
+        if block_mode && count > 1 {
+            if vm.heap.body(block_state) is .Array(a) { vm.heap.arrays[a].set(1, .Int(directive.to_i64())); vm.heap.arrays[a].set(2, .Int((count - 1).to_i64())) }
+        }
+        if single || block_mode { count = std.num.min(count, 1) }
+        if count > RArray.MAX_LEN { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "argument too big") }
+        for _ in 0..count {
+            if width > 0 {
+                if width > bytes.len() - at { out.push(.Nil); continue }
+                let bits: u64 = 0
+                for i in 0..width {
+                    let shift = (if endian == '>' || "nNgG".contains(std.text.from_utf8_lossy([t])) { width - 1 - i } else { i }) * 8
+                    bits |= bytes[at + i].to_u64() << shift
+                }
+                at += width
+                if "pP".contains(std.text.from_utf8_lossy([t])) {
+                    if bits != 0 { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "no associated pointer") }
+                    out.push(.Nil)
+                } else if "fFeEgGdD".contains(std.text.from_utf8_lossy([t])) { out.push(.Flo(if width == 4 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) })) } else {
+                    let n = ruby.num.Int.from_u64(bits)
+                    if "csilqj".contains(std.text.from_utf8_lossy([t])) && bits & (1u64 << (width * 8 - 1)) != 0 { n = n.sub(ruby.num.Int.Small(1).shl(.Small((width * 8).to_i64())) catch { e => fail vm.ruby_error(e) }) }
+                    out.push(vm.int_val(n))
+                }
+            } else if t == 'U' {
+                if at == bytes.len() { break }
+                let c = bytes[at]
+                let size: u64 = if c < 128 { 1 } else if c < 192 || c >= 254 { 0 } else if c < 224 { 2 } else if c < 240 { 3 } else if c < 248 { 4 } else if c < 252 { 5 } else { 6 }
+                if size == 0 { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "malformed UTF-8 character") }
+                if size > bytes.len() - at { let given = bytes.len() - at; fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "malformed UTF-8 character (expected $size bytes, given $given bytes)") }
+                let n = if size == 1 { c.to_u64() } else { c.to_u64() & ((1u64 << (7 - size)) - 1) }
+                for i in 1..size { if bytes[at + i] & 192 != 128 { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "malformed UTF-8 character") }; n = (n << 6) | (bytes[at + i] & 63).to_u64() }
+                let minimum: u64 = match size { 1 => 0, 2 => 128, 3 => 2048, 4 => 65536, 5 => 2097152, _ => 67108864 }
+                if n < minimum { fail string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "redundant UTF-8 sequence") }
+                at += size
+                out.push(.Int(n.to_i64()))
+            } else {
+                let n = ruby.num.Int.Small(0)
+                let shift: i64 = 0
+                let complete = false
+                while at < bytes.len() {
+                    let c = bytes[at]
+                    at += 1
+                    let part = ruby.num.Int.Small((c & 127).to_i64())
+                    if t == 'w' { n = n.shl(.Small(7)) catch { e => fail vm.ruby_error(e) }; n = n.add(part) } else { n = n.add(part.shl(.Small(shift)) catch { e => fail vm.ruby_error(e) }); shift += 7 }
+                    if c & 128 == 0 {
+                        if t == 'r' && c & 64 != 0 { n = n.sub(ruby.num.Int.Small(1).shl(.Small(shift)) catch { e => fail vm.ruby_error(e) }) }
+                        complete = true
+                        break
+                    }
+                }
+                if complete { out.push(vm.int_val(n)) } else if !star && t != 'w' { out.push(.Nil) } else { break }
+            }
+        }
+    }
+    if block_mode {
+        if vm.heap.body(block_state) is .Array(a) { vm.heap.arrays[a].set(0, .Int(at.to_i64())) }
+        return if out.is_empty() { .Nil } else { vm.new_array(out) }
+    }
+    if single { if out.is_empty() { .Nil } else { out[0] } } else { vm.new_array(out) }
+}
+
+priv fn string_unpack_width(t: u8, native: bool) -> u64 {
+    match t {
+        'c' | 'C' => 1,
+        's' | 'S' | 'n' | 'v' => 2,
+        'l' | 'L' => if native { 8 } else { 4 },
+        'i' | 'I' | 'N' | 'V' | 'f' | 'F' | 'e' | 'g' => 4,
+        'q' | 'Q' | 'j' | 'J' | 'd' | 'D' | 'E' | 'G' | 'p' | 'P' => 8,
+        _ => 0,
+    }
+}
+
+priv fn string_unpack_b64(c: u8) -> i64 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i64() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    -1
+}
+
+priv fn string_unpack_hex(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+priv fn string_unpack_unknown(mut vm: Vm, mode: str, t: u8, fmt: [u8]) -> Unwind {
+    let name = if t >= 32 && t <= 126 { std.text.from_utf8_lossy([t]) } else { let s = "\\x"; s.push(std.enc.hex_str([t])); s }
+    let escaped: Vec<u8> = []
+    for c in fmt {
+        if c == 0 { escaped.push_bytes(b"\\0") } else if c == '\n' { escaped.push_bytes(b"\\n") } else if c == '\r' { escaped.push_bytes(b"\\r") } else if c == '\t' { escaped.push_bytes(b"\\t") } else if c < 32 || c >= 127 {
+            escaped.push_bytes(b"\\x")
+            escaped.push(b"0123456789ABCDEF"[c >> 4])
+            escaped.push(b"0123456789ABCDEF"[c & 15])
+        } else { escaped.push(c) }
+    }
+    let format = std.text.from_utf8_lossy(escaped)
+    string_unpack_raise(mut vm, Cls.ARGUMENT_ERROR, "unknown $mode directive '$name' in '$format'")
+}
+
+priv fn string_unpack_raise(mut vm: Vm, class: u32, message: str) -> Unwind {
+    let u = vm.raise(class, message)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].message = vm.heap.new_string(Cls.STRING, RString { bytes: std.bytes.of_str(message), encoding: .Binary }) }
+    u
+}
+
+priv fn string_encode(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
+    let inplace = vm.arg(args, 9).truthy()
+    if inplace { vm.check_frozen(me)? }
+    let target_value = vm.arg(args, 0)
+    let (target_encoding, target_name) = string_encode_argument(mut vm, target_value)?
+    let (source_encoding, source_name): (Option<ruby.text.Encoding>, str) = if vm.arg(args, 1) is .Nil { (.Some(vm.heap.strings[s].encoding), encoding_name(vm.heap.strings[s].encoding)) } else { string_encode_argument(mut vm, vm.arg(args, 1))? }
+    let decorators = ""
+    if vm.arg(args, 6).truthy() { decorators.push("universal_newline,") }
+    if vm.arg(args, 7).truthy() { decorators.push("crlf_newline,") }
+    if vm.arg(args, 8).truthy() { decorators.push("cr_newline,") }
+    if vm.arg(args, 5).same(vm.sym("text")) { decorators.push("xml_text,") }
+    if vm.arg(args, 5).same(vm.sym("attr")) { decorators.push("xml_attr_content,xml_attr_quote,") }
+    let suffix = if decorators.is_empty() { "" } else { " with ${decorators[0..decorators.len() - 1]}" }
+    let .Some(source) = source_encoding else { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${if source_name.is_empty() { target_name } else { "$source_name to $target_name" }}$suffix)") }
+    let .Some(target) = target_encoding else {
+        fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found ($source_name${if target_name.is_empty() { "" } else { " to $target_name" }}$suffix)")
+    }
+    if vm.arg(args, 6).truthy() && (vm.arg(args, 7).truthy() || vm.arg(args, 8).truthy()) { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${encoding_name(source)} to ${encoding_name(target)}$suffix)") }
+    let invalid = vm.arg(args, 2).truthy()
+    let undef = vm.arg(args, 3).truthy()
+    let xml = vm.arg(args, 5)
+    let attr = xml.same(vm.sym("attr"))
+    let replacement: Vec<u8> = if vm.arg(args, 4) is .Nil { if target is .Utf8 { std.bytes.of_str("�") } else { std.bytes.of_str("?") } } else {
+        let v = vm.to_str(vm.arg(args, 4))?
+        let .String(r) = vm.heap.body(v) else { return .Nil }
+        let repl = vm.heap.strings[r]
+        if !ruby.text.is_valid(repl.bytes, repl.encoding) { let shown = std.text.from_utf8_lossy(inspect_string(repl)); fail vm.raise(Cls.ARGUMENT_ERROR, "replacement string is broken: $shown as ${encoding_name(repl.encoding)}") }
+
+        repl.bytes.clone()
+    }
+    let bytes = vm.heap.strings[s].bytes.clone()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    if attr { out.push('"') }
+    while at < bytes.len() {
+        let start = at
+        let decoded = ruby.text.char_at(bytes, at, source)
+        let c: u32 = bytes[at].to_u32()
+        let size: u64 = 1
+        let bad = false
+        if source == target && !invalid {
+            // Identical encodings only need byte decorators; invalid bytes pass through.
+        } else if decoded is .Some((code, n)) { c = code; size = n } else {
+            bad = true
+            if source is .Utf8 {
+                let first = bytes[at]
+                let expected: u64 = if first >= 194 && first <= 223 { 2 } else if first >= 224 && first <= 239 { 3 } else if first >= 240 && first <= 244 { 4 } else { 1 }
+                while size < expected && at + size < bytes.len() {
+                    let next = bytes[at + size]
+                    if next < 128 || next >= 192 || (size == 1 && ((first == 224 && next < 160) || (first == 237 && next >= 160) || (first == 240 && next < 144) || (first == 244 && next >= 144))) { break }
+                    size += 1
+                }
+                if !invalid {
+                    let shown = string_encode_bytes(bytes.view_of()[at..at + size])
+                    let message = if size < expected && at + size == bytes.len() { "incomplete $shown on UTF-8" } else if expected > size { let next = string_encode_bytes(bytes.view_of()[at + size..at + size + 1]); "$shown followed by $next on UTF-8" } else { "$shown on UTF-8" }
+                    fail vm.raise(Cls.INVALID_BYTE_SEQUENCE_ERROR, message)
+                }
+            } else if !invalid { let shown = string_encode_bytes(bytes.view_of()[at..at + 1]); fail vm.raise(Cls.INVALID_BYTE_SEQUENCE_ERROR, "$shown on ${encoding_name(source)}") }
+        }
+        at += size
+        if bad {
+            if target is .Utf8 && vm.heap.body(vm.arg(args, 4)) is .String(r) && vm.heap.strings[r].encoding is .Binary && !ruby.text.is_ascii(replacement) { fail vm.raise(Cls.COMPATIBILITY_ERROR, "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)") }
+            if !(target is .Utf8) && !ruby.text.is_ascii(replacement) && !(source == target) { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${encoding_name(source)} to ${encoding_name(target)})") }
+            out.push_bytes(replacement)
+        } else if source != target && c >= 128 && (!(target is .Utf8) || source is .Binary) {
+            if !(xml is .Nil) && !(source is .Binary) {
+                let hex: Vec<u8> = []
+                hex.push_hex(c.to_u64(), 0, .Upper)
+                out.push_str("&#x${std.text.from_utf8_lossy(hex)};")
+            } else if undef {
+                if !(target is .Utf8) && !ruby.text.is_ascii(replacement) {
+                    let .String(r) = vm.heap.body(vm.arg(args, 4)) else { return .Nil }
+                    if vm.heap.strings[r].encoding != target { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${encoding_name(source)} to ${encoding_name(target)})") }
+                }
+                out.push_bytes(replacement)
+            } else {
+                let message = if source is .Binary {
+                    let shown = string_encode_bytes(bytes.view_of()[start..at])
+                    if target is .Utf8 { "$shown from ASCII-8BIT to UTF-8" } else { "$shown to UTF-8 in conversion from ASCII-8BIT to UTF-8 to ${encoding_name(target)}" }
+                } else {
+                    let hex: Vec<u8> = []
+                    hex.push_hex(c.to_u64(), 0, .Upper)
+                    let h = std.text.from_utf8_lossy(hex)
+                    let padding = if h.len() < 4 { "0000"[0..4 - h.len()] } else { "" }
+                    "U+$padding$h from UTF-8 to ${encoding_name(target)}"
+                }
+                fail vm.raise(Cls.UNDEFINED_CONVERSION_ERROR, message)
+            }
+        } else if vm.arg(args, 6).truthy() && c == 13 {
+            out.push('\n')
+            if at < bytes.len() && bytes[at] == 10 { at += 1 }
+        } else if c == 10 && (vm.arg(args, 7).truthy() || vm.arg(args, 8).truthy()) {
+            out.push('\r')
+            if vm.arg(args, 7).truthy() { out.push('\n') }
+        } else if !(xml is .Nil) && c == 38 { out.push_str("&amp;") } else if !(xml is .Nil) && c == 60 { out.push_str("&lt;") } else if !(xml is .Nil) && c == 62 { out.push_str("&gt;") } else if attr && c == 34 { out.push_str("&quot;") } else { out.push_bytes(bytes.view_of()[start..at]) }
+        if out.len() > RString.MAX_LEN { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
+    }
+    if attr { out.push('"') }
+    if inplace { vm.check_frozen(me)?; vm.heap.strings[s] = RString { bytes: out, encoding: target }; me } else { vm.heap.new_string(vm.class_of(me), RString { bytes: out, encoding: target }) }
+}
+
+priv fn string_encode_bytes(bytes: [u8]) -> str {
+    let out: Vec<u8> = b"\""
+    for c in bytes {
+        if c >= 32 && c < 127 && c != '"' && c != '\\' { out.push(c) } else {
+            out.push_str("\\x")
+            out.push(b"0123456789ABCDEF"[c >> 4])
+            out.push(b"0123456789ABCDEF"[c & 15])
+        }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn string_encode_argument(mut vm: Vm, value: Val) -> (Option<ruby.text.Encoding>, str) needs { Host } fails { Unwind } {
+    if vm.encoding_of(value) is .Some(e) { return (.Some(e), encoding_name(e)) }
+    let converted = vm.to_str(value)?
+    let name = std.text.from_utf8_lossy(vm.bytes_of(converted))
+    let encoding = vm.to_encoding(converted) catch { u => {
+        if u is .Raise(e) && vm.is_a(e, Cls.ARGUMENT_ERROR) { return (.None, name) }
+        fail u
+    } }
+    (.Some(encoding), encoding_name(encoding))
 }

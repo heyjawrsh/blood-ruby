@@ -1,3 +1,124 @@
 /// Tests for `vm/core/kernel_convert.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "kernel integer prefixes and optional base" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Integer(\"0xff\"),Integer(\"0b1_01\"),Integer(\"077\"),Integer(\"10\",36),Integer(\"-0d12\"),Integer(\"1__2\",exception:false),Integer(5,0)].inspect", "[255, 5, 63, 36, -12, nil, 5]"),
+        ])?
+    }
+}
+
+test "kernel exception keyword validation" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[nil,1,\"yes\"].each { |x| [:Integer,:Float,:Rational,:Complex].each { |m| begin; Kernel.send(m,\"1\",exception:x); rescue => e; print [e.class,e.message].inspect,\";\"; end } }", "[ArgumentError, \"expected true or false as exception: nil\"];[ArgumentError, \"expected true or false as exception: nil\"];[ArgumentError, \"expected true or false as exception: nil\"];[ArgumentError, \"expected true or false as exception: nil\"];[ArgumentError, \"expected true or false as exception: 1\"];[ArgumentError, \"expected true or false as exception: 1\"];[ArgumentError, \"expected true or false as exception: 1\"];[ArgumentError, \"expected true or false as exception: 1\"];[ArgumentError, \"expected true or false as exception: \\\"yes\\\"\"];[ArgumentError, \"expected true or false as exception: \\\"yes\\\"\"];[ArgumentError, \"expected true or false as exception: \\\"yes\\\"\"];[ArgumentError, \"expected true or false as exception: \\\"yes\\\"\"];"),
+        ])?
+    }
+}
+
+test "kernel integer conversion fallback" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_int; \"bad\"; end; def to_i; 12; end; end; print [Integer(C.new),Integer(C.new,exception:false)].inspect; class C; def to_i; nil; end; end; begin; Integer(C.new,exception:false); rescue => e; print [e.class,e.message].inspect; end", "[12, 12][TypeError, \"can't convert C into Integer (C#to_int gives String)\"]"),
+        ])?
+    }
+}
+
+test "kernel integer conversion and base errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_int; raise \"ignored\"; end; def to_str; \"0xff\"; end; end; print Integer(C.new); [nil,1,37,2**40].each { |b| begin; Integer(\"12\",b,exception:false); rescue => e; print [e.class,e.message].inspect; end }", "255[TypeError, \"no implicit conversion of nil into Integer\"][ArgumentError, \"invalid radix 1\"][ArgumentError, \"invalid radix 37\"][RangeError, \"integer 1099511627776 too big to convert to 'int'\"]"),
+        ])?
+    }
+}
+
+test "kernel float conversion objects" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_f; 1.5; end; end; print [Float(C.new),Float(\"0x1.8p2\"),Float(\"bad\",exception:false)].inspect; class C; def to_f; \"bad\"; end; end; begin; Float(C.new); rescue => e; print [e.class,e.message].inspect; end; print Float(C.new,exception:false).inspect", "[1.5, 6.0, nil][TypeError, \"can't convert C into Float (C#to_f gives String)\"]nil"),
+        ])?
+    }
+}
+
+test "kernel string conversion types and flags" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_str; nil; end; def to_s; 7; end; end; begin; String(C.new); rescue => e; print [e.class,e.message].inspect; end; print [String(:foo),String(:foo).encoding,String(:foo).frozen?,String(String).encoding,String(nil).encoding].inspect", "[TypeError, \"can't convert C into String (C#to_s gives Integer)\"][\"foo\", #<Encoding:US-ASCII>, true, #<Encoding:US-ASCII>, #<Encoding:US-ASCII>]"),
+        ])?
+    }
+}
+
+test "kernel hash conversion type checks" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def ==(x); true; end; end; [nil,[],{},false,C.new].each { |x| begin; print Hash(x).inspect; rescue => e; print [e.class,e.message].inspect; end }; class C; def to_hash; 4; end; end; begin; Hash(C.new); rescue => e; print [e.class,e.message].inspect; end", "{}{}{}[TypeError, \"can't convert false into Hash\"][TypeError, \"can't convert C into Hash\"][TypeError, \"can't convert C into Hash (C#to_hash gives Integer)\"]"),
+        ])?
+    }
+}
+
+test "kernel array conversion fallback" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_ary; nil; end; def to_a; [1,2]; end; end; print [Array(C.new),Array(nil),Array(:x)].inspect; class C; def to_ary; 1; end; end; begin; Array(C.new); rescue => e; print [e.class,e.message].inspect; end", "[[1, 2], [], [:x]][TypeError, \"can't convert C into Array (C#to_ary gives Integer)\"]"),
+        ])?
+    }
+}
+
+test "kernel rational strings and complex arguments" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("print [Rational(\"1.25e-2\"),Rational(\"1/2.5\"),Rational(\"1/0\",exception:false),Rational(Complex(1,2),0.5),Rational(Complex(1,2),exception:false)].inspect", "[(1/80), (2/5), nil, (2+4i), nil]"),
+        ])?
+    }
+}
+
+test "kernel complex strict string parsing" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[\"1+2i\",\"-i\",\"2/3-4/5j\",\"1e2+0.5i\",\"1@0\",\" 3 \",\"1.\",\"1/-2\"].each { |s| print Complex(s,exception:false).inspect,\";\" }; print [Complex(2,Complex(3,0)),Complex(2,Complex(3,0.0),exception:false)].inspect", "(1+2i);(0-1i);((2/3)-(4/5)*i);(100.0+0.5i);(1+0.0i);(3+0i);nil;nil;[(2+3i), nil]"),
+        ])?
+    }
+}
+
+test "kernel complex conversion objects" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("z = Complex.rect(1,0.0); print Complex(z).equal?(z), Complex(z, exception: false).equal?(z)", "truetrue"),
+            ("class C; def to_c; Complex.rect(2,3); end; end; print Complex(C.new).inspect; class C; def to_c; 2; end; end; begin; Complex(C.new); rescue => e; print [e.class,e.message].inspect; end; print Complex(C.new,exception:false).inspect", "(2+3i)[TypeError, \"can't convert C into Complex (C#to_c gives Integer)\"]nil"),
+        ])?
+    }
+}
+
+test "kernel format directives and conversion objects" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_int; 12; end; def to_s; \"word\"; end; def inspect; \"seen\"; end; end; print format(\"%04d %s %p\",C.new,C.new,C.new).inspect; print sprintf(\"%<x>04d %{y}\",x:3,y:\"yes\").inspect; begin; format; rescue => e; print [e.class,e.message].inspect; end", "\"0012 word seen\"\"0003 yes\"[ArgumentError, \"too few arguments\"]"),
+        ])?
+    }
+}
+
+test "kernel format named hash conversion and missing keys" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class C; def to_hash; a = [1,2,3]; a.inspect; {x: 23}; end; end; print format(\"%<x>d\", C.new).inspect; begin; format(\"%{absent}\",{}); rescue => e; print [e.class,e.message,e.key,e.receiver].inspect; end", "\"23\"[KeyError, \"key{absent} not found\", :absent, {}]"),
+        ])?
+    }
+}
+
+test "kernel conversions are public module functions and private instance methods" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("names = [:Integer,:Float,:String,:Array,:Hash,:Rational,:Complex,:format,:sprintf]; print names.all? { |m| Kernel.singleton_methods.include?(m) && Kernel.public_methods.include?(m) && Kernel.private_instance_methods.include?(m) }; print [Kernel.Integer('12'),Kernel.Float('1.5'),Kernel.String(:x),Kernel.Array(nil),Kernel.Hash(nil),Kernel.format('%d',3),Kernel.sprintf('%s','x'),Kernel.method(:sprintf).original_name].inspect", "true[12, 1.5, \"x\", [], {}, \"3\", \"x\", :sprintf]"),
+        ])?
+    }
+}
+
+test "kernel rational converts floats before checking denominator type" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[true,false].each { |loud| [nil,:a,0].each { |den| begin; print Rational(-Float::INFINITY,den,exception:loud).inspect; rescue => e; print [e.class,e.message].inspect; end } }", "[TypeError, \"can't convert nil into Rational\"][FloatDomainError, \"-Infinity\"][FloatDomainError, \"-Infinity\"]nil[FloatDomainError, \"-Infinity\"][FloatDomainError, \"-Infinity\"]"),
+        ])?
+    }
+}
