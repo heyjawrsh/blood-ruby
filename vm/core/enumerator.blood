@@ -354,23 +354,49 @@ class Enumerator
 
   class ArithmeticSequence < Enumerator
     class << self
-      undef_method :new, :allocate
+      undef_method :new
     end
 
-    def begin = @first
-    def end = @last
-    def step = @step
-    def exclude_end? = @exclude
+    # `Numeric#step` makes its sequences with `allocate` and this.
+    def __numeric_setup(first, last, step, words, options)
+      Library__.set_up_sequence(self, first, :step, options.empty? ? words : words + [options], first, last, step, false)
+    end
+    private :__numeric_setup
+
+    def __made
+      Library__.set_up_sequence(self, @object, @method, @args, @object.begin, @object.end, @args.empty? ? 1 : @args[0], @object.exclude_end?) unless @ready
+    end
+    private :__made
+
+    def begin = (__made; @first)
+    def end = (__made; @last)
+    def step = (__made; @step)
+    def exclude_end? = (__made; @exclude)
 
     def first(count = (none = true; nil))
+      __made
       if none
-        return nil unless @last.nil? || (@step > 0 ? (@exclude ? @first < @last : @first <= @last) : (@exclude ? @first > @last : @first >= @last))
-        return Library__.float_sequence?(@first, @last, @step) ? @first.to_f : @first
+        return @first if @first.nil? || @last.nil?
+        order = Primitive.order(@step <=> 0, @step, 0)
+        return nil if order > 0 && @first > @last || order < 0 && @first < @last
+        return @first
       end
       count = Primitive.to_long(count)
       raise ArgumentError, "attempt to take negative size" if count < 0
       out = []
       return out if count == 0
+      if Library__.float_sequence?(@first, @last, @step)
+        first, last, step = Library__.float_ends(@first, @last, @step)
+        steps = Library__.float_steps(first, last, step, @exclude)
+        count = steps if count > steps
+        return steps > 0 ? [first] : out if step.infinite?
+        i = 0
+        while i < count
+          out << Library__.float_value(first, last, step, i)
+          i += 1
+        end
+        return out
+      end
       each do |value|
         out << value
         break if out.size == count
@@ -379,91 +405,97 @@ class Enumerator
     end
 
     def last(count = (none = true; nil))
+      __made
       raise RangeError, "cannot get the last element of endless arithmetic sequence" if @last.nil?
-      return to_a.last if none && Library__.float_sequence?(@first, @last, @step)
-      steps = size
-      if none
-        return nil if steps == 0
-        return @first + (steps - 1) * @step
-      end
+      steps = Library__.whole_steps(@first, @last, @step)
+      return none ? nil : [] if steps < 0
+      last = @first + @step * steps
+      adjusted = @exclude && last == @last
+      last -= @step if adjusted
+      return last if none
+      steps += 1 unless adjusted
+      count = Integer === count ? count : Primitive.to_long(count)
+      count = steps if count > steps
       count = Primitive.to_long(count)
       raise ArgumentError, "negative array size" if count < 0
-      return to_a.last(count) if Library__.float_sequence?(@first, @last, @step)
-      count = steps if count > steps
-      Array.new(count) { |i| @first + (steps - count + i) * @step }
+      out = []
+      value = last - (Rational === @step ? @step.to_f : @step) * count
+      while count > 0
+        out << (value += @step)
+        count -= 1
+      end
+      out
     end
 
     def size
+      __made
       if Library__.float_sequence?(@first, @last, @step)
-        return Float::INFINITY if @last.nil?
-        return Library__.float_steps(@first.to_f, @last.to_f, @step.to_f, @exclude)
+        steps = Library__.float_steps(*Library__.float_ends(@first, @last, @step), @exclude)
+        raise FloatDomainError, "NaN" if Float === steps && steps.nan?
+        return steps
       end
-      return Float::INFINITY if @last.nil? || @step == 0
-      gap = @last - @first
-      return 0 if @step > 0 ? gap < 0 : gap > 0
-      steps = gap.div(@step)
-      steps -= 1 if @exclude && @first + steps * @step == @last
-      steps + 1
+      return Float::INFINITY if @last.nil?
+      step = Numeric === @step ? @step : Primitive.to_long(@step)
+      return Float::INFINITY if step == 0
+      steps = Library__.whole_steps(@first, @last, step)
+      return 0 if steps < 0
+      @exclude && @first + step * steps == @last ? steps : steps + 1
     end
 
     def each
       return self unless block_given?
-      if Library__.float_sequence?(@first, @last, @step)
-        first = @first.to_f
-        step = @step.to_f
-        if @last.nil?
-          i = 0
-          while true
-            yield first + i * step
-            i += 1
-          end
-        end
-        last = @last.to_f
+      __made
+      if Library__.float_sequence?(@first, @last, @step) && !(Complex === @step)
+        first, last, step = Library__.float_ends(@first, @last, @step)
         steps = Library__.float_steps(first, last, step, @exclude)
         if step.infinite?
           yield first if steps > 0
-        elsif step == 0
-          yield first while true
         else
           i = 0
           while i < steps
-            value = i * step + first
-            value = last if !@exclude && (step >= 0 ? last < value : last > value)
-            yield value
+            yield Library__.float_value(first, last, step, i)
             i += 1
           end
         end
         return self
       end
       value = @first
-      if @last.nil?
+      if @last.nil? || @step == 0
         while true
           yield value
           value += @step
         end
       end
-      i = 0
-      steps = size
-      while i < steps
+      last = @first + @step * Library__.whole_steps(@first, @last, @step)
+      last -= @step if @exclude && last == @last
+      down = @step < 0
+      while down ? value >= last : last >= value
         yield value
         value += @step
-        i += 1
       end
       self
     end
 
     def ==(other)
+      __made
       ArithmeticSequence === other && @first == other.begin && @last == other.end && @step == other.step && @exclude == other.exclude_end?
     end
     alias === ==
     alias eql? ==
 
-    def hash = [ArithmeticSequence, @first, @last, @step, @exclude].hash
-    def rewind = super
+    def hash = (__made; [ArithmeticSequence, @first, @last, @step, @exclude].hash)
+    def rewind
+      @look = @stop = @fiber = @feed = nil
+      self
+    end
+
+    def dup = raise(TypeError, "allocator undefined for #{self.class}")
+    def clone(freeze: nil) = dup
 
     def inspect
-      from = Range === @receiver ? "(#{@receiver.inspect})" : @receiver.inspect
-      String.new << "(#{from}.#{@name}#{@words.empty? ? "" : "(#{@words.map { |word| Hash === word ? word.map { |key, value| "#{key}: #{value.inspect}" }.join(", ") : word.inspect }.join(", ")})"})"
+      __made
+      from = Range === @receiver ? "(#{@receiver})" : @receiver.to_s
+      String.new << "(#{from}.#{@name}#{@words.empty? ? "" : "(#{@words.map { |word| Hash === word ? word.map { |key, value| "#{key}: #{value}" }.join(", ") : word.inspect }.join(", ")})"})"
     end
     alias to_s inspect
   end
@@ -783,7 +815,7 @@ module Library__
     last = args[-1]
     named = Hash === last && !last.empty? && last.each_key.all? { |key| Symbol === key }
     words = (named ? args[0...-1] : args).map(&:inspect)
-    last.each { |key, value| words << "#{key}: #{value.inspect}" } if named
+    last.each { |key, value| words << "#{key}: #{value}" } if named
     "(#{words.join(", ")})"
   end
 
@@ -811,7 +843,10 @@ module Library__
   # For `Numeric#step`, `Range#step` and `Range#%`: `(receiver.name(*words))` counts from `first` to `last`.
   # Keyword arguments are a hash in `words`.
   def self.arithmetic_sequence(receiver, name, words, first, last, step, exclude)
-    made = Primitive.allocate_plain(Enumerator::ArithmeticSequence)
+    set_up_sequence(Primitive.allocate_plain(Enumerator::ArithmeticSequence), receiver, name, words, first, last, step, exclude)
+  end
+
+  def self.set_up_sequence(made, receiver, name, words, first, last, step, exclude)
     { receiver: receiver, name: name, words: words, first: first, last: last, step: step, exclude: exclude, ready: true, object: made, method: :each, args: [], options: {} }.each do |key, value|
       Primitive.hidden_set(made, key, value)
     end
@@ -820,23 +855,41 @@ module Library__
 
   def self.float_sequence?(first, last, step) = Float === first || Float === last || Float === step
 
+  def self.whole_steps(first, last, step)
+    steps = (last - first).div(step)
+    Integer === steps ? steps : steps.floor
+  end
+
+  def self.float_ends(first, last, step)
+    step = Float(step)
+    [Float(first), last.nil? ? (step < 0 ? -Float::INFINITY : Float::INFINITY) : Float(last), step]
+  end
+
+  # Value number `i`, but nothing past the end.
+  def self.float_value(first, last, step, i)
+    # Rounded once, as in CRuby on this processor.
+    value = Primitive.numeric_float_step(first, i, step)
+    (step >= 0 ? last < value : value < last) ? last : value
+  end
+
   # How many values a sequence of floats has, allowing for rounding.
   def self.float_steps(first, last, step, exclude)
     return Float::INFINITY if step == 0
+    return (step > 0 ? first <= last : first >= last) ? 1 : 0 if step.infinite?
     n = (last - first) / step
-    return step > 0 ? (first <= last ? 1 : 0) : (first >= last ? 1 : 0) if step.infinite?
+    return n if n.nan?
+    return 0 if exclude ? n <= 0 : n < 0
+    return n if n.infinite?
     slack = (first.abs + last.abs + (last - first).abs) / step.abs * Float::EPSILON
     slack = 0.5 if slack > 0.5
-    return n if n.infinite? && n > 0
+    steps = exclude ? (n < 1 ? 0 : (n - slack).floor) : (n + slack).floor
+    value = Primitive.numeric_float_step(first, steps + 1, step)
     if exclude
-      return 0 if n <= 0
-      steps = n < 1 ? 0 : (n - slack).floor
-      value = steps * step + first
       steps += 1 if first < last ? value < last : first > last && value > last
-      return steps
+    else
+      steps += 1 if first < last ? value <= last : first > last && value >= last
     end
-    return 0 if n < 0
-    (n + slack).floor + 1
+    steps + 1
   end
 end
 "##
