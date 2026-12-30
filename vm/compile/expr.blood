@@ -311,7 +311,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.constant(.Nil, want)
         },
 
-        .SourceEncodingNode => g.unsupported(mut vm, "__ENCODING__", want),
+        .SourceEncodingNode => if want { g.literal(mut vm, vm.encoding_val(source_encoding(t))) },
         .RegularExpressionNode(n) => if want { g.regexp(mut vm, t, id, n.unescaped) },
         .InterpolatedRegularExpressionNode(n) => {
             g.interpolated_regexp(mut vm, t, id, n.parts)?
@@ -398,13 +398,19 @@ priv fn Vm.rational_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.synt
     vm.reduced_rational(numerator, denominator)
 }
 
-priv fn string_encoding(flags: ruby.syntax.Flags) -> ruby.text.Encoding {
-    if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { .Binary } else { .Utf8 }
+/// The encoding a magic comment gives the program. UTF-8 for one that strings cannot have here.
+priv fn source_encoding(t: ruby.syntax.ParseResult) -> ruby.text.Encoding {
+    match t.encoding { "US-ASCII" => .UsAscii, "ASCII-8BIT" => .Binary, _ => .Utf8 }
+}
+
+priv fn string_encoding(t: ruby.syntax.ParseResult, flags: ruby.syntax.Flags) -> ruby.text.Encoding {
+    if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { return .Binary }
+    if flags.has(ruby.syntax.StringFlags.FORCED_UTF8_ENCODING) { .Utf8 } else { source_encoding(t) }
 }
 
 priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, text: ruby.syntax.Text) {
     let flags = t.tree.flags(id)
-    let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(flags) })
+    let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(t, flags) })
     vm.heap.freeze(s)
     vm.literals.push(s)
     let at = vm.literals.len().to_u32() - 1
@@ -414,8 +420,15 @@ priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
 /// Pushes the joined parts of a string with `#{}` in it.
 priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parts: ruby.syntax.NodeList) fails { TooDeep } {
     let list = t.tree.nodes(parts)
-    for id in list { g.string_part(mut vm, t, id)? }
     let n = list.len().to_u32()
+    if list.len() == 0 || !(t.tree.node(list[0]) is .StringNode(_)) {
+        // The encoding of the source counts, even when all parts have another one.
+        let empty = vm.heap.new_string(Cls.STRING, RString { bytes: [], encoding: source_encoding(t) })
+        vm.heap.freeze(empty)
+        g.literal(mut vm, empty)
+        n += 1
+    }
+    for id in list { g.string_part(mut vm, t, id)? }
     g.emit(.Concat(n))
     g.unit.depth = g.unit.depth - n + 1
 }
@@ -423,7 +436,8 @@ priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, par
 /// Pushes a regexp literal, which is one object however often it runs.
 priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, source: ruby.syntax.Text) {
     let flags = t.tree.flags(id)
-    let encoding: ruby.text.Encoding = if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_BINARY_ENCODING) { .Binary } else { .Utf8 }
+    let encoding = if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_BINARY_ENCODING) { ruby.text.Encoding.Binary }
+        else if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_UTF8_ENCODING) { ruby.text.Encoding.Utf8 } else { source_encoding(t) }
     let bits = regexp_bits(flags)
     match try vm.new_regexp(t.tree.text(source), literal_options(bits), encoding) {
         .Ok(re) => g.literal(mut vm, re),

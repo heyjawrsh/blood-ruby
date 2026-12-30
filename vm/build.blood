@@ -68,7 +68,12 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .Concat(count) => {
             let from = vm.ex.stack.len() - count.to_u64()
             let out = RString.new([])
-            for i in from..vm.ex.stack.len() { vm.append(mut out, vm.ex.stack[i])? }
+            // It starts as the first part is, and ASCII gives way to whatever comes.
+            if from < vm.ex.stack.len() && vm.heap.body(vm.ex.stack[from]) is .String(s) { out.encoding = vm.heap.strings[s].encoding }
+            for i in from..vm.ex.stack.len() {
+                vm.append(mut out, vm.ex.stack[i])?
+                if out.encoding is .UsAscii && vm.heap.body(vm.ex.stack[i]) is .String(s) { out.encoding = vm.heap.strings[s].encoding }
+            }
             vm.ex.stack.truncate(from)
             let v = vm.heap.new_string(Cls.STRING, out)
             vm.push(v)

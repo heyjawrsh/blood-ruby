@@ -38,7 +38,7 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     match f {
         .ToS | .Name => {
             // Frozen since 4.1.
-            let s = vm.new_bytes(vm.symbols.name(id).to_vec())
+            let s = vm.new_ascii(vm.symbols.name(id).to_vec())
             vm.heap.freeze(s)
             s
         },
