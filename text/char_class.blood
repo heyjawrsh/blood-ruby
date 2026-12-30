@@ -1,0 +1,45 @@
+/// What kind of character a code point is, as CRuby's methods see it.
+namespace ruby.text
+
+/// A POSIX character class.
+@derive(Copy, Eq)
+pub enum CharClass {
+    /// A letter or a digit.
+    Alnum
+    Alpha
+    Digit
+    Upper
+    Lower
+    Space
+    /// What `inspect` shows as it is, except for U+0085.
+    Print
+}
+
+/// Whether `c` belongs to `class` in `encoding`. Only UTF-8 has members above ASCII.
+pub fn is_class(c: u32, class: CharClass, encoding: Encoding) -> bool {
+    if c >= 0x80 && !(encoding is .Utf8) { return false }
+    match class {
+        .Alnum => in_ranges(ALPHA_RANGES, c) || in_ranges(DIGIT_RANGES, c),
+        .Alpha => in_ranges(ALPHA_RANGES, c),
+        .Digit => in_ranges(DIGIT_RANGES, c),
+        .Upper => in_ranges(UPPER_RANGES, c),
+        .Lower => in_ranges(LOWER_RANGES, c),
+        .Space => in_ranges(SPACE_RANGES, c),
+        .Print => in_ranges(PRINT_RANGES, c),
+    }
+}
+
+/// Whether sorted `first, last` pairs hold `c`.
+priv fn in_ranges(pairs: [u32], c: u32) -> bool {
+    // Finds the last pair that starts at or before `c`.
+    let low: u64 = 0
+    let high = pairs.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if pairs[middle * 2] <= c { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && c <= pairs[low * 2 - 1]
+}
+
+/// Whether CRuby prints the code point as it is. Unlike in `inspect`, U+0085 counts as printable.
+priv fn is_printable(c: u32) -> bool { is_class(c, .Print, .Utf8) }

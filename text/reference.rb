@@ -22,6 +22,10 @@
 #   iround NAME INT DIGITS   a.public_send(name, digits)
 #   ipowmod INT INT INT      a.pow(b, m)         icmpf INT BITS        a <=> f, a == f
 #   fun NAME BITS            f.public_send(name) fop NAME BITS BITS    f.public_send(name, g)
+#   scase NAME ENC OPTS HEX  s.public_send(name, *opts), OPTS being `-` or a comma list of
+#                            ascii, turkic, lithuanian and fold
+#   scasecmp ENC HEX ENC HEX a.casecmp(b)        scasecmpq ENC HEX ENC HEX  a.casecmp?(b)
+#   ssucc ENC HEX            s.succ
 #   fmt HEX ARG...           format(fmt, *args), ARG being i:INT, f:BITS, s:HEX or n
 #
 # With --extra, both sides also print the HEX of an exception's message and answer:
@@ -32,6 +36,9 @@
 #   fmth ENC HEX (HEX ARG)*  format(fmt, {name: arg, ...}) and the result's encoding
 #   fmta ENC HEX ARG...      format(fmt, *args) with s:, a: and b: strings (utf8, ascii, binary) and
 #                            r:INT/INT rationals, and the result's encoding
+#   scaseb NAME ENC OPTS HEX s.public_send("name!", *opts), with any word as an option
+#   cclass ENC HEX           for the first character, 1 or 0 for [[:alnum:]] alpha digit upper lower
+#                            space print
 # NAME may then be round:even or round:down.
 
 abort "reference.rb needs CRuby 4.1.0, this is #{RUBY_DESCRIPTION}" unless RUBY_ENGINE == "ruby" && RUBY_VERSION == "4.1.0"
@@ -40,11 +47,16 @@ Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = nil
 
 class Malformed < StandardError; end
+# Output to print as it is.
+Digits = Struct.new(:text)
 
 EXTRA = ARGV.delete("--extra")
 ENCODINGS = { "utf8" => Encoding::UTF_8, "ascii" => Encoding::US_ASCII, "binary" => Encoding::BINARY }.freeze
 INT_OPS = %w[+ - * / % ** & | ^ << >> <=> == divmod fdiv gcd lcm remainder pow].freeze
 INT_UNARY = %w[-@ ~ abs bit_length bit_count to_f].freeze
+CASE_METHODS = %w[upcase downcase capitalize swapcase].freeze
+CASE_OPTIONS = %w[ascii turkic lithuanian fold].freeze
+CLASSES = %w[alnum alpha digit upper lower space].map { /\A[[:#{_1}:]]/ }.freeze
 ROUNDINGS = %w[round floor ceil truncate].freeze
 
 def bytes(field, encoding = Encoding::UTF_8)
@@ -77,6 +89,7 @@ def show(value)
   when Integer then value.to_s
   when Float then [value].pack("G").unpack1("H*")
   when String then hex(value)
+  when Digits then value.text
   when true, false then value.to_s
   when nil then "nil"
   when Array then value.map { show(_1) }.join(" ")
@@ -109,6 +122,14 @@ def argument(field)
   end
 end
 
+def case_options(field, any: false)
+  return [] if field == "-"
+  field.split(",", -1).map do |option|
+    raise Malformed unless any || CASE_OPTIONS.include?(option)
+    option.to_sym
+  end
+end
+
 def arity(fields, count) = (raise Malformed unless fields.size == count)
 
 def evaluate(op, f)
@@ -118,6 +139,10 @@ def evaluate(op, f)
   when "sinspect" then arity(f, 2); bytes(f[1], encoding(f[0])).inspect
   when "sdump" then arity(f, 2); bytes(f[1], encoding(f[0])).dump
   when "syminspect" then arity(f, 1); bytes(f[0]).to_sym.inspect
+  when "scase" then arity(f, 4); name(f[0], CASE_METHODS); bytes(f[3], encoding(f[1])).public_send(f[0], *case_options(f[2]))
+  when "scasecmp" then arity(f, 4); bytes(f[1], encoding(f[0])).casecmp(bytes(f[3], encoding(f[2])))
+  when "scasecmpq" then arity(f, 4); bytes(f[1], encoding(f[0])).casecmp?(bytes(f[3], encoding(f[2])))
+  when "ssucc" then arity(f, 2); bytes(f[1], encoding(f[0])).succ
   when "stoi" then arity(f, 2); bytes(f[0]).to_i(int(f[1]))
   when "stof" then arity(f, 1); bytes(f[0]).to_f
   when "kint" then arity(f, 1); Integer(bytes(f[0]))
@@ -142,6 +167,16 @@ end
 
 def evaluate_extra(op, f)
   case op
+  when "scaseb" then arity(f, 4); name(f[0], CASE_METHODS); bytes(f[3], encoding(f[1])).public_send("#{f[0]}!", *case_options(f[2], any: true))
+  when "cclass"
+    arity(f, 2)
+    s = bytes(f[1], encoding(f[0]))
+    raise Malformed if s.empty? || !s[0].valid_encoding?
+    c = s[0]
+    flags = CLASSES.map { |r| c.encoding == Encoding::UTF_8 ? c.match?(r) : c.ascii_only? && c.match?(r) }
+    # Symbol#inspect asks what is printable the way methods do; [[:print:]] differs on U+0085.
+    flags << (c.ascii_only? ? c.match?(/[[:print:]]/) : c.encoding == Encoding::UTF_8 && "a#{c}".to_sym.inspect == ":a#{c}")
+    Digits.new(flags.map { _1 ? "1" : "0" }.join)
   when "fround" then arity(f, 3); round_with(f[0], bits(f[1]), int(f[2]))
   when "digits" then arity(f, 2); int(f[0]).digits(int(f[1]))
   when "fdivf" then arity(f, 2); int(f[0]).fdiv(bits(f[1]))

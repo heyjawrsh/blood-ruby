@@ -7,7 +7,7 @@ totals = Hash.new { |h, k| h[k] = [0, 0] }
 File.open(File.join(dir, "disagreements"), "wb") do |log|
   input.each_with_index do |line, i|
     op, name = line.split(" ", 3)
-    key = %w[iop iun iround fun fop fround].include?(op) ? "#{op} #{name}" : op.to_s
+    key = %w[iop iun iround fun fop fround scase scaseb].include?(op) ? "#{op} #{name}" : op.to_s
     totals[key][0] += 1
     next if expected[i] == actual[i]
     totals[key][1] += 1

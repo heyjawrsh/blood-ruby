@@ -1,0 +1,164 @@
+/// `String#succ` and `Symbol#succ`. Follows `str_succ` and its helpers in `string.c` of CRuby 4.1.0:
+/// "the next character" means the next byte string of the same length that is a character.
+namespace ruby.text
+
+/// What looking for the next or previous character found.
+@derive(Copy, Eq)
+priv enum Neighbor {
+    NotChar
+    Found
+    /// There is none of this length; the bytes hold the first or last one.
+    Wrapped
+}
+
+/// How the bytes at the start of a slice read.
+@derive(Copy, Eq)
+priv enum Start {
+    Invalid
+    /// They could begin a longer character.
+    Partial
+    Char(u64)
+}
+
+priv fn read_start(bytes: [u8], encoding: Encoding) -> Start {
+    if bytes.len() == 0 { return .Partial }
+    if char_at(bytes, 0, encoding) is .Some((_, len)) { return .Char(len) }
+    let first = bytes[0]
+    if encoding is .UsAscii || first < 0xc2 || first > 0xf4 { return .Invalid }
+    let size: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    if bytes.len() >= size { return .Invalid }
+    for i in 1..bytes.len() {
+        let low: u8 = if i > 1 { 0x80 } else if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if i > 1 { 0xbf } else if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+        if bytes[i] < low || bytes[i] > high { return .Invalid }
+    }
+    .Partial
+}
+
+/// Moves `p` to the next (`up`) or previous character of the same length.
+priv fn step_char(mut p: [u8], encoding: Encoding, up: bool) -> Neighbor {
+    let end: u8 = if up { 0xff } else { 0 }
+    let begin: u8 = if up { 0 } else { 0xff }
+    let size = p.len()
+    loop {
+        let left = size
+        while left > 0 && p[left - 1] == end {
+            p[left - 1] = begin
+            left -= 1
+        }
+        if left == 0 { return .Wrapped }
+        if up { p[left - 1] += 1 } else { p[left - 1] -= 1 }
+        match read_start(p, encoding) {
+            .Char(len) => {
+                if len == size { return .Found }
+                for i in len..size { p[i] = end }
+            },
+            .Invalid => {
+                if left < size {
+                    // Skip what follows the shortest prefix that is wrong already.
+                    let keep = size - 1
+                    while keep > 0 && read_start(p[0..keep], encoding) is .Invalid { keep -= 1 }
+                    for i in keep + 1..size { p[i] = end }
+                }
+            },
+            .Partial => {},
+        }
+    }
+}
+
+/// Moves `p` to the next letter or digit. When it wraps, `carry` gets what to put in front.
+priv fn step_alnum(mut p: [u8], encoding: Encoding, mut carry: Vec<u8>) -> Neighbor {
+    let .Some((c, _)) = char_at(p, 0, encoding) else { return .NotChar }
+    let digit = is_class(c, .Digit, encoding)
+    if !digit && !is_class(c, .Alpha, encoding) { return .NotChar }
+    let class: CharClass = if digit { .Digit } else { .Alpha }
+    let saved: Vec<u8> = []
+    saved.push_bytes(p)
+    // One character of another kind may stand in between.
+    for _ in 0..2 {
+        if step_char(mut p, encoding, true) is .Found && has_class(p, class, encoding) { return .Found }
+    }
+    p.copy_from(saved)
+    // Go back to the first of this run.
+    let alone = true
+    loop {
+        saved.clear()
+        saved.push_bytes(p)
+        if !(step_char(mut p, encoding, false) is .Found) || !has_class(p, class, encoding) {
+            p.copy_from(saved)
+            break
+        }
+        alone = false
+    }
+    if alone { return .NotChar }
+    carry.clear()
+    carry.push_bytes(p)
+    // "9" becomes "10", but "z" becomes "aa".
+    if digit { let _ = step_char(mut carry.view_of_mut(), encoding, true) }
+    .Wrapped
+}
+
+priv fn has_class(p: [u8], class: CharClass, encoding: Encoding) -> bool {
+    char_at(p, 0, encoding) is .Some((c, _)) && is_class(c, class, encoding)
+}
+
+/// Where the character that ends at `at` starts.
+priv fn char_start(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
+    let start = at - 1
+    if encoding is .Utf8 { while start > 0 && (bytes[start] & 0xc0) == 0x80 { start -= 1 } }
+    start
+}
+
+priv fn is_ascii_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `succ`: the string after this one. Counts up the rightmost letter or digit and carries to the left,
+/// or the rightmost character when there are none. The encoding stays the same. `succ!` stores the
+/// result in place; it never answers `nil`.
+pub fn succ(bytes: [u8], encoding: Encoding) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + 4)
+    out.push_bytes(bytes)
+    if bytes.len() == 0 { return out }
+    let carry: Vec<u8> = [1]
+    let carry_at: u64 = 0
+    // The first byte of the last letter or digit that wrapped.
+    let wrapped: Option<u8> = .None
+    let neighbor: Neighbor = .Found
+    let at = out.len()
+    while at > 0 {
+        at = char_start(out, at, encoding)
+        // A carry does not jump over other characters from a digit to a letter or back.
+        if neighbor is .NotChar && wrapped is .Some(b) {
+            let here = out[at]
+            if is_ascii_letter(b) && is_ascii_digit(here) || is_ascii_digit(b) && is_ascii_letter(here) { break }
+        }
+        let .Char(len) = read_start(out[at..], encoding) else { continue }
+        neighbor = step_alnum(mut out.items.slice_mut(at, at + len), encoding, mut carry)
+        if neighbor is .Found { return out }
+        if neighbor is .Wrapped {
+            // `ISALPHA(*last_alnum)` in CRuby reads the byte after it was replaced.
+            wrapped = .Some(out[at])
+            carry_at = at
+        }
+    }
+    if wrapped is .None {
+        at = out.len()
+        while at > 0 {
+            at = char_start(out, at, encoding)
+            let .Char(len) = read_start(out[at..], encoding) else { continue }
+            let found = step_char(mut out.items.slice_mut(at, at + len), encoding, true)
+            if found is .Found { return out }
+            // What wrapping leaves behind need not be a character.
+            if !(read_start(out[at..at + len], encoding) == Start.Char(len)) {
+                let _ = step_char(mut out.items.slice_mut(at, at + len), encoding, true)
+            }
+            carry_at = at
+        }
+    }
+    let result: Vec<u8> = Vec.with_capacity(out.len() + carry.len())
+    result.push_bytes(out[0..carry_at])
+    result.push_bytes(carry)
+    result.push_bytes(out[carry_at..])
+    result
+}
