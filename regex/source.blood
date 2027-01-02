@@ -1,0 +1,259 @@
+/// A pattern as text: what `inspect` and `to_s` give.
+namespace ruby.regex
+
+/// The options as `inspect` writes them, without `n`.
+pub fn Options.letters(options: Options) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if options.multiline { out.push('m') }
+    if options.ignore_case { out.push('i') }
+    if options.extended { out.push('x') }
+    out
+}
+
+/// `(?-mix:source)`. Options that the source sets for all of itself come out to the front. CRuby's
+/// `rb_reg_str_with_term`.
+pub fn Regex.to_text(r: Regex, slashes: bool) -> Vec<u8> {
+    let options = Options { no_encoding: false, fixed_encoding: false, ..r.options }
+    let enc = r.encoding
+    let source = r.source.view_of()
+    let from: u64 = 0
+    let to = source.len()
+    // `a`, `d` or `u`
+    let letter: u8 = 0
+    // `(?i)` in front sets options for the rest, and there can be several.
+    while enc.is_ascii_compatible() && to - from >= 4 && source[from] == '(' && source[from + 1] == '?' {
+        let at = from + 2
+        while at < to {
+            match source[at] {
+                'i' | 'x' | 'm' => set_option(mut options, source[at], true),
+                'a' | 'd' | 'u' => letter = source[at],
+                _ => break,
+            }
+            at += 1
+        }
+        if to - at > 1 && source[at] == '-' {
+            at += 1
+            while at < to && source[at] is 'i' | 'x' | 'm' {
+                set_option(mut options, source[at], false)
+                at += 1
+            }
+        }
+        if at < to && source[at] == ')' {
+            from = at + 1
+            continue
+        }
+        // `(?i:...)` only when the group is the whole pattern: its inside has to be a pattern too.
+        if at < to && source[at] == ':' && source[to - 1] == ')' && (try Regex.compile(source[at + 1..to - 1], options, enc)) is .Ok(inner) && (!inner.fixed || inner.encoding == enc) {
+            from = at + 1
+            to -= 1
+        } else {
+            options = r.options
+            letter = 0
+            from = 0
+            to = source.len()
+        }
+        break
+    }
+    let front: Vec<u8> = b"(?"
+    front.push_bytes(options.letters())
+    if letter != 0 { front.push(letter) }
+    let off = Options { ignore_case: !options.ignore_case, multiline: !options.multiline, extended: !options.extended }.letters()
+    if !off.is_empty() {
+        front.push('-')
+        front.push_bytes(off)
+    }
+    front.push(':')
+    let out: Vec<u8> = []
+    for c in front { let _ = ruby.text.push_code(mut out, c.to_u32(), enc) }
+    let inside = source[from..to]
+    let comment = open_comment(inside, enc, options.extended)
+    out.push_bytes(escape_source(inside[..comment], enc, .None, slashes))
+    if comment < inside.len() {
+        out.push_bytes(escape_source(inside[comment..], enc, .None, slashes))
+        let _ = ruby.text.push_code(mut out, '\n', enc)
+    }
+    let _ = ruby.text.push_code(mut out, ')', enc)
+    out
+}
+
+priv fn set_option(mut options: Options, letter: u8, on: bool) {
+    match letter { 'i' => options.ignore_case = on, 'x' => options.extended = on, _ => options.multiline = on }
+}
+
+/// Where the comment begins that only the end of an extended pattern ends, or else that end. CRuby's
+/// `rb_reg_trailing_comment_start`.
+priv fn open_comment(source: [u8], enc: ruby.text.Encoding, at_start: bool) -> u64 {
+    let extended = at_start
+    let s = CommentScan { source, enc, at: 0 }
+    // The `x` option outside of each open group.
+    let groups: Vec<bool> = []
+    let depth: u64 = 0
+    // At the start of a class, where `]` is a character: 1, and 2 after `^`.
+    let class_start: u8 = 0
+    while s.at < source.len() {
+        let start = s.at
+        let c = s.next()
+        if c == '\\' {
+            while s.at < source.len() {
+                c = s.next()
+                if (c == 'c' || ((c == 'C' || c == 'M') && s.next() == '-')) && s.next() == '\\' { continue }
+                break
+            }
+            class_start = 0
+        } else if depth > 0 {
+            if c == '[' {
+                depth += 1
+                class_start = 1
+            } else if c == ']' && class_start == 0 { depth -= 1 } else { class_start = if c == '^' && class_start == 1 { 2 } else { 0 } }
+        } else if c == '[' {
+            depth = 1
+            class_start = 1
+        } else if c == '#' {
+            if !extended { continue }
+            while true {
+                if s.at >= source.len() { return start }
+                if s.next() == '\n' { break }
+            }
+        } else if c == '(' {
+            let after = group_start(mut s, extended)
+            match after {
+                .Comment => (),
+                .Rest(on) => extended = on,
+                .Inside(on) => {
+                    groups.push(extended)
+                    extended = on
+                },
+            }
+        } else if c == ')' { extended = groups.try_pop() ?? extended }
+    }
+    source.len()
+}
+
+/// What an opening parenthesis does.
+@derive(Copy)
+priv enum GroupStart {
+    /// `(?#...)`, which is read already.
+    Comment
+    /// `(?x)` and the like: the `x` option from here on.
+    Rest(bool)
+    /// A group with this `x` option inside.
+    Inside(bool)
+}
+
+/// Reads what comes after `(`, as far as it belongs to the group itself.
+priv fn group_start(mut s: CommentScan, extended: bool) -> GroupStart {
+    let end = s.source.len()
+    let q = CommentScan { at: s.at, ..s }
+    if q.at >= end || q.next() != '?' || q.at >= end { return .Inside(extended) }
+    let c = q.next()
+    if c == '#' {
+        s.at = q.at
+        while s.at < end {
+            c = s.next()
+            if c == ')' { break }
+            if c == '\\' && s.at < end { let _ = s.next() }
+        }
+        return .Comment
+    }
+    if c == '<' && q.at < end {
+        let r = CommentScan { at: q.at, ..q }
+        let next = r.next()
+        if next == '=' || next == '!' { return .Inside(extended) }
+        while r.at < end && r.next() != '>' {}
+        s.at = r.at
+    } else if c == '\'' {
+        while q.at < end && q.next() != '\'' {}
+        s.at = q.at
+    }
+    let inside = extended
+    let on = true
+    let any = false
+    while true {
+        if c == '-' { on = false } else if c == 'x' { inside = on } else if !(c == 'i' || c == 'm' || (on && (c == 'a' || c == 'd' || c == 'u'))) { break }
+        any = true
+        if q.at >= end { break }
+        c = q.next()
+    }
+    if c == ':' {
+        s.at = q.at
+        return .Inside(inside)
+    }
+    if c == ')' && any {
+        s.at = q.at
+        return .Rest(inside)
+    }
+    .Inside(extended)
+}
+
+/// Reads a pattern character by character.
+@derive(Copy)
+priv struct CommentScan {
+    source: [u8]
+    enc: ruby.text.Encoding
+    at: u64
+}
+
+/// The next character, or 0xffff_ffff for broken bytes and past the end.
+priv fn CommentScan.next(mut s: CommentScan) -> u32 {
+    let .Some((c, n)) = ruby.text.char_at(s.source, s.at, s.enc) else {
+        if s.at < s.source.len() { s.at += 1 }
+        return 0xffff_ffff
+    }
+    s.at += n
+    c
+}
+
+/// The source as `inspect` gives it, as text in `shown`, or as `to_s` does, which has none, in its own
+/// encoding. With `slashes` it goes between slashes. CRuby's `rb_reg_expr_str`.
+pub fn escape_source(source: [u8], enc: ruby.text.Encoding, shown: Option<ruby.text.Encoding>, slashes: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let unicode: bool = enc.is_unicode()
+    let broken: bool = code_range(enc, source) == .Broken
+    let same: bool = enc.is_ascii_compatible() && !broken
+    let p: u64 = 0
+    // When nothing else needs it, characters above ASCII stay.
+    let plain: bool = same
+    while plain && p < source.len() {
+        let .Some((c, n)) = ruby.text.char_at(source, p, enc) else { break }
+        if c >= 0x80 && shown != .Some(enc) { plain = false }
+        if (c == '/' && slashes) || (c < 0x80 && !ruby.text.is_class(c, .Print, enc)) { plain = false }
+        p += n
+    }
+    if plain { return source.to_vec() }
+    p = 0
+    while p < source.len() {
+        let .Some((c, n)) = ruby.text.char_at(source, p, enc) else {
+            out.push_str("\\x")
+            out.push_hex(source[p].to_u64(), 2, .Upper)
+            p += 1
+            continue
+        }
+        let end: u64 = p + n
+        if c == '\\' && end < source.len() {
+            end += ruby.text.char_width(source, end, enc)
+            out.push_bytes(source[p..end])
+        } else if c >= 0x80 {
+            if shown is .None { out.push_bytes(source[p..end]) } else if unicode && c < 0x1_0000 {
+                out.push_str("\\u")
+                out.push_hex(c.to_u64(), 4, .Upper)
+            } else if !unicode && c < 0x100 {
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2, .Upper)
+            } else {
+                out.push_str(if unicode { "\\u{" } else { "\\x{" })
+                out.push_hex(c.to_u64(), 3, .Upper)
+                out.push('}')
+            }
+        } else if c == '/' && slashes {
+            out.push('\\')
+            out.push_bytes(source[p..end])
+        } else if ruby.text.is_class(c, .Print, enc) || ruby.text.is_class(c, .Space, enc) {
+            out.push_bytes(source[p..end])
+        } else {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+        p = end
+    }
+    out
+}

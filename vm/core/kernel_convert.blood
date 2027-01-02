@@ -71,6 +71,7 @@ module Kernel
       args.size == 1 ? Primitive.kernel_rational(self, args[0], exception: exception) : Primitive.kernel_rational(self, args[0], args[1], exception: exception)
     rescue Exception => error
       raise if exception || ZeroDivisionError === error || FloatDomainError === error
+      raise if Encoding::CompatibilityError === error && args.any?(String)
       nil
     end
   end
@@ -104,7 +105,8 @@ module Kernel
       return a + b * Complex::I if Numeric === a && Numeric === b && (!a.real? || !b.real?)
       return nil if !exception && args.size == 2 && !(Integer === b || Float === b || Rational === b)
       Complex.rect(a, b)
-    rescue Exception
+    rescue Exception => error
+      raise if Encoding::CompatibilityError === error && args.any?(String)
       raise if args.size == 2 && !(Numeric === a) && !(String === args[0]) && !a.nil? && (Integer === b || Float === b || Rational === b)
       raise if exception
       nil
@@ -114,7 +116,10 @@ module Kernel
   private
   def __complex_string(value)
     number = '(?:[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?|\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:/[0-9](?:_?[0-9])*)?'
-    text = value.strip
+    raise Encoding::CompatibilityError, "ASCII incompatible encoding: #{value.encoding.name}" unless value.encoding.ascii_compatible?
+    text = value.b
+    raise ArgumentError, 'string contains null byte' if text.include?("\0")
+    text = text.strip
     real = 0
     imag = 0
     if /\A[+-]?#{number}\z/.match?(text)
@@ -156,7 +161,7 @@ pub fn KernelConvertFn.run(f: KernelConvertFn, mut vm: Vm, incoming: Args) -> Va
         .Float => {
             let loud = convert_exception(mut vm, args)?
             let result: Result<Val, Unwind> = try float_function(mut vm, args)
-            quietly(mut vm, loud, result)?
+            quietly(mut vm, loud, first, result)?
         },
         .String => {
             let text = vm.string_or_undef(first)?
@@ -243,6 +248,7 @@ priv fn integer_function(mut vm: Vm, args: Args, loud: bool) -> Val needs { Host
         v = text
     }
     let .String(s) = vm.heap.body(v) else { return .Nil }
+    ruby.text.check_ascii_compatible(vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) }
     let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown, base) catch { e => {
         if !loud && !std.bytes.starts_with(e.message, b"invalid radix ") { return .Nil }
         fail vm.ruby_error(e)
@@ -265,11 +271,13 @@ priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unw
 }
 
 /// Float conversion failures are suppressed only after keyword validation.
-priv fn quietly(mut vm: Vm, loud: bool, result: Result<Val, Unwind>) -> Val fails { Unwind } {
+priv fn quietly(mut vm: Vm, loud: bool, given: Val, result: Result<Val, Unwind>) -> Val fails { Unwind } {
     match result {
         .Ok(v) => v,
         .Err(u) => {
-            if u is .Raise(_) && !loud { return .Nil }
+            // Strings in UTF-16 and the like are an error all the same.
+            let wide = vm.heap.body(given) is .String(s) && !vm.heap.strings[s].encoding.is_ascii_compatible()
+            if u is .Raise(_) && !loud && !wide { return .Nil }
             fail u
         },
     }

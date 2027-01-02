@@ -483,7 +483,7 @@ priv fn Vm.rational_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.synt
     vm.reduced_rational(numerator, denominator)
 }
 
-priv fn source_encoding(t: ruby.syntax.ParseResult) -> ruby.text.Encoding { ruby.text.Encoding.named(std.bytes.of_str(t.encoding)) ?? .Utf8 }
+pub fn source_encoding(t: ruby.syntax.ParseResult) -> ruby.text.Encoding { ruby.text.Encoding.named(std.bytes.of_str(t.encoding)) ?? .Utf8 }
 
 /// The encoding of a string literal: bytes and escapes above ASCII can decide it.
 priv fn Gen.string_encoding(g: Gen, flags: ruby.syntax.Flags) -> ruby.text.Encoding {

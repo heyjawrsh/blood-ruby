@@ -18,7 +18,7 @@ priv fn run_bytes(pat: [u8], options: Options, sub: [u8], budget: u64) -> str {
         MatchError.OutOfSteps | MatchError.StackFull => return "B",
         MatchError.Internal => return "bug",
         MatchError.BrokenSubject | MatchError.IncompatibleEncoding | MatchError.SubjectTooLong => return "X",
-        MatchError.BadPattern(_) => return "X",
+        MatchError.BadPattern(_) | MatchError.BadEscape(_) => return "X",
     }
     if !hit { return "N" }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -265,7 +265,7 @@ priv fn ends_of(mut g: Graphemes, text: [u8], enc: ruby.text.Encoding) -> str {
         MatchError.OutOfSteps => return "steps",
         MatchError.StackFull => return "stack",
         MatchError.SubjectTooLong | MatchError.Internal | MatchError.BrokenSubject => return "bug",
-        MatchError.IncompatibleEncoding | MatchError.BadPattern(_) => return "bug",
+        MatchError.IncompatibleEncoding | MatchError.BadPattern(_) | MatchError.BadEscape(_) => return "bug",
     }
     "$ends"
 }

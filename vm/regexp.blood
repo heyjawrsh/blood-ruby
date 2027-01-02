@@ -128,25 +128,17 @@ priv fn Vm.match_error(mut vm: Vm, re: ruby.regex.Regex, e: ruby.regex.MatchErro
             return vm.raise(Cls.COMPATIBILITY_ERROR, "incompatible encoding regexp match ($own regexp with $subject string)")
         },
         .OutOfSteps => return vm.raise(Cls.REGEXP_TIMEOUT_ERROR, "regexp match timeout"),
+        .BadEscape(why) => return vm.raise_bytes(Cls.ARGUMENT_ERROR, std.bytes.of_str("regexp preprocess failed: ${ruby.regex.Refusal.template(why)}")),
         .BadPattern(why) => return vm.raise_bytes(Cls.REGEXP_ERROR, ruby.regex.CompileError { why, quoted: [] }.message(re.source, re.options, encoding, vm.shown)),
         .StackFull => "match-stack limit over",
         .SubjectTooLong => "too long string to match",
         .Internal => "undefined error code",
     }
     let text = std.bytes.of_str("$problem: /")
-    text.push_bytes(ruby.regex.Regex.escape_source(re.source, re.encoding, .Some(vm.shown)))
+    text.push_bytes(ruby.regex.escape_source(re.source, re.encoding, .Some(vm.shown), true))
     text.push('/')
-    text.push_bytes(option_letters(re.options))
+    text.push_bytes(re.options.letters())
     vm.raise_bytes(Cls.REGEXP_ERROR, text)
-}
-
-/// The options as `inspect` writes them, without `n`.
-pub fn option_letters(options: ruby.regex.Options) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if options.multiline { out.push('m') }
-    if options.ignore_case { out.push('i') }
-    if options.extended { out.push('x') }
-    out
 }
 
 /// Group `i` of the last successful `search`, as start and end in bytes. 0 is the whole match.

@@ -56,11 +56,11 @@ pub struct Regex {
 /// Compile a pattern whose bytes are in the encoding `written`.
 pub fn Regex.compile(source: [u8], options: Options, written: ruby.text.Encoding) -> Regex fails { CompileError } {
     let enc: ruby.text.Encoding = written
-    if enc.is_dummy() { fail CompileError { why: .DummyEncoding, quoted: [] } }
     if options.no_encoding && enc != .Binary {
-        if !std.bytes.is_ascii(source) { fail CompileError { why: .NonAsciiInNoEncoding, quoted: [] } }
+        if !ruby.text.is_ascii_text(source, enc) { fail CompileError { why: .NonAsciiInNoEncoding, quoted: [] } }
         enc = .Binary
     }
+    if enc.is_dummy() { fail CompileError { why: .DummyEncoding, quoted: [] } }
     let esc: Escaped = unescape_pattern(source, enc, options.extended) catch { f => fail refuse(f, []) }
     let fixed: bool = options.fixed_encoding
     let to: ruby.text.Encoding = enc
@@ -104,7 +104,7 @@ priv fn build(pattern: [u8], options: Options, written: ruby.text.Encoding, mut 
     if options.ignore_case { opt = opt | OPT_ICASE }
     if options.multiline { opt = opt | OPT_MULTILINE }
     if options.extended { opt = opt | OPT_EXTEND }
-    let s: Scan = Scan { t: new_tree(enc), pat: move text, at: 0, opt, depth: 0, class_bytes: 0 }
+    let s: Scan = Scan { t: new_tree(enc), pat: move text, at: 0, opt, depth: 0, written: if is_translated(written) { .Some(written) } else { .None }, class_bytes: 0 }
     parse_pattern(mut s)?
     if s.t.num_named > 0 {
         if s.t.num_named != s.t.num_mem { drop_plain_groups(mut s.t)? } else { check_numbered_refs(mut s.t)? }
@@ -240,7 +240,7 @@ priv fn prepare(mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeR
     // A pattern that is not tied to its encoding is ASCII, the same wherever the engine reads alike.
     if engine == re.main.enc { return want }
     if re.other is .Some(p) { if p.enc == engine { return want } }
-    let esc: Escaped = unescape_pattern(re.source, want, re.options.extended) catch { f => fail .BadPattern(f.why) }
+    let esc: Escaped = unescape_pattern(re.source, want, re.options.extended) catch { f => fail .BadEscape(f.why) }
     let names: Vec<GroupName> = []
     re.other = .Some(build(esc.text, re.options, want, mut names, mut []) catch { f => fail .BadPattern(f.why) })
     want

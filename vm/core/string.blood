@@ -1713,13 +1713,23 @@ priv fn string_split(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         v
     }
     if vm.heap.body(part) is .String(p) && !ruby.text.is_valid(vm.heap.strings[p].bytes, vm.heap.strings[p].encoding) { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${vm.heap.strings[p].encoding.label()}") }
-    if vm.heap.strings[s].bytes.is_empty() { return vm.new_array([]) }
+    // A pattern of one space is a string, and an empty one gives the characters.
+    let data = vm.data_at(part)
+    let pattern = if vm.is_regexp(part) && data != NONE && vm.heap.data[data] is .Regexp(r) { RString { bytes: r.source.clone(), encoding: r.encoding } } else { RString.new([]) }
+    let literal = vm.is_regexp(part) && (pattern.bytes.is_empty() || ruby.text.is_one_space(pattern.bytes, pattern.encoding))
+    if vm.heap.strings[s].bytes.is_empty() {
+        if vm.is_regexp(part) && !literal { let _ = vm.search(part, vm.subject(me), 0, .Forward)? }
+        return vm.new_array([])
+    }
     if !ruby.text.is_valid(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${vm.heap.strings[s].encoding.label()}") }
-    if !vm.is_regexp(part) {
+    if !vm.is_regexp(part) || literal {
         let encoding = vm.heap.strings[s].encoding
         let both = encoding
         let by: Option<Vec<u8>> = .None
-        if vm.heap.body(part) is .String(p) && !ruby.text.is_one_space(vm.heap.strings[p].bytes, vm.heap.strings[p].encoding) {
+        if literal {
+            if !pattern.bytes.is_empty() { both = ruby.text.join_encoding(vm.heap.strings[s].bytes, encoding, pattern.bytes, pattern.encoding) catch { e => fail vm.ruby_error(e) } }
+            by = .Some(pattern.bytes)
+        } else if vm.heap.body(part) is .String(p) && !ruby.text.is_one_space(vm.heap.strings[p].bytes, vm.heap.strings[p].encoding) {
             let separator = vm.heap.strings[p].clone()
             if !separator.bytes.is_empty() { both = ruby.text.join_encoding(vm.heap.strings[s].bytes, encoding, separator.bytes, separator.encoding) catch { e => fail vm.ruby_error(e) } }
             by = .Some(separator.bytes)
@@ -2050,13 +2060,8 @@ priv fn string_unpack_hex(c: u8) -> i64 {
 /// The error for a directive that `pack` or `unpack` does not know: CRuby's `unknown_directive`.
 pub fn Vm.unknown_directive(mut vm: Vm, mode: str, t: u8, format: RString) -> Unwind {
     let name = if t >= 32 && t <= 126 { std.text.from_utf8_lossy([t]) } else { "\\x${std.enc.hex_str([t])}" }
-    let (shown, encoding) = ruby.text.quote_unprintable(format.bytes, format.encoding, vm.shown)
-    let message = std.bytes.of_str("unknown $mode directive '$name' in '")
-    message.push_bytes(shown)
-    message.push('\'')
-    if ruby.text.is_ascii(shown) { encoding = .Binary }
     let u = vm.raise(Cls.ARGUMENT_ERROR, "")
-    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].message = vm.heap.new_string(Cls.STRING, RString { bytes: message, encoding }) }
+    vm.set_message(u, "unknown $mode directive '$name' in '", format, "'")
     u
 }
 

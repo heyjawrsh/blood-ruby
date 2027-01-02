@@ -261,6 +261,7 @@ priv fn exact(mut vm: Vm, input: Val, pair_mode: bool) -> Val needs { Host } fai
 
 // Parse decimal parts without passing through a Float, which would lose precision.
 priv fn rational_string(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    ruby.text.check_ascii_compatible(vm.text_of(v).encoding) catch { e => fail vm.ruby_error(e) }
     let text = std.text.from_utf8_lossy(vm.bytes_of(v)).trim()
     let parts = text.split("/")
     if parts.len() == 1 || (parts.len() == 2 && !parts[1].starts_with("-") && !parts[1].starts_with("+")) {
@@ -273,8 +274,11 @@ priv fn rational_string(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind
             }
         }
     }
-    let shown = vm.inspect_str(v)?
-    fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for convert(): $shown")
+    let message = std.bytes.of_str("invalid value for convert(): ")
+    message.push_bytes(vm.inspect(v)?)
+    let u = vm.raise_bytes(Cls.ARGUMENT_ERROR, message)
+    vm.show_message(u)
+    fail u
 }
 
 priv fn decimal_ratio(mut vm: Vm, text: str) -> Option<Val> fails { Unwind } {

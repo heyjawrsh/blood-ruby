@@ -464,8 +464,11 @@ pub fn Vm.range_bounds(mut vm: Vm, v: Val, range: RRange, len: u64) -> (u64, u64
 /// A method, variable or constant name: a symbol or a string.
 pub fn Vm.to_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     if v is .Sym(name) { return name }
-    if vm.heap.body(v) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
-    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) && vm.heap.body(r) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
+    let name = if vm.heap.body(v) is .String(_) { v } else { vm.convert(v, Id.TO_STR, "String")? ?? .Nil }
+    if vm.heap.body(name) is .String(s) {
+        ruby.text.check_symbol(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown) catch { e => fail vm.ruby_error(e) }
+        return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)
+    }
     let text = vm.inspect_str(v)?
     fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
 }
@@ -615,6 +618,17 @@ pub fn Vm.message_in(mut vm: Vm, u: Unwind, encoding: ruby.text.Encoding) {
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.heap.body(vm.heap.exceptions[x].message) is .String(s) { vm.heap.strings[s].encoding = encoding }
 }
 
+/// Sets a message with text of the program in the middle, in escapes when not all of it can be shown.
+pub fn Vm.set_message(mut vm: Vm, u: Unwind, before: str, text: RString, after: str) {
+    let (shown, encoding) = ruby.text.quote_unprintable(text.bytes, text.encoding, vm.shown)
+    if ruby.text.is_ascii(shown) { encoding = .Binary }
+    let message = std.bytes.of_str(before)
+    message.push_bytes(shown)
+    message.push_str(after)
+    let s = vm.heap.new_string(Cls.STRING, RString { bytes: message, encoding })
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].message = s }
+}
+
 /// A message with a name in it, which is there as `known`. Messages are put together in UTF-8. A name in
 /// another encoding goes in as it is.
 pub fn Vm.named_message(mut vm: Vm, message: str, known: str, name: RString) -> Val {
@@ -623,13 +637,10 @@ pub fn Vm.named_message(mut vm: Vm, message: str, known: str, name: RString) -> 
     let encoding = name.encoding
     if ruby.text.is_ascii(name.bytes) || (encoding is .Utf8 && std.bytes.eq(inside, name.bytes)) { return vm.new_ascii(text) }
     let .Some(at) = find_bytes(text, inside, 0) else { return vm.new_ascii(text) }
-    let whole = text_in(text, encoding)
-    if whole.encoding != encoding {
-        whole = RString { bytes: text.view_of()[0..at].to_vec(), encoding }
-        whole.bytes.push_bytes(name.bytes)
-        whole.bytes.push_bytes(text.view_of()[at + inside.len()..])
-    }
-    vm.new_string(whole.bytes, encoding)
+    let out = text_in(text.view_of()[0..at], encoding).bytes
+    out.push_bytes(name.bytes)
+    out.push_bytes(text_in(text.view_of()[at + inside.len()..], encoding).bytes)
+    vm.new_string(out, encoding)
 }
 
 /// A `NameError` or `NoMethodError` about `name`.

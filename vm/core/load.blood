@@ -4,7 +4,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum LoadFn {
-    Find, Resolve, Prefix, Program, FindToLoad, RunFile, Dir, CallerPath, AutoloadPath, SetAutoload, StillMissing, StartLoading, EndLoading, Traces, GlobalNames
+    Find, Resolve, Prefix, Program, FindToLoad, RunFile, Dir, CallerPath, AutoloadPath, AutoloadName, SetAutoload, StillMissing, StartLoading, EndLoading, Traces, GlobalNames
 }
 
 pub fn LoadFn.define(mut vm: Vm) {
@@ -22,6 +22,7 @@ pub fn LoadFn.define(mut vm: Vm) {
     vm.def_primitive("load_forget", .Load(.StillMissing))
     vm.def_primitive("autoload_set", .Load(.SetAutoload))
     vm.def_primitive("autoload_path", .Load(.AutoloadPath))
+    vm.def_primitive("autoload_name", .Load(.AutoloadName))
     vm.def_primitive("global_traces", .Load(.Traces))
 }
 
@@ -121,10 +122,9 @@ end
 
 class Module
   def autoload(name, path)
-    name = Primitive.to_symbol(name)
-    raise NameError.new("autoload must be constant name: #{name}", name) unless name.to_s =~ /\A[[:upper:]]/
+    name = Primitive.autoload_name(name)
     path = Primitive.to_path(path)
-    raise ArgumentError, "empty file name" if path.empty?
+    raise ArgumentError, "empty feature name" if path.empty?
     Primitive.autoload_set(self, name, path)
     nil
   end
@@ -238,6 +238,15 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let .Sym(name) = first else { return .Nil }
             let .Some(c) = vm.find_const(class, name, vm.arg(args, 1).truthy()) else { return .Nil }
             if c.val is .Undef && c.autoload != NONE { vm.new_string(vm.symbols.name(c.autoload).to_vec(), vm.symbols.encoding(c.autoload)) } else { .Nil }
+        },
+        .AutoloadName => {
+            let name = vm.to_name(me)?
+            if !ruby.text.is_constant_name(vm.symbols.name(name), vm.symbols.encoding(name)) {
+                let u = vm.raise(Cls.NAME_ERROR, "")
+                vm.set_message(u, "autoload must be constant name: ", RString { bytes: vm.symbols.name(name).to_vec(), encoding: vm.symbols.encoding(name) }, "")
+                fail u
+            }
+            .Sym(name)
         },
         .Traces => {
             let .Sym(name) = me else { return .Nil }

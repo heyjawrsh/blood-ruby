@@ -265,9 +265,12 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         vm.def_single(c, "keyword_init?", .Struct(.Keyword), 0, 0)
         if start == 1 && !(inputs[0] is .Nil) {
             let name = vm.to_str(inputs[0])?
+            let given = vm.text_of(name)
+            if !ruby.text.is_constant_name(given.bytes, given.encoding) {
+                let text = std.text.from_utf8_lossy(system_path(given))
+                fail named_error(mut vm, "identifier $text needs to be constant", me, name)
+            }
             let id = vm.to_name(name)?
-            let text = vm.symbols.text(id)
-            if !ruby.text.is_constant_name(vm.symbols.name(id), vm.symbols.encoding(id)) { fail vm.name_error(Cls.NAME_ERROR, "identifier $text needs to be constant", id, me) }
             vm.set_const(parent, id, made)
         }
         return made

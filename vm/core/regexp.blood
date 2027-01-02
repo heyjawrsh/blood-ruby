@@ -192,7 +192,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 },
                 .Options => .Int(option_bits(r)),
                 .ToS => {
-                    let bytes = regexp_to_s(r)
+                    let bytes = r.to_text(true)
                     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
                 },
                 .Hash => {
@@ -338,73 +338,6 @@ priv fn option_bits(r: ruby.regex.Regex) -> i64 {
     bits
 }
 
-/// `(?-mix:source)`. Options that the source sets for all of itself come out to the front.
-priv fn regexp_to_s(r: ruby.regex.Regex) -> Vec<u8> {
-    let options = r.options
-    let source = r.source.view_of()
-    let from: u64 = 0
-    let to = source.len()
-    // `(?i)` in front sets options for the rest, and there can be several.
-    while to - from >= 4 && source[from] == '(' && source[from + 1] == '?' {
-        let at = from + 2
-        let on = true
-        while at < to {
-            match source[at] {
-                '-' if on => on = false,
-                'i' => options.ignore_case = on,
-                'x' => options.extended = on,
-                'm' => options.multiline = on,
-                _ => break,
-            }
-            at += 1
-        }
-        if at < to && source[at] == ')' {
-            from = at + 1
-            continue
-        }
-        // `(?i:...)` only when the group is the whole pattern: its inside has to be a pattern too.
-        let whole = false
-        if at < to && source[at] == ':' && source[to - 1] == ')' {
-            whole = (try ruby.regex.Regex.compile(source[at + 1..to - 1], options, r.encoding)).ok() is .Some(_)
-        }
-        if whole {
-            from = at + 1
-            to -= 1
-        } else {
-            options = r.options
-            from = 0
-            to = source.len()
-        }
-        break
-    }
-    let out: Vec<u8> = b"(?"
-    out.push_bytes(option_letters(options))
-    let off = ruby.regex.Options { ignore_case: !options.ignore_case, multiline: !options.multiline, extended: !options.extended }
-    let letters = option_letters(off)
-    if !letters.is_empty() {
-        out.push('-')
-        out.push_bytes(letters)
-    }
-    out.push(':')
-    out.push_bytes(ruby.regex.Regex.escape_source(source[from..to], r.encoding, .None))
-    if options.extended {
-        let comment = false
-        let escaped = false
-        let in_class = false
-        for c in source[from..to] {
-            if escaped { escaped = false; continue }
-            if c == '\\' { escaped = true; continue }
-            if comment { if c == '\n' { comment = false }; continue }
-            if c == '[' { in_class = true }
-            if c == ']' { in_class = false }
-            if c == '#' && !in_class { comment = true }
-        }
-        if comment { out.push('\n') }
-    }
-    out.push(')')
-    out
-}
-
 /// A string as the source of a pattern that matches just it.
 pub fn Vm.quote_regexp(mut vm: Vm, str: Val) -> Val {
     let .String(s) = vm.heap.body(str) else { return str }
@@ -491,9 +424,8 @@ priv fn regexp_union(mut vm: Vm, move items: Vec<Val>) -> Val needs { Host } fai
         return vm.new_regexp(vm.heap.strings[s].bytes.clone(), ruby.regex.Options {}, vm.heap.strings[s].encoding)?
     }
     let source: Vec<u8> = []
-    let fixed: Option<ruby.text.Encoding> = .None
+    let union = UnionEncodings {}
     for i in 0..items.len() {
-        if i > 0 { source.push('|') }
         let v = items[i]
         let re = regexp_convert(mut vm, v)?
         let bytes: Vec<u8> = []
@@ -502,43 +434,75 @@ priv fn regexp_union(mut vm: Vm, move items: Vec<Val>) -> Val needs { Host } fai
         if !(re is .Nil) {
             vm.check_regexp(re)?
             let .Regexp(r) = vm.heap.data[vm.data_at(re)] else { return .Nil }
-            bytes = regexp_to_s(r)
             enc = r.encoding
             is_fixed = r.fixed
+            if union.add(enc, is_fixed) is .Some(message) { fail vm.raise(Cls.ARGUMENT_ERROR, message) }
+            bytes = r.to_text(false)
         } else {
-            let text = vm.to_str(v)?
-            let text = regexp_quote_operand(mut vm, text)?
+            let text = regexp_string_operand(mut vm, vm.to_str(v)?)?
             let .String(s) = vm.heap.body(text) else { return .Nil }
             enc = vm.heap.strings[s].encoding
-            is_fixed = !ruby.text.is_ascii(vm.heap.strings[s].bytes)
+            is_fixed = !ruby.text.is_ascii_text(vm.heap.strings[s].bytes, enc)
+            if union.add(enc, is_fixed) is .Some(message) { fail vm.raise(Cls.ARGUMENT_ERROR, message) }
+            check_whole_text(mut vm, text)?
             let quoted = vm.quote_regexp(text)
             bytes = vm.bytes_of(quoted)
         }
-        if is_fixed {
-            if fixed is .Some(old) && old != enc {
-                fail vm.raise(Cls.ARGUMENT_ERROR, "incompatible encodings: ${regexp_encoding_name(old)} and ${regexp_encoding_name(enc)}")
-            }
-            fixed = .Some(enc)
-        }
+        if union.conflict() is .Some(message) { fail vm.raise(Cls.ARGUMENT_ERROR, message) }
         if source.len() > RString.MAX_LEN - std.num.min(bytes.len(), RString.MAX_LEN) { fail vm.raise(Cls.ARGUMENT_ERROR, "regexp too big") }
+        if i > 0 { let _ = ruby.text.push_code(mut source, '|', union.wide ?? .UsAscii) }
         source.push_bytes(bytes)
     }
-    vm.new_regexp(source, ruby.regex.Options {}, fixed ?? .Binary)?
+    vm.new_regexp(source, ruby.regex.Options {}, union.wide ?? union.fixed ?? .Binary)?
 }
 
-priv fn regexp_encoding_name(e: ruby.text.Encoding) -> str {
-    if e is .Binary { "ASCII-8BIT" } else { e.label() }
+/// The encodings of the parts of a union: of those that are more than ASCII, and of those that never are
+/// ASCII.
+@derive(Copy)
+priv struct UnionEncodings {
+    fixed: Option<ruby.text.Encoding> = .None
+    wide: Option<ruby.text.Encoding> = .None
+    any_ascii: bool = false
+}
+
+/// Takes in the next part. Says what is wrong when one of its kind before had another encoding.
+priv fn UnionEncodings.add(mut union: UnionEncodings, enc: ruby.text.Encoding, is_fixed: bool) -> Option<str> {
+    let wide = !enc.is_ascii_compatible()
+    if !wide && !is_fixed {
+        union.any_ascii = true
+        return .None
+    }
+    if (if wide { union.wide } else { union.fixed }) is .Some(old) && old != enc { return .Some("incompatible encodings: ${old.name()} and ${enc.name()}") }
+    if wide { union.wide = .Some(enc) } else { union.fixed = .Some(enc) }
+    .None
+}
+
+/// What is wrong when UTF-16 or UTF-32 comes with something else.
+priv fn UnionEncodings.conflict(union: UnionEncodings) -> Option<str> {
+    let .Some(wide) = union.wide else { return .None }
+    if union.any_ascii { return .Some("ASCII incompatible encoding: ${wide.name()}") }
+    if union.fixed is .Some(f) { return .Some("incompatible encodings: ${wide.name()} and ${f.name()}") }
+    .None
 }
 
 priv fn regexp_quote_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    let text = regexp_string_operand(mut vm, v)?
+    check_whole_text(mut vm, text)?
+    text
+}
+
+priv fn regexp_string_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     let text = regexp_operand(mut vm, v)?
     if text is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
+    text
+}
+
+priv fn check_whole_text(mut vm: Vm, text: Val) fails { Unwind } {
     if vm.heap.body(text) is .String(s) && ruby.regex.code_range(vm.heap.strings[s].encoding, vm.heap.strings[s].bytes) is .Broken {
         let u = vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
         vm.message_in(u, .Binary)
         fail u
     }
-    text
 }
 
 priv fn regexp_check_frozen(mut vm: Vm, me: Val) fails { Unwind } {
@@ -554,9 +518,9 @@ priv fn regexp_check_frozen(mut vm: Vm, me: Val) fails { Unwind } {
 
 priv fn regexp_description(r: ruby.regex.Regex, shown: ruby.text.Encoding) -> Vec<u8> {
     let bytes: Vec<u8> = ['/']
-    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding, .Some(shown)))
+    bytes.push_bytes(ruby.regex.escape_source(r.source, r.encoding, .Some(shown), true))
     bytes.push('/')
-    bytes.push_bytes(option_letters(r.options))
+    bytes.push_bytes(r.options.letters())
     if r.options.no_encoding { bytes.push('n') }
     bytes
 }

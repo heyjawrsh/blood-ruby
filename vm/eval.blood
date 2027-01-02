@@ -166,6 +166,7 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
 pub fn Vm.syntax_error(mut vm: Vm, source: ruby.syntax.ParseResult, text: [u8], path: [u8]) -> Unwind {
     let (out, class) = syntax_report(text, path, source)
     let u = vm.raise_bytes(class, out)
+    if class == Cls.SYNTAX_ERROR { vm.message_in(u, source_encoding(source)) }
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
     u
 }

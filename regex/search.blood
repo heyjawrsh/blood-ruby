@@ -67,8 +67,21 @@ priv fn folded_here(p: Program, t: [u8], at: u64, end: u64) -> bool {
     true
 }
 
-/// First place from `from` and before `stop` where the hint is, or -1.
+/// First place from `from` and before `stop` where the hint is, or -1. `from` is the head of a character.
 priv fn find_hint_from(p: Program, t: [u8], from: i64, stop: i64) -> i64 {
+    let q = find_hint_bytes(p, t, from, stop)
+    if q <= from || p.enc is .Utf8 || p.enc.is_single_byte() { return q }
+    // Characters can end with bytes that others begin with.
+    let head = from
+    while q >= 0 {
+        while head < q { head += step(p, t, head) }
+        if head == q { return q }
+        q = find_hint_bytes(p, t, head, stop)
+    }
+    q
+}
+
+priv fn find_hint_bytes(p: Program, t: [u8], from: i64, stop: i64) -> i64 {
     let n: u64 = t.len()
     let h: view Hint = p.hint
     let a: u64 = from.to_u64()

@@ -651,7 +651,9 @@ module Marshal
               value.force_encoding(encoding)
             elsif Symbol === value
               old = value
-              value = value.to_s.dup.force_encoding(encoding).to_sym
+              name = value.to_s.b.force_encoding(encoding)
+              raise ArgumentError, "invalid byte sequence in #{encoding.name}: #{name.inspect}" unless name.valid_encoding? || encoding == Encoding::BINARY
+              value = name.to_sym
               s[2][s[2].index(old)] = value
             end
           else

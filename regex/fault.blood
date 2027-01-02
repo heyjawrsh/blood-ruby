@@ -170,64 +170,8 @@ pub fn CompileError.message(e: CompileError, source: [u8], options: Options, enc
         i += 1
     }
     out.push_bytes(std.bytes.of_str(": /"))
-    out.push_bytes(Regex.escape_source(source, enc, .Some(shown)))
+    out.push_bytes(escape_source(source, enc, .Some(shown), true))
     out.push('/')
-    if options.multiline { out.push('m') }
-    if options.ignore_case { out.push('i') }
-    if options.extended { out.push('x') }
-    out
-}
-
-/// The source as it goes between slashes: for `Regexp#inspect` as text in `shown`, and for
-/// `Regexp#to_s`, which has none, in its own encoding. CRuby's `rb_reg_expr_str`.
-pub fn Regex.escape_source(source: [u8], enc: ruby.text.Encoding, shown: Option<ruby.text.Encoding>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let unicode: bool = enc.is_unicode()
-    let broken: bool = code_range(enc, source) == .Broken
-    let same: bool = enc.is_ascii_compatible() && !broken && shown is .Some(s) && s == enc
-    let p: u64 = 0
-    // When nothing else needs it, characters above ASCII stay.
-    let plain: bool = same
-    while plain && p < source.len() {
-        let .Some((c, n)) = ruby.text.char_at(source, p, enc) else { break }
-        if c == '/' || (c < 0x80 && !ruby.text.is_class(c, .Print, enc)) { plain = false }
-        p += n
-    }
-    if plain { return source.to_vec() }
-    p = 0
-    while p < source.len() {
-        let .Some((c, n)) = ruby.text.char_at(source, p, enc) else {
-            out.push_str("\\x")
-            out.push_hex(source[p].to_u64(), 2, .Upper)
-            p += 1
-            continue
-        }
-        let end: u64 = p + n
-        if c == '\\' && end < source.len() {
-            end += ruby.text.char_width(source, end, enc)
-            out.push_bytes(source[p..end])
-        } else if c >= 0x80 {
-            if shown is .None { out.push_bytes(source[p..end]) } else if unicode && c < 0x1_0000 {
-                out.push_str("\\u")
-                out.push_hex(c.to_u64(), 4, .Upper)
-            } else if !unicode && c < 0x100 {
-                out.push_str("\\x")
-                out.push_hex(c.to_u64(), 2, .Upper)
-            } else {
-                out.push_str(if unicode { "\\u{" } else { "\\x{" })
-                out.push_hex(c.to_u64(), 3, .Upper)
-                out.push('}')
-            }
-        } else if c == '/' {
-            out.push('\\')
-            out.push_bytes(source[p..end])
-        } else if ruby.text.is_class(c, .Print, enc) || ruby.text.is_class(c, .Space, enc) {
-            out.push_bytes(source[p..end])
-        } else {
-            out.push_str("\\x")
-            out.push_hex(c.to_u64(), 2, .Upper)
-        }
-        p = end
-    }
+    out.push_bytes(options.letters())
     out
 }

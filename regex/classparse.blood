@@ -138,14 +138,15 @@ priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
                 let raw: Vec<u8> = [first.code.to_u8()]
                 let len: u64 = 1
                 if is_wide(enc) {
+                    let own = s.written ?? enc
                     // Escapes in the same notation join into one character.
                     let from: u64 = s.at
-                    while raw.len() < 4 && !fetched {
+                    while raw.len() < own.max_length() && !fetched {
                         tok = class_token(mut s)?
                         if tok.kind == .RawByte && tok.base == first.base { raw.push(tok.code.to_u8()) } else { fetched = true }
                     }
-                    let n: i32 = precise_len(enc, raw, 0, raw.len())
-                    if n < 0 { fail fault(.TooShortMultiByteString) }
+                    let n: i32 = precise_len(own, raw, 0, raw.len())
+                    if n < 0 || raw.len() < own.min_length() { fail fault(.TooShortMultiByteString) }
                     if n == 0 { fail fault(.InvalidCodePointValue) }
                     len = n.to_u64()
                     if raw.len() > len {
@@ -154,7 +155,10 @@ priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
                         fetched = false
                     }
                 }
-                after_value(enc, mut lv, code_at(enc, raw, 0, len), if len == 1 { .Byte } else { .Code }, icase)?
+                if s.written is .Some(own) {
+                    let code = if ruby.text.char_at(raw, 0, own) is .Some((c, _)) { c } else { 0 }
+                    after_value(enc, mut lv, code, if code < 0x80 { .Byte } else { .Code }, icase)?
+                } else { after_value(enc, mut lv, code_at(enc, raw, 0, len), if len == 1 { .Byte } else { .Code }, icase)? }
             },
             .CodePoint => {
                 check_code(enc, tok.code)?

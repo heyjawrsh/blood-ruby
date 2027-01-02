@@ -705,7 +705,7 @@ priv fn name_text(vm: Vm, v: Val) -> str {
 }
 
 /// A `NameError` whose `name` is what the program gave, perhaps a string.
-priv fn named_error(mut vm: Vm, message: str, on: Val, v: Val) -> Unwind {
+pub fn named_error(mut vm: Vm, message: str, on: Val, v: Val) -> Unwind {
     let name = if v is .Sym(id) { RString { bytes: vm.symbols.name(id).to_vec(), encoding: vm.symbols.encoding(id) } } else { vm.text_of(v) }
     let u = vm.name_error(Cls.NAME_ERROR, message, 0, on)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
@@ -808,6 +808,7 @@ priv fn const_parts(mut vm: Vm, on: Val, v: Val) -> ConstParts needs { Host } fa
 
 priv fn part_name(mut vm: Vm, on: u32, v: Val, parts: ConstParts, i: u64) -> u32 fails { Unwind } {
     if parts.bad && i + 1 == parts.names.len() { fail wrong_const_name(mut vm, .Obj(on), v) }
+    ruby.text.check_symbol(parts.names[i], parts.encoding, vm.shown) catch { e => fail vm.ruby_error(e) }
     if !ruby.text.is_constant_name(parts.names[i], parts.encoding) {
         // The error names it with a symbol only if there is one.
         fail wrong_const_name(mut vm, .Obj(on), if vm.symbols.find(parts.names[i], parts.encoding) is .Some(name) { .Sym(name) } else { vm.new_string(parts.names[i].clone(), parts.encoding) })

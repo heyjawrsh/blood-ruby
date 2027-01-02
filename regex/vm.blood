@@ -9,6 +9,8 @@ pub enum MatchError {
     BrokenSubject
     /// The pattern and the subject have encodings that do not go together.
     IncompatibleEncoding
+    /// The pattern has escapes that are no text in the subject's encoding.
+    BadEscape(Refusal)
     /// The pattern does not compile in the subject's encoding.
     BadPattern(Refusal)
     /// The search used up its steps. This is not a "no match".

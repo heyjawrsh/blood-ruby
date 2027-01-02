@@ -9,22 +9,22 @@ pub fn Vm.inspect_symbol(vm: Vm, id: u32) -> Vec<u8> { ruby.text.symbol_inspect(
 
 /// A symbol key as `Hash#inspect` writes it: `name: `, in quotes unless it can be written so.
 pub fn Vm.inspect_key(vm: Vm, id: u32) -> RString {
-    let bytes = inspect_key(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown)
-    let plain = bytes.len() == vm.symbols.name(id).len() + 2
-    RString { bytes, encoding: if plain { vm.symbols.encoding(id) } else { vm.shown } }
+    let encoding = vm.symbols.encoding(id)
+    let plain = is_simple_key(vm.symbols.name(id), encoding, vm.shown)
+    RString { bytes: inspect_key(vm.symbols.name(id), encoding, vm.shown), encoding: if plain { encoding } else { vm.shown } }
 }
 
 priv fn inspect_key(name: [u8], encoding: ruby.text.Encoding, shown: ruby.text.Encoding) -> Vec<u8> {
-    let simple = !name.is_empty() && ruby.text.is_plain_symbol(name, encoding, shown) && !(name[0] == '@' || name[0] == '$' || name[0] == '!')
-    if simple && ruby.text.char_head(name, 0, name.len() - 1, encoding) == name.len() - 1 {
-        simple = match name[name.len() - 1] {
-            '+' | '-' | '*' | '/' | '`' | '%' | '^' | '&' | '|' | ']' | '<' | '=' | '>' | '~' | '@' => false,
-            _ => true,
-        }
-    }
-    let out: Vec<u8> = if simple { name.to_vec() } else { ruby.text.inspect(name, encoding, shown) }
+    let out: Vec<u8> = if is_simple_key(name, encoding, shown) { name.to_vec() } else { ruby.text.inspect(name, encoding, shown) }
     out.push_str(": ")
     out
+}
+
+priv fn is_simple_key(name: [u8], encoding: ruby.text.Encoding, shown: ruby.text.Encoding) -> bool {
+    if name.is_empty() || !ruby.text.is_plain_symbol(name, encoding, shown) || name[0] is '@' | '$' | '!' { return false }
+    let last = name.len() - 1
+    if ruby.text.char_head(name, 0, last, encoding) != last { return true }
+    !(name[last] is '+' | '-' | '*' | '/' | '`' | '%' | '^' | '&' | '|' | ']' | '<' | '=' | '>' | '~' | '@')
 }
 
 /// Number of bytes in the character at `at`, or 0 when it is not valid UTF-8.

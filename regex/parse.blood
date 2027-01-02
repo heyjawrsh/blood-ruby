@@ -199,6 +199,22 @@ priv fn check_code(enc: ruby.text.Encoding, v: u32) fails { Fault } {
     if enc is .Utf8 && (v > 0x10_ffff || (v >= 0xd800 && v <= 0xdfff)) { fail fault(.InvalidCodePointValue) }
 }
 
+/// The character whose bytes escapes give in a pattern in UTF-16 or UTF-32, as UTF-8.
+priv fn written_char(mut s: Scan, mut tok: Tok, written: ruby.text.Encoding) -> Vec<u8> fails { Fault } {
+    let raw: Vec<u8> = [tok.code.to_u8()]
+    let found = ruby.text.char_length(raw, 0, written)
+    while raw.len() < written.min_length() || found is .Missing(_) {
+        tok = next_token(mut s)?
+        if tok.kind != .RawByte { fail fault(.TooShortMultiByteString) }
+        raw.push(tok.code.to_u8())
+        found = ruby.text.char_length(raw, 0, written)
+    }
+    let .Some((code, _)) = ruby.text.char_at(raw, 0, written) else { fail fault(.InvalidCodePointValue) }
+    let bytes: Vec<u8> = []
+    push_code(.Utf8, mut bytes, code)
+    bytes
+}
+
 /// Everything but groups. Leaves `tok` on the token after the item.
 priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
     let enc: ruby.text.Encoding = s.t.enc
@@ -210,7 +226,7 @@ priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
         .Close => fail fault(.UnmatchedCloseParenthesis),
         .Repeat | .Interval => fail fault(.TargetOfRepeatOperatorNotSpecified),
         .RawByte => {
-            let raw: Vec<u8> = [tok.code.to_u8()]
+            let raw: Vec<u8> = if s.written is .Some(written) { written_char(mut s, mut tok, written)? } else { [tok.code.to_u8()] }
             while precise_len(enc, raw, 0, raw.len()) < 0 {
                 tok = next_token(mut s)?
                 if tok.kind != .RawByte { fail fault(.TooShortMultiByteString) }

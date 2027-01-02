@@ -85,7 +85,7 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
             let name = vm.to_name(first)?
             let text = vm.symbols.text(name)
             let on = std.text.from_utf8_lossy(vm.any_to_s(me))
-            if !is_local_name(text) { fail vm.name_error(Cls.NAME_ERROR, "wrong local variable name '$text' for $on", name, me) }
+            if !is_local_name(vm, name) { fail vm.name_error(Cls.NAME_ERROR, "wrong local variable name '$text' for $on", name, me) }
             if vm.is_numbered(name) { fail vm.name_error(Cls.NAME_ERROR, "numbered parameter '$text' is not a local variable", name, me) }
             let env = vm.binding_place(me)?.env
             let found = vm.find_variable(env, name)
@@ -130,10 +130,7 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
     }
 }
 
-priv fn is_local_name(text: str) -> bool {
-    if text.is_empty() || !(text.byte(0) == '_' || (text.byte(0) >= 'a' && text.byte(0) <= 'z') || text.byte(0) >= 128) { return false }
-    for c in std.bytes.of_str(text) {
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false }
-    }
-    true
+priv fn is_local_name(vm: Vm, name: u32) -> bool {
+    let (text, encoding) = (vm.symbols.name(name), vm.symbols.encoding(name))
+    ruby.text.is_variable_name(text, encoding) && !(text[0] >= 'A' && text[0] <= 'Z')
 }

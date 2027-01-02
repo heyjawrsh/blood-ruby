@@ -64,6 +64,9 @@ priv struct Scan {
     pub at: u64
     pub opt: u32
     pub depth: u64
+    /// The encoding of the pattern before it was turned into UTF-8 for the engine, if it was: bytes that
+    /// escapes give are bytes of that.
+    pub written: Option<ruby.text.Encoding>
     /// Total bytes of class ranges so far; see `count_class`.
     pub class_bytes: u64
 }
@@ -211,9 +214,28 @@ priv fn scan_octal_byte(mut s: Scan, max: u64) -> u32 fails { Fault } {
     v
 }
 
-/// Read `\xHH` after the `x`. `\x{H...}` is Onigmo's own notation; Ruby's escape pass refuses it
-/// first, so only the two-digit form can arrive here.
-priv fn hex_token(mut s: Scan, mut tok: Tok) {
+/// Read `\xHH` after the `x`. `\x{H...}` is Onigmo's own notation. Ruby's escape pass refuses it, but
+/// does not see it in UTF-16 and UTF-32.
+priv fn hex_token(mut s: Scan, mut tok: Tok) fails { Fault } {
+    if peek(s) == '{' {
+        let from = s.at
+        s.at += 1
+        let code: u32 = 0
+        let n: u8 = 0
+        while n < 8 && !done(s) && is_xdigit(s.pat[s.at].to_u32()) {
+            if code > INT_MAX >> 4 { fail fault(.TooBigWideCharValue) }
+            code = (code << 4) + xdigit_value(s.pat[s.at].to_u32())
+            s.at += 1
+            n += 1
+        }
+        if !done(s) && is_xdigit(s.pat[s.at].to_u32()) { fail fault(.TooLongWideCharValue) }
+        if n > 0 && !done(s) && s.pat[s.at] == '}' {
+            s.at += 1
+            tok.kind = .CodePoint
+            tok.code = code
+        } else { s.at = from }
+        return
+    }
     tok.kind = .RawByte
     tok.base = 16
     tok.code = scan_hex_digits(mut s, 2)
@@ -282,7 +304,7 @@ priv fn class_token(mut s: Scan) -> Tok fails { Fault } {
             if shorthand(mut tok, c) { return tok }
             match c {
                 'p' | 'P' => { let _ = property_token(mut s, mut tok, c) },
-                'x' => if !done(s) { hex_token(mut s, mut tok) },
+                'x' => if !done(s) { hex_token(mut s, mut tok)? },
                 'u' | 'o' => (),
                 '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
                     s.at = before
@@ -424,7 +446,7 @@ priv fn escape_token(mut s: Scan, first: Tok) -> Tok fails { Fault } {
         'Z' => anchor_token(mut tok, AN_SEMI_END_BUF),
         'z' => anchor_token(mut tok, AN_END_BUF),
         'G' => anchor_token(mut tok, AN_BEGIN_POSITION),
-        'x' => if !done(s) { hex_token(mut s, mut tok) },
+        'x' => if !done(s) { hex_token(mut s, mut tok)? },
         'u' | 'o' | 'Q' | '*' | '+' | '?' | '{' | '|' | '(' | ')' | '<' | '>' | '`' | '\'' => (),
         '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => number_token(mut s, mut tok)?,
         '0' => {
