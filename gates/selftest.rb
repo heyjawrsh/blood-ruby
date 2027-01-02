@@ -178,6 +178,12 @@ def trees
   whole = size[r, 'array/clear_spec.rb']
 
   r = gate('mspec-core', broken['dies', on_load['array/clear_spec.rb' => 'MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? ? exit!(101) : super })']], *array)
+  # an example whose name is put together, `it "returns self as a symbol literal for #{expected}"`
+  named = gate('mspec-core', broken['skips-named', on_load['symbol/inspect_spec.rb' => 'MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? && !$once && MSpec.current.state.it.include?("symbol literal for ") && ($once = true) ? (MSpec.skips << [SkippedSpecError.new("no"), b]; false) : super })']], '--no-sandbox', '--dir', 'symbol')
+  whole_file = Open3.capture2(RUBY, GATE, 'mspec-core', '--list', '--dir', 'symbol').first.lines.count { it.start_with?('symbol/inspect_spec.rb: ') }
+  expect 'a skip in an example with a composed name loses the whole file, and no other', files[named] == ['symbol/inspect_spec.rb'] && size[named, 'symbol/inspect_spec.rb'] == whole_file && named.json['failures'].all? { it['note'].to_s.include?('no example is found for: no in core/symbol/inspect_spec.rb:108') },
+         "#{named.summary}, #{size[named, 'symbol/inspect_spec.rb']} of #{whole_file} lost"
+
   expect 'the example in which BIN dies does not count as passed', r.crashes == 2 && size[r, 'array/clear_spec.rb'] == whole && r.out.include?('dies (101) in: '), "#{r.summary}, #{whole} of #{whole} lost"
 
   r = gate('mspec-core', broken['noise', on_load['array/clear_spec.rb' => <<~'RB'.lines(chomp: true).join('; ')]], *array)
@@ -340,6 +346,14 @@ Dir.mktmpdir('selftest') do |dir|
     lost = r.json['failures'].to_a.map { it['id'] }
     expect "an example that BIN #{what} is lost, and no other", r.failed? && r.crashes.zero? && lost == ["and_spec.rb: The 'and' statement | #{example} #1"], "#{r.summary}, lost #{lost.inspect}"
   end
+
+  # the same skip, raised by a block of BIN's own, so that mspec says it is in a file the gate does not know
+  outside = sabotage('skips-outside', on_load('language/and_spec.rb' => "MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? && MSpec.current.state.description == \"The 'and' statement when used in assignment, evaluates and assigns expressions individually\" ? super(at) { raise SkippedSpecError, 'not today' } : super })"))
+  r = gate('mspec-easy', outside, '--no-sandbox', '--seed', 1)
+  lost = r.json['failures'].to_a
+  whole = Open3.capture2(RUBY, GATE, 'mspec-easy', '--list').first.lines.count { it.start_with?('and_spec.rb: ') }
+  expect 'a skip that no example can be found for loses the whole file, and no other', r.failed? && lost.size == whole && lost.all? { it['id'].start_with?('and_spec.rb: ') && it['note'].to_s.include?('not today in ') } && r.out.include?('none of the examples that and_spec.rb printed as passed counts'),
+         "#{r.summary}, #{lost.size} of #{whole} lost"
 
   trees unless QUICK
 
