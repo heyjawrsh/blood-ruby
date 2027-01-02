@@ -115,7 +115,7 @@ def load_file
         match tag {
   BLOOD
   NODES.each do |node|
-    next out << "        #{node.number} => Node.#{node.name},\n" if node.fields.empty?
+    next out << "        #{node.number} => .#{node.name},\n" if node.fields.empty?
     out << "        #{node.number} => {\n"
     node.fields.each do |field|
       if field.type == 'node[]' then out << "            let #{field.name}_count = read_varuint(mut d)?\n"
@@ -126,7 +126,7 @@ def load_file
       call = { 'node' => 'pop_node(mut d)', 'node?' => 'pop_optional_node(mut d)', 'node[]' => "pop_nodes(mut d, #{field.name}_count)" }.fetch(field.type)
       out << "            let #{field.name} = #{call}?\n"
     end
-    out << "            Node.#{node.name}(#{node.name} { #{node.fields.map(&:name).join(', ')} })\n        },\n"
+    out << "            .#{node.name}(#{node.name} { #{node.fields.map(&:name).join(', ')} })\n        },\n"
   end
   out << "        _ => fail malformed(d),\n    }\n}\n"
 end
