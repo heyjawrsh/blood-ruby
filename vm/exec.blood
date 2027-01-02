@@ -375,6 +375,10 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     vm.send(site)?
                     break
                 },
+                .SendLiteral(site) => {
+                    vm.send(if vm.basics_changed { site + 1 } else { site })?
+                    break
+                },
                 .Super(site) => {
                     vm.call_super(site)?
                     break

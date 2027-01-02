@@ -69,8 +69,15 @@ class Enumerator
       return block ? copy.each(&block) : copy
     end
     return self unless block
+    __run(&block)
+  end
+
+  # Past an `each` that a subclass writes, as `with_index` and `with_object` go.
+  def __run(&block)
+    raise ArgumentError, "uninitialized enumerator" unless @ready
     @object.__send__(@method, *@args, **@options, &block)
   end
+  private :__run
 
   def size
     raise ArgumentError, "uninitialized enumerator" unless @ready
@@ -82,18 +89,18 @@ class Enumerator
     return to_enum(:with_index, offset) { size } unless block
     offset = offset.nil? ? 0 : Primitive.to_long(offset)
     at = offset - 1
-    each { |*item| yield((item.size > 1 ? item : item[0]), at += 1) }
+    __run { |*item| yield((item.size > 1 ? item : item[0]), at += 1) }
   end
 
   def each_with_index(&block)
     return to_enum(:each_with_index) { size } unless block
     at = -1
-    each { |*item| yield((item.size > 1 ? item : item[0]), at += 1) }
+    __run { |*item| yield((item.size > 1 ? item : item[0]), at += 1) }
   end
 
   def with_object(memo)
     return to_enum(:with_object, memo) { size } unless block_given?
-    each { |*item| yield((item.size > 1 ? item : item[0]), memo) }
+    __run { |*item| yield((item.size > 1 ? item : item[0]), memo) }
     memo
   end
   alias each_with_object with_object
@@ -319,6 +326,9 @@ class Enumerator
       self
     end
 
+    def __run(&block) = each(&block)
+    private :__run
+
     def step(at, chosen, block)
       return block.call(chosen.dup) if at == @lists.size
       @lists[at].each_entry do |value|
@@ -521,7 +531,7 @@ class Enumerator
       steps = @steps ? @steps + [step] : [step]
       empty = @empty || (name == :take && words[0] == 0)
       made = Lazy.allocate
-      made.__send__(:setup, Generator.new { |out, *| empty ? nil : Library__.run_lazy(base, steps, out) }, :each, [], nil)
+      made.__send__(:setup, Generator.new { |out, *| Library__.run_lazy(base, steps, out) }, :each, [], nil)
       made.__send__(:__steps, base, steps, @sizes ? @sizes + [size] : [size], empty, self, name, words)
       made
     end
@@ -553,7 +563,7 @@ class Enumerator
     end
 
     def each(*args, &block)
-      return super if block || args.empty?
+      return @empty && args.empty? ? nil : super if block || args.empty?
       made = dup
       Primitive.hidden_set(made, :args, @args + args)
       made
@@ -835,7 +845,9 @@ module Library__
   # Keyword arguments are a hash in `words`.
   def self.arithmetic_sequence(receiver, name, words, first, last, step, exclude)
     made = Primitive.allocate_plain(Enumerator::ArithmeticSequence)
-    { receiver: receiver, name: name, words: words, first: first, last: last, step: step, exclude: exclude, ready: true, object: made, method: :each, args: [], options: {} }.each do |key, value|
+    options = Hash === words[-1] ? words[-1] : {}
+    args = options.empty? ? words : words[0...-1]
+    { receiver: receiver, name: name, words: words, first: first, last: last, step: step, exclude: exclude, ready: true, object: receiver, method: name, args: args, options: options }.each do |key, value|
       Primitive.hidden_set(made, key, value)
     end
     made

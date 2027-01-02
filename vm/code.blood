@@ -102,6 +102,8 @@ pub enum Op {
     Aref(u32)
     Aset(u32)
     Succ(u32)
+    /// `[a, b].max`: the site after this one is the same call for when `Array#max` has changed.
+    SendLiteral(u32)
     /// `Primitive.name(...)` in the prelude: runs a native with the first argument as receiver.
     Primitive { native: Native, argc: u8 }
 

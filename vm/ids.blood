@@ -148,8 +148,12 @@ pub const Id.FILENAME: u32 = 138
 pub const Id.IN_PLACE: u32 = 139
 pub const Id.WARNING_LEVEL: u32 = 140
 pub const Id.RECORD_END: u32 = 141
+pub const Id.MAX: u32 = 142
+pub const Id.MIN: u32 = 143
+pub const Id.LITERAL_MAX: u32 = 144
+pub const Id.LITERAL_MIN: u32 = 145
 
-priv const KNOWN_NAMES: [str; 142] = [
+priv const KNOWN_NAMES: [str; 146] = [
     "initialize",
     "method_missing",
     "respond_to?",
@@ -292,6 +296,10 @@ priv const KNOWN_NAMES: [str; 142] = [
     "$$-i",
     "$$-W",
     "$$/",
+    "max",
+    "min",
+    "__literal_max",
+    "__literal_min",
 ]
 
 /// Object ids of classes and modules, such as `Cls.STRING`.

@@ -611,6 +611,29 @@ class Array
     best
   end
 
+  # `[a, b].max` and `[a, b].min` compare the other way round when the array is a literal.
+  def __literal_min
+    best = Primitive.array_at(self, 0)
+    i = 1
+    while i < Primitive.array_length(self)
+      item = Primitive.array_at(self, i)
+      best = item if Primitive.order(item <=> best, item, best) < 0
+      i += 1
+    end
+    best
+  end
+
+  def __literal_max
+    best = Primitive.array_at(self, 0)
+    i = 1
+    while i < Primitive.array_length(self)
+      item = Primitive.array_at(self, i)
+      best = item if Primitive.order(item <=> best, item, best) > 0
+      i += 1
+    end
+    best
+  end
+
   def __extreme(count, reverse, &block)
     count = Primitive.to_long(count)
     raise ArgumentError, "negative size (#{count})" if count < 0
@@ -681,7 +704,7 @@ class Array
     out = block ? buf.sort { |a, b| yield(a, b) } : buf.sort
     reverse ? out.reverse : out
   end
-  private :__extreme
+  private :__extreme, :__literal_min, :__literal_max
 
   def minmax(&block)
     return [min, max] unless block

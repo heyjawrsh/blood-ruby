@@ -423,9 +423,10 @@ priv const BASIC_OWNERS: [u32; 11] = [
     Cls.COMPARABLE, Cls.KERNEL,
 ]
 
-priv const BASIC_NAMES: [u32; 28] = [
+priv const BASIC_NAMES: [u32; 30] = [
     Id.ADD, Id.SUB, Id.MUL, Id.DIV, Id.MOD, Id.EQ, Id.NEQ, Id.LT, Id.LE, Id.GT, Id.GE, Id.AREF, Id.ASET, Id.SHL, Id.NOT, Id.AND,
     Id.OR, Id.CASE_EQ, Id.SUCC, Id.TO_S, Id.INSPECT, Id.HASH, Id.EQL_P, Id.SIZE, Id.LENGTH, Id.NIL_P, Id.EMPTY_P, Id.CMP,
+    Id.MAX, Id.MIN,
 ]
 
 /// Finds the method that calling `name` on an instance of `class` runs.
