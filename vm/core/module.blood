@@ -717,7 +717,8 @@ priv fn is_const_name(name: [u8]) -> bool {
     if name.is_empty() || !is_attribute_name(std.text.from_utf8_lossy(name)) { return false }
     if name[0] < 128 { return name[0] >= 'A' && name[0] <= 'Z' }
     let first = name[0..ruby.text.char_end(name, 0, .Utf8)]
-    (ruby.text.map_case(first, .Utf8, .Downcase, ruby.text.CaseOptions {}) catch { _ => .None }) is .Some(_)
+    // Broken bytes are no letter.
+    (try ruby.text.map_case(first, .Utf8, .Downcase, ruby.text.CaseOptions {})) is .Ok(.Some(_))
 }
 
 priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
