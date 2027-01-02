@@ -21,3 +21,137 @@ test "StringIO writes to a string and reads from one" {
         ])?
     }
 }
+
+test "StringIO modes and caller strings" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; [0,1,2,3,1.5].each { |mode| i=StringIO.new(+'abc',mode); p [mode,i.closed_read?,i.closed_write?,i.pos] }; s=+'abc';i=StringIO.new(s,'w+');p [s,i.string.equal?(s),i.read]", "[0, false, true, 0]\n[1, true, false, 0]\n[2, false, false, 0]\n[3, true, true, 0]\n[1.5, true, false, 0]\n[\"\", true, \"\"]\n"),
+            ("require 'stringio'; s=+'abc';i=StringIO.new(s,'a+');i.pos=1;p i.write('X',2),s,i.pos;i.seek(0);p i.read", "2\n\"abcX2\"\n5\n\"abcX2\"\n"),
+            ("require 'stringio'; s=+'abc';i=StringIO.new(s);i.pos=6;p i.write('Z'),s.bytes,i.pos;i.truncate(10);p s.bytes,i.pos;i.truncate(2);p s,i.pos", "1\n[97, 98, 99, 0, 0, 0, 90]\n7\n[97, 98, 99, 0, 0, 0, 90, 0, 0, 0]\n7\n\"ab\"\n7\n"),
+            ("require 'stringio'; i=StringIO.new('abc'.freeze);p [i.closed_read?,i.closed_write?,i.read];begin;StringIO.new('abc'.freeze,'w');rescue=>e;p [e.class,e.message];end;s=+'abc';i=StringIO.new(s);s.freeze;begin;i.write('x');rescue=>e;p [e.class,e.message];end", "[false, true, \"abc\"]\n[Errno::EACCES, \"Permission denied\"]\n[IOError, \"not modifiable string\"]\n"),
+            ("require 'stringio'; ['rbt',{},:r].each { |mode| begin;StringIO.new(+'abc',mode);rescue=>e;p [e.class,e.message];end }; i=StringIO.new('abc',mode:'r',binmode:true);p i.external_encoding,i.string.encoding", "[ArgumentError, \"invalid access mode rbt\"]\n[TypeError, \"no implicit conversion of Hash into String\"]\n[TypeError, \"no implicit conversion of Symbol into String\"]\n#<Encoding:UTF-8>\n#<Encoding:UTF-8>\n"),
+        ])?
+    }
+}
+
+test "StringIO duplicates reopen and block cleanup" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; [{},{zork:1},{mode:'r'},{encoding:'UTF-8'}].each { |options| i=StringIO.new(+'old');i.pos=2;j=StringIO.new(+'new');j.pos=1;begin;v=i.reopen(j,**options);p [v.equal?(i),i.string,i.pos];rescue=>e;p [e.class,e.message,i.string,i.pos];end }", "[true, \"new\", 1]\n[TypeError, \"no implicit conversion of StringIO into String\", \"old\", 2]\n[TypeError, \"no implicit conversion of StringIO into String\", \"old\", 2]\n[TypeError, \"no implicit conversion of StringIO into String\", \"old\", 2]\n"),
+            ("require 'stringio'; a=StringIO.new(+'abc');b=a.dup;p b.read(1),a.pos;b.close_read;p [a.closed_read?,b.closed_read?];a.string=+'new';p [b.string,b.pos,b.closed_read?];b.close;p [a.closed?,b.closed?]", "\"a\"\n1\n[false, true]\n[\"new\", 0, true]\n[false, true]\n"),
+            ("require 'stringio'; a=StringIO.new(+'abc');b=StringIO.new(+'xyz');b.pos=2;a.reopen(b);p [a.pos,a.string.equal?(b.string)];p a.getc,b.pos;a.reopen(+'new','w+');p [b.string,b.pos,b.closed_read?,b.closed_write?]", "[2, true]\n\"z\"\n3\n[\"\", 0, false, false]\n"),
+            ("require 'stringio'; saved=nil;p StringIO.open(+'abc') { |i| saved=i;i.getc;:done };p [saved.string,saved.pos,saved.lineno,saved.closed?];begin;StringIO.open { |i| saved=i;raise 'stop' };rescue=>e;p e.message;end;p saved.closed?,saved.string", ":done\n[nil, 1, 0, true]\n\"stop\"\ntrue\nnil\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');begin;i.reopen('frozen'.freeze,'w');rescue=>e;p [e.class,e.message];end;p [i.string,i.pos,i.closed_read?,i.closed_write?]", "[Errno::EACCES, \"Permission denied\"]\n[\"abc\", 0, true, false]\n"),
+        ])?
+    }
+}
+
+test "StringIO reads preserve byte positions and buffer encodings" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new(\"héllo\");p [i.read(2),i.pos];i.rewind;p [i.read.encoding,i.pos,i.read,i.read(1),i.read(0).encoding];b=+'old';i.rewind;p [i.read(2,b).equal?(b),b.bytes,b.encoding]", "[\"h\\xC3\", 2]\n[#<Encoding:UTF-8>, 6, \"\", nil, #<Encoding:BINARY (ASCII-8BIT)>]\n[true, [104, 195], #<Encoding:UTF-8>]\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');b=+'old';i.set_encoding('US-ASCII');p i.read(nil,b),b.encoding;i.rewind;p i.read.encoding;i.rewind;p i.pread(2,1,b),b.encoding,i.pos;i.freeze;p i.pread(1,0)", "\"abc\"\n#<Encoding:US-ASCII>\n#<Encoding:US-ASCII>\n\"bc\"\n#<Encoding:BINARY (ASCII-8BIT)>\n0\n\"a\"\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');begin;i.read(1,i.string);rescue=>e;p [e.class,e.message];end;i.pos=9;b=+'x';p i.read(2,b),b,i.pos;begin;i.pread(1,9);rescue=>e;p [e.class,e.message];end;begin;i.pread(1,-1);rescue=>e;p [e.class,e.message];end", "[ArgumentError, \"cannot read into the underlying string\"]\nnil\n\"\"\n9\n[EOFError, \"end of file reached\"]\n[Errno::EINVAL, \"Invalid argument - pread: Invalid offset argument: -1\"]\n"),
+            ("require 'stringio'; i=StringIO.new(nil);p [i.string,i.read,i.read(0),i.gets(0),i.write('x'),i.putc(65),i.truncate(6),i.pos,i.external_encoding];i.close;p [i.closed?,i.fileno,i.pid,i.sync,i.fsync,i.flush.equal?(i)]", "[nil, nil, \"\", nil, 0, 65, false, 0, nil]\n[true, nil, nil, true, 0, true]\n"),
+            ("require 'stringio'; i=StringIO.new(+'a');p i.sysread(1),i.read_nonblock(1,exception:false);[:sysread,:readpartial,:readbyte,:readchar,:readline].each { |m| begin;i.send(m, *([:sysread,:readpartial].include?(m) ? [1] : []));rescue=>e;p [e.class,e.message];end }", "\"a\"\nnil\n[EOFError, \"end of file reached\"]\n[EOFError, \"end of file reached\"]\n[EOFError, \"end of file reached\"]\n[EOFError, \"end of file reached\"]\n[EOFError, \"end of file reached\"]\n"),
+        ])?
+    }
+}
+
+test "StringIO line separators limits paragraphs and globals" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new(\"\\n\\nab\\n\\n\\ncd\\n\");p i.gets('',chomp:true),i.pos,i.lineno,i.gets('',2),i.pos,i.gets(''),i.lineno;i.rewind;p i.readlines('')", "\"ab\"\n7\n1\n\"cd\"\n10\nnil\n2\n[\"ab\\n\\n\", \"cd\\n\"]\n"),
+            ("require 'stringio'; i=StringIO.new(\"あé\\n日\");p i.gets(1),i.pos,i.gets(1),i.pos,i.gets(chomp:true),i.lineno;p i.gets(nil,chomp:true),i.lineno", "\"あ\"\n3\n\"é\"\n5\n\"\"\n3\n\"日\"\n4\n"),
+            ("require 'stringio'; i=StringIO.new(\"a\\r\\nb\\n\");$$_='old';p i.gets(0),$$_,i.lineno;p i.gets(chomp:true),$$_,i.lineno;p i.readlines, $$_,i.lineno;p i.gets,$$_", "\"\"\n\"old\"\n0\n\"a\"\n\"a\"\n1\n[\"b\\n\"]\n\"a\"\n2\nnil\nnil\n"),
+            ("require 'stringio'; $$/=nil;i=StringIO.new(\"a\\nb\\n\");p i.gets(chomp:true),i.pos;i.rewind;p i.gets(nil,chomp:true);$$/=\"\\n\";i.rewind;p i.gets(\"\\n\",1,chomp:true),i.lineno;begin;i.readlines(0);rescue=>e;p [e.class,e.message];end", "\"a\\nb\"\n4\n\"a\\nb\\n\"\n\"a\"\n1\n[ArgumentError, \"invalid limit: 0 for readlines\"]\n"),
+            ("require 'stringio'; i=StringIO.new(\"a\\nb\\nc\");e=i.each_line(chomp:true);p [e.class,e.size,i.pos];p e.to_a,i.pos,i.lineno;i.rewind;p i.each { |line| break line },i.pos;i.rewind;begin;i.each_line(0) { };rescue=>e;p [e.class,e.message];end", "[Enumerator, nil, 0]\n[\"a\", \"b\", \"c\"]\n5\n3\n\"a\\n\"\n2\n[ArgumentError, \"invalid limit: 0 for each_line\"]\n"),
+        ])?
+    }
+}
+
+test "StringIO character byte and pushback operations" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new(\"é日\");p i.each_char.to_a,i.pos;i.rewind;p i.each_byte.to_a;i.rewind;p i.each_codepoint.to_a;i.pos=1;p i.getc,i.pos;i.rewind;p i.ungetc(65),i.string,i.pos", "[\"é\", \"日\"]\n5\n[195, 169, 230, 151, 165]\n[233, 26085]\n\"\\xA9\"\n2\nnil\n\"Aé日\"\n0\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');i.pos=7;p i.ungetbyte('XY'),i.string.bytes,i.pos;i.pos=1;i.ungetbyte('123');p i.string,i.pos;i.rewind;i.ungetc(-1);p i.getbyte,i.string.bytes", "nil\n[97, 98, 99, 0, 0, 88, 89]\n5\n\"123bc\\u0000\\u0000XY\"\n0\n255\n[255, 49, 50, 51, 98, 99, 0, 0, 88, 89]\n"),
+            ("require 'stringio'; i=StringIO.new('abc'.b);begin;i.ungetc(0x3042);rescue=>e;p [e.class,e.message];end;i.ungetbyte(2**100+255);p i.getbyte;i=StringIO.new(\"a\\xff\");out=[];begin;i.each_codepoint { |c| out << c };rescue=>e;p [e.class,e.message,out,i.pos];end", "[RangeError, \"invalid codepoint 0x3042 in ASCII-8BIT\"]\n255\n[ArgumentError, \"invalid byte sequence in UTF-8\", [97], 1]\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');p i.putc('éx'),i.string,i.pos;p i.putc(300),i.string.bytes,i.pos;i=StringIO.new('abc'.freeze);begin;i.ungetbyte(nil);rescue=>e;p [e.class,e.message];end", "\"éx\"\n\"éc\"\n2\n300\n[195, 169, 44]\n3\n[IOError, \"not modifiable string\"]\n"),
+        ])?
+    }
+}
+
+test "StringIO output dispatch close flags and encoding changes" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new;def i.write(*values);string << values.inspect;1;end;i.puts('a','b'+\"\\n\",'',nil);i.print(1,nil,:a);i << 'd';p i.string", "\"[\\\"a\\\", \\\"\\\\n\\\"][\\\"b\\\\n\\\"][\\\"\\\\n\\\"][\\\"\\\\n\\\"][1][nil][:a][\\\"d\\\"]\"\n"),
+            ("require 'stringio'; i=StringIO.new;a=['x'];a << a;i.puts(a);$$,=':';$$\\='!';i.print(1,nil,:x);$$,=nil;$$\\=nil;i.printf('%02d',3);p i.string", "\"x\\n[...]\\n1::x!03\"\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc','r');begin;i.close_write;rescue=>e;p [e.class,e.message];end;i.close_read;p [i.closed?,i.pos,i.lineno];[:read,:getc,:eof?].each { |m| begin;i.send(m);rescue=>e;p [e.class,e.message];end };begin;i.seek(0);rescue=>e;p [e.class,e.message];end;p i.rewind", "[IOError, \"closing non-duplex IO for writing\"]\n[true, 0, 0]\n[IOError, \"not opened for reading\"]\n[IOError, \"not opened for reading\"]\n[IOError, \"not opened for reading\"]\n[IOError, \"closed stream\"]\n0\n"),
+            ("require 'stringio'; i=StringIO.new('abc');i.set_encoding('binary');p [i.string.encoding,i.external_encoding,i.read.encoding];i=StringIO.new(+'abc');i.set_encoding('binary');p [i.string.encoding,i.external_encoding];i=StringIO.new('abc'.freeze);i.binmode;p [i.string.encoding,i.external_encoding];i=StringIO.new(+'abc');i.set_encoding('nope');p [i.string.encoding,i.external_encoding]", "[#<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>]\n[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>]\n[#<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]\n[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>]\n"),
+            ("require 'stringio'; s=\"\\xef\\xbb\\xbfabc\".b;i=StringIO.new(s);p i.set_encoding_by_bom,i.pos,i.string.encoding,i.read;i.rewind;i.pos=1;i.string=+'xyz';p [i.pos,i.lineno,i.external_encoding];p i.set_encoding_by_bom,i.pos", "#<Encoding:UTF-8>\n3\n#<Encoding:UTF-8>\n\"abc\"\n[0, 0, #<Encoding:UTF-8>]\nnil\n0\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');p i.seek(-1,:END),i.pos;i.lineno=8;p i.rewind,i.lineno;i.pos=9223372036854775807;p i.read(1),i.pos;begin;i.seek(1,:CUR);rescue=>e;p [e.class,e.message];end;begin;i.pos=-1;rescue=>e;p [e.class,e.message];end", "0\n2\n0\n0\nnil\n9223372036854775807\n[Errno::EINVAL, \"Invalid argument\"]\n[Errno::EINVAL, \"Invalid argument\"]\n"),
+        ])?
+    }
+}
+
+test "StringIO conversion order mode keywords and malformed lines" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new(+'abc','rb',flags:1);p [i.closed_read?,i.closed_write?,i.external_encoding];i=StringIO.new(+'abc',nil,encoding:'UTF-8',internal_encoding:'binary');p i.external_encoding;begin;StringIO.new(+'abc','rb',binmode:false);rescue=>e;p [e.class,e.message];end;begin;StringIO.new(+'abc','r',binmode:true,textmode:true);rescue=>e;p [e.class,e.message];end", "[true, false, #<Encoding:BINARY (ASCII-8BIT)>]\n#<Encoding:BINARY (ASCII-8BIT)>\n[ArgumentError, \"binmode specified twice\"]\n[ArgumentError, \"both textmode and binmode specified\"]\n"),
+            ("require 'stringio'; class Both;def to_int;1;end;def to_str;'r';end;end;class Bad;def to_int;'x';end;end;p StringIO.new(+'abc',Both.new).closed_read?;begin;StringIO.new(+'abc',Bad.new);rescue=>e;p [e.class,e.message];end;class Other;def to_strio;1;end;end;begin;StringIO.new.reopen(Other.new);rescue=>e;p [e.class,e.message];end", "true\n[TypeError, \"no implicit conversion of Bad into String\"]\n[TypeError, \"can't convert Other into StringIO (Other#to_strio gives Integer)\"]\n"),
+            ("require 'stringio'; i=StringIO.new('abc','r+b');b=+'old';i.read(nil,b);p [b,b.encoding,i.external_encoding];i.read(nil,b);p b.encoding; i.close;begin;i.set_encoding;rescue=>e;p [e.class,e.message];end", "[\"abc\", #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]\n#<Encoding:BINARY (ASCII-8BIT)>\n[IOError, \"closed stream\"]\n"),
+            ("require 'stringio'; i=StringIO.new(\"a\\xff\\n\\x80\\x80b\");i.pos=1;p i.gets(nil,3),i.pos;i=StringIO.new(\"\\xe3\\x81\");p i.gets(1),i.pos;i.rewind;p i.getc,i.pos", "\"\\xFF\\n\"\n3\n\"\\xE3\\x81\"\n2\n\"\\xE3\\x81\"\n2\n"),
+            ("require 'stringio'; i=StringIO.allocate;p i.internal_encoding;begin;i.string;rescue=>e;p [e.class,e.message];end;begin;i.send(:initialize,1);rescue=>e;p [e.class,e.message];end;p [i.string,i.pos,i.closed?];a=StringIO.new;begin;a.reopen(StringIO.allocate);rescue=>e;p [e.class,e.message];end", "nil\n[IOError, \"uninitialized stream\"]\n[TypeError, \"no implicit conversion of Integer into String\"]\n[nil, 0, true]\n[IOError, \"uninitialized stream\"]\n"),
+            ("require 'stringio'; class Position;def initialize(io);@io=io;end;def to_int;@io.reopen(+'new');2;end;end;i=StringIO.new(+'abc');p i.read(Position.new(i)),i.string,i.pos;class Text;def initialize(io);@io=io;end;def to_s;@io.close;'x';end;end;begin;i.write(Text.new(i));rescue=>e;p [e.class,e.message];end;p i.string,i.pos", "\"ne\"\n\"new\"\n2\n[IOError, \"not opened for writing\"]\n\"new\"\n2\n"),
+        ])?
+    }
+}
+
+test "StringIO generic methods dispatch like IO" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; i=StringIO.new(+'abc');def i.getc;raise 'override';end;def i.getbyte;raise 'override';end;p i.each_char.to_a;i.rewind;p i.each_byte.to_a;i.rewind;p i.each_codepoint.to_a;j=StringIO.new(+'abc');def j.read(*a);'override';end;p j.sysread(1),j.read_nonblock(1),j.pos", "[\"a\", \"b\", \"c\"]\n[97, 98, 99]\n[97, 98, 99]\n\"override\"\n\"a\"\n1\n"),
+            ("require 'stringio'; i=StringIO.new(+'abc');def i.initialize(*args);raise 'override';end;p i.reopen(+'new','r').equal?(i),i.string,i.closed_write?;i=StringIO.new(\"é\".b);seen=[];i.each_codepoint { |c| seen << c;i.set_encoding('UTF-8') };p seen;begin;StringIO.new.gets(a:1,b:2);rescue=>e;p [e.class,e.message];end;begin;StringIO.new('abc',{},mode:'r');rescue=>e;p [e.class,e.message];end", "true\n\"new\"\ntrue\n[195, 169]\n[ArgumentError, \"unknown keywords: :a, :b\"]\n[TypeError, \"no implicit conversion of Hash into String\"]\n"),
+            ("require 'stringio'; %w[r:bom|UTF-8 rb:BOM|UTF-8].each { |mode| i=StringIO.new(\"\\xef\\xbb\\xbfabc\".b,mode);p [i.pos,i.external_encoding,i.string.encoding,i.read] };i=StringIO.new(\"\\xef\\xbb\\xbfabc\".b,nil,encoding:'bom|UTF-8');p [i.pos,i.external_encoding,i.string.encoding];[\"\\xed\\xa0\",\"\\xf4\\x90\",\"\\xe0\\x80\"].each { |s| i=StringIO.new(s);p [i.getc.bytes,i.pos,i.getc.bytes,i.pos] }", "[3, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, \"abc\"]\n[3, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, \"abc\"]\n[3, #<Encoding:UTF-8>, #<Encoding:UTF-8>]\n[[237], 1, [160], 2]\n[[244], 1, [144], 2]\n[[224], 1, [128], 2]\n"),
+        ])?
+    }
+}
+
+test "StringIO mode floats use Integer conversion" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; [Float::NAN,Float::INFINITY,-Float::INFINITY].each { |v| [:positional,:mode,:flags].each { |k| begin;k==:positional ? StringIO.new(+'abc',v) : StringIO.new(+'abc',**{k=>v});rescue=>e;p [e.class,e.message];end } }", "[FloatDomainError, \"NaN\"]\n[FloatDomainError, \"NaN\"]\n[FloatDomainError, \"NaN\"]\n[FloatDomainError, \"Infinity\"]\n[FloatDomainError, \"Infinity\"]\n[FloatDomainError, \"Infinity\"]\n[FloatDomainError, \"-Infinity\"]\n[FloatDomainError, \"-Infinity\"]\n[FloatDomainError, \"-Infinity\"]\n"),
+            ("require 'stringio'; [2147483648.0,-2147483649.0,9223372036854775808.0].each { |v| begin;StringIO.new(+'abc',v);rescue=>e;p [e.class,e.message];end };i=StringIO.new(+'abc',1.9);p [i.closed_read?,i.closed_write?]", "[RangeError, \"integer 2147483648 too big to convert to 'int'\"]\n[RangeError, \"integer -2147483649 too small to convert to 'int'\"]\n[RangeError, \"bignum too big to convert into 'long'\"]\n[true, false]\n"),
+        ])?
+    }
+}
+
+test "StringIO open cleans up frozen streams and bypasses new overrides" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; saved=nil;copy=nil;p StringIO.open(+'abc') { |i| saved=i;copy=i.dup;i.getc;i.freeze;:done };p [saved.string,saved.pos,saved.closed?,saved.frozen?,copy.string,copy.closed?]", ":done\n[nil, 1, true, true, nil, true]\n"),
+            ("require 'stringio'; saved=nil;begin;StringIO.open(+'abc') { |i| saved=i;i.freeze;raise 'original error' };rescue=>e;p [e.class,e.message];end;p [saved.string,saved.closed?,saved.frozen?]", "[RuntimeError, \"original error\"]\n[nil, true, true]\n"),
+            ("require 'stringio'; class OwnIO < StringIO;def self.new(*args);raise 'new override';end;end;p OwnIO.open('abc') { |i| [i.class,i.string] };p OwnIO.open('def').string", "[OwnIO, \"abc\"]\n\"def\"\n"),
+            ("require 'stringio'; class BlockIO < StringIO;def initialize(*args);p block_given?;yield :initializing if block_given?;super(*args);end;end;p BlockIO.open('abc') { |value| p(value==:initializing ? value : value.string);:done };p BlockIO.open('def').string", "true\n:initializing\n\"abc\"\n:done\nfalse\n\"def\"\n"),
+            ("require 'stringio'; class EmptyIO < StringIO;def initialize;end;end;p EmptyIO.open { :done };begin;EmptyIO.open { raise 'original error' };rescue=>e;p [e.class,e.message];end", ":done\n[RuntimeError, \"original error\"]\n"),
+            ("require 'stringio'; class Deferred;def initialize(value);@value=value;end;def to_strio;@value;end;end;[StringIO.allocate,Class.new(StringIO).allocate].each { |value| i=StringIO.new('old');begin;i.reopen(Deferred.new(value));rescue=>e;p [e.class,e.message,i.string];end }", "[IOError, \"uninitialized stream\", \"old\"]\n[IOError, \"uninitialized stream\", \"old\"]\n"),
+        ])?
+    }
+}
+
+test "StringIO substitutes a newline for a mismatched global separator" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; $$/='é';i=StringIO.new(\"a\\nb\\n\".b);s=i.gets;p [s,s.encoding];p i.gets($$/),i.pos,i.lineno;i.rewind;begin;i.gets($$/.dup);rescue=>e;p [e.class,e.message,i.pos,i.lineno];end;p i.each_line.to_a;i.rewind;p i.readlines(1);$$/=\"\\n\"", "[\"a\\n\", #<Encoding:BINARY (ASCII-8BIT)>]\n\"b\\n\"\n4\n2\n[ArgumentError, \"encoding mismatch: ASCII-8BIT IO with UTF-8 RS\", 0, 0]\n[\"a\\n\", \"b\\n\"]\n[\"a\", \"\\n\", \"b\", \"\\n\"]\n"),
+            ("require 'stringio'; class Limit;def to_int;$$/='x';10;end;end;$$/=\"\\n\";i=StringIO.new(\"abxcd\\n\");p i.gets(Limit.new),i.pos,i.lineno;$$/=\"\\n\"", "\"abx\"\n3\n1\n"),
+        ])?
+    }
+}
+
+test "StringIO append moves to the end before encoding errors" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; s='é'.b;i=StringIO.new(s,'a+');i.set_encoding('US-ASCII');i.pos=4;begin;i.write('é');rescue=>e;p [e.class,e.message];end;p [i.pos,i.string,i.string.encoding]", "[Encoding::CompatibilityError, \"incompatible character encodings: US-ASCII and UTF-8\"]\n[2, \"\\xC3\\xA9\", #<Encoding:US-ASCII>]\n"),
+        ])?
+    }
+}
