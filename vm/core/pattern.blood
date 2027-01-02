@@ -3,8 +3,35 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum PatternFn {
-    NoMatch, OnlyElement, Deconstruct, DeconstructKeys, HasLength, HasRoom, Element, ElementFrom, Middle, Before, After, Next, HasKey, ValueOf
-    Without, IsEmpty, NoteValue, NoteGuard
+    NoMatch, OnlyElement, Known, IsArray, IsHash, NoDeconstruct, NoDeconstructKeys, HasLength, HasRoom, Element, ElementFrom, Middle, Before, After
+    Next, HasKey, ValueOf, TakeKey, IsEmpty, NoteValue, NoteGuard
+}
+
+/// Whether `v` is an array, or a hash, whose parts pattern matching takes without a method call.
+pub fn Vm.is_plain(mut vm: Vm, v: Val, hash: bool) -> bool {
+    let .Obj(id) = v else { return false }
+    let class = vm.heap.slots[id].class
+    if hash { class == Cls.HASH && vm.is_native(Cls.HASH, Id.DECONSTRUCT_KEYS) } else { class == Cls.ARRAY && vm.is_native(Cls.ARRAY, Id.DECONSTRUCT) }
+}
+
+/// How many elements an array says it has. One of a subclass can have a `length` of its own.
+priv fn pattern_length(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
+    let .Array(a) = vm.heap.body(v) else { return 0 }
+    if vm.dispatch_class(v) == Cls.ARRAY { return vm.heap.arrays[a].len().to_i64() }
+    vm.to_i64(vm.call(v, Id.LENGTH, [])?)?
+}
+
+/// `array[with]`, by its own `[]` if it is of a subclass.
+priv fn pattern_at(mut vm: Vm, v: Val, with: [Val]) -> Val needs { Host } fails { Unwind } {
+    let .Array(a) = vm.heap.body(v) else { return .Nil }
+    if vm.dispatch_class(v) != Cls.ARRAY { return vm.call(v, Id.AREF, with)? }
+    // The patterns before this one can have made it shorter.
+    let .Int(i) = with[0] else { return .Nil }
+    if i < 0 { return .Nil }
+    if with.len() == 1 { return vm.heap.arrays[a].get(i.to_u64()) }
+    let from = i.to_u64()
+    let count = if with[1] is .Int(n) && n >= 0 && from <= vm.heap.arrays[a].len() { n.to_u64() } else { return .Nil }
+    vm.new_array(vm.heap.arrays[a].view()[from..std.num.min(from + count, vm.heap.arrays[a].len())].to_vec())
 }
 
 /// Why the last pattern did not match, for the message when it was the only one.
@@ -41,7 +68,7 @@ priv fn mismatch_text(mut vm: Vm, m: Mismatch) -> Vec<u8> needs { Host } fails {
             let second = std.text.from_utf8_lossy(vm.inspect(b)?)
             "$first === $second does not return true"
         },
-        .Length { least, more, .. } => "$first length mismatch (given ${vm.list_items(a).len()}, expected $least${if more { "+" } else { "" }})",
+        .Length { least, more, .. } => "$first length mismatch (given ${pattern_length(mut vm, a)?}, expected $least${if more { "+" } else { "" }})",
         .NoDeconstruct(_) => "$first does not respond to #deconstruct",
         .NoDeconstructKeys(_) => "$first does not respond to #deconstruct_keys",
         .Find(_) => "$first does not match to find pattern",
@@ -64,8 +91,6 @@ pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host }
     let me = vm.recv(args)
     let i = if vm.arg(args, 0) is .Int(i) { i } else { 0 }
     let k = if vm.arg(args, 1) is .Int(k) { k } else { 0 }
-    let items: Vec<Val> = vm.list_items(me)
-    let len = items.len().to_i64()
     match f {
         .NoMatch => {
             let why = vm.mismatch
@@ -96,71 +121,61 @@ pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host }
             vm.mismatch = .Guard
             .Nil
         },
-        .OnlyElement => if len == 1 { items[0] } else { me },
-        // `false` stands for "does not match" from here on: every later step says no to it. The
-        // argument is what an earlier clause got.
-        .Deconstruct => {
+        .OnlyElement => if vm.heap.body(me) is .Array(a) && vm.heap.arrays[a].len() == 1 { vm.heap.arrays[a].get(0) } else { me },
+        // `false` stands for "does not match" from here on: every later step says no to it. This is what an
+        // earlier clause got.
+        .Known => {
             let known = vm.arg(args, 0)
-            if !(known is .Nil) {
-                if known is .False { vm.mismatch = .NoDeconstruct(me) }
-                return known
-            }
-            if vm.heap.body(me) is .Array(_) { return me }
-            if !vm.responds(me, Id.DECONSTRUCT)? {
-                vm.mismatch = .NoDeconstruct(me)
-                return .False
-            }
-            let list = vm.call(me, Id.DECONSTRUCT, [])?
-            if !(vm.heap.body(list) is .Array(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct must return Array") }
-            list
+            if known is .False { vm.mismatch = .NoDeconstruct(me) }
+            known
         },
-        .DeconstructKeys => {
-            if vm.heap.body(me) is .Hash(_) { return me }
-            if !vm.responds(me, Id.DECONSTRUCT_KEYS)? {
-                vm.mismatch = .NoDeconstructKeys(me)
-                return .False
-            }
-            let table = vm.call(me, Id.DECONSTRUCT_KEYS, [vm.arg(args, 0)])?
-            if !(vm.heap.body(table) is .Hash(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct_keys must return Hash") }
-            table
+        .IsArray => {
+            if !(vm.heap.body(me) is .Array(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct must return Array") }
+            me
+        },
+        .IsHash => {
+            if !(vm.heap.body(me) is .Hash(_)) { fail vm.raise(Cls.TYPE_ERROR, "deconstruct_keys must return Hash") }
+            me
+        },
+        .NoDeconstruct | .NoDeconstructKeys => {
+            vm.mismatch = if f is .NoDeconstruct { .NoDeconstruct(me) } else { .NoDeconstructKeys(me) }
+            .False
         },
         .HasLength => {
             if !(vm.heap.body(me) is .Array(_)) { return .False }
             let more = vm.arg(args, 1).truthy()
+            let len = pattern_length(mut vm, me)?
             if len == i || (len > i && more) { return .True }
             vm.mismatch = .Length { list: me, least: i, more }
             .False
         },
         .HasRoom => {
             if !(vm.heap.body(me) is .Array(_)) { return .False }
-            if i + k <= len { return .True }
+            if i + k <= pattern_length(mut vm, me)? { return .True }
             vm.mismatch = if i == 0 { .Length { list: me, least: k, more: true } } else { .Find(me) }
             .False
         },
-        .Element => items.get_cloned((if i < 0 { i + len } else { i }).to_u64()) ?? .Nil,
-        .ElementFrom => items.get_cloned((i + k).to_u64()) ?? .Nil,
-        .Middle => vm.new_array(items.view_of()[i.to_u64()..(len - k).to_u64()].to_vec()),
-        .Before => vm.new_array(items.view_of()[0..i.to_u64()].to_vec()),
-        .After => vm.new_array(items.view_of()[(i + k).to_u64()..].to_vec()),
+        .Element => pattern_at(mut vm, me, [.Int(if i < 0 { i + pattern_length(mut vm, me)? } else { i })])?,
+        .ElementFrom => pattern_at(mut vm, me, [.Int(i + k)])?,
+        .Middle => pattern_at(mut vm, me, [.Int(i), .Int(pattern_length(mut vm, me)? - k - i)])?,
+        .Before => pattern_at(mut vm, me, [.Int(0), .Int(i)])?,
+        .After => pattern_at(mut vm, me, [.Int(i + k), .Int(pattern_length(mut vm, me)? - i - k)])?,
         .Next => if me is .Int(n) { .Int(n + 1) } else { .Int(0) },
         .HasKey => {
             let key = vm.arg(args, 0)
-            if !(vm.heap.body(me) is .Hash(_)) { return .False }
-            if !(vm.hash_get(me, key)? is .Undef) { return .True }
-            vm.mismatch = .Key { table: me, key }
-            .False
+            let .Hash(_) = vm.heap.body(me) else { return .False }
+            let has = if vm.dispatch_class(me) == Cls.HASH { !(vm.hash_get(me, key)? is .Undef) } else { vm.call(me, vm.symbols.intern("key?"), [key])?.truthy() }
+            if !has { vm.mismatch = .Key { table: me, key } }
+            Val.bool(has)
         },
-        .ValueOf => vm.hash_get(me, vm.arg(args, 0))?.or_nil(),
-        .Without => {
-            let out = vm.new_hash()
-            vm.root(out)
-            vm.hash_update(out, me)?
-            for key in vm.list_items(vm.arg(args, 0)) { let _ = vm.hash_delete(out, key)? }
-            out
+        .ValueOf | .TakeKey => {
+            let key = vm.arg(args, 0)
+            if vm.dispatch_class(me) != Cls.HASH { return vm.call(me, if f is .ValueOf { Id.AREF } else { vm.symbols.intern("delete") }, [key])? }
+            if f is .ValueOf { vm.hash_get(me, key)?.or_nil() } else { vm.hash_delete(me, key)?.or_nil() }
         },
         .IsEmpty => {
             let .Hash(h) = vm.heap.body(me) else { return .False }
-            if vm.heap.hashes[h].len() == 0 { return .True }
+            if if vm.dispatch_class(me) == Cls.HASH { vm.heap.hashes[h].len() == 0 } else { vm.call(me, Id.EMPTY_P, [])?.truthy() } { return .True }
             vm.mismatch = if vm.arg(args, 0).truthy() { .Rest(me) } else { .NotEmpty(me) }
             .False
         },

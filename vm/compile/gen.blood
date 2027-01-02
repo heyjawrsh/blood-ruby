@@ -315,6 +315,7 @@ pub fn Gen.finish(mut g: Gen, mut vm: Vm) -> u32 {
             .JumpUnlessKeep(l) => .JumpUnlessKeep(target(unit.labels, start, l)),
             .JumpIfNil(l) => .JumpIfNil(target(unit.labels, start, l)),
             .JumpIfUndef(l) => .JumpIfUndef(target(unit.labels, start, l)),
+            .JumpIfPlain { hash, to } => .JumpIfPlain { hash, to: target(unit.labels, start, to) },
             .Given { slot, to } => .Given { slot, to: target(unit.labels, start, to) },
             .Once { literal, to } => .Once { literal, to: target(unit.labels, start, to) },
             .At(d) => .At(d + locals),

@@ -70,6 +70,9 @@ pub enum Op {
     JumpIfNil(u32)
     /// `Undef` on top: drops it and jumps.
     JumpIfUndef(u32)
+    /// Pattern matching: leaves the value, and jumps when it is a plain array, or hash, that does not have to
+    /// be asked for its parts.
+    JumpIfPlain { hash: bool, to: u32 }
     /// `/#{x}/o`: when the literal is there already, pushes it and jumps. `KeepOnce` puts it there.
     Once { literal: u32, to: u32 }
     /// At the start of every loop body: a point where the collector may run.

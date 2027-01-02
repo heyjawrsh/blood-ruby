@@ -177,19 +177,45 @@ priv fn Gen.guard(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, condition:
     g.matching = matching
 }
 
+/// Goes to `missing` when the top value, which stays there, does not respond to `name`.
+priv fn Gen.ask(mut g: Gen, mut vm: Vm, name: u32, missing: u32) {
+    g.push(.Dup)
+    g.push(.Sym(name))
+    g.call_plain(mut vm, Id.RESPOND_TO_P, 1, false)
+    g.take(.JumpUnless(missing), 1)
+}
+
 /// Replaces the top value by the array that `deconstruct` gives, or `false`. The clauses of a `case`
 /// share it, so that it is only asked once. Gives what the patterns inside go by.
-priv fn Gen.deconstruct_top(mut g: Gen) -> Matching {
+priv fn Gen.deconstruct_top(mut g: Gen, mut vm: Vm) -> Matching {
     let matching = g.matching
-    if matching.taken_apart == NONE {
-        g.push(.Nil)
-        g.native(.Pattern(.Deconstruct), 1)
-    } else {
-        g.load(0, matching.taken_apart)
-        g.native(.Pattern(.Deconstruct), 1)
-        g.push(.Dup)
-        g.store(0, matching.taken_apart)
+    let cache = matching.taken_apart
+    let missing = g.label()
+    let got = g.label()
+    let ready = g.label()
+    if cache != NONE {
+        let fresh = g.label()
+        g.load(0, cache)
+        g.emit(.JumpIfNil(fresh))
+        g.native(.Pattern(.Known), 1)
+        g.emit(.Jump(ready))
+        g.bind(fresh)
+        g.unit.depth += 1
+        g.take(.Pop, 1)
     }
+    g.emit(.JumpIfPlain { hash: false, to: got })
+    g.ask(mut vm, Id.DECONSTRUCT, missing)
+    g.call_plain(mut vm, Id.DECONSTRUCT, 0, false)
+    g.native(.Pattern(.IsArray), 0)
+    g.emit(.Jump(got))
+    g.bind(missing)
+    g.native(.Pattern(.NoDeconstruct), 0)
+    g.bind(got)
+    if cache != NONE {
+        g.push(.Dup)
+        g.store(0, cache)
+    }
+    g.bind(ready)
     g.matching = Matching { explain: matching.explain }
     matching
 }
@@ -219,7 +245,7 @@ priv fn Gen.array_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n:
     let failed = g.label()
     let at = g.unit.depth - 1
     g.pattern_constant(mut vm, t, n.constant, failed)?
-    let matching = g.deconstruct_top()
+    let matching = g.deconstruct_top(mut vm)
     let before = n.requireds.len().to_i32()
     let after = n.posts.len().to_i32()
     g.push(.Dup)
@@ -266,7 +292,7 @@ priv fn Gen.find_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
     let at = g.unit.depth - 1
     let slot = g.unit.hidden_local()
     g.pattern_constant(mut vm, t, n.constant, failed)?
-    let matching = g.deconstruct_top()
+    let matching = g.deconstruct_top(mut vm)
     g.push(.Int(0))
     g.store(0, slot)
     g.bind(again)
@@ -316,33 +342,51 @@ priv fn Gen.hash_pattern(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: 
     let matching = g.matching
     g.matching = Matching { explain: matching.explain }
     let elements = t.tree.nodes(n.elements)
-    let takes_rest = n.rest is .Some(r) && t.tree.node(r) is .AssocSplatNode(s) && s.value is .Some(_)
-    // `deconstruct_keys` gets the keys that matter, or `nil` for all of them.
-    if takes_rest { g.push(.Nil) } else { g.key_list(mut vm, t, elements) }
-    g.native(.Pattern(.DeconstructKeys), 1)
+    // `**rest` or `**nil`. Each key is taken out of a copy then, and the rest is what stays.
+    let counts_rest = n.rest is .Some(r) && !(t.tree.node(r) is .AssocSplatNode(s) && s.value is .None)
+    let missing = g.label()
+    let ready = g.label()
+    g.emit(.JumpIfPlain { hash: true, to: ready })
+    g.ask(mut vm, Id.DECONSTRUCT_KEYS, missing)
+    // It gets the keys that matter, or `nil` for all of them.
+    if counts_rest || (elements.is_empty() && n.rest is .None) { g.push(.Nil) } else { g.key_list(mut vm, t, elements) }
+    g.call_plain(mut vm, Id.DECONSTRUCT_KEYS, 1, false)
+    g.native(.Pattern(.IsHash), 0)
+    g.emit(.Jump(ready))
+    g.bind(missing)
+    g.native(.Pattern(.NoDeconstructKeys), 0)
+    g.bind(ready)
+    g.push(.Dup)
+    g.take(.JumpUnless(failed), 1)
+    if counts_rest {
+        let name = vm.symbols.intern("dup")
+        g.call_plain(mut vm, name, 0, false)
+    }
     if elements.is_empty() && n.rest is .None {
         g.push(.Dup)
         g.push(.False)
         g.native(.Pattern(.IsEmpty), 1)
         g.take(.JumpUnless(failed), 1)
     }
+    // All keys have to be there before any value is looked at.
     for e in elements {
         let .AssocNode(a) = t.tree.node(e) else { continue }
         g.push(.At(at))
         g.expr(mut vm, t, a.key, true)?
         g.native(.Pattern(.HasKey), 1)
         g.take(.JumpUnless(failed), 1)
+    }
+    for e in elements {
+        let .AssocNode(a) = t.tree.node(e) else { continue }
         g.push(.At(at))
         g.expr(mut vm, t, a.key, true)?
-        g.native(.Pattern(.ValueOf), 1)
+        g.native(.Pattern(if counts_rest { .TakeKey } else { .ValueOf }), 1)
         g.pattern(mut vm, t, a.value, failed)?
     }
-    if n.rest is .Some(rest) {
+    if counts_rest && n.rest is .Some(rest) {
         g.push(.At(at))
-        g.key_list(mut vm, t, elements)
-        g.native(.Pattern(.Without), 1)
         if t.tree.node(rest) is .AssocSplatNode(s) {
-            if s.value is .Some(v) { g.assign(mut vm, t, v)? } else { g.take(.Pop, 1) }
+            if s.value is .Some(v) { g.assign(mut vm, t, v)? }
         } else {
             g.push(.True)
             g.native(.Pattern(.IsEmpty), 1)

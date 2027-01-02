@@ -56,6 +56,7 @@ pub fn HashFn.define(mut vm: Vm) {
     vm.def_primitive("hash_default", .Hash(.Default))
     vm.def_primitive("hash_setup", .Hash(.Setup))
     vm.def_primitive("hash_delete", .Hash(.Delete))
+    vm.def_primitive("hash_length", .Hash(.Length))
     vm.def_primitive("hash_update", .Hash(.Update))
     vm.def_primitive("hash_next", .Hash(.NextEntry))
     vm.def_primitive("hash_key_at", .Hash(.KeyAt))
@@ -141,9 +142,9 @@ class Hash
   end
 
   def delete(key)
-    there = key?(key)
+    before = Primitive.hash_length(self)
     value = Primitive.hash_delete(self, key)
-    return yield(key) if !there && block_given?
+    return yield(key) if block_given? && before == Primitive.hash_length(self)
     value
   end
 

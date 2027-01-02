@@ -322,6 +322,7 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                         pc = to
                     }
                 },
+                .JumpIfPlain { hash, to } => { if vm.is_plain(vm.top(), hash) { pc = to } },
                 .Safepoint => {
                     vm.safepoint()
                     vm.countdown -= 1
