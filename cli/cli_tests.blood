@@ -97,7 +97,7 @@ test "a missing file is a load error" {
 
 test "-v names the program and the Ruby version" {
     provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
-        let line = "blood-ruby 0.1.0 (ruby 4.1.0)\n"
+        let line = "blood-ruby 0.1.1 (ruby 4.1.0)\n"
         assert outcome(["-v"], "")? == (0, line.clone(), "")
         assert outcome(["-v", "-c", "t.rb"], "1")? == (0, "${line}Syntax OK\n", "")
     }
