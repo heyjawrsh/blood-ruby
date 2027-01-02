@@ -433,12 +433,11 @@ pub fn HashFn.run(f: HashFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let kind = vm.type_text(first)
             fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $kind (expected Hash)")
         }
-        let name = vm.symbols.intern("ruby2_keywords")
-        if f is .IsKeywords { return Val.bool(vm.ivar_get(first, name).same(.True)) }
+        if f is .IsKeywords { return Val.bool(first is .Obj(id) && vm.heap.slots[id].flags & Flag.RUBY2_KEYWORDS != 0) }
         let table = vm.heap.hashes[o].clone()
         table.walkers = 0
         let copy = vm.heap.new_hash(vm.class_of(first), table)
-        vm.ivar_set(copy, name, .True)
+        if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
         return copy
     }
     if f is .TryConvert { return vm.hash_or_undef(first)?.or_nil() }

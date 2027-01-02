@@ -218,7 +218,11 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.operator_write(mut vm, t, id, p, n.binary_operator, n.value, want)?
         },
 
-        .GlobalVariableReadNode(n) => if want { g.load_place(.Global(g.name(n.name))) },
+        // Reading one can give a warning.
+        .GlobalVariableReadNode(n) => {
+            g.load_place(.Global(g.name(n.name)))
+            g.drop_unless(want)
+        },
         .GlobalVariableWriteNode(n) => g.write(mut vm, t, .Global(g.name(n.name)), n.value, want)?,
         .GlobalVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .And, want)?,
         .GlobalVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .Or, want)?,

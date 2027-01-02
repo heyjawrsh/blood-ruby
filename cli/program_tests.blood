@@ -208,6 +208,8 @@ test "global variables that warn, check and copy" {
     provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
         check_programs([
             ("\"a\" =~ /(.)/; $$VERBOSE = nil; p eval(\"$$4294967296\"), $$1", "nil\n\"a\"\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = false; Warning[:deprecated] = true\na = +\"x\"; $$/ = a; p $$/, $$/.equal?(a), $$/.frozen?, a.frozen?; $$-0 = \"y\".freeze; $$/ = nil; $$, = \"-\"; p [1, [2]].join; $$, = nil; $$; = \"b\"; p \"abc\".split; $$; = nil; $$\\ = nil; p $$=; $$= = 1\n%w[$$/ $$, $$;].each { |g| begin; eval \"#{g} = 5\"; rescue TypeError => e; puts e.message; end }", "-e:2: warning: non-nil '$$/' is deprecated\n\"x\"\nfalse\ntrue\nfalse\n-e:2: warning: non-nil '$$-0' is deprecated\n-e:2: warning: non-nil '$$,' is deprecated\n-e:2: warning: $$, is set to non-nil value\n\"1-2\"\n-e:2: warning: non-nil '$$;' is deprecated\n-e:2: warning: $$; is set to non-nil value\n[\"a\", \"c\"]\n-e:2: warning: variable $$= is no longer effective\nfalse\n-e:2: warning: variable $$= is no longer effective; ignored\nvalue of $$/ must be String\nvalue of $$, must be String\nvalue of $$; must be String or Regexp\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = true; p $$nope; p defined?($$nope); alias $$new $$nope2; $$new; $$nope = 1; p $$nope", "-e:1: warning: global variable '$$nope' not initialized\nnil\nnil\n-e:1: warning: global variable '$$new' not initialized\n1\n"),
         ])?
     }
 }

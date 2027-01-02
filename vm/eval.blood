@@ -26,13 +26,44 @@ pub fn Vm.caller_frame(vm: Vm) -> Option<u64> {
     .None
 }
 
-/// The frame of the program itself.
+/// The frame of the program itself, not of a file it loads.
 pub fn Vm.main_frame(vm: Vm) -> Option<u64> {
     for i in 0..vm.ex.frames.len() {
         let code = vm.ex.frames[i].code
-        if vm.codes[code].kind is .Program && !vm.codes[code].internal { return .Some(i) }
+        if vm.codes[code].kind is .Program && !vm.codes[code].internal && vm.symbols.name(vm.codes[code].name).eq(b"<main>") { return .Some(i) }
     }
     .None
+}
+
+/// `TOPLEVEL_BINDING`. Made when it is first asked for, because the variables of the program are faster
+/// without it. Before the program has started, it has a scope of its own.
+pub fn Vm.toplevel_binding(mut vm: Vm) -> Val {
+    vm.files.push(b"<main>")
+    let file = vm.files.len().to_u32() - 1
+    let place = if vm.main_frame() is .Some(i) {
+        let env = vm.capture(i)
+        EvalPlace { env, self_val: vm.main, scope: vm.ex.frames[i].scope }
+    } else { EvalPlace { env: vm.empty_env(), self_val: vm.main, scope: vm.top_scope() } }
+    let b = vm.new_binding(place, file, 0)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("TOPLEVEL_BINDING"), b)
+    b
+}
+
+/// The program's frame is on top, and has not run yet: puts its variables into `TOPLEVEL_BINDING` when that
+/// is there already.
+pub fn Vm.join_toplevel_binding(mut vm: Vm) {
+    let b = vm.const_of(Cls.OBJECT, "TOPLEVEL_BINDING")
+    let name = vm.symbols.intern("env")
+    if !vm.is_a(b, Cls.BINDING) { return }
+    let .Obj(around) = vm.ivar_get(b, name) else { return }
+    let top = vm.ex.frames.len() - 1
+    let env = vm.capture(top)
+    vm.ex.frames[top].parent = around
+    vm.ex.frames[top].flags |= FrameFlag.PARENT_ENV
+    let at = vm.env_index(env)
+    vm.heap.envs[at].parent = around
+    vm.heap.envs[at].flags |= FrameFlag.PARENT_ENV
+    vm.ivar_set(b, name, .Obj(env))
 }
 
 /// The scope of the program code that called the native.
@@ -191,12 +222,31 @@ pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32, sees: u32) -
 
 // Variables of a scope by name.
 
+/// `_1` to `_9`. Code can read those, but they are no variables.
+pub fn Vm.is_numbered(vm: Vm, name: u32) -> bool {
+    if name == NONE { return false }
+    let text = vm.symbols.name(name)
+    text.len() == 2 && text[0] == '_' && text[1] >= '1' && text[1] <= '9'
+}
+
+/// What the block of `env` itself has of `_1` and the like, or `it`, with the slots.
+pub fn Vm.implicit_parameters(mut vm: Vm, env: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let code = vm.heap.envs[vm.env_index(env)].code
+    if vm.codes[code].takes_it { out.push((vm.symbols.intern("it"), 0)) }
+    for i in 0..vm.codes[code].locals.len() {
+        let name = vm.codes[code].locals[i]
+        if vm.is_numbered(name) { out.push((name, i)) }
+    }
+    out
+}
+
 /// The names of the variables that code in `env` sees, innermost first.
 pub fn Vm.variable_names(vm: Vm, env: u32) -> Vec<u32> {
     let names: Vec<u32> = []
     for at in vm.env_chain(env) {
         for name in vm.codes[vm.heap.envs[at].code].locals {
-            if vm.is_variable(name) && position(names, name) is .None { names.push(name) }
+            if vm.is_variable(name) && !vm.is_numbered(name) && position(names, name) is .None { names.push(name) }
         }
     }
     names

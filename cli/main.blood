@@ -91,13 +91,20 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
         .Run => {
             let settings = ruby.vm.Options {
                 gc_stress: command.gc_stress, warnings: command.warnings, program_name: options.path.clone(), args: command.args.clone(),
-                environment: command.environment.clone(), frozen_strings: command.frozen_strings, load_path: command.load_path.clone(), libraries: command.libraries.clone(),
+                environment: command.environment.clone(), frozen_strings: command.frozen_strings, load_path: command.load_path.clone(), program_path: program_path(), libraries: command.libraries.clone(),
                 split: command.split, chomp: command.chomp, prints: command.prints, globals, in_place: command.in_place.clone(),
                 record_end: command.record_end.clone(), field_end: command.field_end.clone(),
             }
             interpret(parsed, source, options.path, settings)
         },
     }
+}
+
+/// Where this program is.
+priv fn program_path() -> Vec<u8> needs { ruby.libc.Native } {
+    let path: Vec<u8> = Vec.filled(4096, 0)
+    path.truncate(std.num.max(ruby.libc.Native.proc_pidpath(ruby.libc.Native.getpid(), mut path), 0).to_u64())
+    if path.is_empty() { b"/usr/local/bin/blood-ruby" } else { path }
 }
 
 /// Writes to standard output. The exit status: 1 when it could not be written.

@@ -228,8 +228,23 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Ruby2Keywords => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
-                let .Some(m) = vm.heap.classes[at].methods.get_cloned(name) else { fail vm.undefined_method(class, name) }
-                if vm.methods[m].body is .Code { vm.methods[m].keywords = true }
+                vm.check_frozen(me)?
+                let problem = "can only set in method defining module"
+                if vm.heap.classes[at].methods.get_cloned(name) is .Some(m) && !(vm.methods[m].body is .Undefined) {
+                    problem = "method not defined in Ruby"
+                    if vm.method_code(Entry { method: m, pos: 0, visibility: .Public }) is .Some(code) && !vm.codes[code].internal {
+                        let p = vm.codes[code].params
+                        problem = "method accepts keywords or post arguments or method does not accept argument splat"
+                        if p.rest is .Slot && p.post == 0 && !p.takes_keywords() {
+                            vm.methods[m].keywords = true
+                            continue
+                        }
+                    }
+                } else if !vm.find_method(class, name).found() { fail vm.undefined_method(class, name) }
+                if vm.verbose is .Nil { continue }
+                let (file, line) = vm.place()
+                let method = vm.symbols.text(name)
+                vm.send_warning(warning_text(vm, file, line, "Skipping set of ruby2_keywords flag for $method ($problem)"))?
             }
             .Nil
         },

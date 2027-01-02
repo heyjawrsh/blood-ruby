@@ -109,6 +109,9 @@ pub struct Vm {
     pub frozen_strings: Option<bool>
     /// From `-r`
     pub libraries: Vec<Vec<u8>>
+    /// The interpreter's own file, and the directory where it is installed: the one with `bin` and `lib`.
+    pub program_path: Vec<u8>
+    pub prefix: Vec<u8>
     /// Warnings that came up while compiling, to print before the code runs.
     pub compiler_notes: Vec<str>
 }
@@ -130,6 +133,8 @@ pub struct Options {
     pub frozen_strings: Option<bool> = .None
     /// `$LOAD_PATH`
     pub load_path: Vec<Vec<u8>> = []
+    /// The interpreter's own file.
+    pub program_path: Vec<u8> = b"/usr/local/bin/blood-ruby"
     /// `$-a`, `$-l` and `$-p`
     pub split: bool = false
     pub chomp: bool = false
@@ -145,6 +150,11 @@ pub struct Options {
     pub libraries: Vec<Vec<u8>> = []
 }
 
+priv fn installed_in(program: [u8]) -> Vec<u8> {
+    let dir = path_parent(program, 1)
+    if std.bytes.ends_with(dir, b"/bin") { path_parent(dir, 1) } else { dir }
+}
+
 /// An interpreter with the core classes and no program yet.
 pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
@@ -157,7 +167,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
-        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], frozen_strings: options.frozen_strings,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], program_path: options.program_path.clone(), prefix: installed_in(options.program_path), frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
     vm
@@ -206,7 +216,9 @@ pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) ->
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
     }
     vm.compiler_warnings()?
-    vm.run_top(code)?
+    vm.start_top(code)?
+    vm.join_toplevel_binding()
+    vm.run()?
 }
 
 /// Prints what the compiler found odd.
@@ -216,12 +228,16 @@ pub fn Vm.compiler_warnings(mut vm: Vm) needs { Host } fails { Unwind } {
 
 /// Runs `code` at the top level: `self` is `main`, and `def` makes private methods of `Object`.
 pub fn Vm.run_top(mut vm: Vm, code: u32) -> Val needs { Host } fails { Unwind } {
+    vm.start_top(code)?
+    vm.run()?
+}
+
+priv fn Vm.start_top(mut vm: Vm, code: u32) fails { Unwind } {
     vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: if vm.booted { .Private } else { .Public }, module_function: false })
     let scope = vm.scopes.len().to_u32() - 1
     let at = vm.ex.stack.len()
     vm.ex.stack.push(vm.main)
     vm.enter_body(code, at, scope, FrameFlag.TOP)?
-    vm.run()?
 }
 
 /// Whether the frame with this number is a `catch`.

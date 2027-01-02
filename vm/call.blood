@@ -184,11 +184,7 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
     match m.body {
         .Code { code, scope } => {
             let given = block
-            if m.keywords && keywords && vm.heap.body(vm.top()) is .Hash(h) && !vm.codes[code].params.takes_keywords() && !vm.is_empty_hash(vm.top()) {
-                let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
-                if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
-                vm.set_top(copy)
-            }
+            if m.keywords && keywords { vm.mark_keywords() }
             if vm.codes[code].simple && !keywords {
                 if argc != vm.codes[code].params.required { fail vm.arity_error(code, entry.method, argc) }
             } else {
@@ -245,10 +241,20 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
         },
         .Proc(p) => {
             let me = vm.ex.stack[at]
+            if m.keywords && keywords { vm.mark_keywords() }
             vm.enter_block(.Obj(p), at, at, argc, keywords, block, BlockCall { self_val: me, method: entry.method, pos: entry.pos, ..BlockCall {} })?
         },
         .Undefined | .Inherited => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "method has no body"),
     }
+}
+
+/// Notes on the hash of keywords on top that it was one, for a method with `ruby2_keywords`.
+priv fn Vm.mark_keywords(mut vm: Vm) {
+    let .Hash(h) = vm.heap.body(vm.top()) else { return }
+    if vm.heap.hashes[h].len() == 0 { return }
+    let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
+    if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
+    vm.set_top(copy)
 }
 
 /// `Primitive.name(...)`: like a native method, without the lookup.

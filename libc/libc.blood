@@ -87,6 +87,8 @@ pub shareable extern service Native {
     fn erfc(x: f64) -> f64 = "erfc"
     fn tgamma(x: f64) -> f64 = "tgamma"
     fn lgamma(x: f64) -> f64 = "lgamma"
+    /// The path of a process's program. Gives its length, 0 when it failed.
+    fn proc_pidpath(pid: i32, mut out: [u8]) -> i32 = "proc_pidpath"
     fn getpid() -> i32 = "getpid"
     fn getppid() -> i32 = "getppid"
     fn getuid() -> u32 = "getuid"

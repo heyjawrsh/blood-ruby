@@ -244,6 +244,7 @@ priv fn Vm.module_for(mut vm: Vm, base: Val, name: u32, path: bool) -> u32 needs
 pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fails { Unwind } {
     let name = vm.const_sites[site].name
     if vm.settled(vm.find_scoped_const(scope, name))? is .Some(c) {
+        if c.val is .Undef && c.autoload == NONE { return vm.toplevel_binding() }
         if c.val is .Undef {
             let owner = vm.const_owner(scope, name)
             let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
@@ -302,14 +303,6 @@ pub fn Vm.deprecated(mut vm: Vm, message: str) needs { Host } fails { Unwind } {
 }
 
 pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host } fails { Unwind } {
-    if vm.symbols.name(name).eq(b"TOPLEVEL_BINDING") && vm.main_frame() is .Some(i) {
-        // Made when it is first asked for, because the variables of the program are faster without it.
-        let env = vm.capture(i)
-        let f = vm.ex.frames[i]
-        let b = vm.new_binding(EvalPlace { env, self_val: vm.main, scope: f.scope }, vm.codes[f.code].file, 1)
-        vm.set_const(Cls.OBJECT, name, b)
-        return b
-    }
     if !vm.is_native(vm.dispatch_class(.Obj(module)), Id.CONST_MISSING) { return vm.call(.Obj(module), Id.CONST_MISSING, [.Sym(name)])? }
     fail vm.uninitialized_const(module, name)
 }

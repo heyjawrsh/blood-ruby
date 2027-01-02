@@ -20,3 +20,11 @@ test "instance_eval and class_eval take text" {
         ])?
     }
 }
+
+test "TOPLEVEL_BINDING sees the variables of the program" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p Object.const_defined?(:TOPLEVEL_BINDING), TOPLEVEL_BINDING.source_location, TOPLEVEL_BINDING.equal?(Object.const_get(:TOPLEVEL_BINDING)); a = 1; [1].each { |z| a += z }; p TOPLEVEL_BINDING.local_variables, eval(\"a\", TOPLEVEL_BINDING)", "true\n[\"<main>\", 0]\ntrue\n[:a]\n2\n"),
+        ])?
+    }
+}

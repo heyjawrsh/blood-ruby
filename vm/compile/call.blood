@@ -289,6 +289,7 @@ pub fn Gen.block(
             },
             .ItParametersNode => {
                 let _ = g.unit.hidden_local()
+                vm.codes[g.unit.code].takes_it = true
                 g.unit.params.required = 1
             },
             _ => {},

@@ -197,7 +197,7 @@ priv fn method_inspect(mut vm: Vm, me: Val) -> Vec<u8> needs { Host } fails { Un
 }
 
 /// The code of a method written in Ruby.
-priv fn Vm.method_code(vm: Vm, entry: Entry) -> Option<u32> {
+pub fn Vm.method_code(vm: Vm, entry: Entry) -> Option<u32> {
     if !entry.found() { return .None }
     match vm.methods[entry.method].body {
         .Code { code, .. } => .Some(code),

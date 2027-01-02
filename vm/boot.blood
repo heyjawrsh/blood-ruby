@@ -37,6 +37,7 @@ pub fn Vm.boot(mut vm: Vm, options: Options) needs { Host } {
     vm.set_globals(options)
     for part in PRELUDE { if part.1 != "" { vm.load_prelude(part.0, part.1) } }
     vm.library = vm.const_of(Cls.OBJECT, "Library__")
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("TOPLEVEL_BINDING"), .Undef)
     // `private_constant` in the prelude hides `Library__`.
     for name in ["fatal", "nowhere"] { let _ = vm.heap.classes[vm.class_at(Cls.OBJECT)].consts.shift_remove(vm.symbols.intern(name)) }
     let on = vm.ivar_get(.Obj(Cls.WARNING), vm.symbols.intern("on"))

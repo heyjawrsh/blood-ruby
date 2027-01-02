@@ -4,13 +4,16 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum LoadFn {
-    Find, FindToLoad, RunFile, Dir, CallerPath, AutoloadPath, SetAutoload, StillMissing, StartLoading, EndLoading, Traces, GlobalNames
+    Find, Resolve, Prefix, Program, FindToLoad, RunFile, Dir, CallerPath, AutoloadPath, SetAutoload, StillMissing, StartLoading, EndLoading, Traces, GlobalNames
 }
 
 pub fn LoadFn.define(mut vm: Vm) {
     vm.function("__dir__", .Load(.Dir), 0, 0)
     vm.function("global_variables", .Load(.GlobalNames), 0, 0)
     vm.def_primitive("load_find", .Load(.Find))
+    vm.def_primitive("load_resolve", .Load(.Resolve))
+    vm.def_primitive("load_prefix", .Load(.Prefix))
+    vm.def_primitive("load_program", .Load(.Program))
     vm.def_primitive("load_find_file", .Load(.FindToLoad))
     vm.def_primitive("load_run", .Load(.RunFile))
     vm.def_primitive("load_caller_path", .Load(.CallerPath))
@@ -96,6 +99,12 @@ module Kernel
   module_function :require, :require_relative, :load, :autoload, :autoload?, :trace_var, :untrace_var
 end
 
+# What `require` would load. Does not say where core features come from.
+def ($:).resolve_feature_path(path)
+  found = Primitive.load_resolve(Primitive.to_path(path))
+  found && [found.end_with?(".rb") ? :rb : :so, found]
+end
+
 class LoadError
   attr_reader :path
 
@@ -154,6 +163,7 @@ module Library__
   end
 end
 Object.private_constant :Library__
+Object.autoload :RbConfig, "rbconfig"
 "##
 
 pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
@@ -161,6 +171,12 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
     let first = vm.arg(args, 0)
     match f {
         .Find => find_feature(mut vm, vm.bytes_of(me))?,
+        .Resolve => {
+            let path = vm.bytes_of(me)
+            if is_built_in(mut vm, path) { .Nil } else { vm.find_file_or_library(path)? }
+        },
+        .Prefix => vm.new_bytes(vm.prefix.clone()),
+        .Program => vm.new_bytes(vm.program_path.clone()),
         .FindToLoad => {
             let path = vm.bytes_of(me)
             let found = vm.find_in_load_path(path, false)?
@@ -220,7 +236,7 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let .Obj(class) = me else { return .Nil }
             let .Sym(name) = first else { return .Nil }
             let .Some(c) = vm.find_const(class, name, vm.arg(args, 1).truthy()) else { return .Nil }
-            if c.val is .Undef { vm.new_bytes(vm.symbols.name(c.autoload).to_vec()) } else { .Nil }
+            if c.val is .Undef && c.autoload != NONE { vm.new_bytes(vm.symbols.name(c.autoload).to_vec()) } else { .Nil }
         },
         .Traces => {
             let .Sym(name) = me else { return .Nil }
@@ -243,9 +259,6 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
 /// A file that `require` is in the middle of, and the thread that does it.
 pub struct Loading { pub path: Vec<u8>, pub thread: Val }
 
-/// Core features that other implementations load from a file.
-priv const BUILT_IN: [str; 7] = ["thread", "rational", "complex", "enumerator", "fiber", "set", "pathname"]
-
 priv fn is_file(path: [u8]) -> bool needs { Host } {
     match try Host.path_info(path, true) { .Ok(i) => i.mode & 0xf000 != 0x4000, .Err(_) => false }
 }
@@ -258,23 +271,33 @@ priv fn is_explicit(path: [u8]) -> bool {
 /// What `require` has to do: `nil` when there is no such file, `false` when it is loaded already, and
 /// otherwise the path to load.
 priv fn find_feature(mut vm: Vm, path: [u8]) -> Val needs { Host } fails { Unwind } {
-    let plain = if std.bytes.ends_with(path, b".rb") { path[0..path.len() - 3] } else { path }
-    for name in BUILT_IN { if std.bytes.eq(std.bytes.of_str(name), plain) { return .False } }
-    let features = vm.list_items(vm.get_global(vm.symbols.intern("$$\"")))
-    if !is_explicit(path) {
-        // A feature can be named there without its directory.
-        let full = plain.to_vec()
-        full.push_bytes(b".rb")
-        for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, full) { return .False } }
-    }
-    let found = vm.find_in_load_path(path, true)?
-    if found is .Nil {
-        let .Some(name) = find_library(path) else { return .Nil }
-        found = vm.new_str(library_file(name))
-    }
+    if is_built_in(mut vm, path) { return .False }
+    let found = vm.find_file_or_library(path)?
     let real = vm.bytes_of(found)
-    for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, real) { return .False } }
+    for v in vm.list_items(vm.get_global(vm.symbols.intern("$$\""))) { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, real) { return .False } }
     found
+}
+
+/// Whether `$LOADED_FEATURES` has a feature without its directory, as it has those of the core.
+priv fn is_built_in(mut vm: Vm, path: [u8]) -> bool needs { Host } {
+    if is_explicit(path) { return false }
+    let ending = if std.bytes.ends_with(path, b".rb") || std.bytes.ends_with(path, b".so") { 3u64 } else { 0 }
+    for v in vm.list_items(vm.get_global(vm.symbols.intern("$$\""))) {
+        let .String(s) = vm.heap.body(v) else { continue }
+        let name = vm.heap.strings[s].bytes.view_of()
+        if name.len() < path.len() || name.len() > path.len() + 3 { continue }
+        if std.bytes.eq(name, path) { return true }
+        if ending == 0 && name.len() == path.len() + 3 && std.bytes.starts_with(name, path) && (std.bytes.ends_with(name, b".rb") || std.bytes.ends_with(name, b".so")) { return true }
+    }
+    false
+}
+
+/// The path that `require` loads from, or `nil`. A library that comes with the interpreter counts as a file
+/// in its directory, but a real file comes first.
+priv fn Vm.find_file_or_library(mut vm: Vm, path: [u8]) -> Val needs { Host } fails { Unwind } {
+    let found = vm.find_in_load_path(path, true)?
+    if !(found is .Nil) { return found }
+    if vm.find_library(path) is .Some(name) { vm.new_bytes(vm.library_file(name)) } else { .Nil }
 }
 
 /// The full path of a file to load, or `nil`. With `ruby` the name can come without `.rb`.
@@ -312,7 +335,7 @@ priv fn run_file(mut vm: Vm, args: Args, path: [u8], around: Val) -> Val needs {
     let label = vm.symbols.intern("<top (required)>")
     let code = NONE
     for (name, text) in LIBRARY {
-        if std.bytes.eq(std.bytes.of_str(library_file(name)), path) {
+        if std.bytes.eq(vm.library_file(name), path) {
             vm.define_library(name)
             let parsed = vm.parse_source(text, ruby.syntax.ParseOptions { path: path.to_vec() })?
             vm.files.push(std.bytes.of_str("<internal:$name>"))
@@ -403,6 +426,7 @@ pub fn Vm.start_library(mut vm: Vm, name: str, with: [Val]) needs { Host } fails
 /// that.
 pub fn Vm.const_value(mut vm: Vm, module: u32, name: u32, c: Const) -> Val needs { Host } fails { Unwind } {
     if !(c.val is .Undef) { return c.val }
+    if c.autoload == NONE { return vm.toplevel_binding() }
     let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
     vm.root(path)
     vm.call(vm.library, vm.symbols.intern("autoload"), [.Obj(module), .Sym(name), path])?
@@ -411,7 +435,7 @@ pub fn Vm.const_value(mut vm: Vm, module: u32, name: u32, c: Const) -> Val needs
 /// Leaves out a constant whose file is being loaded right now: to that file it is not there yet.
 pub fn Vm.settled(mut vm: Vm, c: Option<Const>) -> Option<Const> needs { Host } fails { Unwind } {
     let .Some(found) = c else { return .None }
-    if !(found.val is .Undef) || vm.loading.is_empty() { return c }
+    if !(found.val is .Undef) || found.autoload == NONE || vm.loading.is_empty() { return c }
     let path = vm.find_in_load_path(vm.symbols.name(found.autoload).to_vec(), true)?
     if path is .Nil { return c }
     let full = vm.bytes_of(path)
@@ -425,6 +449,7 @@ pub fn Vm.const_to_open(mut vm: Vm, module: u32, name: u32) -> Option<Const> nee
     let found = vm.settled(vm.own_const(module, name))?
     let .Some(c) = found else { return .None }
     if !(c.val is .Undef) { return found }
+    if c.autoload == NONE { return .Some(Const { val: vm.toplevel_binding(), ..c }) }
     let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
     vm.root(path)
     let _ = vm.call(vm.library, vm.symbols.intern("load_constant"), [.Obj(module), .Sym(name), path])?

@@ -4,7 +4,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum BindingFn { Make, OfProc, Eval, Receiver, Names, Get, Set, IsDefined, Location }
+pub enum BindingFn { Make, OfProc, Eval, Receiver, Names, Get, Set, IsDefined, Location, Implicit, GetImplicit, IsImplicit }
 
 pub fn BindingFn.define(mut vm: Vm) {
     let c = Cls.BINDING
@@ -16,10 +16,18 @@ pub fn BindingFn.define(mut vm: Vm) {
     vm.def(c, "local_variable_get", .Binding(.Get), 1, 1)
     vm.def(c, "local_variable_set", .Binding(.Set), 2, 2)
     vm.def(c, "local_variable_defined?", .Binding(.IsDefined), 1, 1)
+    vm.def(c, "implicit_parameters", .Binding(.Implicit), 0, 0)
+    vm.def(c, "implicit_parameter_get", .Binding(.GetImplicit), 1, 1)
+    vm.def(c, "implicit_parameter_defined?", .Binding(.IsImplicit), 1, 1)
     vm.def(c, "source_location", .Binding(.Location), 0, 0)
 }
 
-pub const BINDING_RUBY: str = ""
+pub const BINDING_RUBY: str = r##"
+class Binding
+  def dup = super
+  def clone = super
+end
+"##
 
 /// A `Binding` of a scope.
 pub fn Vm.new_binding(mut vm: Vm, place: EvalPlace, file: u32, line: u32) -> Val {
@@ -78,6 +86,7 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
             let text = vm.symbols.text(name)
             let on = std.text.from_utf8_lossy(vm.any_to_s(me))
             if !is_local_name(text) { fail vm.name_error(Cls.NAME_ERROR, "wrong local variable name '$text' for $on", name, me) }
+            if vm.is_numbered(name) { fail vm.name_error(Cls.NAME_ERROR, "numbered parameter '$text' is not a local variable", name, me) }
             let env = vm.binding_place(me)?.env
             let found = vm.find_variable(env, name)
             match f {
@@ -94,6 +103,23 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
                     v
                 },
             }
+        },
+        .Implicit => {
+            let names: Vec<Val> = []
+            for (name, _) in vm.implicit_parameters(vm.binding_place(me)?.env) { names.push(.Sym(name)) }
+            vm.new_array(names)
+        },
+        .GetImplicit | .IsImplicit => {
+            let name = vm.to_name(first)?
+            let text = vm.symbols.text(name)
+            if !vm.is_numbered(name) && text != "it" { fail vm.name_error(Cls.NAME_ERROR, "'$text' is not an implicit parameter", name, me) }
+            let env = vm.binding_place(me)?.env
+            for (known, slot) in vm.implicit_parameters(env) {
+                if known == name { return if f is .IsImplicit { .True } else { vm.heap.envs[vm.env_index(env)].vals[slot].or_nil() } }
+            }
+            if f is .IsImplicit { return .False }
+            let on = std.text.from_utf8_lossy(vm.any_to_s(me))
+            fail vm.name_error(Cls.NAME_ERROR, "implicit parameter '$text' is not defined for $on", name, me)
         },
         .Location => {
             let file = vm.ivar_get(me, vm.symbols.intern("file"))

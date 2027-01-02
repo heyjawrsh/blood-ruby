@@ -3,9 +3,9 @@
 namespace ruby.vm
 
 /// Names without `.rb`, and the code. It is compiled like the prelude, so `Primitive` works.
-pub const LIBRARY: [(str, str); 6] = [
+pub const LIBRARY: [(str, str); 7] = [
     ("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY), ("tmpdir", TMPDIR_RUBY), ("tempfile", TEMPFILE_RUBY), ("weakref", WEAKREF_RUBY),
-    ("stringio", STRING_IO_RUBY),
+    ("stringio", STRING_IO_RUBY), ("rbconfig", RBCONFIG_RUBY),
 ]
 
 /// Defines the natives of a library that has some, before its Ruby part runs. In CRuby those are
@@ -14,17 +14,75 @@ pub fn Vm.define_library(mut vm: Vm, name: str) { if name == "stringio" { String
 
 priv fn is_native_library(name: str) -> bool { name == "stringio" }
 
-/// What `$LOADED_FEATURES` has for a library.
-pub fn library_file(name: str) -> str { if is_native_library(name) { "$name.bundle" } else { "$name.rb" } }
+/// Where a library would be if it were a file. This is what `$LOADED_FEATURES` has for it.
+pub fn Vm.library_file(vm: Vm, name: str) -> Vec<u8> {
+    let out = vm.prefix.clone()
+    out.push_str("/lib/ruby/4.1.0/")
+    if is_native_library(name) || name == "rbconfig" { out.push_str("arm64-darwin25/") }
+    out.push_str(name)
+    out.push_str(if is_native_library(name) { ".bundle" } else { ".rb" })
+    out
+}
 
 /// The library that `require path` means, by name.
-pub fn find_library(path: [u8]) -> Option<str> {
+pub fn Vm.find_library(vm: Vm, path: [u8]) -> Option<str> {
     for (name, _) in LIBRARY {
+        if std.bytes.eq(vm.library_file(name), path) { return .Some(name.clone()) }
         let endings: [str; 3] = if is_native_library(name) { ["", ".so", ".bundle"] } else { ["", ".rb", ".rb"] }
         for ending in endings { if std.bytes.eq(std.bytes.of_str("$name$ending"), path) { return .Some(name.clone()) } }
     }
     .None
 }
+
+priv const RBCONFIG_RUBY: str = r##"
+module RbConfig
+  TOPDIR = Primitive.load_prefix(nil).freeze
+  DESTDIR = ""
+  CONFIG = {
+    "DESTDIR" => DESTDIR, "MAJOR" => "4", "MINOR" => "1", "TEENY" => "0", "PATCHLEVEL" => "0",
+    "prefix" => TOPDIR.dup, "exec_prefix" => "$(prefix)", "bindir" => File.dirname(Primitive.load_program(nil)), "libdir" => "$(exec_prefix)/lib",
+    "ruby_install_name" => File.basename(Primitive.load_program(nil)), "RUBY_INSTALL_NAME" => "$(ruby_install_name)",
+    "RUBY_BASE_NAME" => "ruby", "RUBY_SO_NAME" => "", "RUBY_API_VERSION" => "$(MAJOR).$(MINOR)", "RUBY_PROGRAM_VERSION" => "4.1.0",
+    "ruby_version" => "4.1.0", "arch" => RUBY_PLATFORM.dup, "sitearch" => "$(arch)", "EXEEXT" => "", "OBJEXT" => "o", "DLEXT" => "bundle",
+    "SOEXT" => "dylib", "LIBEXT" => "a", "PATH_SEPARATOR" => ":", "SHELL" => "/bin/sh", "ENABLE_SHARED" => "no",
+    # What others load from a `.bundle` is part of the program.
+    "EXTSTATIC" => "static",
+    "host" => "arm64-apple-darwin25", "host_cpu" => "arm64", "host_vendor" => "apple", "host_os" => "darwin25",
+    "target" => "arm64-apple-darwin25", "target_cpu" => "arm64", "target_vendor" => "apple", "target_os" => "darwin25",
+    "build" => "arm64-apple-darwin25", "build_cpu" => "arm64", "build_vendor" => "apple", "build_os" => "darwin25",
+    "rubylibprefix" => "$(libdir)/$(RUBY_BASE_NAME)", "rubylibdir" => "$(rubylibprefix)/$(ruby_version)", "rubyarchdir" => "$(rubylibdir)/$(arch)",
+    "sitedir" => "$(rubylibprefix)/site_ruby", "sitelibdir" => "$(sitedir)/$(ruby_version)", "sitearchdir" => "$(sitelibdir)/$(sitearch)",
+    "vendordir" => "$(rubylibprefix)/vendor_ruby", "vendorlibdir" => "$(vendordir)/$(ruby_version)", "vendorarchdir" => "$(vendorlibdir)/$(sitearch)",
+    "topdir" => "$(rubyarchdir)", "datarootdir" => "$(prefix)/share", "datadir" => "$(datarootdir)", "mandir" => "$(datarootdir)/man",
+    "sysconfdir" => "$(prefix)/etc", "localstatedir" => "$(prefix)/var"
+  }
+  MAKEFILE_CONFIG = {}
+  CONFIG.each { |name, value| MAKEFILE_CONFIG[name] = value.dup }
+
+  def self.expand(value, config = CONFIG)
+    text = value.gsub(/\$\$|\$\(([^()]+)\)|\$\{([^{}]+)\}/) do |found|
+      name = $1 || $2
+      next "$" unless name
+      known = config[name]
+      next found unless known
+      config[name] = false
+      config[name] = expand(known, config)
+    end
+    value.replace(text)
+  end
+
+  CONFIG.each_value { |value| expand(value) }
+
+  def self.ruby = File.join(CONFIG["bindir"], CONFIG["ruby_install_name"] + CONFIG["EXEEXT"])
+  def self.fire_update!(name, value, config = MAKEFILE_CONFIG, expanded = CONFIG)
+    return nil if config[name] == value
+    config[name] = value
+    expanded.each_key { |key| expanded[key] = config[key].dup if config[key] }
+    expanded.each_value { |text| expand(text, expanded) }
+    expanded.keys
+  end
+end
+"##
 
 priv const MONITOR_RUBY: str = r##"
 class Monitor
