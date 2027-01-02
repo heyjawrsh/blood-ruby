@@ -142,6 +142,7 @@ priv fn Vm.set_globals(mut vm: Vm, options: Options) needs { Host } {
     let stdin = vm.new_file(Cls.IO, RFile { fd: 0, made: true, reads: true, path: b"<STDIN>", waits: true, keep: true })
     let stdout = vm.new_file(Cls.IO, RFile { fd: 1, made: true, writes: true, path: b"<STDOUT>", keep: true })
     let stderr = vm.new_file(Cls.IO, RFile { fd: 2, made: true, writes: true, path: b"<STDERR>", sync: true, keep: true })
+    for io in [stdin, stdout, stderr] { if vm.heap.body(io) is .File(f) { vm.set_default_encodings(f) } }
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDIN"), stdin)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDOUT"), stdout)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("STDERR"), stderr)

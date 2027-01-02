@@ -217,7 +217,12 @@ priv enum Transcoded {
 /// goes to the default internal encoding.
 priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: ConvertOptions) -> Transcoded needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(v) else { return .Same }
-    let own = vm.heap.strings[s].encoding
+    vm.transcode_text(vm.heap.strings[s].bytes.clone(), vm.heap.strings[s].encoding, to, from, options, .Some(s))?
+}
+
+/// The same for text that is not a string. `watched` is the place of the string that must not change meanwhile.
+priv fn Vm.transcode_text(mut vm: Vm, move given: Vec<u8>, own: ruby.text.Encoding, to: Option<Val>, from: Val, options: ConvertOptions, watched: Option<u32>) -> Transcoded needs { Host } fails { Unwind } {
+    let text = given
     let flags = options.flags
     let scrubs = flags & ruby.text.ECONV_INVALID_MASK != 0
     let target: (Option<ruby.text.Encoding>, str) = (.None, "")
@@ -230,7 +235,6 @@ priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: Co
     let source: (Option<ruby.text.Encoding>, str) = if from is .Nil { (.Some(own), own.name().clone()) } else { vm.encoding_or_name(from)? }
     let (destination, to_name) = target
     let (origin, from_name) = source
-    let text = vm.heap.strings[s].bytes.clone()
     let same_name = ruby.text.same_ignoring_case(std.bytes.of_str(from_name), std.bytes.of_str(to_name))
     let decorates = false
     if flags & ruby.text.ECONV_DECORATORS == 0 {
@@ -247,7 +251,7 @@ priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: Co
     } else {
         if origin is .Some(a) && destination is .Some(b) && !a.is_ascii_compatible() && !b.is_ascii_compatible() {
             let first = ConvertOptions { flags: flags & ruby.text.ECONV_HANDLER_MASK, replacement: options.replacement, fallback: options.fallback }
-            if vm.transcode(v, .Some(vm.encoding_val(.Utf8)), vm.encoding_val(a), first)? is .Made(bytes, _) { text = bytes }
+            if vm.transcode_text(text.clone(), own, .Some(vm.encoding_val(.Utf8)), vm.encoding_val(a), first, .None)? is .Made(bytes, _) { text = bytes }
             from_name = "UTF-8"
             same_name = b is .Utf8
         }
@@ -267,13 +271,21 @@ priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: Co
         if outcome != .UndefinedConversion || options.fallback is .Nil { fail vm.conversion_error(c) }
         let char = vm.heap.new_string(Cls.STRING, RString { bytes: c.error.bytes.clone(), encoding: ruby.text.Encoding.named(std.bytes.of_str(c.error.from)) ?? .Binary })
         let callable = vm.is_a(options.fallback, Cls.PROC) || vm.is_a(options.fallback, Cls.METHOD)
-        let given = vm.call(options.fallback, if callable { Id.CALL } else { Id.AREF }, [char])?
-        if !(given is .Nil) { given = vm.to_str(given)? }
-        if from_name == source.1 && !std.bytes.eq(vm.heap.strings[s].bytes, text) { fail vm.raise(Cls.RUNTIME_ERROR, "string modified") }
-        let .String(g) = vm.heap.body(given) else { fail vm.conversion_error(c) }
+        let answer = vm.call(options.fallback, if callable { Id.CALL } else { Id.AREF }, [char])?
+        if !(answer is .Nil) { answer = vm.to_str(answer)? }
+        if watched is .Some(s) && from_name == source.1 && !std.bytes.eq(vm.heap.strings[s].bytes, text) { fail vm.raise(Cls.RUNTIME_ERROR, "string modified") }
+        let .String(g) = vm.heap.body(answer) else { fail vm.conversion_error(c) }
         if !c.insert(vm.heap.strings[g].bytes, vm.heap.strings[g].encoding.name()) { fail vm.raise(Cls.ARGUMENT_ERROR, "too big fallback string") }
     }
     .Made(out, destination ?? if decorates { origin ?? .Binary } else { .Binary })
+}
+
+/// Text for a file that is in another encoding.
+pub fn Vm.converted_text(mut vm: Vm, move text: Vec<u8>, encoding: ruby.text.Encoding, to: ruby.text.Encoding, options: ConvertOptions) -> Vec<u8> needs { Host } fails { Unwind } {
+    match move vm.transcode_text(text.clone(), encoding, .Some(vm.encoding_val(to)), .Nil, options, .None)? {
+        .Made(bytes, _) => bytes,
+        .Same | .Retagged(_) => text,
+    }
 }
 
 /// A text without the bytes that are no characters of its encoding, as `String#scrub` gives it.

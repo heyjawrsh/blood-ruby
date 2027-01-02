@@ -377,7 +377,7 @@ module Kernel
   end
 
   def `(command)
-    read, write = IO.pipe
+    read, write = IO.pipe(Encoding.default_external, "-")
     pid = Process.__send__(:__start, [Primitive.to_string(command)], { out: write.fileno })
     write.close
     text = read.read
@@ -399,9 +399,14 @@ class IO
       options = command[-1].merge(options)
       command = command[0..-2]
     end
+    text = options.slice(:encoding, :external_encoding, :internal_encoding, :textmode, :binmode, :invalid, :undef, :replace, :xml, :newline, :universal_newline, :crlf_newline, :cr_newline, :lf_newline)
+    options = options.except(*text.keys)
     mode = mode.to_s
-    reads = mode.start_with?("r") || mode.include?("+")
-    writes = !mode.start_with?("r") || mode.include?("+")
+    plain, _, names = mode.partition(":")
+    names = names.empty? ? "" : ":#{names}"
+    binary = plain.include?("b") ? "b" : ""
+    reads = plain.start_with?("r") || plain.include?("+")
+    writes = !plain.start_with?("r") || plain.include?("+")
     from_child = Primitive.io_pipe(nil) if reads
     to_child = Primitive.io_pipe(nil) if writes
     files = {}
@@ -428,7 +433,7 @@ class IO
     end
     Primitive.process_close(to_child[0]) if writes
     Primitive.process_close(from_child[1]) if reads
-    io = reads ? new(from_child[0], mode.include?("b") ? "rb" : "r") : new(to_child[1], "w")
+    io = reads ? new(from_child[0], "r#{binary}#{names}", **text) : new(to_child[1], "w#{binary}#{names}", **text)
     io.sync = true if writes
     Primitive.io_set_child(io, pid, reads && writes ? to_child[1] : nil)
     return io unless block_given?
@@ -582,7 +587,7 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
                     .Err(e) => if e.code != 4 { break },
                 }
             }
-            vm.new_bytes(out)
+            vm.new_external(out)
         },
         .SetSignals => .Nil,
     }

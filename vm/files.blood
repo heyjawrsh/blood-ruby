@@ -15,9 +15,11 @@ pub struct RFile {
     /// `initialize` has run.
     pub made: bool = false
     pub path: Vec<u8> = []
-    /// `external_encoding`, and `internal_encoding` when text is converted on its way.
-    pub encoding: ruby.text.Encoding = .Utf8
-    pub internal: Option<ruby.text.Encoding> = .None
+    /// The encodings of text, and what converts it. See file_text.blood.
+    pub text: FileText = FileText {}
+    pub converters: FileConverters = FileConverters {}
+    /// A byte order mark at the beginning counts.
+    pub marked: bool = false
     pub binary: bool = false
     /// What was read and not given out yet starts at `at`.
     pub input: Vec<u8> = []
@@ -110,6 +112,9 @@ pub fn Vm.drop_input(mut vm: Vm, f: u32) needs { Host } {
     if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { OsError { .. } => return } }
     vm.heap.files[f].input.clear()
     vm.heap.files[f].at = 0
+    vm.heap.files[f].converters.reader = .None
+    vm.heap.files[f].converters.chars.clear()
+    vm.heap.files[f].converters.at = 0
 }
 
 /// Waits until a descriptor can be read from or written to. Signals are dealt with meanwhile. The native
@@ -214,10 +219,12 @@ pub fn Vm.read_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: i64) 
             // A character is not cut in two.
             let size = limit.to_u64()
             let extra: u64 = 0
-            while extra < 4 && vm.heap.files[f].encoding is .Utf8 {
+            let encoding = vm.read_encoding(f)
+            while extra < 16 {
+                let line = vm.heap.files[f].input.view_of()[vm.heap.files[f].at..vm.heap.files[f].at + size]
+                let start = ruby.text.char_head(line, 0, size - 1, encoding)
+                if !(ruby.text.char_length(line, start, encoding) is .Missing(_)) { break }
                 if vm.input_ready(f) <= size && !vm.fill_file(f)? { break }
-                let next = vm.heap.files[f].input[vm.heap.files[f].at + size]
-                if next & 0xc0 != 0x80 { break }
                 size += 1
                 extra += 1
             }
@@ -362,6 +369,7 @@ priv fn Vm.push_out(mut vm: Vm, fd: i32, bytes: [u8]) -> Option<OsError> needs {
 
 /// Closes both ends. The buffer is written first.
 pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
+    let ended = try vm.end_writer(f)
     let flushed = try vm.flush_file(f)
     if flushed is .Err(.Wait) { fail .Wait }
     vm.heap.files[f].output.clear()
@@ -374,6 +382,7 @@ pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     vm.heap.files[f].at = 0
     if write_fd >= 0 && write_fd != fd { ignore(try Host.close_file(write_fd)) }
     if fd >= 0 { ignore(try Host.close_file(fd)) }
+    ended?
     flushed?
 }
 
@@ -398,6 +407,7 @@ pub fn Vm.close_lost(mut vm: Vm) needs { Host } {
 pub fn Vm.flush_all(mut vm: Vm) needs { Host } {
     vm.flush()
     for i in 0..vm.heap.files.len() {
+        if vm.heap.files[i].target() >= 0 && (try vm.end_writer(i.to_u32())) is .Err(_) { vm.heap.files[i].converters.writer = .None }
         if vm.heap.files[i].target() >= 0 && !vm.heap.files[i].output.is_empty() {
             // The program is over: nobody is left to tell.
             let _ = vm.flush_file(i.to_u32()) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => {
@@ -420,8 +430,17 @@ pub const FILE_EXCLUSIVE: i32 = 0x800
 pub const FILE_PRIVATE: i32 = 0x100_0000
 
 /// How to open a file: what `"r+b:utf-8"` and the keywords say.
-@derive(Copy)
-pub struct OpenMode { pub flags: i32 = 0, pub binary: bool = false, pub encoding: Option<ruby.text.Encoding> = .None }
+pub struct OpenMode {
+    pub flags: i32 = 0
+    pub binary: bool = false
+    /// `t`
+    pub newlines: bool = false
+    /// What comes after the colon.
+    pub names: Option<Vec<u8>> = .None
+    pub text: FileText = FileText {}
+    /// The file can begin with a byte order mark.
+    pub marked: bool = false
+}
 
 /// Reads a mode, a string or a number.
 pub fn Vm.open_mode(mut vm: Vm, v: Val) -> OpenMode needs { Host } fails { Unwind } {
@@ -438,43 +457,31 @@ pub fn Vm.open_mode(mut vm: Vm, v: Val) -> OpenMode needs { Host } fails { Unwin
             'a' if i == 0 => mode.flags = WRITE_ONLY | FILE_CREATE | FILE_APPEND,
             '+' if i > 0 => mode.flags = (mode.flags & ~WRITE_ONLY) | READ_WRITE,
             'b' if i > 0 => mode.binary = true,
-            't' if i > 0 => {},
+            't' if i > 0 => mode.newlines = true,
             'x' if i > 0 && whole[0] == 'w' => mode.flags |= FILE_EXCLUSIVE,
             _ => bad = true,
         }
     }
-    if end == 0 { bad = true }
+    if end == 0 || mode.newlines && mode.binary { bad = true }
     if bad {
         let text = std.text.from_utf8_lossy(whole)
         fail vm.raise(Cls.ARGUMENT_ERROR, "invalid access mode $text")
     }
-    if end < whole.len() { mode.encoding = file_encoding(whole[end + 1..]) }
+    if end < whole.len() { mode.names = .Some(whole.view_of()[end + 1..].to_vec()) }
     mode
 }
 
-/// The encoding that text from a file gets, by the name after the colon of a mode. The second name, to
-/// convert to, does not count here.
-pub fn file_encoding(name: [u8]) -> Option<ruby.text.Encoding> {
-    let end = find_bytes(name, b":", 0) ?? name.len()
-    let small: Vec<u8> = []
-    for b in name[0..end] { small.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
-    match std.text.from_utf8_lossy(small) {
-        "utf-8" | "bom|utf-8" => .Some(.Utf8),
-        "us-ascii" | "ascii" => .Some(.UsAscii),
-        "ascii-8bit" | "binary" => .Some(.Binary),
-        _ => .None,
-    }
-}
-
 /// Fills in a file object for a descriptor opened with `mode`.
-pub fn Vm.set_up_file(mut vm: Vm, f: u32, fd: i32, mode: OpenMode, path: [u8]) needs { Host } {
+pub fn Vm.set_up_file(mut vm: Vm, f: u32, fd: i32, move mode: OpenMode, path: [u8]) needs { Host } {
     let access = mode.flags & 3
     vm.heap.files[f].fd = fd
     vm.heap.files[f].made = true
     vm.heap.files[f].reads = access != WRITE_ONLY
     vm.heap.files[f].writes = access != 0
     vm.heap.files[f].binary = mode.binary
-    vm.heap.files[f].encoding = mode.encoding ?? (if mode.binary { .Binary } else { .Utf8 })
+    vm.heap.files[f].marked = mode.marked
+    vm.heap.files[f].text = mode.text
+    vm.heap.files[f].converters = FileConverters {}
     vm.heap.files[f].path = path.to_vec()
     vm.heap.files[f].waits = match try Host.file_info(fd) { .Ok(i) => i.mode & 0xf000 != 0x8000, .Err(_) => true }
 }

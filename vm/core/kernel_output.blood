@@ -113,40 +113,42 @@ pub fn KernelOutputFn.run(f: KernelOutputFn, mut vm: Vm, args: Args) -> Val need
         .Print => {
             let list = vm.args_from(args, 0)
             if list.is_empty() { list.push(vm.get_global(Id.LAST_LINE)) }
-            let out: Vec<u8> = []
+            let out = OutText {}
             vm.print_text(list, mut out)?
-            vm.write_to(Id.STDOUT, out)?
+            vm.write_text(Id.STDOUT, out)?
             .Nil
         },
         .Puts => {
-            let out: Vec<u8> = []
-            if args.count == 0 { out.push('\n') }
+            let out = OutText {}
+            if args.count == 0 { out.push(b"\n", .UsAscii) }
             for v in vm.args_from(args, 0) { put_line(mut vm, v, mut out)? }
-            vm.write_to(Id.STDOUT, out)?
+            vm.write_text(Id.STDOUT, out)?
             .Nil
         },
         .P => {
             for v in vm.args_from(args, 0) {
                 let text = vm.inspect(v)?
                 text.push('\n')
-                vm.write_to(Id.STDOUT, text)?
+                let out = OutText {}
+                out.push(text, vm.shown)
+                vm.write_text(Id.STDOUT, out)?
             }
             match args.count { 0 => .Nil, 1 => first, _ => vm.new_array(vm.args_from(args, 0)) }
         },
         .Warn => {
-            let out: Vec<u8> = []
+            let out = OutText {}
             for v in vm.list_items(vm.recv(args)) { put_line(mut vm, v, mut out)? }
-            vm.new_bytes(out)
+            vm.heap.new_string(Cls.STRING, RString { encoding: out.encoding(), bytes: out.bytes })
         },
     }
 }
 
 /// Adds the lines `puts v` prints.
-pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unwind } {
+pub fn put_line(mut vm: Vm, v: Val, mut out: OutText) needs { Host } fails { Unwind } {
     let list = if vm.heap.body(v) is .String(_) { Val.Undef } else { vm.array_or_undef(v)? }
     if vm.heap.body(list) is .Array(a) {
         if !vm.start_visit(list, list)? {
-            out.push_str("[...]\n")
+            out.push(b"[...]\n", .UsAscii)
             return
         }
         vm.root(list)
@@ -162,18 +164,27 @@ pub fn put_line(mut vm: Vm, v: Val, mut out: Vec<u8>) needs { Host } fails { Unw
         return
     }
     let s = vm.to_s(v)?
-    let bytes = vm.bytes_of(s)
-    out.push_bytes(bytes)
-    if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { out.push('\n') }
+    out.cut()
+    vm.push_text(mut out, s)
+    let .String(at) = vm.heap.body(s) else { return }
+    if !std.bytes.ends_with(vm.heap.strings[at].bytes, b"\n") { out.push(b"\n", vm.heap.strings[at].encoding) }
 }
 
 /// Writes to the object in `$stdout` or `$stderr`.
 pub fn Vm.write_to(mut vm: Vm, name: u32, bytes: [u8]) needs { Host } fails { Unwind } {
+    let out = OutText {}
+    out.push(bytes, .Utf8)
+    vm.write_text(name, out)?
+}
+
+pub fn Vm.write_text(mut vm: Vm, name: u32, move text: OutText) needs { Host } fails { Unwind } {
     let io = vm.get_global(name)
     if io is .Obj(id) && vm.heap.slots[id].class == Cls.IO && vm.is_native(Cls.IO, Id.WRITE) {
-        vm.write_bytes(vm.file_to_write(io)?, bytes)?
+        let f = vm.file_to_write(io)?
+        let bytes = vm.convert_output(f, text)?
+        vm.write_bytes(f, bytes)?
         return
     }
-    let s = vm.new_bytes(bytes.to_vec())
+    let s = vm.heap.new_string(Cls.STRING, RString { encoding: text.encoding(), bytes: text.bytes })
     let _ = vm.call(io, Id.WRITE, [s])?
 }

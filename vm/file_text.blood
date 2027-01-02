@@ -1,0 +1,579 @@
+/// Text in files: the encoding it has outside and inside the program, and how it is converted on the way.
+/// The rules are those of CRuby's io.c.
+namespace ruby.vm
+
+/// What a file does with text, from its mode, its options and `set_encoding`.
+pub struct FileText {
+    /// The encoding of what reading gives. Without one it is the default external encoding of the moment.
+    pub encoding: Option<ruby.text.Encoding> = .None
+    /// The encoding in the file, when that is another one.
+    pub outside: Option<ruby.text.Encoding> = .None
+    /// `ECONV_*` bits: what goes with text that cannot be converted, and the kind of newlines.
+    pub flags: u32 = 0
+    /// What `replace:` says, with its encoding.
+    pub replacement: Option<(Vec<u8>, ruby.text.Encoding)> = .None
+    /// Newlines are converted.
+    pub newlines: bool = false
+}
+
+/// The same for a file that is open, with its converters.
+pub struct FileConverters {
+    pub reader: Option<ruby.text.Converter> = .None
+    /// What the reader has made and nobody has taken yet, from `at` on.
+    pub chars: Vec<u8> = []
+    pub at: u64 = 0
+    pub writer: Option<ruby.text.Converter> = .None
+    pub writer_made: bool = false
+    /// What text is converted to before the writer gets it, and how.
+    pub first: Option<ruby.text.Encoding> = .None
+    pub first_flags: u32 = 0
+}
+
+/// Text to write, in pieces that can have different encodings.
+pub struct OutText { pub bytes: Vec<u8> = [], priv parts: Vec<(ruby.text.Encoding, u64)> = [], priv fresh: bool = false, pub parted: bool = false }
+
+@inline
+pub fn OutText.push(mut t: OutText, bytes: [u8], encoding: ruby.text.Encoding) {
+    if t.fresh || t.parts.is_empty() || t.parts[t.parts.len() - 1].0 != encoding { t.parts.push((encoding, t.bytes.len())) }
+    t.fresh = false
+    t.bytes.push_bytes(bytes)
+}
+
+/// What comes next is written for itself: when it cannot be converted, everything before it still counts.
+@inline
+pub fn OutText.cut(mut t: OutText) {
+    t.fresh = true
+    t.parted = true
+}
+
+/// Adds a string.
+pub fn Vm.push_text(vm: Vm, mut t: OutText, v: Val) {
+    if vm.heap.body(v) is .String(s) { t.push(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
+}
+
+/// The encoding of the whole, if it has one.
+pub fn OutText.encoding(t: OutText) -> ruby.text.Encoding {
+    if t.parts.is_empty() { return .Utf8 }
+    let encoding = t.parts[0].0
+    for (other, _) in t.parts { if other != encoding { return .Utf8 } }
+    encoding
+}
+
+/// The internal encoding that someone asks for.
+@derive(Copy)
+priv enum Inside {
+    /// `Encoding.default_internal`
+    Default
+    /// `-` or nil: no conversion.
+    None
+    Given(ruby.text.Encoding)
+}
+
+/// Sets both encodings, the default ones where none are given. `marked` is for a file that can begin with a
+/// byte order mark.
+priv fn Vm.set_file_encodings(vm: Vm, mut t: FileText, external: Option<ruby.text.Encoding>, internal: Inside, marked: bool) {
+    let outside = external ?? vm.external
+    let inside: Option<ruby.text.Encoding> = match internal {
+        .Default => vm.internal,
+        .None => .None,
+        .Given(e) => .Some(e),
+    }
+    if outside is .Binary { inside = .None }
+    if inside is .Some(e) && (marked || e != outside) {
+        t.encoding = inside
+        t.outside = .Some(outside)
+        return
+    }
+    t.encoding = if external is .None && inside is .None { .None } else { .Some(outside) }
+    t.outside = .None
+}
+
+/// Gives a file the encodings of one that is opened without any.
+pub fn Vm.set_default_encodings(mut vm: Vm, f: u32) {
+    let t = FileText {}
+    vm.set_file_encodings(mut t, .None, .Default, false)
+    vm.heap.files[f].text = t
+}
+
+/// Reads the encodings in a mode or an option: `name`, `external:internal` or `external:-`.
+priv fn Vm.read_file_encodings(mut vm: Vm, mut t: FileText, names: [u8], mut marked: bool) needs { Host } {
+    let end = names.len()
+    let split = end
+    while split > 0 && names[split - 1] != ':' { split -= 1 }
+    let first = if split == 0 { names.to_vec() } else { names[0..split - 1].to_vec() }
+    if first.len() > 4 && ruby.text.same_ignoring_case(first.view_of()[0..4], b"bom|") {
+        first = first.view_of()[4..].to_vec()
+        marked = true
+    }
+    if marked && !(first.len() >= 4 && ruby.text.same_ignoring_case(first.view_of()[0..4], b"utf-")) {
+        let whole = std.text.from_utf8_lossy(names[names.len() - std.num.min(names.len(), first.len() + if split == 0 { 0 } else { names.len() - split + 1 })..])
+        vm.warn("BOM with non-UTF encoding $whole is nonsense")
+        marked = false
+    }
+    let external = vm.encoding_named(first) ?? .None
+    if external is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(first)} ignored") }
+    let internal = Inside.Default
+    if split > 0 {
+        let second = names[split..].to_vec()
+        if std.bytes.eq(second, b"-") { internal = .None } else if vm.encoding_named(second) is .Some(.Some(e)) {
+            internal = if !marked && external is .Some(x) && x == e { .None } else { .Given(e) }
+        } else { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(second)} ignored") }
+    }
+    vm.set_file_encodings(mut t, external, internal, marked)
+}
+
+/// The encodings in the options `encoding`, `external_encoding` and `internal_encoding`. Whether there were any.
+priv fn Vm.encodings_option(mut vm: Vm, mut t: FileText, options: Val, mut marked: bool) -> bool needs { Host } fails { Unwind } {
+    let both = vm.symbol_key(options, vm.symbols.intern("encoding")).or_nil()
+    let external = vm.symbol_key(options, vm.symbols.intern("external_encoding"))
+    let internal = vm.symbol_key(options, vm.symbols.intern("internal_encoding"))
+    if external is .Nil { external = .Undef }
+    if !(external is .Undef && internal is .Undef) && !(both is .Nil) {
+        let name = vm.to_s(both)?
+        if vm.heap.body(both) is .String(s) && vm.encoding_named(vm.heap.strings[s].bytes) is .Some(.Some(e)) { name = vm.to_s(vm.encoding_val(e))? }
+        let which = if external is .Undef { "internal" } else { "external" }
+        vm.warn("Ignoring encoding parameter '${std.text.from_utf8_lossy(vm.bytes_of(name))}': ${which}_encoding is used")
+        both = .Nil
+    }
+    if !(both is .Nil) {
+        let text = vm.string_or_undef(both)?
+        if text is .Undef { vm.set_file_encodings(mut t, .Some(vm.to_encoding(both)?), .Default, false) } else { vm.read_file_encodings(mut t, vm.bytes_of(text), mut marked) }
+        return true
+    }
+    if external is .Undef && internal is .Undef { return false }
+    let outside: Option<ruby.text.Encoding> = if external is .Undef { .None } else { .Some(vm.to_encoding(external)?) }
+    let inside = Inside.Default
+    if internal is .Nil { inside = .None } else if !(internal is .Undef) {
+        let text = vm.string_or_undef(internal)?
+        if !(text is .Undef) && std.bytes.eq(vm.bytes_of(text), b"-") { inside = .None } else {
+            let e = vm.to_encoding(internal)?
+            inside = if outside is .Some(x) && x == e { .None } else { .Given(e) }
+        }
+    }
+    vm.set_file_encodings(mut t, outside, inside, false)
+    true
+}
+
+/// Takes the options for conversion out of a hash.
+priv fn Vm.text_options(mut vm: Vm, mut t: FileText, options: Val) needs { Host } fails { Unwind } {
+    let read = vm.convert_options(options, t.flags)?
+    t.flags = read.flags
+    t.replacement = .None
+    if vm.heap.body(read.replacement) is .String(s) { t.replacement = .Some((vm.heap.strings[s].bytes.clone(), vm.heap.strings[s].encoding)) }
+}
+
+/// Raises for what does not go together, and decides about newlines.
+priv fn Vm.check_file_text(mut vm: Vm, mut t: FileText, reads: bool, binary: bool) fails { Unwind } {
+    if reads && t.outside is .None && !binary && !(t.encoding ?? vm.external).is_ascii_compatible() {
+        fail vm.raise(Cls.ARGUMENT_ERROR, "ASCII incompatible encoding needs binmode")
+    }
+    let newlines = t.flags & ruby.text.ECONV_NEWLINE_MASK != 0
+    if binary && newlines { fail vm.raise(Cls.ARGUMENT_ERROR, "newline decorator with binary mode") }
+    t.newlines = !binary && newlines
+}
+
+/// The mode among the arguments, at `from`, or in the keywords, with everything they say about text. CRuby's
+/// `rb_io_extract_modeenc`.
+pub fn Vm.file_mode(mut vm: Vm, args: Args, from: u32) -> OpenMode needs { Host } fails { Unwind } {
+    let options = vm.keywords(args)
+    let given: Val = if from < args.count { vm.arg(args, from) } else { .Nil }
+    let named = vm.named_or(args, "mode").or_nil()
+    if !(given is .Nil) && !(named is .Nil) { fail vm.raise(Cls.ARGUMENT_ERROR, "mode specified twice") }
+    let mode = vm.open_mode(if given is .Nil { named } else { given })?
+    let has_encoding = mode.names is .Some(_)
+    let flags = vm.named_or(args, "flags").or_nil()
+    if !(flags is .Nil) { mode.flags |= vm.to_i32(vm.to_integer(flags)?)?.to_i32() }
+    for name in ["textmode", "binmode"] {
+        let v = vm.named_or(args, name).or_nil()
+        if v is .Nil { continue }
+        let text = name == "textmode"
+        if if text { mode.newlines } else { mode.binary } { fail vm.raise(Cls.ARGUMENT_ERROR, "$name specified twice") }
+        if if text { mode.binary } else { mode.newlines } { fail vm.raise(Cls.ARGUMENT_ERROR, "both textmode and binmode specified") }
+        if v.truthy() { if text { mode.newlines = true } else { mode.binary = true } }
+    }
+    let marked = false
+    if mode.names is .Some(names) { vm.read_file_encodings(mut mode.text, names, mut marked) } else {
+        vm.set_file_encodings(mut mode.text, if mode.binary { .Some(.Binary) } else { .None }, .Default, false)
+    }
+    let reads = mode.flags & 3 != WRITE_ONLY
+    if reads && mode.newlines { mode.text.flags = ruby.text.ECONV_UNIVERSAL_NEWLINE }
+    if !(options is .Nil) {
+        if vm.encodings_option(mut mode.text, options, mut marked)? && has_encoding { fail vm.raise(Cls.ARGUMENT_ERROR, "encoding specified twice") }
+        vm.text_options(mut mode.text, options)?
+    }
+    vm.check_file_text(mut mode.text, reads, mode.binary)?
+    mode.marked = marked
+    mode
+}
+
+/// An encoding argument. Warns when it names none.
+priv fn Vm.known_encoding(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> needs { Host } fails { Unwind } {
+    if vm.encoding_of(v) is .Some(e) { return .Some(e) }
+    let name = vm.bytes_of(vm.to_str(v)?)
+    let found = vm.encoding_named(name) ?? .None
+    if found is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(name)} ignored") }
+    found
+}
+
+/// `IO#set_encoding`
+pub fn Vm.set_encoding(mut vm: Vm, f: u32, first: Val, second: Val, options: Val) needs { Host } fails { Unwind } {
+    let t = FileText { flags: vm.heap.files[f].text.flags }
+    if !(second is .Nil) {
+        let outside = vm.known_encoding(first)?
+        let text = vm.string_or_undef(second)?
+        t.encoding = if outside is .Some(.Binary) || !(text is .Undef) && std.bytes.eq(vm.bytes_of(text), b"-") { outside } else { vm.known_encoding(second)? }
+        if t.encoding != outside { t.outside = outside }
+    } else if first is .Nil { vm.set_file_encodings(mut t, .None, .Default, false) } else {
+        let text = vm.string_or_undef(first)?
+        let named = vm.heap.body(text) is .String(s) && vm.heap.strings[s].encoding.is_ascii_compatible()
+        let marked = false
+        if named { vm.read_file_encodings(mut t, vm.bytes_of(text), mut marked) } else { vm.set_file_encodings(mut t, .Some(vm.to_encoding(first)?), .Default, false) }
+    }
+    if !(second is .Nil && first is .Nil) { vm.text_options(mut t, options)? }
+    vm.check_file_text(mut t, vm.heap.files[f].reads, vm.heap.files[f].binary)?
+    vm.heap.files[f].text = t
+    vm.heap.files[f].converters = FileConverters {}
+}
+
+/// The encodings for the reading end of `IO.pipe`, out of its arguments.
+pub fn Vm.set_pipe_encoding(mut vm: Vm, f: u32, first: Val, second: Val, options: Val) needs { Host } fails { Unwind } {
+    let t = FileText {}
+    let marked = false
+    let (external, internal) = (first, second)
+    if !(options is .Nil) && vm.encodings_option(mut t, options, mut marked)? {
+        if !(first is .Nil) { fail vm.raise(Cls.ARGUMENT_ERROR, "encoding specified twice") }
+        external = vm.encoding_val(t.outside ?? t.encoding ?? vm.external)
+        internal = vm.encoding_val(t.encoding ?? vm.external)
+    }
+    vm.set_encoding(f, external, internal, options)?
+}
+
+/// Text stays as it is from here on.
+pub fn Vm.set_binary(mut vm: Vm, f: u32) {
+    vm.heap.files[f].binary = true
+    vm.heap.files[f].text = FileText { encoding: .Some(.Binary) }
+    vm.heap.files[f].converters = FileConverters {}
+}
+
+// Byte order marks.
+
+/// Looks for a byte order mark and takes the encoding from it. Nothing when there is none.
+pub fn Vm.read_mark(mut vm: Vm, f: u32) -> Option<ruby.text.Encoding> needs { Host } fails { Unwind } {
+    if !vm.heap.files[f].reads { return .None }
+    while vm.input_ready(f) < 4 && vm.fill_file(f)? {}
+    let found: Option<(ruby.text.Encoding, u64)> = .None
+    let start = vm.heap.files[f].input.view_of()[vm.heap.files[f].at..]
+    let marks: Vec<(Vec<u8>, ruby.text.Encoding)> = [
+        (b"\xef\xbb\xbf", .Utf8), (b"\xff\xfe\0\0", .Utf32le), (b"\0\0\xfe\xff", .Utf32be), (b"\xfe\xff", .Utf16be), (b"\xff\xfe", .Utf16le),
+    ]
+    for (mark, encoding) in marks { if found is .None && std.bytes.starts_with(start, mark) { found = .Some((encoding, mark.len())) } }
+    if found is .Some((encoding, size)) {
+        vm.heap.files[f].at += size
+        return .Some(encoding)
+    }
+    .None
+}
+
+/// Takes the encoding of a file from its mark, if it has one.
+pub fn Vm.set_encoding_by_mark(mut vm: Vm, f: u32) -> bool needs { Host } fails { Unwind } {
+    let .Some(e) = vm.read_mark(f)? else {
+        vm.heap.files[f].text.outside = .None
+        return false
+    }
+    let inside: Val = if vm.heap.files[f].text.outside is .Some(_) { vm.encoding_val(vm.read_encoding(f)) } else { .Nil }
+    vm.set_encoding(f, vm.encoding_val(e), inside, .Nil)?
+    true
+}
+
+// Reading.
+
+/// The encoding of text that comes out of a file.
+@inline
+pub fn Vm.read_encoding(vm: Vm, f: u32) -> ruby.text.Encoding { vm.heap.files[f].text.encoding ?? vm.external }
+
+/// Whether what is read has to be converted.
+@inline
+pub fn Vm.reads_converted(vm: Vm, f: u32) -> bool { vm.heap.files[f].text.outside is .Some(_) || vm.heap.files[f].text.newlines }
+
+/// Bytes cannot be read while there are converted characters left.
+pub fn Vm.check_byte_reading(mut vm: Vm, f: u32) fails { Unwind } {
+    if vm.chars_ready(f) > 0 { fail vm.raise(Cls.IO_ERROR, "byte oriented read for character buffered IO") }
+}
+
+/// How many converted bytes are there.
+@inline
+pub fn Vm.chars_ready(vm: Vm, f: u32) -> u64 { vm.heap.files[f].converters.chars.len() - vm.heap.files[f].converters.at }
+
+priv fn Vm.file_converter(mut vm: Vm, f: u32, from: str, to: str, flags: u32) -> ruby.text.Converter fails { Unwind } {
+    let options = ConvertOptions { flags }
+    if vm.heap.files[f].text.replacement is .Some((bytes, encoding)) { options.replacement = vm.heap.new_string(Cls.STRING, RString { bytes: bytes.clone(), encoding }) }
+    vm.open_converter(from, to, options)?
+}
+
+/// Converts more of the file, one character at a time if `each`. False at the end.
+pub fn Vm.fill_chars(mut vm: Vm, f: u32, each: bool) -> bool needs { Host } fails { Unwind } {
+    if vm.heap.files[f].converters.reader is .None {
+        let (from, to) = match vm.heap.files[f].text.outside {
+            .Some(e) => (e.name().clone(), vm.read_encoding(f).name().clone()),
+            .None => ("", ""),
+        }
+        // Newlines for writing do not count here.
+        let c = vm.file_converter(f, from, to, vm.heap.files[f].text.flags & ~0x7000)?
+        vm.heap.files[f].converters = FileConverters { reader: .Some(c), writer_made: false }
+    }
+    if vm.chars_ready(f) == 0 {
+        vm.heap.files[f].converters.chars.clear()
+        vm.heap.files[f].converters.at = 0
+    }
+    let size = vm.heap.files[f].converters.chars.len()
+    let at_end = false
+    loop {
+        let .Some(c) = std.mem.replace(mut vm.heap.files[f].converters.reader, .None) else { return false }
+        let chars = std.mem.replace(mut vm.heap.files[f].converters.chars, [])
+        let flags = if at_end { 0 } else { ruby.text.ECONV_PARTIAL_INPUT | if each { ruby.text.ECONV_AFTER_OUTPUT } else { 0 } }
+        let outcome = c.convert(vm.heap.files[f].input, mut vm.heap.files[f].at, mut chars, std.u64.MAX, flags)
+        vm.heap.files[f].converters.chars = chars
+        // What it wants to read once more goes back, as far as it is still there.
+        if !at_end {
+            let count = std.num.min(c.again(), vm.heap.files[f].at)
+            if count > 0 {
+                let _ = c.put_back(count)
+                vm.heap.files[f].at -= count
+            }
+        }
+        let problem: Option<Unwind> = if outcome is .InvalidByteSequence | .UndefinedConversion | .IncompleteInput { .Some(vm.conversion_error(c)) } else { .None }
+        vm.heap.files[f].converters.reader = .Some(c)
+        if problem is .Some(u) { fail u }
+        if vm.heap.files[f].converters.chars.len() != size { return true }
+        if outcome == .Finished || at_end { return false }
+        if outcome == .SourceBufferEmpty && vm.input_ready(f) == 0 && !vm.fill_file(f)? { at_end = true }
+    }
+}
+
+/// Takes `n` converted bytes.
+pub fn Vm.take_chars(mut vm: Vm, f: u32, n: u64) -> Vec<u8> {
+    let at = vm.heap.files[f].converters.at
+    let to = std.num.min(at + n, vm.heap.files[f].converters.chars.len())
+    vm.heap.files[f].converters.at = to
+    vm.heap.files[f].converters.chars.view_of()[at..to].to_vec()
+}
+
+/// Puts converted text back in front of the rest.
+pub fn Vm.put_back_chars(mut vm: Vm, f: u32, move text: Vec<u8>) {
+    text.push_bytes(vm.heap.files[f].converters.chars.view_of()[vm.heap.files[f].converters.at..])
+    vm.heap.files[f].converters.chars = text
+    vm.heap.files[f].converters.at = 0
+}
+
+priv fn Vm.end_reader(mut vm: Vm, f: u32) { vm.heap.files[f].converters.reader = .None }
+
+/// The rest of a file that is converted.
+pub fn Vm.read_chars(mut vm: Vm, f: u32) -> Vec<u8> needs { Host } fails { Unwind } {
+    loop {
+        let more = vm.fill_chars(f, false) catch {
+            u => {
+                if !(u is .Wait) { let _ = vm.take_chars(f, std.u64.MAX - vm.heap.files[f].converters.at) }
+                fail u
+            },
+        }
+        if !more { break }
+    }
+    vm.end_reader(f)
+    vm.take_chars(f, vm.chars_ready(f))
+}
+
+/// The next character of a file, in `read_encoding`. Nothing at the end.
+pub fn Vm.read_char(mut vm: Vm, f: u32) -> Option<Vec<u8>> needs { Host } fails { Unwind } {
+    let encoding = vm.read_encoding(f)
+    if !vm.reads_converted(f) {
+        if vm.input_ready(f) == 0 && !vm.fill_file(f)? { return .None }
+        loop {
+            match ruby.text.char_length(vm.heap.files[f].input, vm.heap.files[f].at, encoding) {
+                .Whole(n) => return .Some(vm.take_input(f, n)),
+                .Invalid => return .Some(vm.take_input(f, 1)),
+                .Missing(_) => if !vm.fill_file(f)? { return .Some(vm.take_input(f, vm.input_ready(f))) },
+            }
+        }
+    }
+    loop {
+        if vm.chars_ready(f) > 0 {
+            match ruby.text.char_length(vm.heap.files[f].converters.chars, vm.heap.files[f].converters.at, encoding) {
+                .Whole(n) => return .Some(vm.take_chars(f, n)),
+                .Invalid => return .Some(vm.take_chars(f, ruby.text.char_width(vm.heap.files[f].converters.chars, vm.heap.files[f].converters.at, encoding))),
+                .Missing(_) => {},
+            }
+        }
+        if !vm.fill_chars(f, true)? {
+            if vm.chars_ready(f) == 0 {
+                vm.end_reader(f)
+                return .None
+            }
+            return .Some(vm.take_chars(f, 1))
+        }
+    }
+}
+
+/// The next byte of a line, or the next character where a newline has several bytes.
+priv fn Vm.read_unit(mut vm: Vm, f: u32, wide: bool) -> Option<Vec<u8>> needs { Host } fails { Unwind } {
+    if wide { return vm.read_char(f)? }
+    if !vm.reads_converted(f) {
+        if vm.input_ready(f) == 0 && !vm.fill_file(f)? { return .None }
+        return .Some(vm.take_input(f, 1))
+    }
+    while vm.chars_ready(f) == 0 {
+        if !vm.fill_chars(f, true)? {
+            vm.end_reader(f)
+            return .None
+        }
+    }
+    .Some(vm.take_chars(f, 1))
+}
+
+priv fn Vm.unread(mut vm: Vm, f: u32, move bytes: Vec<u8>) {
+    if vm.reads_converted(f) { return vm.put_back_chars(f, bytes) }
+    bytes.push_bytes(vm.heap.files[f].input.view_of()[vm.heap.files[f].at..])
+    vm.heap.files[f].input = bytes
+    vm.heap.files[f].at = 0
+}
+
+/// A line like `Vm.read_line`, for files with conversion and encodings where that is not enough.
+pub fn Vm.read_text_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: i64, chomp: bool) -> Option<Vec<u8>> needs { Host } fails { Unwind } {
+    let encoding = vm.read_encoding(f)
+    let wide = encoding.min_length() > 1
+    if separator is .None && limit < 0 {
+        let rest = if vm.reads_converted(f) { vm.read_chars(f)? } else { vm.read_bytes(f, .None)? }
+        return if rest.is_empty() { .None } else { .Some(rest) }
+    }
+    if limit == 0 { return .Some([]) }
+    let end: Vec<u8> = separator ?? []
+    let paragraph = separator is .Some(_) && end.is_empty()
+    if paragraph { end = b"\n\n" }
+    if wide && !end.is_empty() {
+        if ruby.text.convert_all(end, "UTF-8", encoding.name()) is .Some(converted) { end = converted }
+    }
+    let newline: Vec<u8> = []
+    let _ = ruby.text.push_code(mut newline, '\n', encoding)
+    if paragraph { vm.skip_units(f, newline, wide)? }
+    let out: Vec<u8> = []
+    let left = limit
+    let extra: u64 = 16
+    loop {
+        let unit = vm.read_unit(f, wide) catch {
+            u => {
+                // The native starts over when it has waited.
+                if u is .Wait { vm.unread(f, out) }
+                fail u
+            },
+        }
+        let .Some(more) = unit else { return if out.is_empty() { .None } else { .Some(out) } }
+        out.push_bytes(more)
+        if limit > 0 { left -= more.len().to_i64() }
+        if !end.is_empty() && std.bytes.ends_with(out, end) && ruby.text.char_head(out, 0, out.len() - end.len(), encoding) == out.len() - end.len() {
+            if chomp {
+                out.truncate(out.len() - end.len())
+                if std.bytes.eq(end, newline) && std.bytes.ends_with(out, b"\r") { out.truncate(out.len() - 1) }
+            }
+            if paragraph { vm.skip_units(f, newline, wide)? }
+            return .Some(out)
+        }
+        if limit > 0 && left <= 0 {
+            // A character is not cut in two.
+            let start = ruby.text.char_head(out, 0, out.len() - 1, encoding)
+            if extra == 0 || !(ruby.text.char_length(out, start, encoding) is .Missing(_)) { return .Some(out) }
+            left = 1
+            extra -= 1
+        }
+    }
+}
+
+priv fn Vm.skip_units(mut vm: Vm, f: u32, newline: [u8], wide: bool) needs { Host } fails { Unwind } {
+    while vm.read_unit(f, wide)? is .Some(unit) {
+        if !std.bytes.eq(unit, newline) { return vm.unread(f, unit) }
+    }
+}
+
+// Writing.
+
+@inline
+priv fn Vm.writes_converted(vm: Vm, f: u32) -> bool {
+    !(vm.heap.files[f].text.encoding is .None | .Some(.Binary)) || vm.heap.files[f].text.newlines || vm.heap.files[f].text.flags & ruby.text.ECONV_DECORATORS != 0
+}
+
+/// The bytes for text on its way into a file.
+pub fn Vm.convert_output(mut vm: Vm, f: u32, move text: OutText) -> Vec<u8> needs { Host } fails { Unwind } {
+    if !vm.writes_converted(f) { return text.bytes }
+    if !vm.heap.files[f].converters.writer_made { vm.make_writer(f)? }
+    let out: Vec<u8> = []
+    let options = ConvertOptions { flags: vm.heap.files[f].converters.first_flags }
+    if vm.heap.files[f].text.replacement is .Some((bytes, encoding)) {
+        options.replacement = vm.heap.new_string(Cls.STRING, RString { bytes: bytes.clone(), encoding })
+        vm.root(options.replacement)
+    }
+    for i in 0..text.parts.len() {
+        let (encoding, from) = text.parts[i]
+        let end = if i + 1 < text.parts.len() { text.parts[i + 1].1 } else { text.bytes.len() }
+        let piece = text.bytes.view_of()[from..end].to_vec()
+        if piece.is_empty() { continue }
+        if vm.heap.files[f].converters.first is .Some(to) {
+            piece = vm.converted_text(piece, encoding, to, options) catch {
+                u => {
+                    if text.parted { vm.write_bytes(f, out)? }
+                    fail u
+                },
+            }
+        } else if vm.heap.files[f].text.newlines && !encoding.is_ascii_compatible() {
+            fail vm.raise(Cls.ARGUMENT_ERROR, "ASCII incompatible string written for text mode IO without encoding conversion: ${encoding.name()}")
+        }
+        if vm.heap.files[f].converters.writer is .Some(_) { vm.run_writer(f, piece, ruby.text.ECONV_PARTIAL_INPUT, mut out)? } else { out.push_bytes(piece) }
+    }
+    out
+}
+
+priv fn Vm.run_writer(mut vm: Vm, f: u32, piece: [u8], flags: u32, mut out: Vec<u8>) fails { Unwind } {
+    let .Some(c) = std.mem.replace(mut vm.heap.files[f].converters.writer, .None) else { return }
+    let at: u64 = 0
+    let outcome = c.convert(piece, mut at, mut out, std.u64.MAX, flags)
+    let problem: Option<Unwind> = if outcome is .InvalidByteSequence | .UndefinedConversion | .IncompleteInput { .Some(vm.conversion_error(c)) } else { .None }
+    vm.heap.files[f].converters.writer = .Some(c)
+    if problem is .Some(u) { fail u }
+}
+
+/// Text goes straight to the encoding of the file when ASCII is part of that, and otherwise by way of one that it
+/// is part of, for the decorators.
+priv fn Vm.make_writer(mut vm: Vm, f: u32) fails { Unwind } {
+    let t = vm.heap.files[f].text
+    let flags = t.flags & ~0xf00
+    let stateful = ruby.text.ECONV_XML_ATTR_QUOTE
+    let writer: Option<ruby.text.Converter> = .None
+    let first: Option<ruby.text.Encoding> = .None
+    let first_flags: u32 = 0
+    if t.encoding is .None || t.encoding is .Some(.Binary) && t.outside is .None { writer = .Some(vm.file_converter(f, "", "", flags)?) } else {
+        let target = t.outside ?? t.encoding ?? .Binary
+        let between = ruby.text.ascii_compatible_name(target.name())
+        first = .Some(target)
+        first_flags = flags
+        if between is .Some(_) || flags & stateful != 0 {
+            first_flags = flags & ~stateful
+            let rest = flags & (ruby.text.ECONV_HANDLER_MASK | stateful)
+            if between is .Some(name) {
+                first = ruby.text.Encoding.named(std.bytes.of_str(name))
+                writer = .Some(vm.file_converter(f, name, target.name(), rest)?)
+            } else { writer = .Some(vm.file_converter(f, "", "", rest)?) }
+        }
+    }
+    vm.heap.files[f].converters.writer = writer
+    vm.heap.files[f].converters.first = first
+    vm.heap.files[f].converters.first_flags = first_flags
+    vm.heap.files[f].converters.writer_made = true
+}
+
+/// What the writer still has to say at the end, such as the way back to ASCII.
+pub fn Vm.end_writer(mut vm: Vm, f: u32) fails { Unwind } {
+    if vm.heap.files[f].converters.writer is .None { return }
+    let out: Vec<u8> = []
+    let result = try vm.run_writer(f, [], 0, mut out)
+    vm.heap.files[f].converters.writer = .None
+    vm.heap.files[f].converters.writer_made = false
+    vm.heap.files[f].output.push_bytes(out)
+    result?
+}

@@ -185,7 +185,10 @@ priv fn encoding_in(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
     if v is .Sym(s) { return .Some(vm.symbols.encoding(s)) }
     match vm.heap.body(v) {
         .String(s) => .Some(vm.heap.strings[s].encoding),
-        .File(f) => .Some(vm.heap.files[f].internal ?? vm.heap.files[f].encoding),
+        .File(f) => {
+            let text = vm.heap.files[f].text.encoding is .None && vm.heap.files[f].writes
+            if text { .None } else { .Some(vm.read_encoding(f)) }
+        },
         _ => {
             let at = vm.data_at(v)
             if at != NONE && vm.heap.data[at] is .Regexp(r) { .Some(r.encoding) } else { vm.encoding_of(v) }
@@ -209,6 +212,6 @@ priv fn compatible(mut vm: Vm, a: Val, b: Val) -> Option<ruby.text.Encoding> {
     if y is .UsAscii && !(vm.heap.body(b) is .String(_)) { return .Some(x) }
     if x is .UsAscii && !(vm.heap.body(a) is .String(_)) { return .Some(y) }
     if vm.heap.body(a) is .String(s) && ruby.text.is_ascii(vm.heap.strings[s].bytes) { return .Some(y) }
-    if vm.heap.body(b) is .String(t) && ruby.text.is_ascii(vm.heap.strings[t].bytes) { return .Some(x) }
+    if vm.heap.body(b) is .String(t) && ruby.text.is_ascii(vm.heap.strings[t].bytes) { return .Some(y) }
     .None
 }

@@ -23,16 +23,15 @@ test "the way between encodings is the shortest" {
 }
 
 test "a converter stops when its output is full and goes on from there" {
-    if Converter.open("UTF-8", "ISO-2022-JP", 0) is .Some(c) {
-        let at: u64 = 0
-        let out: Vec<u8> = []
-        let stops: u64 = 0
-        let size: u64 = 0
-        while c.convert(b"\xe3\x81\x82a", mut at, mut out, size) != .Finished {
-            assert c.error.outcome == .DestinationBufferFull && out.len() == size
-            stops += 1
-            size += 1
-        }
-        assert std.bytes.eq(out, b"\x1b$B$\"\x1b(Ba") && stops == 10
+    let assert .Some(c) = Converter.open("UTF-8", "ISO-2022-JP", 0)
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    let stops: u64 = 0
+    let size: u64 = 0
+    while c.convert(b"\xe3\x81\x82a", mut at, mut out, size) != .Finished {
+        assert c.error.outcome == .DestinationBufferFull && out.len() == size
+        stops += 1
+        size += 1
     }
+    assert std.bytes.eq(out, b"\x1b$B$\"\x1b(Ba") && stops == 10
 }
