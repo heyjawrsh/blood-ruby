@@ -104,7 +104,7 @@ pub fn Gen.logic_write(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, p: Pl
         .Global(name) => .Some((.Global, name)),
         .Cvar(name) => .Some((.Cvar, name)),
         .Const { name, .. } => .Some((.Const, name)),
-        .Local { .. } | .Ivar(_) | .Nowhere => .None,
+        .Local | .Ivar(_) | .Nowhere => .None,
     }
     if on && check is .Some((what, name)) { g.defined_name(what, name, set) }
     g.load_place(p)

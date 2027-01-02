@@ -92,9 +92,9 @@ priv fn parse_decimal(text: [u8]) -> ruby.num.Int fails { Failure } {
     let digits = if text.len() > 0 && text[0] == '-' { text[1..] } else { text }
     if digits.len() == 0 { fail .Malformed }
     for c in digits { if c < '0' || c > '9' { fail .Malformed } }
-    let source = std.bytes.to_str(text) catch { std.Malformed { .. } => fail Failure.Malformed }
+    let source = std.bytes.to_str(text) catch { std.Malformed { .. } => fail .Malformed }
     ruby.num.Int.from_big(std.bigint.BigInt.parse_radix(source, 10) catch {
-        std.Malformed { .. } => fail Failure.Malformed,
+        std.Malformed { .. } => fail .Malformed,
     })
 }
 
@@ -177,7 +177,7 @@ priv fn next_form(mut f: Fields, any: bool) -> ruby.text.NormalForm fails { Fail
 /// The next field as text; field names are ASCII.
 priv fn next_word(mut f: Fields) -> str fails { Failure } {
     let (start, end) = next_field(mut f)?
-    std.bytes.to_str(f.line[start..end]) catch { std.Malformed { .. } => fail Failure.Malformed }
+    std.bytes.to_str(f.line[start..end]) catch { std.Malformed { .. } => fail .Malformed }
 }
 
 priv fn finish(f: Fields) fails { Failure } { if !f.done { fail .Malformed } }
@@ -386,7 +386,7 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             let bytes = next_bytes(mut f)?
             finish(f)?
             let (plain, named) = ruby.text.undump(bytes, encoding) catch {
-                ruby.text.UndumpError { message } => fail Failure.Raised {
+                ruby.text.UndumpError { message } => fail .Raised {
                     class: "RuntimeError", message: std.bytes.of_str(message),
                 },
             }
@@ -668,7 +668,7 @@ priv enum Argument {
 
 priv fn in_contract(arg: Argument) -> bool {
     match arg {
-        .Rational { .. } => false,
+        .Rational => false,
         .Str { encoding, .. } => encoding is .Utf8,
         _ => true,
     }
@@ -694,8 +694,8 @@ priv fn next_argument(mut f: Fields, extra: bool) -> Argument fails { Failure } 
             let common = num.gcd(den)
             if common.is_zero() || den.is_negative() { fail .Malformed }
             .Rational {
-                num: num.div(common) catch { ruby.num.RubyError { .. } => fail Failure.Malformed },
-                den: den.div(common) catch { ruby.num.RubyError { .. } => fail Failure.Malformed },
+                num: num.div(common) catch { ruby.num.RubyError { .. } => fail .Malformed },
+                den: den.div(common) catch { ruby.num.RubyError { .. } => fail .Malformed },
             }
         },
         _ => fail .Malformed,
@@ -746,7 +746,7 @@ priv fn put_argument(mut state: ruby.text.Format, arg: Argument, want: ruby.text
     match want {
         .Count => match arg {
             .Nil => fail type_error("no implicit conversion of nil into Integer"),
-            .Str { .. } => fail type_error("no implicit conversion of String into Integer"),
+            .Str => fail type_error("no implicit conversion of String into Integer"),
             .Int(n) => state.put_count(n.to_c_int()?)?,
             .Float(x) => state.put_count(ruby.num.Int.to_c_int(.Small(ruby.text.float_to_c_long(x)?))?)?,
             .Rational { num, den } => state.put_count(truncated(num, den)?.to_c_int()?)?,

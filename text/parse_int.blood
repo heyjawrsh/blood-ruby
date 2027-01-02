@@ -17,17 +17,17 @@ priv fn digit_of(b: u8) -> u8 {
 /// follows the prefix (`0x`, `0b`, `0o`, `0d`, `0`).
 pub fn string_to_i(bytes: [u8], radix: i32) -> ruby.num.Int fails { ruby.num.RubyError } {
     if radix < 0 { fail invalid_radix(radix) }
-    scan_int(bytes, radix, false)? ?? ruby.num.Int.Small(0)
+    scan_int(bytes, radix, false)? ?? .Small(0)
 }
 
 /// `String#hex`.
 pub fn string_hex(bytes: [u8]) -> ruby.num.Int {
-    (scan_int(bytes, 16, false) ?? .None) ?? ruby.num.Int.Small(0)
+    (scan_int(bytes, 16, false) ?? .None) ?? .Small(0)
 }
 
 /// `String#oct`: octal unless a prefix says otherwise.
 pub fn string_oct(bytes: [u8]) -> ruby.num.Int {
-    (scan_int(bytes, -8, false) ?? .None) ?? ruby.num.Int.Small(0)
+    (scan_int(bytes, -8, false) ?? .None) ?? .Small(0)
 }
 
 /// `Kernel#Integer(string, base)`: the whole text must be a number, spaces around it aside. Base `0`

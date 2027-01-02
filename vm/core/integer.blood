@@ -391,7 +391,7 @@ priv fn integer_aref(mut vm: Vm, me: Val, other: Val, args: Args) -> Val needs {
         if vm.is_negative(start) { return .Int(0) }
         length = .Some(.Small(1))
     }
-    let len = length ?? ruby.num.Int.Small(1)
+    let len = length ?? .Small(1)
     // CRuby's Bignum slice uses signed pointer-sized offsets, even for an empty slice.
     if (args.count == 2 || vm.heap.body(other) is .Range(_)) && (vm.int_compare(me, .Int(-(1 << 62))) is .Less || !(vm.int_compare(me, .Int(1 << 62)) is .Less)) {
         let beg = vm.int_of(start)

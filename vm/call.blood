@@ -290,12 +290,12 @@ pub fn Vm.dispatch(mut vm: Vm, name: u32, at: u64, argc: u32, flags: u32, block:
 @derive(Copy)
 pub struct BlockCall {
     /// `self` in the block, or `Undef` for the one it was made with.
-    self_val: Val = .Undef
+    pub self_val: Val = .Undef
     /// The method that the block is the body of (`define_method`), or `NONE`.
-    method: u32 = NONE
-    pos: u32 = 0
+    pub method: u32 = NONE
+    pub pos: u32 = 0
     /// Where `def` and constants go, or `NONE` for where the block was made.
-    scope: u32 = NONE
+    pub scope: u32 = NONE
 }
 
 /// The scope `up` blocks out from the running frame.
@@ -389,7 +389,7 @@ pub fn Vm.enter_block(
                 .Symbol(name) => {
                     if argc == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver given") }
                     // The first argument is the receiver.
-                    let _ = vm.ex.stack.remove_copy(at) ?? Val.Nil
+                    let _ = vm.ex.stack.remove_copy(at) ?? .Nil
                     vm.pass_result(try vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg), at, ret)?
                     return
                 },

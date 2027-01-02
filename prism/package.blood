@@ -7,7 +7,7 @@ Package {
     test_caps: [.Env, .Fs]
     ffi: Ffi {
         symbols: ["ruby_prism_*"]
-        common: Link {
+        links: [Link {
             c_sources: [
                 "shim.c"
                 "vendor/generated/prism/diagnostic.c"
@@ -47,6 +47,6 @@ Package {
                 "-std=gnu11", "-O2", "-Dabort=ruby_prism_give_up",
                 "-D__assert_rtn=ruby_prism_assert_failed", "-D__assert_fail=ruby_prism_assert_failed",
             ]
-        }
+        }]
     }
 }

@@ -118,7 +118,7 @@ pub fn Vm.check_pending(mut vm: Vm, blocking: bool) fails { Unwind } {
             fail vm.kill_unwind()
         }
         vm.set_trace(v)
-        fail Unwind.Raise(v)
+        fail .Raise(v)
     }
 }
 
@@ -147,7 +147,7 @@ pub fn Vm.wait_as(mut vm: Vm, w: Wait) {
 pub fn Vm.wait_again(mut vm: Vm, w: Wait) needs { Host } fails { Unwind } {
     if vm.can_switch() {
         vm.wait_as(Wait { how: .Again, ..w })
-        fail Unwind.Wait
+        fail .Wait
     }
     vm.wait_here(w)?
 }
@@ -242,8 +242,8 @@ pub fn Vm.schedule(mut vm: Vm, at: u64) needs { Host } fails { Unwind } {
         let due = w.until >= 0 && vm.now() >= w.until
         match w.how {
             .Nothing => return,
-            .Native => if woken || due || w.fd >= 0 { fail Unwind.Back },
-            .Over => fail Unwind.Back,
+            .Native => if woken || due || w.fd >= 0 { fail .Back },
+            .Over => fail .Back,
             .Value => {
                 if woken || due {
                     vm.give(Val.bool(woken))

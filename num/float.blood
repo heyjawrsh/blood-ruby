@@ -92,7 +92,7 @@ pub fn Int.cmp_f(x: Int, y: f64) -> Option<Ordering> {
     if y == std.f64.INFINITY { return .Some(.Less) }
     if y == std.f64.NEG_INFINITY { return .Some(.Greater) }
     let whole = y.trunc()
-    let other = whole_to_int(whole) ?? Int.Small(0)
+    let other = whole_to_int(whole) ?? .Small(0)
     let order = std.Ord.cmp(x, other)
     if !(order is .Equal) || whole == y { return .Some(order) }
     .Some(if y < 0.0 { .Greater } else { .Less })
@@ -122,8 +122,8 @@ pub fn Int.fdiv(x: Int, y: Int) -> f64 {
     let divisor = Int.gcd(x, y)
     if divisor.is_zero() || divisor is .Small(1) { return fdiv_reduced(x, y) }
     // The divisor is not zero, so neither division fails.
-    let top = Int.div(x, divisor) ?? Int.Small(0)
-    let bottom = Int.div(y, divisor) ?? Int.Small(1)
+    let top = Int.div(x, divisor) ?? .Small(0)
+    let bottom = Int.div(y, divisor) ?? .Small(1)
     fdiv_reduced(top, bottom)
 }
 
@@ -171,7 +171,7 @@ pub fn Int.fdiv_f(x: Int, y: f64) -> f64 {
     if y.is_infinite() { return (if x.is_negative() { -1.0 } else { 1.0 }) / y }
     if top.is_infinite() && y != 0.0 {
         let exponent = frexp_exponent(y)
-        let bottom = whole_to_int(ldexp(y, 53 - exponent)) ?? Int.Small(1)
+        let bottom = whole_to_int(ldexp(y, 53 - exponent)) ?? .Small(1)
         return big_fdiv(x.to_big(), bottom.to_big(), exponent - 53)
     }
     float_div(top, y)

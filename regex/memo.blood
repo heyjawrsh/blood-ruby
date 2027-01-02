@@ -103,10 +103,10 @@ priv fn find_points(mut m: Memo, p: Program) -> bool {
     let count: i64 = 0
     for pc in 0..p.ops.len() {
         match p.ops[pc] {
-            .Star { .. } | .StarPeek { .. } | .Push(_) | .PushPeek { .. } => {
+            .Star | .StarPeek | .Push(_) | .PushPeek => {
                 count = add_point(mut m, pc, count, outer, nesting)
             },
-            .Backref { .. } | .BackrefLevel { .. } | .BackrefLevelFold { .. } => return false,
+            .Backref | .BackrefLevel | .BackrefLevelFold => return false,
             .MemStart(_) | .MemStartPush(_) | .MemEnd(_) | .MemEndPush(_) | .MemEndRec(_) | .MemEndPushRec(_) => {
                 if nesting != 0 { return false }
             },
@@ -136,7 +136,7 @@ priv fn find_points(mut m: Memo, p: Program) -> bool {
                 }
                 outer = sc.outer
             },
-            .PushPos | .PushPosNot(_) | .PushLookBehindNot { .. } => {
+            .PushPos | .PushPosNot(_) | .PushLookBehindNot => {
                 if nesting < 0 { return false }
                 scopes.push(MemoScope { loop_id: -1, outer, nesting, first: m.points.len(), before: 0 })
                 nesting += 1
@@ -154,7 +154,7 @@ priv fn find_points(mut m: Memo, p: Program) -> bool {
                 }
                 nesting = sc.nesting
             },
-            .PushAbsentPos | .Absent(_) | .AbsentEnd | .Call(_) | .Return | .Condition { .. } => return false,
+            .PushAbsentPos | .Absent(_) | .AbsentEnd | .Call(_) | .Return | .Condition => return false,
             _ => (),
         }
     }

@@ -365,7 +365,7 @@ priv fn push_digits(mut out: Vec<Int>, n: i64, radix: i64, width: u64) {
     let left = n
     let pushed: u64 = 0
     while left > 0 || pushed < width {
-        out.push(Int.Small(left % radix))
+        out.push(.Small(left % radix))
         left = left / radix
         pushed += 1
     }

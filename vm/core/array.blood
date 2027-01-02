@@ -1645,12 +1645,12 @@ priv fn array_sort(mut vm: Vm, a: u32) -> Val {
         items.sort_by { x, y => {
             let i = if x is .Flo(i) { i } else { 0.0 }
             let j = if y is .Flo(j) { j } else { 0.0 }
-            if i < j { Ordering.Less } else if i > j { Ordering.Greater } else { Ordering.Equal }
+            if i < j { .Less } else if i > j { .Greater } else { .Equal }
         } }
     } else if strings {
         items.sort_by { x, y => match (vm.heap.body(x), vm.heap.body(y)) {
             (.String(s), .String(t)) => std.bytes.cmp(vm.heap.strings[s].bytes, vm.heap.strings[t].bytes),
-            _ => Ordering.Equal,
+            _ => .Equal,
         } }
     } else {
         return .Nil

@@ -165,8 +165,8 @@ pub fn Vm.reduced_rational(mut vm: Vm, numerator: Val, denominator: Val) -> Val 
     let b = vm.int_of(denominator)
     let shared = ruby.num.Int.gcd(a, b)
     if b.is_negative() { shared = shared.neg() }
-    let top = vm.int_val(a.div(shared) ?? ruby.num.Int.Small(0))
-    let bottom = vm.int_val(b.div(shared) ?? ruby.num.Int.Small(1))
+    let top = vm.int_val(a.div(shared) ?? .Small(0))
+    let bottom = vm.int_val(b.div(shared) ?? .Small(1))
     vm.heap.new_rational(top, bottom)
 }
 

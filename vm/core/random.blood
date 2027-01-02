@@ -4,9 +4,9 @@ namespace ruby.vm
 
 /// The Mersenne Twister, MT19937.
 pub struct Twister {
-    state: Vec<u32>
+    pub state: Vec<u32>
     /// The next word of `state` to give out.
-    next: u64 = 624
+    pub next: u64 = 624
 }
 
 /// A generator started from one 32 bit word, or from more.
