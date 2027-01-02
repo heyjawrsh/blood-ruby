@@ -802,9 +802,11 @@ priv fn const_parts(mut vm: Vm, on: Val, v: Val) -> ConstParts needs { Host } fa
 
 priv fn part_name(mut vm: Vm, on: u32, v: Val, parts: ConstParts, i: u64) -> u32 fails { Unwind } {
     if parts.bad && i + 1 == parts.names.len() { fail wrong_const_name(mut vm, .Obj(on), v) }
-    let name = vm.symbols.intern(parts.names[i])
-    if !is_const_name(parts.names[i]) { fail wrong_const_name(mut vm, .Obj(on), .Sym(name)) }
-    name
+    if !is_const_name(parts.names[i]) {
+        // The error names it with a symbol only if there is one.
+        fail wrong_const_name(mut vm, .Obj(on), if vm.symbols.find(parts.names[i]) is .Some(name) { .Sym(name) } else { vm.new_str(std.text.from_utf8_lossy(parts.names[i])) })
+    }
+    vm.symbols.intern(parts.names[i])
 }
 
 /// Only the first name is looked up in `Object` as well.
