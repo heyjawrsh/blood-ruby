@@ -1,3 +1,22 @@
 /// Tests for `vm/core/enumerable.blood`, pairs of a program and the output CRuby 4.1.0 gives. See
 /// `docs/builtins.md`.
 namespace ruby.cli
+
+test "lists are cut and grouped lazily" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p (1..6).chunk { |i| i.even? ? :_separator : true }.to_a; p [1, 1, 2, 3, 3].chunk(&:itself).map { |k, v| [k, v.size] }; begin; [1].chunk { :_x }.to_a; rescue => e; p e.class, e.message; end; p (1..3).chunk.size", "[[true, [1]], [true, [3]], [true, [5]]]\n[[1, 2], [2, 1], [3, 2]]\nRuntimeError\n\"symbols beginning with an underscore are reserved\"\n3\n"),
+            ("p [1, 2, 4, 9, 10, 11].slice_when { |a, b| a + 1 != b }.to_a; p %w[a b= c d=].slice_before(/=/).to_a, %w[a b= c d=].slice_after(/=/).to_a; p (1..5).slice_after(&:even?).to_a; begin; [1].slice_before; rescue => e; p e.message; end; begin; [1].slice_after(1) { }; rescue => e; p e.message; end", "[[1, 2], [4], [9, 10, 11]]\n[[\"a\"], [\"b=\", \"c\"], [\"d=\"]]\n[[\"a\", \"b=\"], [\"c\", \"d=\"]]\n[[1, 2], [3, 4], [5]]\n\"wrong number of arguments (given 0, expected 1)\"\n\"both pattern and block are given\"\n"),
+            ("p %w[ab cd ae].each.grep(/a(.)/) { $$1 }; p %w[ab cd].each.grep_v(/a/); p [nil, 1, false].each.compact; class E; include Enumerable; def each; yield 1, 2; yield 3; yield; end; end; e = E.new; p e.to_a, e.first, e.min_by { |a| a.to_s }, e.each_slice(2).to_a, e.each_with_index.to_a, e.count([1, 2]), e.uniq, e.each_entry.to_a, e.one?, e.find_index([1, 2])", "[\"b\", \"e\"]\n[\"cd\"]\n[1, false]\n[[1, 2], 3, nil]\n[1, 2]\nnil\n[[[1, 2], 3], [nil]]\n[[[1, 2], 0], [3, 1], [nil, 2]]\n1\n[[1, 2], 3, nil]\n[[1, 2], 3, nil]\nfalse\n0\n"),
+            ("p (begin; [1].slice_before(1) { }; rescue => e; e.message; end), {a: 1}.sort_by, {a: 1}.sort_by.size, ([1].each.tap(&:next).next rescue $$!.message.encoding), ([1].chunk { :_x }.to_a rescue $$!.message.encoding)", "\"wrong number of arguments (given 1, expected 0)\"\n#<Enumerator: {a: 1}:sort_by>\n1\n#<Encoding:BINARY (ASCII-8BIT)>\n#<Encoding:BINARY (ASCII-8BIT)>\n"),
+        ])?
+    }
+}
+
+test "a call without a block drives the real method later" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = [1, 2, 3]; p a.collect!.with_index(1).to_a, a; p a.collect!.with_index(1) { |x, i| [x, i] }, a; b = [1, 2, 3, 4]; p b.delete_if.with_index { |x, i| i.odd? }, b; p [5, 6, 7].take_while.with_index { |x, i| i < 2 }; c = [3, 1]; c.sort_by!.with_index { |x, i| -i }; p c; h = {a: 1, b: 2}; p h.select!.with_index { |(k, v), i| i == 0 }, h", "[[1, 1], [2, 2], [3, 3]]\n[nil, nil, nil]\n[[nil, 1], [nil, 2], [nil, 3]]\n[[nil, 1], [nil, 2], [nil, 3]]\n[1, 3]\n[1, 3]\n[5, 6]\n[1, 3]\n{a: 1}\n{a: 1}\n"),
+        ])?
+    }
+}

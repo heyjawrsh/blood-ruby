@@ -12,7 +12,7 @@ pub enum ArrayFn {
     Drop, Reverse, ReverseSelf, Rotate, RotateSelf, Compact, CompactSelf, Flatten, FlattenSelf, Include, Equal, Eql, Compare, Hash, Join, Inspect
     ToA, Itself, Clear, Replace, DeleteAt, Slice, Values, Transpose, Dig
     // For the Ruby part.
-    Initialize, Copy, Cut, Part, Least, Delete, Index, Uniq, SortPlain, SumPlain
+    Initialize, Copy, Cut, Part, Delete, Index, Uniq, SortPlain, SumPlain
 }
 
 pub fn ArrayFn.define(mut vm: Vm) {
@@ -82,7 +82,6 @@ pub fn ArrayFn.define(mut vm: Vm) {
     vm.def_primitive("array_copy", .Array(.Copy))
     vm.def_primitive("array_cut", .Array(.Cut))
     vm.def_primitive("array_part", .Array(.Part))
-    vm.def_primitive("array_least", .Array(.Least))
     vm.def_primitive("array_delete", .Array(.Delete))
     vm.def_primitive("array_index", .Array(.Index))
     vm.def_primitive("array_uniq", .Array(.Uniq))
@@ -817,6 +816,7 @@ class Array
     end
     items = Primitive.array_copy(self)
     return self if count < 0 || count > items.size
+    return Library__.each_alone(self) { |row| yield row } if count == 1
     picks = Array.new(count) { |i| i }
     while true
       yield picks.map { |i| items[i] }
@@ -842,6 +842,7 @@ class Array
     end
     items = Primitive.array_copy(self)
     return self if count < 0 || (items.empty? && count > 0)
+    return Library__.each_alone(self) { |row| yield row } if count == 1
     picks = Array.new(count, 0)
     while true
       yield picks.map { |i| items[i] }
@@ -867,6 +868,7 @@ class Array
       yield []
       return self
     end
+    return Library__.each_alone(self) { |row| yield row } if count == 1
     used = Array.new(items.size, false)
     picks = [-1]
     until picks.empty?
@@ -894,14 +896,7 @@ class Array
       end
     end
     count = Primitive.to_long(count)
-    if count == 1
-      i = 0
-      while i < Primitive.array_length(self)
-        yield [Primitive.array_at(self, i)]
-        i += 1
-      end
-      return self
-    end
+    return Library__.each_alone(self) { |row| yield row } if count == 1
     items = Primitive.array_copy(self)
     return self if count < 0 || (items.empty? && count > 0)
     picks = Array.new(count, 0)
@@ -977,6 +972,18 @@ class Array
   alias filter! select!
   alias find_index index
   alias detect find
+end
+
+module Library__
+  # Combinations and permutations of one item. Only these see the block change the list.
+  def self.each_alone(list)
+    i = 0
+    while i < Primitive.array_length(list)
+      yield [Primitive.array_at(list, i)]
+      i += 1
+    end
+    list
+  end
 end
 "##
 
@@ -1102,13 +1109,6 @@ pub fn ArrayFn.run(f: ArrayFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             let len = vm.heap.arrays[a].len()
             let at = std.num.min(n, len)
             vm.new_array((if f is .Take { vm.heap.arrays[a].view()[0..at] } else { vm.heap.arrays[a].view()[at..] }).to_vec())
-        },
-        .Least => {
-            let n = vm.to_i64(first)?
-            if n < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative size ($n)") }
-            if n > std.i64.MAX / 32 { fail vm.raise(Cls.ARGUMENT_ERROR, "too big size") }
-            let len = vm.heap.arrays[a].len()
-            vm.new_array(vm.heap.arrays[a].view()[0..std.num.min(n.to_u64(), len)].to_vec())
         },
         .Reverse | .ReverseSelf => {
             let out = vm.heap.arrays[a].view().to_vec()

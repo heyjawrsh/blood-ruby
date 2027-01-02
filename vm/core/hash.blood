@@ -413,6 +413,7 @@ class Hash
   end
 
   def sort_by(&block)
+    return to_enum(:sort_by) { size } unless block
     to_a.sort_by(&block)
   end
 

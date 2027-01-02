@@ -9,58 +9,73 @@ pub fn EnumerableFn.define(mut vm: Vm) {}
 
 pub const ENUMERABLE_RUBY: str = r##"
 module Enumerable
-  # `each` can yield several values: `|*item|` with `item.size == 1 ? item[0] : item` makes one of
-  # them, as `each_entry` does.
+  # `each` can yield several values: `|*item|` with `item.size > 1 ? item : item[0]` makes one of
+  # them, as `each_entry` does. The blocks here give `nil` where CRuby's do, because `each` can use the
+  # value: `array.collect!.to_a`.
   def to_a(*args)
     out = []
-    each(*args) { |*item| out << (item.size == 1 ? item[0] : item) }
+    each(*args) do |*item|
+      out << (item.size > 1 ? item : item[0])
+      nil
+    end
     out
   end
 
   def each_entry(*args)
-    return to_enum(:each_entry, *args) unless block_given?
-    each(*args) { |*item| yield(item.size == 1 ? item[0] : item) }
+    return to_enum(:each_entry, *args) { __size } unless block_given?
+    each(*args) { |*item| yield(item.size > 1 ? item : item[0]) }
     self
   end
 
   def map
-    return to_enum(__callee__) unless block_given?
+    return to_enum(__callee__) { __size } unless block_given?
     out = []
-    each { |*item| out << yield(*item) }
+    each do |*item|
+      out << yield(*item)
+      nil
+    end
     out
   end
 
   def flat_map
-    return to_enum(__callee__) unless block_given?
+    return to_enum(__callee__) { __size } unless block_given?
     out = []
     each do |*item|
       value = yield(*item)
       list = Array === value ? value : value.respond_to?(:to_ary) ? value.to_ary : nil
       list ? out.concat(list) : out << value
+      nil
     end
     out
   end
 
   def select
-    return to_enum(__callee__) unless block_given?
+    return to_enum(__callee__) { __size } unless block_given?
     out = []
-    each_entry { |item| out << item if yield(item) }
+    each_entry do |item|
+      out << item if yield(item)
+      nil
+    end
     out
   end
 
   def reject
-    return to_enum(:reject) unless block_given?
+    return to_enum(:reject) { __size } unless block_given?
     out = []
-    each_entry { |item| out << item unless yield(item) }
+    each_entry do |item|
+      out << item unless yield(item)
+      nil
+    end
     out
   end
 
   def filter_map
-    return to_enum(:filter_map) unless block_given?
+    return to_enum(:filter_map) { __size } unless block_given?
     out = []
     each do |*item|
       value = yield(*item)
       out << value if value
+      nil
     end
     out
   end
@@ -74,26 +89,27 @@ module Enumerable
   def find_index(value = (missing = true; nil))
     return to_enum(:find_index) if missing && !block_given?
     at = 0
-    each_entry do |item|
-      return at if missing ? yield(item) : item == value
+    each do |*item|
+      return at if missing ? yield(*item) : (item.size > 1 ? item : item[0]) == value
       at += 1
+      nil
     end
     nil
   end
 
   def each_with_index(*args)
-    return to_enum(:each_with_index, *args) unless block_given?
+    return to_enum(:each_with_index, *args) { __size } unless block_given?
     at = 0
     each(*args) do |*item|
-      yield((item.size == 1 ? item[0] : item), at)
       at += 1
+      yield((item.size > 1 ? item : item[0]), at - 1)
     end
     self
   end
 
   def each_with_object(memo)
-    return to_enum(:each_with_object, memo) unless block_given?
-    each { |*item| yield((item.size == 1 ? item[0] : item), memo) }
+    return to_enum(:each_with_object, memo) { __size } unless block_given?
+    each { |*item| yield((item.size > 1 ? item : item[0]), memo) }
     memo
   end
 
@@ -113,6 +129,7 @@ module Enumerable
         memo = item
         started = true
       end
+      nil
     end
     memo
   end
@@ -157,9 +174,11 @@ module Enumerable
 
   def one?(pattern = (missing = true; nil))
     found = 0
-    each_entry do |item|
-      found += 1 if missing ? (block_given? ? yield(item) : item) : pattern === item
+    each do |*values|
+      item = values.size > 1 ? values : values[0]
+      found += 1 if missing ? (block_given? ? yield(*values) : item) : pattern === item
       return false if found > 1
+      nil
     end
     found == 1
   end
@@ -167,11 +186,20 @@ module Enumerable
   def count(value = (missing = true; nil))
     n = 0
     if !missing
-      each_entry { |item| n += 1 if item == value }
+      each_entry do |item|
+        n += 1 if item == value
+        nil
+      end
     elsif block_given?
-      each_entry { |item| n += 1 if yield(item) }
+      each do |*item|
+        n += 1 if yield(*item)
+        nil
+      end
     else
-      each { n += 1 }
+      each do
+        n += 1
+        nil
+      end
     end
     n
   end
@@ -199,9 +227,10 @@ module Enumerable
   def take_while
     return to_enum(:take_while) unless block_given?
     out = []
-    each_entry do |item|
-      break unless yield(item)
-      out << item
+    each do |*item|
+      break unless yield(*item)
+      out << (item.size > 1 ? item : item[0])
+      nil
     end
     out
   end
@@ -214,6 +243,7 @@ module Enumerable
     each_entry do |item|
       out << item if at >= count
       at += 1
+      nil
     end
     out
   end
@@ -225,12 +255,13 @@ module Enumerable
     each_entry do |item|
       dropping = false if dropping && !yield(item)
       out << item unless dropping
+      nil
     end
     out
   end
 
   def min(count = nil, &block)
-    return Primitive.array_least(sort(&block), count) unless count.nil?
+    return __most(count) { to_a.min(count, &block) } unless count.nil?
     best = nil
     started = false
     each_entry do |item|
@@ -240,12 +271,13 @@ module Enumerable
       elsif Primitive.order(block ? yield(item, best) : item <=> best, item, best) < 0
         best = item
       end
+      nil
     end
     best
   end
 
   def max(count = nil, &block)
-    return Primitive.array_least(sort(&block).reverse, count) unless count.nil?
+    return __most(count) { to_a.max(count, &block) } unless count.nil?
     best = nil
     started = false
     each_entry do |item|
@@ -255,34 +287,55 @@ module Enumerable
       elsif Primitive.order(block ? yield(item, best) : item <=> best, item, best) > 0
         best = item
       end
+      nil
     end
     best
   end
 
-  def minmax(&block)
-    [min(&block), max(&block)]
+  def minmax(&block) = to_a.minmax(&block)
+
+  # Runs the block unless a look at `count` is enough.
+  def __most(count)
+    count = Primitive.to_long(count)
+    raise ArgumentError, "negative size (#{count})" if count < 0
+    count == 0 ? [] : yield
   end
 
+  # Every item after what the block gives for it.
+  def __pairs
+    pairs = []
+    each_entry do |item|
+      pairs << [yield(item), item]
+      nil
+    end
+    pairs
+  end
+
+  def __size = respond_to?(:size) ? size : nil
+  private :__most, :__pairs, :__size
+
   def min_by(count = (missing = true; nil), &block)
-    return to_enum(:min_by, *(missing ? [] : [count])) unless block
-    return Primitive.array_least(sort_by(&block), count) unless count.nil?
+    return to_enum(:min_by, *(missing ? [] : [count])) { __size } unless block
+    return __most(count) { __pairs(&block).min(count) { |a, b| Primitive.order(a[0] <=> b[0], a[0], b[0]) }.map { |pair| pair[1] } } unless count.nil?
     best = key = nil
     started = false
     each_entry do |item|
       value = yield(item)
       best, key, started = item, value, true if !started || Primitive.order(value <=> key, value, key) < 0
+      nil
     end
     best
   end
 
   def max_by(count = (missing = true; nil), &block)
-    return to_enum(:max_by, *(missing ? [] : [count])) unless block
-    return Primitive.array_least(sort_by(&block).reverse, count) unless count.nil?
+    return to_enum(:max_by, *(missing ? [] : [count])) { __size } unless block
+    return __most(count) { __pairs(&block).max(count) { |a, b| Primitive.order(a[0] <=> b[0], a[0], b[0]) }.map { |pair| pair[1] } } unless count.nil?
     best = key = nil
     started = false
     each_entry do |item|
       value = yield(item)
       best, key, started = item, value, true if !started || Primitive.order(value <=> key, value, key) > 0
+      nil
     end
     best
   end
@@ -292,10 +345,8 @@ module Enumerable
   end
 
   def sort_by
-    return to_enum(:sort_by) { size if respond_to?(:size) } unless block_given?
-    pairs = []
-    each_entry { |item| pairs << [yield(item), item] }
-    pairs.sort { |a, b| Primitive.order(a[0] <=> b[0], a[0], b[0]) }.map { |pair| pair[1] }
+    return to_enum(:sort_by) { __size } unless block_given?
+    __pairs { |item| yield(item) }.sort { |a, b| Primitive.order(a[0] <=> b[0], a[0], b[0]) }.map { |pair| pair[1] }
   end
 
   def sum(init = 0, &block)
@@ -303,17 +354,23 @@ module Enumerable
   end
 
   def group_by
-    return to_enum(:group_by) unless block_given?
+    return to_enum(:group_by) { __size } unless block_given?
     out = {}
-    each_entry { |item| (out[yield(item)] ||= []) << item }
+    each_entry do |item|
+      (out[yield(item)] ||= []) << item
+      nil
+    end
     out
   end
 
   def partition
-    return to_enum(:partition) unless block_given?
+    return to_enum(:partition) { __size } unless block_given?
     yes = []
     no = []
-    each_entry { |item| (yield(item) ? yes : no) << item }
+    each_entry do |item|
+      (yield(item) ? yes : no) << item
+      nil
+    end
     [yes, no]
   end
 
@@ -330,8 +387,9 @@ module Enumerable
     each_entry do |item|
       part << item
       if part.size == count
-        yield part
+        full = part
         part = []
+        yield full
       end
     end
     yield part unless part.empty?
@@ -357,6 +415,7 @@ module Enumerable
   end
 
   def zip(*others, &block)
+    others.each { |other| raise TypeError, "wrong argument type #{other.class} (must respond to :each)" unless other.respond_to?(:to_ary) || other.respond_to?(:each) }
     to_a.zip(*others, &block)
   end
 
@@ -369,40 +428,176 @@ module Enumerable
       count = into.fetch(item, 0)
       raise TypeError, "wrong argument type #{count.class} (expected Integer)" unless Integer === count
       into[item] = count + 1
+      nil
     end
     into
   end
 
-  def uniq(&block)
-    to_a.uniq(&block)
+  def uniq
+    return to_a.uniq unless block_given?
+    found = {}
+    each do |*item|
+      key = yield(*item)
+      found[key] = item.size > 1 ? item : item[0] unless found.key?(key)
+      nil
+    end
+    found.values
   end
 
   def to_h(&block)
     out = {}
-    each_entry do |item|
-      item = yield(item) if block
-      raise TypeError, "wrong element type #{item.class} (expected array)" unless Array === item
+    each do |*item|
+      item = block ? yield(*item) : item.size > 1 ? item : item[0]
+      list = Array.try_convert(item)
+      raise TypeError, "wrong element type #{item.class} (expected array)" unless list
+      item = list
       raise ArgumentError, "element has wrong array length (expected 2, was #{item.size})" if item.size != 2
       out[item[0]] = item[1]
+      nil
     end
     out
   end
 
   def reverse_each(*args, &block)
-    return to_enum(:reverse_each, *args) unless block
+    return to_enum(:reverse_each, *args) { __size } unless block
     to_a(*args).reverse_each(&block)
     self
   end
 
   def cycle(*args, &block)
-    return to_enum(:cycle, *args) unless block
+    unless block
+      return to_enum(:cycle, *args) do
+        count = args[0].nil? ? nil : Primitive.to_long(args[0])
+        size = __size
+        size.nil? || size == 0 ? size : count.nil? ? Float::INFINITY : count <= 0 ? 0 : size * count
+      end
+    end
     to_a.cycle(*args, &block)
   end
 
   def minmax_by(&block)
-    return to_enum(:minmax_by) { size if respond_to?(:size) } unless block
-    [min_by(&block), max_by(&block)]
+    return to_enum(:minmax_by) { __size } unless block
+    pairs = __pairs(&block)
+    low = high = nil
+    i = 0
+    while i < pairs.size
+      a = pairs[i]
+      b = pairs[i + 1] || a
+      i += 2
+      order = a.equal?(b) ? 0 : Primitive.order(a[0] <=> b[0], a[0], b[0])
+      b = a if order == 0
+      a, b = b, a if order > 0
+      if low
+        low = a if Primitive.order(a[0] <=> low[0], a[0], low[0]) < 0
+        high = b if Primitive.order(b[0] <=> high[0], b[0], high[0]) > 0
+      else
+        low = a
+        high = b
+      end
+    end
+    low ? [low[1], high[1]] : [nil, nil]
   end
+
+  def grep(pattern)
+    out = []
+    each_entry do |item|
+      out << (block_given? ? yield(item) : item) if pattern === item
+      nil
+    end
+    out
+  end
+
+  def grep_v(pattern)
+    out = []
+    each_entry do |item|
+      out << (block_given? ? yield(item) : item) unless pattern === item
+      nil
+    end
+    out
+  end
+
+  def compact
+    out = []
+    each_entry do |item|
+      out << item unless item.nil?
+      nil
+    end
+    out
+  end
+
+  def chunk(&block)
+    return to_enum(:chunk) { __size } unless block
+    items = self
+    Enumerator.new do |out|
+      key = part = nil
+      items.each_entry do |item|
+        found = block.call(item)
+        if found == :_alone || found.nil? || found == :_separator
+          out << [key, part] if part
+          key = part = nil
+          out << [:_alone, [item]] if found == :_alone
+        elsif Symbol === found && found.start_with?("_")
+          raise RuntimeError, "symbols beginning with an underscore are reserved"
+        elsif part && key == found
+          part << item
+        else
+          out << [key, part] if part
+          key = found
+          part = [item]
+        end
+        nil
+      end
+      out << [key, part] if part
+      nil
+    end
+  end
+
+  def slice_before(*pattern, &block)
+    raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0)" if block && !pattern.empty?
+    test = __slice_test(pattern, block)
+    # CRuby takes `nil` for no pattern at all here.
+    test = nil if pattern == [nil]
+    items = self
+    Enumerator.new do |out|
+      part = nil
+      items.each_entry do |item|
+        if test.call(item)
+          out << part if part
+          part = [item]
+        else
+          (part ||= []) << item
+        end
+        nil
+      end
+      out << part if part
+      nil
+    end
+  end
+
+  def slice_after(*pattern, &block)
+    test = __slice_test(pattern, block)
+    items = self
+    Enumerator.new do |out|
+      part = nil
+      items.each_entry do |item|
+        (part ||= []) << item
+        if test.call(item)
+          out << part
+          part = nil
+        end
+        nil
+      end
+      out << part if part
+      nil
+    end
+  end
+
+  def __slice_test(pattern, block)
+    raise ArgumentError, "both pattern and block are given" if block && !pattern.empty?
+    raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 1)" if !block && pattern.size != 1
+    block || ->(item) { pattern[0] === item }
+  end
+  private :__slice_test
 
   def slice_when(&block)
     raise ArgumentError, "tried to create Proc object without a block" unless block
@@ -429,8 +624,10 @@ module Enumerable
           part << item
         end
         last = item
+        nil
       end
       out << part if part
+      nil
     end
   end
   private :__split_where

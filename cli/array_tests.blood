@@ -120,3 +120,11 @@ test "array argument ordering and mutations during blocks" {
         ])?
     }
 }
+
+test "combinations of one item see changes" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("%i[combination permutation repeated_combination repeated_permutation].each { |m| a = [1, 2, 3]; seen = []; a.__send__(m, 1) { |x| seen << x; a.pop if x == [1] }; p seen }", "[[1], [2]]\n[[1], [2]]\n[[1], [2]]\n[[1], [2]]\n"),
+        ])?
+    }
+}
