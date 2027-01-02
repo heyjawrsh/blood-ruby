@@ -27,3 +27,12 @@ test "complex coordinates arithmetic powers and numeric queries" {
         ])?
     }
 }
+
+test "what does not suit complex numbers goes through coerce" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[-> { 5 % Complex(1, 2) }, -> { 5.0 % Complex(1, 2) }, -> { 5r % Complex(1, 2) }, -> { 5.divmod(Complex(1, 2)) }, -> { 5.div(Complex(1, 2)) }, -> { Complex(1, 2) % 2 }, -> { Complex(1, 2).floor }, -> { Complex(1, 2).positive? }, -> { Complex(1, 2) < 1 }].each { |f| begin; p f.call; rescue => e; p e.class, e.message; end }; p Complex(1, 2).respond_to?(:%), Complex(1e-20, -1e-20), Complex(-0.0, -0.0), 0 * Complex(1, 2)", "NoMethodError\n\"undefined method '%' for an instance of Complex\"\nNoMethodError\n\"undefined method '%' for an instance of Complex\"\nNoMethodError\n\"undefined method 'floor' for an instance of Complex\"\nNoMethodError\n\"undefined method 'divmod' for an instance of Complex\"\nNoMethodError\n\"undefined method 'div' for an instance of Complex\"\nNoMethodError\n\"undefined method '%' for an instance of Complex\"\nNoMethodError\n\"undefined method 'floor' for an instance of Complex\"\nNoMethodError\n\"undefined method 'positive?' for an instance of Complex\"\nNoMethodError\n\"undefined method '<' for an instance of Complex\"\nfalse\n(1.0e-20-1.0e-20i)\n(-0.0-0.0i)\n(0+0i)\n"),
+            ("p 5 * Complex(1.5, -2), 0 * Complex(1.5, -2), 5r < Complex(1, 0), (5r < Complex(1, 2) rescue $$!.message), (5 < Complex(1, 2) rescue $$!.message)", "(7.5-10i)\n(0.0+0i)\nfalse\n\"comparison of Rational with Complex failed: comparator returned nil\"\n\"undefined method '<' for an instance of Complex\"\n"),
+        ])?
+    }
+}

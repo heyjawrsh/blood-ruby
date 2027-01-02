@@ -133,7 +133,7 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         .Order(which) => {
             if vm.is_integer(other) || other is .Flo(_) { return vm.number_order(which, me, other)? }
             let name = match which { .Lt => Id.LT, .Le => Id.LE, .Gt => Id.GT, _ => Id.GE }
-            float_coerced_compare(mut vm, me, other, name, true)?
+            coerced_compare(mut vm, me, other, name, true)?
         },
         .Compare => {
             if x.is_nan() { return .Nil }
@@ -146,7 +146,7 @@ pub fn FloatFn.run(f: FloatFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
                     return .Int(if x > 0.0 { if sign is .Greater { 0 } else { 1 } } else { if sign is .Less { 0 } else { -1 } })
                 }
             }
-            float_coerced_compare(mut vm, me, other, Id.CMP, false)?
+            coerced_compare(mut vm, me, other, Id.CMP, false)?
         },
         .Eql => Val.bool(other is .Flo(y) && x == y),
         .Hash => .Int((vm.default_hash(if x == 0.0 { .Flo(0.0) } else { me })? >> 2).to_i64()),
@@ -232,19 +232,4 @@ priv fn float_ratio(mut vm: Vm, x: f64) -> Val needs { Host } fails { Unwind } {
     let unit = ruby.num.Int.shl(.Small(1), .Small(scale)) catch { e => fail vm.ruby_error(e) }
     let denominator = vm.int_val(unit)
     vm.reduced_rational(numerator, denominator)
-}
-
-/// Relational coercion checks nil against the original operands, not the coerced pair.
-priv fn float_coerced_compare(mut vm: Vm, me: Val, other: Val, name: u32, relational: bool) -> Val needs { Host } fails { Unwind } {
-    let pair: Val = if vm.responds(other, Id.COERCE)? { vm.call(other, Id.COERCE, [me])? } else { .Nil }
-    if pair is .Nil {
-        if relational { fail vm.not_comparable(me, other, "coercion was not possible") }
-        return .Nil
-    }
-    let .Array(p) = vm.heap.body(pair) else { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
-    if vm.heap.arrays[p].len() != 2 { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
-    vm.root(pair)
-    let result = vm.call(vm.heap.arrays[p].get(0), name, [vm.heap.arrays[p].get(1)])?
-    if relational && result is .Nil { fail vm.not_comparable(me, other, "comparator returned nil") }
-    result
 }

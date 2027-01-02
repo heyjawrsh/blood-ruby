@@ -30,3 +30,12 @@ test "integer arithmetic conversions bits and iteration" {
         ])?
     }
 }
+
+test "numbers are compared through coerce" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class N; def initialize(pair) = @pair = pair; def coerce(other) = @pair; end; class X; def <(other) = nil; def <=>(other) = nil; end; [nil, [1, 2], [X.new, 2], 3, []].each { |pair| [1, 2**70, 1.0, 1r].each { |a| p((a < N.new(pair) rescue [$$!.class, $$!.message])) } }; p Complex(0, 1) <=> N.new(nil)", "[ArgumentError, \"comparison of Integer with N failed: coercion was not possible\"]\n[ArgumentError, \"comparison of Integer with N failed: coercion was not possible\"]\n[ArgumentError, \"comparison of Float with N failed: coercion was not possible\"]\n[ArgumentError, \"comparison of Rational with N failed: comparator returned nil\"]\ntrue\ntrue\ntrue\ntrue\n[ArgumentError, \"comparison of Integer with N failed: comparator returned nil\"]\n[ArgumentError, \"comparison of Integer with N failed: comparator returned nil\"]\n[ArgumentError, \"comparison of Float with N failed: comparator returned nil\"]\n[ArgumentError, \"comparison of Rational with N failed: comparator returned nil\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\n[TypeError, \"coerce must return [x, y]\"]\nnil\n"),
+            ("class N; def coerce(other) = [N.new, 2]; def /(other) = 7.5; def *(other) = other * 2; end; p 20r % N.new", "(6/1)\n"),
+        ])?
+    }
+}

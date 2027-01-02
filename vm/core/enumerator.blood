@@ -446,12 +446,19 @@ class Enumerator
         return self
       end
       value = @first
-      if @last.nil? || @step == 0
+      if @last.nil?
         while true
           yield value
-          value += @step
+          if Integer === value
+            value += @step
+          else
+            # CRuby adds here as for an integer, so others go through `coerce`.
+            left, right = @step.coerce(value)
+            value = left + right
+          end
         end
       end
+      yield value while @step == 0
       last = @first + @step * Library__.whole_steps(@first, @last, @step)
       last -= @step if @exclude && last == @last
       down = @step < 0
@@ -863,14 +870,15 @@ module Library__
     return n if n.infinite?
     slack = (first.abs + last.abs + (last - first).abs) / step.abs * Float::EPSILON
     slack = 0.5 if slack > 0.5
-    steps = exclude ? (n < 1 ? 0 : (n - slack).floor) : (n + slack).floor
+    # Floats up to the end, because large counts are rounded.
+    steps = (exclude ? (n < 1 ? 0 : (n - slack).floor) : (n + slack).floor).to_f
     value = Primitive.numeric_float_step(first, steps + 1, step)
     if exclude
       steps += 1 if first < last ? value < last : first > last && value > last
     else
       steps += 1 if first < last ? value <= last : first > last && value >= last
     end
-    steps + 1
+    (steps + 1).to_i
   end
 end
 "##

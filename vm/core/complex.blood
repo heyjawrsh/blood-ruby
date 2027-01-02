@@ -38,7 +38,7 @@ pub fn ComplexFn.define(mut vm: Vm) {
 
 pub const COMPLEX_RUBY: str = r##"
 class Complex
-  undef <, <=, >, >=, between?, clamp, step
+  undef <, <=, >, >=, between?, clamp, step, %, div, divmod, floor, ceil, modulo, remainder, round, truncate, i, positive?, negative?
   def self.rect(*args)
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size < 1 || args.size > 2
     args.size == 1 ? Primitive.complex_rect(self, args[0]) : Primitive.complex_rect(self, args[0], args[1])
@@ -109,6 +109,7 @@ class Complex
     unless other.is_a?(Numeric)
       return nil unless other.respond_to?(:coerce)
       pair = other.coerce(self)
+      return nil if pair.nil?
       raise TypeError, "coerce must return [x, y]" unless pair.is_a?(Array) && pair.size == 2
       return pair[0] <=> pair[1]
     end
@@ -386,16 +387,27 @@ priv fn complex_real_p(mut vm: Vm, v: Val) -> bool needs { Host } fails { Unwind
     vm.call(v, name, [])?.truthy()
 }
 
+/// The sign comes from comparing the imaginary part with 0, and then its `abs` is shown.
 priv fn complex_text(mut vm: Vm, p: RPair, inspect: bool) -> str needs { Host } fails { Unwind } {
+    let part = p.second
     let real = real_text(mut vm, p.first, inspect)?
-    let imaginary = real_text(mut vm, p.second, inspect)?
-    let negative = (vm.heap.body(p.second) is .Rational(r) && vm.is_negative(vm.heap.pairs[r].first)) || vm.is_negative(p.second) || (p.second is .Flo(f) && !f.is_nan() && f.to_bits() >> 63 != 0)
-    if negative && inspect && vm.heap.body(p.second) is .Rational(_) {
-        imaginary = imaginary.replace("-", "")
-        return "$real-$imaginary*i"
+    let negative = match part {
+        .Flo(f) => !f.is_nan() && f.to_bits() >> 63 != 0,
+        _ => if vm.heap.body(part) is .Rational(r) { vm.is_negative(vm.heap.pairs[r].first) } else if vm.is_real(part) { vm.is_negative(part) } else {
+            vm.call(part, vm.symbols.intern("<"), [.Int(0)])?.truthy()
+        },
     }
-    let sign = if imaginary.starts_with("-") { "" } else { "+" }
-    let star = if (p.second is .Flo(f) && !f.is_finite()) || (inspect && vm.heap.body(p.second) is .Rational(_)) { "*" } else { "" }
+    let imaginary = if vm.is_real(part) {
+        let text = real_text(mut vm, part, inspect)?
+        if text.starts_with("(-") { "(${text[2..]}" } else if text.starts_with("-") { "${text[1..]}" } else { text }
+    } else {
+        let size = vm.call(part, vm.symbols.intern("abs"), [])?
+        vm.root(size)
+        real_text(mut vm, size, inspect)?
+    }
+    let last = if imaginary.is_empty() { '0' } else { imaginary.byte(imaginary.len() - 1) }
+    let star = if last >= '0' && last <= '9' { "" } else { "*" }
+    let sign = if negative { "-" } else { "+" }
     "$real$sign$imaginary${star}i"
 }
 
@@ -445,7 +457,7 @@ priv fn complex_arith(mut vm: Vm, op: Arith, a: Val, b: Val, name: u32) -> Val n
     if vm.is_real(a) && b is .Int(0) && (op is .Add | .Sub) { return a }
     if a is .Int(0) && op is .Add { return b }
     if op is .Mul {
-        if vm.is_integer(a) && b is .Int(0) { return .Int(0) }
+        if vm.is_integer(a) && b is .Int(0) || a is .Int(0) && vm.is_integer(b) { return .Int(0) }
         if a is .Int(1) { return b }
         if vm.is_real(a) && b is .Int(1) { return a }
     }

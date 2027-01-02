@@ -107,7 +107,15 @@ pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host
             if result is .Flo(_) { return result }
             return vm.then_call(args, result, Id.TO_F, [], 0, .None)?
         },
-        .Mod => vm.number_arith(.Mod, me, other, Id.MOD)?,
+        .Mod => {
+            if vm.is_real(other) { return vm.number_arith(.Mod, me, other, Id.MOD)? }
+            // `Numeric#%`, which divides first.
+            let quotient = vm.call(me, vm.symbols.intern("div"), [other])?
+            vm.root(quotient)
+            let whole = vm.call(other, Id.MUL, [quotient])?
+            vm.root(whole)
+            vm.call(me, Id.SUB, [whole])?
+        },
         .Pow => {
             if vm.heap.body(other) is .Complex(p) {
                 let pair = vm.heap.pairs[p]
@@ -142,7 +150,10 @@ pub fn RationalFn.run(f: RationalFn, mut vm: Vm, args: Args) -> Val needs { Host
             if vm.is_real(other) { return Val.bool(vm.real_compare(me, other)? is .Some(.Equal)) }
             Val.bool(vm.call(other, Id.EQ, [me])?.truthy())
         },
-        .Order(which) => vm.number_order(which, me, other)?,
+        .Order(which) => {
+            if vm.is_real(other) { return vm.number_order(which, me, other)? }
+            ComparableFn.run(match which { .Lt => .Lt, .Le => .Le, .Gt => .Gt, _ => .Ge }, mut vm, args)?
+        },
         .Compare => {
             if vm.is_real(other) { return order_value(vm.real_compare(me, other)?) }
             if other is .Obj(_) && vm.responds(other, Id.COERCE)? {

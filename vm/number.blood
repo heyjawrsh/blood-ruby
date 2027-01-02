@@ -194,6 +194,8 @@ pub fn Vm.ratio_arith(mut vm: Vm, op: Arith, a: Val, b: Val) -> Val fails { Unwi
 /// `a op b` for real numbers. Anything else is asked to `coerce`.
 pub fn Vm.number_arith(mut vm: Vm, op: Arith, a: Val, b: Val, name: u32) -> Val needs { Host } fails { Unwind } {
     if vm.is_integer(a) && vm.is_integer(b) { return vm.int_arith(op, a, b)? }
+    // `Integer#*` leaves this to the complex number.
+    if a is .Int(_) && op is .Mul && vm.heap.body(b) is .Complex(_) { return vm.call(b, name, [a])? }
     if !vm.is_real(b) { return vm.coerced(a, b, name, true)? }
     if a is .Flo(_) || b is .Flo(_) { return .Flo(vm.float_arith(op, vm.real_to_float(a), vm.real_to_float(b))?) }
     vm.ratio_arith(op, a, b)?
@@ -247,8 +249,7 @@ pub fn Vm.number_divmod(mut vm: Vm, a: Val, b: Val) -> Val needs { Host } fails 
 /// `a < b` and so on.
 pub fn Vm.number_order(mut vm: Vm, f: IntegerFn, a: Val, b: Val) -> Val needs { Host } fails { Unwind } {
     if !vm.is_real(b) {
-        if !(b is .Obj(_)) || !vm.responds(b, Id.COERCE)? { fail vm.not_comparable(a, b, "coercion was not possible") }
-        return vm.coerced(a, b, match f { .Lt => Id.LT, .Le => Id.LE, .Gt => Id.GT, _ => Id.GE }, true)?
+        return coerced_compare(mut vm, a, b, match f { .Lt => Id.LT, .Le => Id.LE, .Gt => Id.GT, _ => Id.GE }, true)?
     }
     let .Some(order) = vm.real_compare(a, b)? else { return .False }
     Val.bool(match f {
@@ -257,6 +258,21 @@ pub fn Vm.number_order(mut vm: Vm, f: IntegerFn, a: Val, b: Val) -> Val needs { 
         .Gt => order is .Greater,
         _ => !(order is .Less),
     })
+}
+
+/// Relational coercion checks nil against the original operands, not the coerced pair.
+pub fn coerced_compare(mut vm: Vm, me: Val, other: Val, name: u32, relational: bool) -> Val needs { Host } fails { Unwind } {
+    let pair: Val = if vm.responds(other, Id.COERCE)? { vm.call(other, Id.COERCE, [me])? } else { .Nil }
+    if pair is .Nil {
+        if relational { fail vm.not_comparable(me, other, "coercion was not possible") }
+        return .Nil
+    }
+    let .Array(p) = vm.heap.body(pair) else { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
+    if vm.heap.arrays[p].len() != 2 { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
+    vm.root(pair)
+    let result = vm.call(vm.heap.arrays[p].get(0), name, [vm.heap.arrays[p].get(1)])?
+    if relational && result is .Nil { fail vm.not_comparable(me, other, "comparator returned nil") }
+    result
 }
 
 /// What `<=>` gives.
@@ -273,7 +289,7 @@ pub fn Vm.coerced(mut vm: Vm, a: Val, b: Val, name: u32, strict: bool) -> Val ne
             vm.root(pair)
             return vm.call(vm.heap.arrays[p].get(0), name, [vm.heap.arrays[p].get(1)])?
         }
-        if strict { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
+        if strict || !(pair is .Nil) { fail vm.raise(Cls.TYPE_ERROR, "coerce must return [x, y]") }
     }
     if !strict { return .Nil }
     let class = vm.short_text(b)
