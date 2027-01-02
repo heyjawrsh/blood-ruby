@@ -367,10 +367,8 @@ priv fn Vm.copy_main(mut vm: Vm, module: u32) -> Val {
     vm.root(copy)
     let class = vm.singleton_class(copy)
     let _ = vm.include_module(class, module)
-    let to_s = vm.search_method(vm.singleton_class(vm.main), Id.TO_S, 0)
-    if to_s.found() {
-        for name in [Id.TO_S, Id.INSPECT] { let _ = vm.add_method(class, name, vm.methods[to_s.method]) }
-    }
+    let own = vm.heap.classes[vm.class_at(vm.singleton_class(vm.main))].methods.clone()
+    for i in 0..own.len() { let _ = vm.add_method(class, own.keys_view()[i], vm.methods[own.values_view()[i]]) }
     copy
 }
 

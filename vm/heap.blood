@@ -340,6 +340,9 @@ pub fn Heap.trace(mut h: Heap) {
             .Class(at) => {
                 reach_id(mut h.slots, mut h.gray, h.classes[at].superclass)
                 reach(mut h.slots, mut h.gray, h.classes[at].attached)
+                reach_id(mut h.slots, mut h.gray, h.classes[at].refined)
+                reach_id(mut h.slots, mut h.gray, h.classes[at].defined_at)
+                for r in h.classes[at].refinements { reach_id(mut h.slots, mut h.gray, r) }
                 for m in h.classes[at].mro { reach_id(mut h.slots, mut h.gray, m) }
                 for c in h.classes[at].consts.values_view() { reach(mut h.slots, mut h.gray, c.val) }
                 for v in h.classes[at].cvars.values_view() { reach(mut h.slots, mut h.gray, v) }

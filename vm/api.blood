@@ -117,14 +117,19 @@ priv fn Vm.nest(mut vm: Vm) fails { Unwind } {
 }
 
 /// Calls a method and waits for its value. Private methods are fine. The value is not rooted.
-pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
+pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } { vm.call_in(NONE, on, name, args)? }
+
+/// The same as if the running Ruby code had written the call, with the refinements it sees.
+pub fn Vm.call_here(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } { vm.call_in(vm.overlay(), on, name, args)? }
+
+priv fn Vm.call_in(mut vm: Vm, overlay: u32, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
     vm.nest()?
     let at = vm.ex.stack.len()
     vm.ex.stack.push(on)
     for a in args { vm.ex.stack.push(a) }
     let frames = vm.ex.frames.len()
     let native = vm.native
-    let started: Result<(), Unwind> = try { vm.dispatch(name, at, args.len().to_u32(), Call.OWN, .None)? }
+    let started: Result<(), Unwind> = try { vm.dispatch_in(overlay, name, at, args.len().to_u32(), Call.OWN, .None)? }
     vm.await(started, at, frames, native)?
 }
 

@@ -1,0 +1,237 @@
+/// Refinements: `refine`, `using`, and the method lookup that sees them.
+///
+/// A refinement is a module that knows the class it refines. `using` puts refinements into the overlay of
+/// the running scope, and scopes made inside get it from there. Only calls of a name that some refinement
+/// has look at overlays, so programs without refinements pay nothing.
+namespace ruby.vm
+
+/// The refinements that code in a scope sees.
+pub struct Overlay {
+    /// A refined class or module with its refinements, the latest first.
+    pub entries: Vec<(u32, Vec<u32>)> = []
+    /// The overlay that has the entries in place of this one, or `NONE`. In a `refine` block that is the one of
+    /// the module, which later `refine` blocks still add to.
+    pub base: u32 = NONE
+    /// Looked at after this one, or `NONE`.
+    pub outer: u32 = NONE
+}
+
+/// The overlay of the running Ruby code, or `NONE`.
+pub fn Vm.overlay(vm: Vm) -> u32 {
+    let n = vm.ex.frames.len()
+    if n == 0 { NONE } else { vm.overlay_of(vm.ex.frames[n - 1].scope) }
+}
+
+pub fn Vm.overlay_of(vm: Vm, scope: u32) -> u32 { if scope == NONE { NONE } else { vm.scopes[scope].overlay } }
+
+/// The running scope for a `Proc` of a symbol to hold, when it has refinements.
+pub fn Vm.refined_scope(vm: Vm) -> u32 { if vm.overlay() == NONE { NONE } else { vm.ex.frames[vm.ex.frames.len() - 1].scope } }
+
+/// The index of the overlay that has the entries of overlay `o`.
+priv fn Vm.entries_at(vm: Vm, o: u32) -> u32 { if vm.overlays[o].base != NONE { vm.overlays[o].base } else { o } }
+
+/// Whether `class` is a refinement.
+pub fn Vm.is_refinement(vm: Vm, v: Val) -> bool { if vm.heap.body(v) is .Class(at) { vm.heap.classes[at].refined != NONE } else { false } }
+
+/// Finds the method that code with `overlay` runs when it calls `name` on an instance of `class`.
+pub fn Vm.find_refined(mut vm: Vm, class: u32, name: u32, overlay: u32) -> Entry {
+    if overlay == NONE || !vm.refined_names.contains(name) { return vm.find_method(class, name) }
+    let line = ((class.to_u64() * 31 ^ name.to_u64()) + overlay.to_u64() * 17 + 1) % CACHE_LINES
+    let known = vm.cache[line]
+    if known.class == class && known.name == name && known.epoch == vm.epoch && known.overlay == overlay { return known.entry }
+    let entry = vm.search_refined(class, name, 0, overlay, NONE)
+    vm.cache[line] = CacheLine { class, name, epoch: vm.epoch, overlay, entry }
+    entry
+}
+
+/// `search_method` with the refinements of `overlay`. Those of a class come before the class and what is
+/// prepended to it. For `super`, `current` is the running method, which is not found again at `from`.
+pub fn Vm.search_refined(vm: Vm, class: u32, name: u32, from: u32, overlay: u32, current: u32) -> Entry {
+    let at = vm.class_at(class)
+    let visibility: Option<Visibility> = .None
+    for pos in from.to_u64()..vm.heap.classes[at].mro.len() {
+        let owner = vm.heap.classes[at].mro[pos]
+        let o = overlay
+        while o != NONE {
+            for (refined, list) in vm.overlays[vm.entries_at(o)].entries {
+                if !vm.starts_at(at, pos, refined) { continue }
+                for r in list {
+                    let .Some(number) = vm.heap.classes[vm.class_at(r)].methods.get_cloned(name) else { continue }
+                    if pos == from.to_u64() && current != NONE && vm.same_definition(number, current) { break }
+                    match vm.methods[number].body {
+                        .Undefined => return Entry.MISSING,
+                        .Inherited => visibility = .Some(visibility ?? vm.methods[number].visibility),
+                        _ => return vm.entry_at(at, pos, number, visibility),
+                    }
+                }
+            }
+            o = vm.overlays[o].outer
+        }
+        let .Some(number) = vm.heap.classes[vm.class_at(owner)].methods.get_cloned(name) else { continue }
+        match vm.methods[number].body {
+            .Undefined => return Entry.MISSING,
+            .Inherited => visibility = .Some(visibility ?? vm.methods[number].visibility),
+            _ => return vm.entry_at(at, pos, number, visibility),
+        }
+    }
+    Entry.MISSING
+}
+
+/// Warns that a constant or class variable set in a `refine` block does not end up in the refinement.
+pub fn Vm.warn_refine_block(mut vm: Vm, scope: u32) needs { Host } fails { Unwind } {
+    if !vm.scopes[scope].eval || !vm.is_refinement(.Obj(vm.scopes[scope].module)) || vm.verbose is .Nil { return }
+    let (file, line) = vm.place()
+    vm.send_warning(warning_text(vm, file, line, "not defined at the refinement, but at the outer class/module"))?
+}
+
+/// Whether the part of `class` in the ancestry of the class with index `at` starts at `pos`.
+priv fn Vm.starts_at(vm: Vm, at: u32, pos: u64, class: u32) -> bool {
+    let first = vm.heap.classes[vm.class_at(class)].chain[0]
+    vm.heap.classes[at].mro[pos] == first && (first == class || position(vm.heap.classes[at].mro.view_of()[pos..], class) is .Some(_))
+}
+
+priv fn Vm.same_definition(vm: Vm, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    match vm.methods[a].body {
+        .Code { code: x, .. } => vm.methods[b].body is .Code { code: y, .. } && x == y,
+        .Proc(x) => vm.methods[b].body is .Proc(y) && x == y,
+        _ => false,
+    }
+}
+
+/// The method that `super` runs in `method`, which was found at `pos` among the ancestors of `class`, for code
+/// with `overlay`.
+pub fn Vm.super_entry(vm: Vm, class: u32, method: u32, pos: u32, overlay: u32) -> Entry {
+    let m = vm.methods[method]
+    let at = vm.class_at(class)
+    let refined = vm.heap.classes[vm.class_at(m.owner)].refined
+    // `super` in a refinement goes to the refined class, past other refinements of it.
+    let front = if refined != NONE { vm.heap.classes[vm.class_at(refined)].chain[0] } else { m.owner }
+    let from = pos.to_u64()
+    if pos == Entry.FRONT { from = 0 } else {
+        if from >= vm.heap.classes[at].mro.len() || vm.heap.classes[at].mro[from] != front {
+            // The ancestry has changed since, or the method runs on an object of another class.
+            if position(vm.heap.classes[at].mro, front) is .Some(now) { from = now } else {
+                // A module's method can be bound to anything, and goes on with the methods of that.
+                if !vm.is_module(.Obj(front)) { return Entry.MISSING }
+                if refined != NONE && vm.heap.classes[vm.class_at(refined)].methods.get_cloned(m.name) is .Some(own) && !(vm.methods[own].body is .Undefined | .Inherited) {
+                    return Entry { method: own, pos: 0, visibility: vm.methods[own].visibility }
+                }
+                return vm.search_refined(class, m.name, 0, overlay, method)
+            }
+        }
+        if refined == NONE { from += 1 }
+    }
+    if overlay == NONE || !vm.refined_names.contains(m.name) { return vm.search_method(class, m.name, from.to_u32()) }
+    vm.search_refined(class, m.name, from.to_u32(), overlay, method)
+}
+
+/// A refinement has method `name` now: every call of that name has to look at overlays from here on.
+pub fn Vm.note_refined(mut vm: Vm, class: u32, name: u32) {
+    let refined = vm.heap.classes[vm.class_at(class)].refined
+    if refined == NONE { return }
+    vm.note_basic(refined, name)
+    if !vm.refined_names.insert(name) { return }
+    for i in 0..vm.sites.len() {
+        if vm.sites[i].name == name {
+            vm.sites[i].flags |= Call.REFINED
+            vm.sites[i].start = NONE
+        }
+    }
+}
+
+/// `to_s` for `"#{v}"` in the running code.
+pub fn Vm.refined_to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
+    let s = vm.call_here(v, Id.TO_S, [])?
+    if vm.heap.body(s) is .String(_) { s } else { vm.new_shown(vm.any_to_s(v)) }
+}
+
+// Making refinements.
+
+/// The refinement of `class` in `module`, made when there is none yet.
+pub fn Vm.refinement(mut vm: Vm, module: u32, class: u32) -> u32 {
+    let at = vm.class_at(module)
+    for r in vm.heap.classes[at].refinements { if vm.heap.classes[vm.class_at(r)].refined == class { return r } }
+    let made = vm.class_slot(Cls.REFINEMENT, ClassData { kind: .Module, alloc: .None, superclass: class, refined: class, defined_at: module })
+    vm.heap.classes[at].refinements.push(made)
+    if vm.heap.classes[at].activates == NONE {
+        vm.overlays.push(Overlay {})
+        vm.heap.classes[at].activates = vm.overlays.len().to_u32() - 1
+    }
+    vm.overlays[vm.heap.classes[at].activates].entries.push((class, [made]))
+    vm.epoch += 1
+    made
+}
+
+/// The overlay for a `refine` block of `module` in a scope with overlay `outer`.
+pub fn Vm.refine_overlay(mut vm: Vm, module: u32, outer: u32) -> u32 {
+    let base = vm.heap.classes[vm.class_at(module)].activates
+    for i in 0..vm.overlays.len() { if vm.overlays[i].base == base && vm.overlays[i].outer == outer { return i.to_u32() } }
+    vm.overlays.push(Overlay { base, outer })
+    vm.overlays.len().to_u32() - 1
+}
+
+/// `using module` in `scope`. Methods that were defined there before do not see it.
+pub fn Vm.use_module(mut vm: Vm, scope: u32, module: u32) {
+    let old = vm.scopes[scope].overlay
+    let next = if old == NONE { Overlay {} } else { Overlay { entries: vm.overlays[vm.entries_at(old)].entries.clone(), outer: vm.overlays[old].outer } }
+    let ancestors = vm.heap.classes[vm.class_at(module)].mro.clone()
+    ancestors.reverse()
+    for m in ancestors {
+        for r in vm.heap.classes[vm.class_at(m)].refinements {
+            let class = vm.heap.classes[vm.class_at(r)].refined
+            let known = false
+            for i in 0..next.entries.len() {
+                if next.entries[i].0 != class { continue }
+                known = true
+                if !next.entries[i].1.contains(r) { next.entries[i].1.insert(0, r) ?? () }
+            }
+            if !known { next.entries.push((class, [r])) }
+        }
+    }
+    vm.scopes.push(vm.scopes[scope])
+    let before = vm.scopes.len().to_u32() - 1
+    for i in 0..vm.methods.len() {
+        if vm.methods[i].body is .Code { code, scope: s } && s == scope { vm.methods[i].body = .Code { code, scope: before } }
+    }
+    vm.overlays.push(next)
+    vm.scopes[scope].overlay = vm.overlays.len().to_u32() - 1
+    vm.epoch += 1
+}
+
+/// Whether `using` can add to `scope`: not in the body of a `Proc#refined`.
+pub fn Vm.takes_using(vm: Vm, scope: u32) -> bool {
+    let s = scope
+    while s != NONE {
+        if vm.scopes[s].fixed { return false }
+        s = vm.scopes[s].parent
+    }
+    true
+}
+
+/// Whether the scopes of two procs with the same block see the same refinements, from `Proc#refined` or not.
+pub fn Vm.same_refinements(vm: Vm, one: u32, other: u32) -> bool {
+    if one == other { return true }
+    if one == NONE || other == NONE || vm.scopes[one].fixed != vm.scopes[other].fixed { return false }
+    let a = vm.scopes[one].overlay
+    let b = vm.scopes[other].overlay
+    if a == b { return true }
+    if a == NONE || b == NONE || vm.overlays[a].outer != vm.overlays[b].outer { return false }
+    let x = vm.overlays[vm.entries_at(a)].entries
+    let y = vm.overlays[vm.entries_at(b)].entries
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].0 != y[i].0 || x[i].1 != y[i].1 { return false } }
+    true
+}
+
+/// The refinements that code in `scope` sees, innermost first.
+pub fn Vm.used_refinements(vm: Vm, scope: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let s = scope
+    while s != NONE {
+        let o = vm.scopes[s].overlay
+        if o != NONE { for (_, list) in vm.overlays[vm.entries_at(o)].entries { out.append_copy(list) } }
+        s = vm.scopes[s].parent
+    }
+    out
+}

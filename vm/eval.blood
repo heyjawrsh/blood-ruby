@@ -183,7 +183,13 @@ pub fn Vm.parser_warnings(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8
 /// `nil`.
 pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: [u8], line: i32, place: EvalPlace, binding: Val) -> Val needs { Host } fails { Unwind } {
     let code = vm.compile_in(text, path, line, place.env)?
-    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope: place.scope })
+    let scope = place.scope
+    if binding is .Nil {
+        // `private` and `using` in the text are for the text only.
+        vm.scopes.push(vm.scopes[scope])
+        scope = vm.scopes.len().to_u32() - 1
+    }
+    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope })
     vm.root(p)
     let id = if p is .Obj(id) { id } else { NONE }
     let result = vm.then_block(args, .Obj(id), [], false, .None, .Undef, NONE)?
@@ -217,7 +223,7 @@ pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32, sees: u32) -
     let text = vm.to_str(vm.arg(args, 0))?
     let (path, line) = vm.eval_origin(args, 1)?
     let place = vm.caller_place()
-    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false, sees })
+    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false, sees, overlay: vm.overlay_of(place.scope) })
     vm.then_eval(args, text, path, line, EvalPlace { self_val: me, scope: vm.scopes.len().to_u32() - 1, ..place }, .Nil)?
 }
 

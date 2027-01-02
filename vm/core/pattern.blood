@@ -11,20 +11,21 @@ pub enum PatternFn {
 pub fn Vm.is_plain(mut vm: Vm, v: Val, hash: bool) -> bool {
     let .Obj(id) = v else { return false }
     let class = vm.heap.slots[id].class
+    if vm.refined_names.contains(if hash { Id.DECONSTRUCT_KEYS } else { Id.DECONSTRUCT }) { return false }
     if hash { class == Cls.HASH && vm.is_native(Cls.HASH, Id.DECONSTRUCT_KEYS) } else { class == Cls.ARRAY && vm.is_native(Cls.ARRAY, Id.DECONSTRUCT) }
 }
 
 /// How many elements an array says it has. One of a subclass can have a `length` of its own.
 priv fn pattern_length(mut vm: Vm, v: Val) -> i64 needs { Host } fails { Unwind } {
     let .Array(a) = vm.heap.body(v) else { return 0 }
-    if vm.dispatch_class(v) == Cls.ARRAY { return vm.heap.arrays[a].len().to_i64() }
-    vm.to_i64(vm.call(v, Id.LENGTH, [])?)?
+    if vm.dispatch_class(v) == Cls.ARRAY && vm.refined_names.is_empty() { return vm.heap.arrays[a].len().to_i64() }
+    vm.to_i64(vm.call_here(v, Id.LENGTH, [])?)?
 }
 
 /// `array[with]`, by its own `[]` if it is of a subclass.
 priv fn pattern_at(mut vm: Vm, v: Val, with: [Val]) -> Val needs { Host } fails { Unwind } {
     let .Array(a) = vm.heap.body(v) else { return .Nil }
-    if vm.dispatch_class(v) != Cls.ARRAY { return vm.call(v, Id.AREF, with)? }
+    if vm.dispatch_class(v) != Cls.ARRAY || !vm.refined_names.is_empty() { return vm.call_here(v, Id.AREF, with)? }
     // The patterns before this one can have made it shorter.
     let .Int(i) = with[0] else { return .Nil }
     if i < 0 { return .Nil }
@@ -164,18 +165,18 @@ pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .HasKey => {
             let key = vm.arg(args, 0)
             let .Hash(_) = vm.heap.body(me) else { return .False }
-            let has = if vm.dispatch_class(me) == Cls.HASH { !(vm.hash_get(me, key)? is .Undef) } else { vm.call(me, vm.symbols.intern("key?"), [key])?.truthy() }
+            let has = if vm.dispatch_class(me) == Cls.HASH && vm.refined_names.is_empty() { !(vm.hash_get(me, key)? is .Undef) } else { vm.call_here(me, vm.symbols.intern("key?"), [key])?.truthy() }
             if !has { vm.mismatch = .Key { table: me, key } }
             Val.bool(has)
         },
         .ValueOf | .TakeKey => {
             let key = vm.arg(args, 0)
-            if vm.dispatch_class(me) != Cls.HASH { return vm.call(me, if f is .ValueOf { Id.AREF } else { vm.symbols.intern("delete") }, [key])? }
+            if vm.dispatch_class(me) != Cls.HASH || !vm.refined_names.is_empty() { return vm.call_here(me, if f is .ValueOf { Id.AREF } else { vm.symbols.intern("delete") }, [key])? }
             if f is .ValueOf { vm.hash_get(me, key)?.or_nil() } else { vm.hash_delete(me, key)?.or_nil() }
         },
         .IsEmpty => {
             let .Hash(h) = vm.heap.body(me) else { return .False }
-            if if vm.dispatch_class(me) == Cls.HASH { vm.heap.hashes[h].len() == 0 } else { vm.call(me, Id.EMPTY_P, [])?.truthy() } { return .True }
+            if if vm.dispatch_class(me) == Cls.HASH && vm.refined_names.is_empty() { vm.heap.hashes[h].len() == 0 } else { vm.call_here(me, Id.EMPTY_P, [])?.truthy() } { return .True }
             vm.mismatch = if vm.arg(args, 0).truthy() { .Rest(me) } else { .NotEmpty(me) }
             .False
         },

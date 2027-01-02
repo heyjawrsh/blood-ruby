@@ -259,7 +259,7 @@ pub fn Gen.cut(mut g: Gen, depth: u32) {
 }
 
 pub fn Gen.site(mut g: Gen, mut vm: Vm, site: Site) -> u32 {
-    vm.sites.push(site)
+    vm.sites.push(if vm.refined_names.contains(site.name) { Site { flags: site.flags | Call.REFINED, ..site } } else { site })
     vm.sites.len().to_u32() - 1
 }
 

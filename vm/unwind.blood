@@ -203,11 +203,11 @@ pub fn Vm.rescue_match(mut vm: Vm, list: bool) needs { Host } fails { Unwind } {
 
 priv fn Vm.class_rescues(mut vm: Vm, class: Val, e: Val) -> bool needs { Host } fails { Unwind } {
     let .Class(_) = vm.heap.body(class) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required for rescue clause") }
-    let entry = vm.find_method(vm.dispatch_class(class), Id.CASE_EQ)
+    let entry = vm.find_refined(vm.dispatch_class(class), Id.CASE_EQ, vm.overlay())
     if entry.found() && vm.methods[entry.method].owner == Cls.MODULE && vm.methods[entry.method].body is .Native(_) && class is .Obj(id) {
         return vm.is_a(e, id)
     }
-    vm.call(class, Id.CASE_EQ, [e])?.truthy()
+    vm.call_here(class, Id.CASE_EQ, [e])?.truthy()
 }
 
 // Exceptions.

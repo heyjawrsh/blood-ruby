@@ -308,7 +308,11 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     vm.define_const(vm.ex.stack[n - 1], name, vm.ex.stack[n - 2])?
                     vm.ex.stack.truncate(n - 2)
                 },
-                .ConstBase => vm.push(.Obj(vm.scope_module(vm.ex.frames[top].scope))),
+                .ConstBase => {
+                    let scope = vm.ex.frames[top].scope
+                    vm.warn_refine_block(scope)?
+                    vm.push(.Obj(vm.scope_module(scope)))
+                },
 
                 .Jump(to) => pc = to,
                 .JumpIf(to) => { if vm.pop().truthy() { pc = to } },

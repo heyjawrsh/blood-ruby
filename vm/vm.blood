@@ -7,6 +7,9 @@ pub struct Vm {
     pub shapes: Shapes
     pub methods: Vec<Method>
     pub scopes: Vec<Scope>
+    pub overlays: Vec<Overlay>
+    /// Names of methods that some refinement has.
+    pub refined_names: Set<u32>
     /// Every instruction of the program, and the line each is on.
     pub ops: Vec<Op>
     pub lines: Vec<u32>
@@ -164,7 +167,7 @@ priv fn installed_in(program: [u8]) -> Vec<u8> {
 pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
     let vm = Vm {
-        heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
+        heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], overlays: [], refined_names: Set.new(), ops: [], lines: [],
         codes: [], files: [], sites: [], block_users: Set.new(), unused_blocks: Set.new(), ivar_sites: [], const_sites: [], literals: [], interned: Map.new(), pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil, program_error: .Nil,
@@ -428,6 +431,12 @@ priv fn Vm.collect(mut vm: Vm) {
     for s in vm.scopes {
         vm.heap.mark_id(s.module)
         if s.sees != NONE { vm.heap.mark_id(s.sees) }
+    }
+    for o in vm.overlays {
+        for (class, list) in o.entries {
+            vm.heap.mark_id(class)
+            for r in list { vm.heap.mark_id(r) }
+        }
     }
     for list in vm.heap.finalizers.values_view() { for v in list { vm.finalizer_values.push(v) } }
     for (_, list) in vm.heap.finished { for v in list { vm.finalizer_values.push(v) } }

@@ -62,7 +62,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .ToS(_) => {
             let v = vm.top()
             if vm.heap.body(v) is .String(_) { return }
-            let s = vm.to_s(v)?
+            let s = if vm.refined_names.contains(Id.TO_S) { vm.refined_to_s(v)? } else { vm.to_s(v)? }
             vm.set_top(s)
         },
         .Concat(count) => {
@@ -140,8 +140,9 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         .DefinedCall { name, own } => {
             let me = vm.top()
-            let yes = if own { vm.responds(me, name)? } else {
-                let entry = vm.find_method(vm.dispatch_class(me), name)
+            let refined = vm.refined_names.contains(name) && vm.find_refined(vm.dispatch_class(me), name, vm.overlay()).found()
+            let yes = if own { refined || vm.responds(me, name)? } else {
+                let entry = vm.find_refined(vm.dispatch_class(me), name, vm.overlay())
                 if entry.found() { vm.call_problem(entry, me, 0) is .None } else {
                     vm.responds(me, Id.RESPOND_TO_MISSING_P)? && vm.responds_to_missing(me, name, false)?
                 }
@@ -166,7 +167,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             let yes = false
             while !yes && vm.heap.body(list) is .Array(a) && i < vm.heap.arrays[a].len() {
                 let item = vm.heap.arrays[a].get(i)
-                yes = if subject is .Undef { item.truthy() } else { vm.call(item, Id.CASE_EQ, [subject])?.truthy() }
+                yes = if subject is .Undef { item.truthy() } else { vm.call_here(item, Id.CASE_EQ, [subject])?.truthy() }
                 i += 1
             }
             vm.set_top(Val.bool(yes))

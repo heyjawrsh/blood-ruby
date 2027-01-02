@@ -61,11 +61,16 @@ pub fn Vm.definition(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
 }
 
 /// Whether the running code is in a method, perhaps inside blocks.
-pub fn Vm.in_method(vm: Vm) -> bool {
+pub fn Vm.in_method(vm: Vm) -> bool { vm.outer_flags() & (FrameFlag.CLASS | FrameFlag.TOP) == 0 }
+
+/// Whether the running code is at the top level of a file, perhaps inside blocks.
+pub fn Vm.at_top(vm: Vm) -> bool { vm.outer_flags() & FrameFlag.TOP != 0 }
+
+/// The flags of the method or body around the running code.
+priv fn Vm.outer_flags(vm: Vm) -> u32 {
     let scope: Outer = .Frame(vm.ex.frames.len() - 1)
     while vm.around(scope) is .Some(next) { scope = next }
-    let (_, flags) = vm.scope_mark(scope)
-    flags & (FrameFlag.CLASS | FrameFlag.TOP) == 0
+    vm.scope_mark(scope).1
 }
 
 /// The class that `def` adds methods to.
@@ -122,6 +127,8 @@ pub fn Vm.alias_method(mut vm: Vm, class: u32, new_name: u32, old_name: u32) nee
 pub fn Vm.method_for_definition(mut vm: Vm, class: u32, name: u32) -> Entry {
     let entry = vm.find_method(class, name)
     if entry.found() || !(vm.heap.classes[vm.class_at(class)].kind is .Module) { return entry }
+    let refined = vm.heap.classes[vm.class_at(class)].refined
+    if refined != NONE { return vm.method_for_definition(refined, name) }
     vm.find_method(Cls.OBJECT, name)
 }
 
@@ -172,7 +179,8 @@ pub fn Vm.open_class(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
     }
     vm.ex.stack.truncate(at)
     vm.push(.Obj(class))
-    vm.scopes.push(Scope { module: class, parent: vm.ex.frames[top].scope, eval: false, visibility: .Public, module_function: false })
+    let parent = vm.ex.frames[top].scope
+    vm.scopes.push(Scope { module: class, parent, eval: false, visibility: .Public, module_function: false, overlay: vm.overlay_of(parent) })
     vm.enter_body(code, at, vm.scopes.len().to_u32() - 1, FrameFlag.CLASS)?
 }
 
@@ -350,6 +358,7 @@ pub fn Vm.get_cvar(mut vm: Vm, scope: u32, name: u32) -> Val fails { Unwind } {
 }
 
 pub fn Vm.set_cvar(mut vm: Vm, scope: u32, name: u32, val: Val) needs { Host } fails { Unwind } {
+    vm.warn_refine_block(scope)?
     let base = vm.cvar_base(scope)
     if base == Cls.OBJECT { fail vm.raise(Cls.RUNTIME_ERROR, "class variable access from toplevel") }
     let owner = vm.checked_cvar_owner(base, name)? ?? base
@@ -399,7 +408,7 @@ pub fn Vm.defined(mut vm: Vm, what: DefinedKind, name: u32) -> bool needs { Host
         .Yield => !(vm.given_block() is .None),
         .Super => {
             let f = vm.ex.frames[top]
-            f.method != NONE && vm.super_entry(vm.frame_self(), f.method, f.pos).found()
+            f.method != NONE && vm.super_entry(vm.super_class(f), f.method, f.pos, vm.overlay_of(f.scope)).found()
         },
         .Method => false,
     }

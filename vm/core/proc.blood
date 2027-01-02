@@ -3,7 +3,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum ProcFn {
-    New, Call, ToProc, IsLambda, Arity, Equal, Hash, Inspect, Parameters, SourceLocation
+    New, Call, ToProc, IsLambda, Arity, Equal, Hash, Inspect, Parameters, SourceLocation, Refined
 }
 
 pub fn ProcFn.define(mut vm: Vm) {
@@ -19,6 +19,7 @@ pub fn ProcFn.define(mut vm: Vm) {
     vm.def(c, "inspect", .Proc(.Inspect), 0, 0)
     vm.def(c, "to_s", .Proc(.Inspect), 0, 0)
     vm.def(c, "source_location", .Proc(.SourceLocation), 0, 0)
+    vm.def(c, "refined", .Proc(.Refined), 0, NONE)
     vm.def_keywords(c, "parameters", .Proc(.Parameters), 0, 0)
 }
 
@@ -86,6 +87,17 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             vm.then_block(args, .Obj(id), with, args.keywords, args.block, .Undef, NONE)?
         },
         .ToProc => me,
+        .Refined => {
+            if args.count == 0 { return me }
+            let p = proc_of(vm, me)
+            if !(p.kind is .Block) { fail vm.raise(Cls.ARGUMENT_ERROR, "can't apply refinements to a Proc without a Ruby block") }
+            let modules: Vec<u32> = []
+            for v in vm.args_from(args, 0) { modules.push(module_argument(mut vm, v)?) }
+            vm.scopes.push(Scope { fixed: true, ..vm.scopes[p.scope] })
+            let scope = vm.scopes.len().to_u32() - 1
+            for m in modules { vm.use_module(scope, m) }
+            vm.heap.new_proc(vm.class_of(me), RProc { scope, ..p })
+        },
         .IsLambda => Val.bool(proc_of(vm, me).lambda),
         .Arity => {
             let p = proc_of(vm, me)
@@ -100,7 +112,7 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let .Proc(_) = vm.heap.body(first) else { return .False }
             let p = proc_of(vm, me)
             let q = proc_of(vm, first)
-            if p.lambda != q.lambda { return .False }
+            if p.lambda != q.lambda || (p.kind is .Block && !vm.same_refinements(p.scope, q.scope)) { return .False }
             Val.bool(match p.kind {
                 .Block { code, env } => q.kind is .Block { code: c, env: e } && c == code && e == env,
                 .Symbol(s) => q.kind is .Symbol(t) && s == t,

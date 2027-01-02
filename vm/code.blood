@@ -227,6 +227,8 @@ pub struct Site {
 pub struct Call {}
 /// The receiver is `self` or left out, so private methods are fine.
 pub const Call.OWN: u32 = 0x1
+/// A refinement has a method of the name.
+pub const Call.REFINED: u32 = 0x1000
 /// Just a name: a missing method is reported as an undefined variable or method.
 pub const Call.VARIABLE: u32 = 0x2
 /// The last argument (after a splat, the value after it) is a hash of keywords.

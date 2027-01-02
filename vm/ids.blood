@@ -409,11 +409,12 @@ pub const Cls.DIR: u32 = 98
 pub const Cls.FATAL: u32 = 99
 /// Stands for the singleton class of what cannot have one, such as an integer. No constant either.
 pub const Cls.NOWHERE: u32 = 100
+pub const Cls.REFINEMENT: u32 = 101
 
 /// `within` is the class or module that has the constant.
 pub struct KnownClass { pub name: str, pub superclass: u32 = NONE, pub module: bool = false, pub within: u32 = Cls.OBJECT }
 
-priv const KNOWN_CLASSES: [KnownClass; 101] = [
+priv const KNOWN_CLASSES: [KnownClass; 102] = [
     KnownClass { name: "BasicObject" },
     KnownClass { name: "Object", superclass: Cls.BASIC_OBJECT },
     KnownClass { name: "Module", superclass: Cls.OBJECT },
@@ -515,4 +516,5 @@ priv const KNOWN_CLASSES: [KnownClass; 101] = [
     KnownClass { name: "Dir", superclass: Cls.OBJECT },
     KnownClass { name: "fatal", superclass: Cls.EXCEPTION },
     KnownClass { name: "nowhere", module: true },
+    KnownClass { name: "Refinement", superclass: Cls.MODULE },
 ]
