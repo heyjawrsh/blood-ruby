@@ -96,7 +96,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Throw => {
             let val = vm.arg(args, 1)
-            if catch_frame(vm, first) is .Some(serial) { fail Unwind.Return { serial, val } }
+            if catch_frame(vm, first) is .Some(serial) { fail .Return { serial, val } }
             let text = std.text.from_utf8_lossy(vm.inspect(first)?)
             let u = vm.raise(Cls.UNCAUGHT_THROW_ERROR, "uncaught throw $text")
             if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
@@ -164,7 +164,7 @@ priv fn catch_frame(vm: Vm, tag: Val) -> Option<u64> {
 /// `raise` in all its forms.
 priv fn raise(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let e = vm.exception_from(vm.args_from(args, 0), vm.keywords(args))?
-    fail Unwind.Raise(e)
+    fail .Raise(e)
 }
 
 /// The exception that the arguments of `raise` make.

@@ -361,7 +361,7 @@ priv fn Vm.push_out(mut vm: Vm, fd: i32, bytes: [u8]) -> Option<OsError> needs {
 /// Closes both ends. The buffer is written first.
 pub fn Vm.close_file(mut vm: Vm, f: u32) needs { Host } fails { Unwind } {
     let flushed = try vm.flush_file(f)
-    if flushed is .Err(.Wait) { fail Unwind.Wait }
+    if flushed is .Err(.Wait) { fail .Wait }
     vm.heap.files[f].output.clear()
     vm.heap.files[f].sent = 0
     let fd = vm.heap.files[f].fd
@@ -472,7 +472,7 @@ pub fn Vm.set_up_file(mut vm: Vm, f: u32, fd: i32, mode: OpenMode, path: [u8]) n
     vm.heap.files[f].reads = access != WRITE_ONLY
     vm.heap.files[f].writes = access != 0
     vm.heap.files[f].binary = mode.binary
-    vm.heap.files[f].encoding = mode.encoding ?? (if mode.binary { ruby.text.Encoding.Binary } else { ruby.text.Encoding.Utf8 })
+    vm.heap.files[f].encoding = mode.encoding ?? (if mode.binary { .Binary } else { .Utf8 })
     vm.heap.files[f].path = path.to_vec()
     vm.heap.files[f].waits = match try Host.file_info(fd) { .Ok(i) => i.mode & 0xf000 != 0x8000, .Err(_) => true }
 }

@@ -134,7 +134,7 @@ pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .HasRoom => {
             if !(vm.heap.body(me) is .Array(_)) { return .False }
             if i + k <= len { return .True }
-            vm.mismatch = if i == 0 { Mismatch.Length { list: me, least: k, more: true } } else { Mismatch.Find(me) }
+            vm.mismatch = if i == 0 { .Length { list: me, least: k, more: true } } else { .Find(me) }
             .False
         },
         .Element => items.get_cloned((if i < 0 { i + len } else { i }).to_u64()) ?? .Nil,
@@ -161,7 +161,7 @@ pub fn PatternFn.run(f: PatternFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .IsEmpty => {
             let .Hash(h) = vm.heap.body(me) else { return .False }
             if vm.heap.hashes[h].len() == 0 { return .True }
-            vm.mismatch = if vm.arg(args, 0).truthy() { Mismatch.Rest(me) } else { Mismatch.NotEmpty(me) }
+            vm.mismatch = if vm.arg(args, 0).truthy() { .Rest(me) } else { .NotEmpty(me) }
             .False
         },
     }

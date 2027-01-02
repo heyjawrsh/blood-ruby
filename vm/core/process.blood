@@ -451,7 +451,7 @@ pub fn ProcessFn.run(f: ProcessFn, mut vm: Vm, args: Args) -> Val needs { Host }
                 .Nil => if args.count == 0 { 0 } else { vm.to_i64(first)? },
                 _ => vm.to_i64(first)?,
             }
-            if f is .ExitNow { fail Unwind.Fatal((status & 255).to_u8()) }
+            if f is .ExitNow { fail .Fatal((status & 255).to_u8()) }
             fail vm.exit_error(status)
         },
         .Abort => {

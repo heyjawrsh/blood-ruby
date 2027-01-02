@@ -32,7 +32,7 @@ pub fn Vm.keywords(vm: Vm, args: Args) -> Val { if args.keywords { vm.ex.stack[a
 /// The values of the keywords `names`, in that order, `Undef` where one was not given. Raises
 /// `ArgumentError` when there are others. Only for methods defined with `keywords`.
 pub fn Vm.named(mut vm: Vm, args: Args, names: [str]) -> Vec<Val> fails { Unwind } {
-    let out: Vec<Val> = Vec.filled(names.len(), Val.Undef)
+    let out: Vec<Val> = Vec.filled(names.len(), .Undef)
     let .Hash(h) = vm.heap.body(vm.keywords(args)) else { return out }
     let unknown: Vec<str> = []
     let at = vm.heap.hashes[h].next_entry(0)

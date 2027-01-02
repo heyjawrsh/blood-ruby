@@ -198,7 +198,7 @@ pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             }
             if f is .Fail {
                 vm.give(.Nil)
-                fail Unwind.Raise(me)
+                fail .Raise(me)
             }
             vm.give(me)
             .Undef
@@ -212,12 +212,12 @@ pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             }
             if me.same(vm.fiber) {
                 vm.set_trace(first)
-                fail Unwind.Raise(first)
+                fail .Raise(first)
             }
             if vm.heap.fibers[at].state is .Created { fail vm.raise(Cls.FIBER_ERROR, "cannot raise exception on unborn fiber") }
             enter(mut vm, args, me, at)?
             vm.set_trace(first)
-            fail Unwind.Raise(first)
+            fail .Raise(first)
         },
         .Kill => {
             let at = checked(mut vm, me)?
@@ -235,7 +235,7 @@ pub fn FiberFn.run(f: FiberFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             }
             if !me.same(vm.fiber) { enter(mut vm, args, me, at)? }
             if vm.ex.frames.len() < 2 { return .Nil }
-            fail Unwind.Return { serial: vm.ex.frames[1].serial, val: .Nil }
+            fail .Return { serial: vm.ex.frames[1].serial, val: .Nil }
         },
         .Trace => {
             let _ = checked(mut vm, me)?

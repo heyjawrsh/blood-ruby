@@ -89,7 +89,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let name = vm.to_name(first)?
             let own = if f is .Send { Call.OWN } else { 0 }
             // Drop the name, so that the rest is laid out as a call.
-            let _ = vm.ex.stack.remove_copy(args.at + 1) ?? Val.Nil
+            let _ = vm.ex.stack.remove_copy(args.at + 1) ?? .Nil
             let argc = args.count - 1 + (if args.keywords { 1u32 } else { 0 })
             vm.dispatch(name, args.at, argc, own | (if args.keywords { Call.KEYWORDS } else { 0 }), args.block)?
             vm.passed_on(args)

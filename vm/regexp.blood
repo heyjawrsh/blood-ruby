@@ -161,7 +161,7 @@ pub fn Vm.new_match(mut vm: Vm, re: Val, subject: Subject) -> Val {
 /// Searches, and sets `$~` to the match or to `nil`. Gives the match or `nil`. This is the whole of
 /// what `=~`, `===` and `match` do.
 pub fn Vm.search_match(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) -> Val fails { Unwind } {
-    let m = if vm.search(re, subject, from, how)? { vm.new_match(re, subject) } else { Val.Nil }
+    let m = if vm.search(re, subject, from, how)? { vm.new_match(re, subject) } else { .Nil }
     vm.set_match(m)
     m
 }

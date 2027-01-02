@@ -18,7 +18,7 @@ priv struct Buffer { priv raw: u64 }
 pub layer Live: ruby.syntax.Parser needs { Native } {
     fn parse(source: [u8], options: ruby.syntax.ParseOptions) -> ruby.syntax.ParseResult fails { ruby.syntax.ParseFailure } {
         let bytes = serialize(source, options)?
-        ruby.syntax.load(move bytes, source.len()) catch { _ => fail ruby.syntax.ParseFailure.Internal }
+        ruby.syntax.load(move bytes, source.len()) catch { _ => fail .Internal }
     }
 }
 

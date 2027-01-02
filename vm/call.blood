@@ -389,7 +389,7 @@ pub fn Vm.enter_block(
                 .Symbol(name) => {
                     if argc == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver given") }
                     // The first argument is the receiver.
-                    let _ = vm.ex.stack.remove_copy(at) ?? Val.Nil
+                    let _ = vm.ex.stack.remove_copy(at) ?? .Nil
                     vm.pass_result(try vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg), at, ret)?
                     return
                 },

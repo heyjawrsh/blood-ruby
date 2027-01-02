@@ -150,7 +150,7 @@ pub fn succ(bytes: [u8], encoding: Encoding) -> Vec<u8> {
             let found = step_char(mut out.items.slice_mut(at, at + len), encoding, true)
             if found is .Found { return out }
             // What wrapping leaves behind need not be a character.
-            if !(read_start(out[at..at + len], encoding) == Start.Char(len)) {
+            if !(read_start(out[at..at + len], encoding) == .Char(len)) {
                 let _ = step_char(mut out.items.slice_mut(at, at + len), encoding, true)
             }
             carry_at = at

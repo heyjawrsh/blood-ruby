@@ -600,7 +600,7 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 },
                 .ReturnOuter => fail vm.return_target(vm.top()),
                 .BreakOuter => fail vm.break_target(vm.top()),
-                .LeaveBody(pad) => fail Unwind.Break { serial: vm.ex.frames[top - 1].serial, val: vm.top(), pad },
+                .LeaveBody(pad) => fail .Break { serial: vm.ex.frames[top - 1].serial, val: vm.top(), pad },
                 .RescueMatch(_) | .RescueMatchAny(_) => {
                     let before = vm.held.len()
                     vm.rescue_match(op is .RescueMatchAny(_))?
@@ -621,7 +621,7 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 .Reraise(d) => {
                     let at = base + d.to_u64()
                     vm.ex.frames[top].err = vm.ex.stack[at]
-                    fail Unwind.Raise(vm.ex.stack[at + 1])
+                    fail .Raise(vm.ex.stack[at + 1])
                 },
                 .EnsureEnd => {
                     let next = vm.pop()

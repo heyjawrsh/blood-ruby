@@ -10,37 +10,37 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let keyword_loc = read_loc(mut d)?
             let old_name = pop_node(mut d)?
             let new_name = pop_node(mut d)?
-            Node.AliasGlobalVariableNode(AliasGlobalVariableNode { new_name, old_name, keyword_loc })
+            .AliasGlobalVariableNode(AliasGlobalVariableNode { new_name, old_name, keyword_loc })
         },
         2 => {
             let keyword_loc = read_loc(mut d)?
             let old_name = pop_node(mut d)?
             let new_name = pop_node(mut d)?
-            Node.AliasMethodNode(AliasMethodNode { new_name, old_name, keyword_loc })
+            .AliasMethodNode(AliasMethodNode { new_name, old_name, keyword_loc })
         },
         3 => {
             let operator_loc = read_loc(mut d)?
             let right = pop_node(mut d)?
             let left = pop_node(mut d)?
-            Node.AlternationPatternNode(AlternationPatternNode { left, right, operator_loc })
+            .AlternationPatternNode(AlternationPatternNode { left, right, operator_loc })
         },
         4 => {
             let operator_loc = read_loc(mut d)?
             let right = pop_node(mut d)?
             let left = pop_node(mut d)?
-            Node.AndNode(AndNode { left, right, operator_loc })
+            .AndNode(AndNode { left, right, operator_loc })
         },
         5 => {
             let arguments_count = read_varuint(mut d)?
             let arguments = pop_nodes(mut d, arguments_count)?
-            Node.ArgumentsNode(ArgumentsNode { arguments })
+            .ArgumentsNode(ArgumentsNode { arguments })
         },
         6 => {
             let elements_count = read_varuint(mut d)?
             let opening_loc = read_optional_loc(mut d)?
             let closing_loc = read_optional_loc(mut d)?
             let elements = pop_nodes(mut d, elements_count)?
-            Node.ArrayNode(ArrayNode { elements, opening_loc, closing_loc })
+            .ArrayNode(ArrayNode { elements, opening_loc, closing_loc })
         },
         7 => {
             let requireds_count = read_varuint(mut d)?
@@ -51,22 +51,22 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rest = pop_optional_node(mut d)?
             let requireds = pop_nodes(mut d, requireds_count)?
             let constant = pop_optional_node(mut d)?
-            Node.ArrayPatternNode(ArrayPatternNode { constant, requireds, rest, posts, opening_loc, closing_loc })
+            .ArrayPatternNode(ArrayPatternNode { constant, requireds, rest, posts, opening_loc, closing_loc })
         },
         8 => {
             let operator_loc = read_optional_loc(mut d)?
             let value = pop_node(mut d)?
             let key = pop_node(mut d)?
-            Node.AssocNode(AssocNode { key, value, operator_loc })
+            .AssocNode(AssocNode { key, value, operator_loc })
         },
         9 => {
             let operator_loc = read_loc(mut d)?
             let value = pop_optional_node(mut d)?
-            Node.AssocSplatNode(AssocSplatNode { value, operator_loc })
+            .AssocSplatNode(AssocSplatNode { value, operator_loc })
         },
         10 => {
             let name = read_constant(mut d)?
-            Node.BackReferenceReadNode(BackReferenceReadNode { name })
+            .BackReferenceReadNode(BackReferenceReadNode { name })
         },
         11 => {
             let begin_keyword_loc = read_optional_loc(mut d)?
@@ -75,16 +75,16 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let else_clause = pop_optional_node(mut d)?
             let rescue_clause = pop_optional_node(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.BeginNode(BeginNode { begin_keyword_loc, statements, rescue_clause, else_clause, ensure_clause, end_keyword_loc })
+            .BeginNode(BeginNode { begin_keyword_loc, statements, rescue_clause, else_clause, ensure_clause, end_keyword_loc })
         },
         12 => {
             let operator_loc = read_loc(mut d)?
             let expression = pop_optional_node(mut d)?
-            Node.BlockArgumentNode(BlockArgumentNode { expression, operator_loc })
+            .BlockArgumentNode(BlockArgumentNode { expression, operator_loc })
         },
         13 => {
             let name = read_constant(mut d)?
-            Node.BlockLocalVariableNode(BlockLocalVariableNode { name })
+            .BlockLocalVariableNode(BlockLocalVariableNode { name })
         },
         14 => {
             let locals = read_constants(mut d)?
@@ -92,13 +92,13 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let closing_loc = read_loc(mut d)?
             let body = pop_optional_node(mut d)?
             let parameters = pop_optional_node(mut d)?
-            Node.BlockNode(BlockNode { locals, parameters, body, opening_loc, closing_loc })
+            .BlockNode(BlockNode { locals, parameters, body, opening_loc, closing_loc })
         },
         15 => {
             let name = read_optional_constant(mut d)?
             let name_loc = read_optional_loc(mut d)?
             let operator_loc = read_loc(mut d)?
-            Node.BlockParameterNode(BlockParameterNode { name, name_loc, operator_loc })
+            .BlockParameterNode(BlockParameterNode { name, name_loc, operator_loc })
         },
         16 => {
             let locals_count = read_varuint(mut d)?
@@ -106,12 +106,12 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let closing_loc = read_optional_loc(mut d)?
             let locals = pop_nodes(mut d, locals_count)?
             let parameters = pop_optional_node(mut d)?
-            Node.BlockParametersNode(BlockParametersNode { parameters, locals, opening_loc, closing_loc })
+            .BlockParametersNode(BlockParametersNode { parameters, locals, opening_loc, closing_loc })
         },
         17 => {
             let keyword_loc = read_loc(mut d)?
             let arguments = pop_optional_node(mut d)?
-            Node.BreakNode(BreakNode { arguments, keyword_loc })
+            .BreakNode(BreakNode { arguments, keyword_loc })
         },
         18 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -121,7 +121,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.CallAndWriteNode(CallAndWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, operator_loc, value })
+            .CallAndWriteNode(CallAndWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, operator_loc, value })
         },
         19 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -133,7 +133,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.CallNode(CallNode { receiver, call_operator_loc, name, message_loc, opening_loc, arguments, closing_loc, equal_loc, block })
+            .CallNode(CallNode { receiver, call_operator_loc, name, message_loc, opening_loc, arguments, closing_loc, equal_loc, block })
         },
         20 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -144,7 +144,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.CallOperatorWriteNode(CallOperatorWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, binary_operator, binary_operator_loc, value })
+            .CallOperatorWriteNode(CallOperatorWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, binary_operator, binary_operator_loc, value })
         },
         21 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -154,20 +154,20 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.CallOrWriteNode(CallOrWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, operator_loc, value })
+            .CallOrWriteNode(CallOrWriteNode { receiver, call_operator_loc, message_loc, read_name, write_name, operator_loc, value })
         },
         22 => {
             let call_operator_loc = read_loc(mut d)?
             let name = read_constant(mut d)?
             let message_loc = read_loc(mut d)?
             let receiver = pop_node(mut d)?
-            Node.CallTargetNode(CallTargetNode { receiver, call_operator_loc, name, message_loc })
+            .CallTargetNode(CallTargetNode { receiver, call_operator_loc, name, message_loc })
         },
         23 => {
             let operator_loc = read_loc(mut d)?
             let target = pop_node(mut d)?
             let value = pop_node(mut d)?
-            Node.CapturePatternNode(CapturePatternNode { value, target, operator_loc })
+            .CapturePatternNode(CapturePatternNode { value, target, operator_loc })
         },
         24 => {
             let conditions_count = read_varuint(mut d)?
@@ -176,7 +176,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let else_clause = pop_optional_node(mut d)?
             let conditions = pop_nodes(mut d, conditions_count)?
             let predicate = pop_optional_node(mut d)?
-            Node.CaseMatchNode(CaseMatchNode { predicate, conditions, else_clause, case_keyword_loc, end_keyword_loc })
+            .CaseMatchNode(CaseMatchNode { predicate, conditions, else_clause, case_keyword_loc, end_keyword_loc })
         },
         25 => {
             let conditions_count = read_varuint(mut d)?
@@ -185,7 +185,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let else_clause = pop_optional_node(mut d)?
             let conditions = pop_nodes(mut d, conditions_count)?
             let predicate = pop_optional_node(mut d)?
-            Node.CaseNode(CaseNode { predicate, conditions, else_clause, case_keyword_loc, end_keyword_loc })
+            .CaseNode(CaseNode { predicate, conditions, else_clause, case_keyword_loc, end_keyword_loc })
         },
         26 => {
             let locals = read_constants(mut d)?
@@ -196,14 +196,14 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let body = pop_optional_node(mut d)?
             let superclass = pop_optional_node(mut d)?
             let constant_path = pop_node(mut d)?
-            Node.ClassNode(ClassNode { locals, class_keyword_loc, constant_path, inheritance_operator_loc, superclass, body, end_keyword_loc, name })
+            .ClassNode(ClassNode { locals, class_keyword_loc, constant_path, inheritance_operator_loc, superclass, body, end_keyword_loc, name })
         },
         27 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ClassVariableAndWriteNode(ClassVariableAndWriteNode { name, name_loc, operator_loc, value })
+            .ClassVariableAndWriteNode(ClassVariableAndWriteNode { name, name_loc, operator_loc, value })
         },
         28 => {
             let name = read_constant(mut d)?
@@ -211,36 +211,36 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator_loc = read_loc(mut d)?
             let binary_operator = read_constant(mut d)?
             let value = pop_node(mut d)?
-            Node.ClassVariableOperatorWriteNode(ClassVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
+            .ClassVariableOperatorWriteNode(ClassVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
         },
         29 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ClassVariableOrWriteNode(ClassVariableOrWriteNode { name, name_loc, operator_loc, value })
+            .ClassVariableOrWriteNode(ClassVariableOrWriteNode { name, name_loc, operator_loc, value })
         },
         30 => {
             let name = read_constant(mut d)?
-            Node.ClassVariableReadNode(ClassVariableReadNode { name })
+            .ClassVariableReadNode(ClassVariableReadNode { name })
         },
         31 => {
             let name = read_constant(mut d)?
-            Node.ClassVariableTargetNode(ClassVariableTargetNode { name })
+            .ClassVariableTargetNode(ClassVariableTargetNode { name })
         },
         32 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ClassVariableWriteNode(ClassVariableWriteNode { name, name_loc, value, operator_loc })
+            .ClassVariableWriteNode(ClassVariableWriteNode { name, name_loc, value, operator_loc })
         },
         33 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ConstantAndWriteNode(ConstantAndWriteNode { name, name_loc, operator_loc, value })
+            .ConstantAndWriteNode(ConstantAndWriteNode { name, name_loc, operator_loc, value })
         },
         34 => {
             let name = read_constant(mut d)?
@@ -248,68 +248,68 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator_loc = read_loc(mut d)?
             let binary_operator = read_constant(mut d)?
             let value = pop_node(mut d)?
-            Node.ConstantOperatorWriteNode(ConstantOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
+            .ConstantOperatorWriteNode(ConstantOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
         },
         35 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ConstantOrWriteNode(ConstantOrWriteNode { name, name_loc, operator_loc, value })
+            .ConstantOrWriteNode(ConstantOrWriteNode { name, name_loc, operator_loc, value })
         },
         36 => {
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let target = pop_node(mut d)?
-            Node.ConstantPathAndWriteNode(ConstantPathAndWriteNode { target, operator_loc, value })
+            .ConstantPathAndWriteNode(ConstantPathAndWriteNode { target, operator_loc, value })
         },
         37 => {
             let name = read_optional_constant(mut d)?
             let delimiter_loc = read_loc(mut d)?
             let name_loc = read_loc(mut d)?
             let parent = pop_optional_node(mut d)?
-            Node.ConstantPathNode(ConstantPathNode { parent, name, delimiter_loc, name_loc })
+            .ConstantPathNode(ConstantPathNode { parent, name, delimiter_loc, name_loc })
         },
         38 => {
             let binary_operator_loc = read_loc(mut d)?
             let binary_operator = read_constant(mut d)?
             let value = pop_node(mut d)?
             let target = pop_node(mut d)?
-            Node.ConstantPathOperatorWriteNode(ConstantPathOperatorWriteNode { target, binary_operator_loc, value, binary_operator })
+            .ConstantPathOperatorWriteNode(ConstantPathOperatorWriteNode { target, binary_operator_loc, value, binary_operator })
         },
         39 => {
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let target = pop_node(mut d)?
-            Node.ConstantPathOrWriteNode(ConstantPathOrWriteNode { target, operator_loc, value })
+            .ConstantPathOrWriteNode(ConstantPathOrWriteNode { target, operator_loc, value })
         },
         40 => {
             let name = read_optional_constant(mut d)?
             let delimiter_loc = read_loc(mut d)?
             let name_loc = read_loc(mut d)?
             let parent = pop_optional_node(mut d)?
-            Node.ConstantPathTargetNode(ConstantPathTargetNode { parent, name, delimiter_loc, name_loc })
+            .ConstantPathTargetNode(ConstantPathTargetNode { parent, name, delimiter_loc, name_loc })
         },
         41 => {
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
             let target = pop_node(mut d)?
-            Node.ConstantPathWriteNode(ConstantPathWriteNode { target, operator_loc, value })
+            .ConstantPathWriteNode(ConstantPathWriteNode { target, operator_loc, value })
         },
         42 => {
             let name = read_constant(mut d)?
-            Node.ConstantReadNode(ConstantReadNode { name })
+            .ConstantReadNode(ConstantReadNode { name })
         },
         43 => {
             let name = read_constant(mut d)?
-            Node.ConstantTargetNode(ConstantTargetNode { name })
+            .ConstantTargetNode(ConstantTargetNode { name })
         },
         44 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.ConstantWriteNode(ConstantWriteNode { name, name_loc, value, operator_loc })
+            .ConstantWriteNode(ConstantWriteNode { name, name_loc, value, operator_loc })
         },
         45 => {
             let name = read_constant(mut d)?
@@ -324,43 +324,43 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let body = pop_optional_node(mut d)?
             let parameters = pop_optional_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.DefNode(DefNode { name, name_loc, receiver, parameters, body, locals, def_keyword_loc, operator_loc, lparen_loc, rparen_loc, equal_loc, end_keyword_loc })
+            .DefNode(DefNode { name, name_loc, receiver, parameters, body, locals, def_keyword_loc, operator_loc, lparen_loc, rparen_loc, equal_loc, end_keyword_loc })
         },
         46 => {
             let lparen_loc = read_optional_loc(mut d)?
             let rparen_loc = read_optional_loc(mut d)?
             let keyword_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.DefinedNode(DefinedNode { lparen_loc, value, rparen_loc, keyword_loc })
+            .DefinedNode(DefinedNode { lparen_loc, value, rparen_loc, keyword_loc })
         },
         47 => {
             let else_keyword_loc = read_loc(mut d)?
             let end_keyword_loc = read_optional_loc(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.ElseNode(ElseNode { else_keyword_loc, statements, end_keyword_loc })
+            .ElseNode(ElseNode { else_keyword_loc, statements, end_keyword_loc })
         },
         48 => {
             let opening_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.EmbeddedStatementsNode(EmbeddedStatementsNode { opening_loc, statements, closing_loc })
+            .EmbeddedStatementsNode(EmbeddedStatementsNode { opening_loc, statements, closing_loc })
         },
         49 => {
             let operator_loc = read_loc(mut d)?
             let variable = pop_node(mut d)?
-            Node.EmbeddedVariableNode(EmbeddedVariableNode { operator_loc, variable })
+            .EmbeddedVariableNode(EmbeddedVariableNode { operator_loc, variable })
         },
         50 => {
             let ensure_keyword_loc = read_loc(mut d)?
             let end_keyword_loc = read_loc(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.EnsureNode(EnsureNode { ensure_keyword_loc, statements, end_keyword_loc })
+            .EnsureNode(EnsureNode { ensure_keyword_loc, statements, end_keyword_loc })
         },
         51 => {
             let unexpected = pop_optional_node(mut d)?
-            Node.ErrorRecoveryNode(ErrorRecoveryNode { unexpected })
+            .ErrorRecoveryNode(ErrorRecoveryNode { unexpected })
         },
-        52 => Node.FalseNode,
+        52 => .FalseNode,
         53 => {
             let requireds_count = read_varuint(mut d)?
             let opening_loc = read_optional_loc(mut d)?
@@ -369,17 +369,17 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let requireds = pop_nodes(mut d, requireds_count)?
             let left = pop_node(mut d)?
             let constant = pop_optional_node(mut d)?
-            Node.FindPatternNode(FindPatternNode { constant, left, requireds, right, opening_loc, closing_loc })
+            .FindPatternNode(FindPatternNode { constant, left, requireds, right, opening_loc, closing_loc })
         },
         54 => {
             let operator_loc = read_loc(mut d)?
             let right = pop_optional_node(mut d)?
             let left = pop_optional_node(mut d)?
-            Node.FlipFlopNode(FlipFlopNode { left, right, operator_loc })
+            .FlipFlopNode(FlipFlopNode { left, right, operator_loc })
         },
         55 => {
             let value = read_double(mut d)?
-            Node.FloatNode(FloatNode { value })
+            .FloatNode(FloatNode { value })
         },
         56 => {
             let for_keyword_loc = read_loc(mut d)?
@@ -389,21 +389,21 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let statements = pop_optional_node(mut d)?
             let collection = pop_node(mut d)?
             let index = pop_node(mut d)?
-            Node.ForNode(ForNode { index, collection, statements, for_keyword_loc, in_keyword_loc, do_keyword_loc, end_keyword_loc })
+            .ForNode(ForNode { index, collection, statements, for_keyword_loc, in_keyword_loc, do_keyword_loc, end_keyword_loc })
         },
-        57 => Node.ForwardingArgumentsNode,
-        58 => Node.ForwardingParameterNode,
+        57 => .ForwardingArgumentsNode,
+        58 => .ForwardingParameterNode,
         59 => {
             let keyword_loc = read_loc(mut d)?
             let block = pop_optional_node(mut d)?
-            Node.ForwardingSuperNode(ForwardingSuperNode { keyword_loc, block })
+            .ForwardingSuperNode(ForwardingSuperNode { keyword_loc, block })
         },
         60 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.GlobalVariableAndWriteNode(GlobalVariableAndWriteNode { name, name_loc, operator_loc, value })
+            .GlobalVariableAndWriteNode(GlobalVariableAndWriteNode { name, name_loc, operator_loc, value })
         },
         61 => {
             let name = read_constant(mut d)?
@@ -411,36 +411,36 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator_loc = read_loc(mut d)?
             let binary_operator = read_constant(mut d)?
             let value = pop_node(mut d)?
-            Node.GlobalVariableOperatorWriteNode(GlobalVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
+            .GlobalVariableOperatorWriteNode(GlobalVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
         },
         62 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.GlobalVariableOrWriteNode(GlobalVariableOrWriteNode { name, name_loc, operator_loc, value })
+            .GlobalVariableOrWriteNode(GlobalVariableOrWriteNode { name, name_loc, operator_loc, value })
         },
         63 => {
             let name = read_constant(mut d)?
-            Node.GlobalVariableReadNode(GlobalVariableReadNode { name })
+            .GlobalVariableReadNode(GlobalVariableReadNode { name })
         },
         64 => {
             let name = read_constant(mut d)?
-            Node.GlobalVariableTargetNode(GlobalVariableTargetNode { name })
+            .GlobalVariableTargetNode(GlobalVariableTargetNode { name })
         },
         65 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.GlobalVariableWriteNode(GlobalVariableWriteNode { name, name_loc, value, operator_loc })
+            .GlobalVariableWriteNode(GlobalVariableWriteNode { name, name_loc, value, operator_loc })
         },
         66 => {
             let opening_loc = read_loc(mut d)?
             let elements_count = read_varuint(mut d)?
             let closing_loc = read_loc(mut d)?
             let elements = pop_nodes(mut d, elements_count)?
-            Node.HashNode(HashNode { opening_loc, elements, closing_loc })
+            .HashNode(HashNode { opening_loc, elements, closing_loc })
         },
         67 => {
             let elements_count = read_varuint(mut d)?
@@ -449,7 +449,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rest = pop_optional_node(mut d)?
             let elements = pop_nodes(mut d, elements_count)?
             let constant = pop_optional_node(mut d)?
-            Node.HashPatternNode(HashPatternNode { constant, elements, rest, opening_loc, closing_loc })
+            .HashPatternNode(HashPatternNode { constant, elements, rest, opening_loc, closing_loc })
         },
         68 => {
             let if_keyword_loc = read_optional_loc(mut d)?
@@ -458,23 +458,23 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let subsequent = pop_optional_node(mut d)?
             let statements = pop_optional_node(mut d)?
             let predicate = pop_node(mut d)?
-            Node.IfNode(IfNode { if_keyword_loc, predicate, then_keyword_loc, statements, subsequent, end_keyword_loc })
+            .IfNode(IfNode { if_keyword_loc, predicate, then_keyword_loc, statements, subsequent, end_keyword_loc })
         },
         69 => {
             let numeric = pop_node(mut d)?
-            Node.ImaginaryNode(ImaginaryNode { numeric })
+            .ImaginaryNode(ImaginaryNode { numeric })
         },
         70 => {
             let value = pop_node(mut d)?
-            Node.ImplicitNode(ImplicitNode { value })
+            .ImplicitNode(ImplicitNode { value })
         },
-        71 => Node.ImplicitRestNode,
+        71 => .ImplicitRestNode,
         72 => {
             let in_keyword_loc = read_loc(mut d)?
             let then_keyword_loc = read_optional_loc(mut d)?
             let statements = pop_optional_node(mut d)?
             let pattern = pop_node(mut d)?
-            Node.InNode(InNode { pattern, statements, in_keyword_loc, then_keyword_loc })
+            .InNode(InNode { pattern, statements, in_keyword_loc, then_keyword_loc })
         },
         73 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -485,7 +485,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.IndexAndWriteNode(IndexAndWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, operator_loc, value })
+            .IndexAndWriteNode(IndexAndWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, operator_loc, value })
         },
         74 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -497,7 +497,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.IndexOperatorWriteNode(IndexOperatorWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, binary_operator, binary_operator_loc, value })
+            .IndexOperatorWriteNode(IndexOperatorWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, binary_operator, binary_operator_loc, value })
         },
         75 => {
             let call_operator_loc = read_optional_loc(mut d)?
@@ -508,7 +508,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
             let receiver = pop_optional_node(mut d)?
-            Node.IndexOrWriteNode(IndexOrWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, operator_loc, value })
+            .IndexOrWriteNode(IndexOrWriteNode { receiver, call_operator_loc, opening_loc, arguments, closing_loc, block, operator_loc, value })
         },
         76 => {
             let opening_loc = read_loc(mut d)?
@@ -516,14 +516,14 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
             let receiver = pop_node(mut d)?
-            Node.IndexTargetNode(IndexTargetNode { receiver, opening_loc, arguments, closing_loc, block })
+            .IndexTargetNode(IndexTargetNode { receiver, opening_loc, arguments, closing_loc, block })
         },
         77 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.InstanceVariableAndWriteNode(InstanceVariableAndWriteNode { name, name_loc, operator_loc, value })
+            .InstanceVariableAndWriteNode(InstanceVariableAndWriteNode { name, name_loc, operator_loc, value })
         },
         78 => {
             let name = read_constant(mut d)?
@@ -531,81 +531,81 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator_loc = read_loc(mut d)?
             let binary_operator = read_constant(mut d)?
             let value = pop_node(mut d)?
-            Node.InstanceVariableOperatorWriteNode(InstanceVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
+            .InstanceVariableOperatorWriteNode(InstanceVariableOperatorWriteNode { name, name_loc, binary_operator_loc, value, binary_operator })
         },
         79 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.InstanceVariableOrWriteNode(InstanceVariableOrWriteNode { name, name_loc, operator_loc, value })
+            .InstanceVariableOrWriteNode(InstanceVariableOrWriteNode { name, name_loc, operator_loc, value })
         },
         80 => {
             let name = read_constant(mut d)?
-            Node.InstanceVariableReadNode(InstanceVariableReadNode { name })
+            .InstanceVariableReadNode(InstanceVariableReadNode { name })
         },
         81 => {
             let name = read_constant(mut d)?
-            Node.InstanceVariableTargetNode(InstanceVariableTargetNode { name })
+            .InstanceVariableTargetNode(InstanceVariableTargetNode { name })
         },
         82 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.InstanceVariableWriteNode(InstanceVariableWriteNode { name, name_loc, value, operator_loc })
+            .InstanceVariableWriteNode(InstanceVariableWriteNode { name, name_loc, value, operator_loc })
         },
         83 => {
             let value = read_integer(mut d)?
-            Node.IntegerNode(IntegerNode { value })
+            .IntegerNode(IntegerNode { value })
         },
         84 => {
             let opening_loc = read_loc(mut d)?
             let parts_count = read_varuint(mut d)?
             let closing_loc = read_loc(mut d)?
             let parts = pop_nodes(mut d, parts_count)?
-            Node.InterpolatedMatchLastLineNode(InterpolatedMatchLastLineNode { opening_loc, parts, closing_loc })
+            .InterpolatedMatchLastLineNode(InterpolatedMatchLastLineNode { opening_loc, parts, closing_loc })
         },
         85 => {
             let opening_loc = read_loc(mut d)?
             let parts_count = read_varuint(mut d)?
             let closing_loc = read_loc(mut d)?
             let parts = pop_nodes(mut d, parts_count)?
-            Node.InterpolatedRegularExpressionNode(InterpolatedRegularExpressionNode { opening_loc, parts, closing_loc })
+            .InterpolatedRegularExpressionNode(InterpolatedRegularExpressionNode { opening_loc, parts, closing_loc })
         },
         86 => {
             let opening_loc = read_optional_loc(mut d)?
             let parts_count = read_varuint(mut d)?
             let closing_loc = read_optional_loc(mut d)?
             let parts = pop_nodes(mut d, parts_count)?
-            Node.InterpolatedStringNode(InterpolatedStringNode { opening_loc, parts, closing_loc })
+            .InterpolatedStringNode(InterpolatedStringNode { opening_loc, parts, closing_loc })
         },
         87 => {
             let opening_loc = read_optional_loc(mut d)?
             let parts_count = read_varuint(mut d)?
             let closing_loc = read_optional_loc(mut d)?
             let parts = pop_nodes(mut d, parts_count)?
-            Node.InterpolatedSymbolNode(InterpolatedSymbolNode { opening_loc, parts, closing_loc })
+            .InterpolatedSymbolNode(InterpolatedSymbolNode { opening_loc, parts, closing_loc })
         },
         88 => {
             let opening_loc = read_loc(mut d)?
             let parts_count = read_varuint(mut d)?
             let closing_loc = read_loc(mut d)?
             let parts = pop_nodes(mut d, parts_count)?
-            Node.InterpolatedXStringNode(InterpolatedXStringNode { opening_loc, parts, closing_loc })
+            .InterpolatedXStringNode(InterpolatedXStringNode { opening_loc, parts, closing_loc })
         },
-        89 => Node.ItLocalVariableReadNode,
-        90 => Node.ItParametersNode,
+        89 => .ItLocalVariableReadNode,
+        90 => .ItParametersNode,
         91 => {
             let elements_count = read_varuint(mut d)?
             let elements = pop_nodes(mut d, elements_count)?
-            Node.KeywordHashNode(KeywordHashNode { elements })
+            .KeywordHashNode(KeywordHashNode { elements })
         },
         92 => {
             let name = read_optional_constant(mut d)?
             let name_loc = read_optional_loc(mut d)?
             let operator_loc = read_loc(mut d)?
-            Node.KeywordRestParameterNode(KeywordRestParameterNode { name, name_loc, operator_loc })
+            .KeywordRestParameterNode(KeywordRestParameterNode { name, name_loc, operator_loc })
         },
         93 => {
             let locals = read_constants(mut d)?
@@ -614,7 +614,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let closing_loc = read_loc(mut d)?
             let body = pop_optional_node(mut d)?
             let parameters = pop_optional_node(mut d)?
-            Node.LambdaNode(LambdaNode { locals, operator_loc, opening_loc, closing_loc, parameters, body })
+            .LambdaNode(LambdaNode { locals, operator_loc, opening_loc, closing_loc, parameters, body })
         },
         94 => {
             let name_loc = read_loc(mut d)?
@@ -622,7 +622,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let name = read_constant(mut d)?
             let depth = read_varuint(mut d)?
             let value = pop_node(mut d)?
-            Node.LocalVariableAndWriteNode(LocalVariableAndWriteNode { name_loc, operator_loc, value, name, depth })
+            .LocalVariableAndWriteNode(LocalVariableAndWriteNode { name_loc, operator_loc, value, name, depth })
         },
         95 => {
             let name_loc = read_loc(mut d)?
@@ -631,7 +631,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let binary_operator = read_constant(mut d)?
             let depth = read_varuint(mut d)?
             let value = pop_node(mut d)?
-            Node.LocalVariableOperatorWriteNode(LocalVariableOperatorWriteNode { name_loc, binary_operator_loc, value, name, binary_operator, depth })
+            .LocalVariableOperatorWriteNode(LocalVariableOperatorWriteNode { name_loc, binary_operator_loc, value, name, binary_operator, depth })
         },
         96 => {
             let name_loc = read_loc(mut d)?
@@ -639,17 +639,17 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let name = read_constant(mut d)?
             let depth = read_varuint(mut d)?
             let value = pop_node(mut d)?
-            Node.LocalVariableOrWriteNode(LocalVariableOrWriteNode { name_loc, operator_loc, value, name, depth })
+            .LocalVariableOrWriteNode(LocalVariableOrWriteNode { name_loc, operator_loc, value, name, depth })
         },
         97 => {
             let name = read_constant(mut d)?
             let depth = read_varuint(mut d)?
-            Node.LocalVariableReadNode(LocalVariableReadNode { name, depth })
+            .LocalVariableReadNode(LocalVariableReadNode { name, depth })
         },
         98 => {
             let name = read_constant(mut d)?
             let depth = read_varuint(mut d)?
-            Node.LocalVariableTargetNode(LocalVariableTargetNode { name, depth })
+            .LocalVariableTargetNode(LocalVariableTargetNode { name, depth })
         },
         99 => {
             let name = read_constant(mut d)?
@@ -657,32 +657,32 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.LocalVariableWriteNode(LocalVariableWriteNode { name, depth, name_loc, value, operator_loc })
+            .LocalVariableWriteNode(LocalVariableWriteNode { name, depth, name_loc, value, operator_loc })
         },
         100 => {
             let opening_loc = read_loc(mut d)?
             let content_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let unescaped = read_text(mut d)?
-            Node.MatchLastLineNode(MatchLastLineNode { opening_loc, content_loc, closing_loc, unescaped })
+            .MatchLastLineNode(MatchLastLineNode { opening_loc, content_loc, closing_loc, unescaped })
         },
         101 => {
             let keyword_loc = read_loc(mut d)?
             let pattern = pop_node(mut d)?
             let value = pop_node(mut d)?
-            Node.MatchPredicateNode(MatchPredicateNode { value, pattern, keyword_loc })
+            .MatchPredicateNode(MatchPredicateNode { value, pattern, keyword_loc })
         },
         102 => {
             let operator_loc = read_loc(mut d)?
             let pattern = pop_node(mut d)?
             let value = pop_node(mut d)?
-            Node.MatchRequiredNode(MatchRequiredNode { value, pattern, operator_loc })
+            .MatchRequiredNode(MatchRequiredNode { value, pattern, operator_loc })
         },
         103 => {
             let targets_count = read_varuint(mut d)?
             let targets = pop_nodes(mut d, targets_count)?
             let call = pop_node(mut d)?
-            Node.MatchWriteNode(MatchWriteNode { call, targets })
+            .MatchWriteNode(MatchWriteNode { call, targets })
         },
         104 => {
             let locals = read_constants(mut d)?
@@ -691,7 +691,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let name = read_constant(mut d)?
             let body = pop_optional_node(mut d)?
             let constant_path = pop_node(mut d)?
-            Node.ModuleNode(ModuleNode { locals, module_keyword_loc, constant_path, body, end_keyword_loc, name })
+            .ModuleNode(ModuleNode { locals, module_keyword_loc, constant_path, body, end_keyword_loc, name })
         },
         105 => {
             let lefts_count = read_varuint(mut d)?
@@ -701,7 +701,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rights = pop_nodes(mut d, rights_count)?
             let rest = pop_optional_node(mut d)?
             let lefts = pop_nodes(mut d, lefts_count)?
-            Node.MultiTargetNode(MultiTargetNode { lefts, rest, rights, lparen_loc, rparen_loc })
+            .MultiTargetNode(MultiTargetNode { lefts, rest, rights, lparen_loc, rparen_loc })
         },
         106 => {
             let lefts_count = read_varuint(mut d)?
@@ -713,50 +713,50 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rights = pop_nodes(mut d, rights_count)?
             let rest = pop_optional_node(mut d)?
             let lefts = pop_nodes(mut d, lefts_count)?
-            Node.MultiWriteNode(MultiWriteNode { lefts, rest, rights, lparen_loc, rparen_loc, operator_loc, value })
+            .MultiWriteNode(MultiWriteNode { lefts, rest, rights, lparen_loc, rparen_loc, operator_loc, value })
         },
         107 => {
             let keyword_loc = read_loc(mut d)?
             let arguments = pop_optional_node(mut d)?
-            Node.NextNode(NextNode { arguments, keyword_loc })
+            .NextNode(NextNode { arguments, keyword_loc })
         },
-        108 => Node.NilNode,
+        108 => .NilNode,
         109 => {
             let operator_loc = read_loc(mut d)?
             let keyword_loc = read_loc(mut d)?
-            Node.NoBlockParameterNode(NoBlockParameterNode { operator_loc, keyword_loc })
+            .NoBlockParameterNode(NoBlockParameterNode { operator_loc, keyword_loc })
         },
         110 => {
             let operator_loc = read_loc(mut d)?
             let keyword_loc = read_loc(mut d)?
-            Node.NoKeywordsParameterNode(NoKeywordsParameterNode { operator_loc, keyword_loc })
+            .NoKeywordsParameterNode(NoKeywordsParameterNode { operator_loc, keyword_loc })
         },
         111 => {
             let maximum = read_byte(mut d)?
-            Node.NumberedParametersNode(NumberedParametersNode { maximum })
+            .NumberedParametersNode(NumberedParametersNode { maximum })
         },
         112 => {
             let number = read_varuint(mut d)?
-            Node.NumberedReferenceReadNode(NumberedReferenceReadNode { number })
+            .NumberedReferenceReadNode(NumberedReferenceReadNode { number })
         },
         113 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.OptionalKeywordParameterNode(OptionalKeywordParameterNode { name, name_loc, value })
+            .OptionalKeywordParameterNode(OptionalKeywordParameterNode { name, name_loc, value })
         },
         114 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
             let operator_loc = read_loc(mut d)?
             let value = pop_node(mut d)?
-            Node.OptionalParameterNode(OptionalParameterNode { name, name_loc, operator_loc, value })
+            .OptionalParameterNode(OptionalParameterNode { name, name_loc, operator_loc, value })
         },
         115 => {
             let operator_loc = read_loc(mut d)?
             let right = pop_node(mut d)?
             let left = pop_node(mut d)?
-            Node.OrNode(OrNode { left, right, operator_loc })
+            .OrNode(OrNode { left, right, operator_loc })
         },
         116 => {
             let requireds_count = read_varuint(mut d)?
@@ -770,78 +770,78 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rest = pop_optional_node(mut d)?
             let optionals = pop_nodes(mut d, optionals_count)?
             let requireds = pop_nodes(mut d, requireds_count)?
-            Node.ParametersNode(ParametersNode { requireds, optionals, rest, posts, keywords, keyword_rest, block })
+            .ParametersNode(ParametersNode { requireds, optionals, rest, posts, keywords, keyword_rest, block })
         },
         117 => {
             let opening_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let body = pop_optional_node(mut d)?
-            Node.ParenthesesNode(ParenthesesNode { body, opening_loc, closing_loc })
+            .ParenthesesNode(ParenthesesNode { body, opening_loc, closing_loc })
         },
         118 => {
             let operator_loc = read_loc(mut d)?
             let lparen_loc = read_loc(mut d)?
             let rparen_loc = read_loc(mut d)?
             let expression = pop_node(mut d)?
-            Node.PinnedExpressionNode(PinnedExpressionNode { expression, operator_loc, lparen_loc, rparen_loc })
+            .PinnedExpressionNode(PinnedExpressionNode { expression, operator_loc, lparen_loc, rparen_loc })
         },
         119 => {
             let operator_loc = read_loc(mut d)?
             let variable = pop_node(mut d)?
-            Node.PinnedVariableNode(PinnedVariableNode { variable, operator_loc })
+            .PinnedVariableNode(PinnedVariableNode { variable, operator_loc })
         },
         120 => {
             let keyword_loc = read_loc(mut d)?
             let opening_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.PostExecutionNode(PostExecutionNode { statements, keyword_loc, opening_loc, closing_loc })
+            .PostExecutionNode(PostExecutionNode { statements, keyword_loc, opening_loc, closing_loc })
         },
         121 => {
             let keyword_loc = read_loc(mut d)?
             let opening_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let statements = pop_optional_node(mut d)?
-            Node.PreExecutionNode(PreExecutionNode { statements, keyword_loc, opening_loc, closing_loc })
+            .PreExecutionNode(PreExecutionNode { statements, keyword_loc, opening_loc, closing_loc })
         },
         122 => {
             let locals = read_constants(mut d)?
             let statements = pop_node(mut d)?
-            Node.ProgramNode(ProgramNode { locals, statements })
+            .ProgramNode(ProgramNode { locals, statements })
         },
         123 => {
             let operator_loc = read_loc(mut d)?
             let right = pop_optional_node(mut d)?
             let left = pop_optional_node(mut d)?
-            Node.RangeNode(RangeNode { left, right, operator_loc })
+            .RangeNode(RangeNode { left, right, operator_loc })
         },
         124 => {
             let numerator = read_integer(mut d)?
             let denominator = read_integer(mut d)?
-            Node.RationalNode(RationalNode { numerator, denominator })
+            .RationalNode(RationalNode { numerator, denominator })
         },
-        125 => Node.RedoNode,
+        125 => .RedoNode,
         126 => {
             let opening_loc = read_loc(mut d)?
             let content_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let unescaped = read_text(mut d)?
-            Node.RegularExpressionNode(RegularExpressionNode { opening_loc, content_loc, closing_loc, unescaped })
+            .RegularExpressionNode(RegularExpressionNode { opening_loc, content_loc, closing_loc, unescaped })
         },
         127 => {
             let name = read_constant(mut d)?
             let name_loc = read_loc(mut d)?
-            Node.RequiredKeywordParameterNode(RequiredKeywordParameterNode { name, name_loc })
+            .RequiredKeywordParameterNode(RequiredKeywordParameterNode { name, name_loc })
         },
         128 => {
             let name = read_constant(mut d)?
-            Node.RequiredParameterNode(RequiredParameterNode { name })
+            .RequiredParameterNode(RequiredParameterNode { name })
         },
         129 => {
             let keyword_loc = read_loc(mut d)?
             let rescue_expression = pop_node(mut d)?
             let expression = pop_node(mut d)?
-            Node.RescueModifierNode(RescueModifierNode { expression, keyword_loc, rescue_expression })
+            .RescueModifierNode(RescueModifierNode { expression, keyword_loc, rescue_expression })
         },
         130 => {
             let keyword_loc = read_loc(mut d)?
@@ -852,24 +852,24 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let statements = pop_optional_node(mut d)?
             let reference = pop_optional_node(mut d)?
             let exceptions = pop_nodes(mut d, exceptions_count)?
-            Node.RescueNode(RescueNode { keyword_loc, exceptions, operator_loc, reference, then_keyword_loc, statements, subsequent })
+            .RescueNode(RescueNode { keyword_loc, exceptions, operator_loc, reference, then_keyword_loc, statements, subsequent })
         },
         131 => {
             let name = read_optional_constant(mut d)?
             let name_loc = read_optional_loc(mut d)?
             let operator_loc = read_loc(mut d)?
-            Node.RestParameterNode(RestParameterNode { name, name_loc, operator_loc })
+            .RestParameterNode(RestParameterNode { name, name_loc, operator_loc })
         },
-        132 => Node.RetryNode,
+        132 => .RetryNode,
         133 => {
             let keyword_loc = read_loc(mut d)?
             let arguments = pop_optional_node(mut d)?
-            Node.ReturnNode(ReturnNode { keyword_loc, arguments })
+            .ReturnNode(ReturnNode { keyword_loc, arguments })
         },
-        134 => Node.SelfNode,
+        134 => .SelfNode,
         135 => {
             let write = pop_node(mut d)?
-            Node.ShareableConstantNode(ShareableConstantNode { write })
+            .ShareableConstantNode(ShareableConstantNode { write })
         },
         136 => {
             let locals = read_constants(mut d)?
@@ -878,30 +878,30 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let end_keyword_loc = read_loc(mut d)?
             let body = pop_optional_node(mut d)?
             let expression = pop_node(mut d)?
-            Node.SingletonClassNode(SingletonClassNode { locals, class_keyword_loc, operator_loc, expression, body, end_keyword_loc })
+            .SingletonClassNode(SingletonClassNode { locals, class_keyword_loc, operator_loc, expression, body, end_keyword_loc })
         },
-        137 => Node.SourceEncodingNode,
+        137 => .SourceEncodingNode,
         138 => {
             let filepath = read_text(mut d)?
-            Node.SourceFileNode(SourceFileNode { filepath })
+            .SourceFileNode(SourceFileNode { filepath })
         },
-        139 => Node.SourceLineNode,
+        139 => .SourceLineNode,
         140 => {
             let operator_loc = read_loc(mut d)?
             let expression = pop_optional_node(mut d)?
-            Node.SplatNode(SplatNode { operator_loc, expression })
+            .SplatNode(SplatNode { operator_loc, expression })
         },
         141 => {
             let body_count = read_varuint(mut d)?
             let body = pop_nodes(mut d, body_count)?
-            Node.StatementsNode(StatementsNode { body })
+            .StatementsNode(StatementsNode { body })
         },
         142 => {
             let opening_loc = read_optional_loc(mut d)?
             let content_loc = read_loc(mut d)?
             let closing_loc = read_optional_loc(mut d)?
             let unescaped = read_text(mut d)?
-            Node.StringNode(StringNode { opening_loc, content_loc, closing_loc, unescaped })
+            .StringNode(StringNode { opening_loc, content_loc, closing_loc, unescaped })
         },
         143 => {
             let keyword_loc = read_loc(mut d)?
@@ -909,21 +909,21 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let rparen_loc = read_optional_loc(mut d)?
             let block = pop_optional_node(mut d)?
             let arguments = pop_optional_node(mut d)?
-            Node.SuperNode(SuperNode { keyword_loc, lparen_loc, arguments, rparen_loc, block })
+            .SuperNode(SuperNode { keyword_loc, lparen_loc, arguments, rparen_loc, block })
         },
         144 => {
             let opening_loc = read_optional_loc(mut d)?
             let content_loc = read_loc(mut d)?
             let closing_loc = read_optional_loc(mut d)?
             let unescaped = read_text(mut d)?
-            Node.SymbolNode(SymbolNode { opening_loc, content_loc, closing_loc, unescaped })
+            .SymbolNode(SymbolNode { opening_loc, content_loc, closing_loc, unescaped })
         },
-        145 => Node.TrueNode,
+        145 => .TrueNode,
         146 => {
             let names_count = read_varuint(mut d)?
             let keyword_loc = read_loc(mut d)?
             let names = pop_nodes(mut d, names_count)?
-            Node.UndefNode(UndefNode { names, keyword_loc })
+            .UndefNode(UndefNode { names, keyword_loc })
         },
         147 => {
             let unless_keyword_loc = read_loc(mut d)?
@@ -932,7 +932,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let else_clause = pop_optional_node(mut d)?
             let statements = pop_optional_node(mut d)?
             let predicate = pop_node(mut d)?
-            Node.UnlessNode(UnlessNode { unless_keyword_loc, predicate, then_keyword_loc, statements, else_clause, end_keyword_loc })
+            .UnlessNode(UnlessNode { unless_keyword_loc, predicate, then_keyword_loc, statements, else_clause, end_keyword_loc })
         },
         148 => {
             let until_keyword_loc = read_loc(mut d)?
@@ -940,7 +940,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let end_keyword_loc = read_optional_loc(mut d)?
             let statements = pop_optional_node(mut d)?
             let predicate = pop_node(mut d)?
-            Node.UntilNode(UntilNode { until_keyword_loc, do_keyword_loc, end_keyword_loc, predicate, statements })
+            .UntilNode(UntilNode { until_keyword_loc, do_keyword_loc, end_keyword_loc, predicate, statements })
         },
         149 => {
             let when_keyword_loc = read_loc(mut d)?
@@ -948,7 +948,7 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let then_keyword_loc = read_optional_loc(mut d)?
             let statements = pop_optional_node(mut d)?
             let conditions = pop_nodes(mut d, conditions_count)?
-            Node.WhenNode(WhenNode { when_keyword_loc, conditions, then_keyword_loc, statements })
+            .WhenNode(WhenNode { when_keyword_loc, conditions, then_keyword_loc, statements })
         },
         150 => {
             let while_keyword_loc = read_loc(mut d)?
@@ -956,21 +956,21 @@ priv fn read_node(mut d: Decoder, tag: u8) -> Node fails { LoadError } {
             let end_keyword_loc = read_optional_loc(mut d)?
             let statements = pop_optional_node(mut d)?
             let predicate = pop_node(mut d)?
-            Node.WhileNode(WhileNode { while_keyword_loc, do_keyword_loc, end_keyword_loc, predicate, statements })
+            .WhileNode(WhileNode { while_keyword_loc, do_keyword_loc, end_keyword_loc, predicate, statements })
         },
         151 => {
             let opening_loc = read_loc(mut d)?
             let content_loc = read_loc(mut d)?
             let closing_loc = read_loc(mut d)?
             let unescaped = read_text(mut d)?
-            Node.XStringNode(XStringNode { opening_loc, content_loc, closing_loc, unescaped })
+            .XStringNode(XStringNode { opening_loc, content_loc, closing_loc, unescaped })
         },
         152 => {
             let keyword_loc = read_loc(mut d)?
             let lparen_loc = read_optional_loc(mut d)?
             let rparen_loc = read_optional_loc(mut d)?
             let arguments = pop_optional_node(mut d)?
-            Node.YieldNode(YieldNode { keyword_loc, lparen_loc, arguments, rparen_loc })
+            .YieldNode(YieldNode { keyword_loc, lparen_loc, arguments, rparen_loc })
         },
         _ => fail malformed(d),
     }
