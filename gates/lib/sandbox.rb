@@ -3,7 +3,8 @@ module Sandbox
   EXEC = '/usr/bin/sandbox-exec'
   SHELL = %w[/bin/sh /bin/bash /bin/echo /bin/rm].freeze
   TOOLS = (SHELL + %w[/bin/cat /bin/ls /bin/sleep /usr/bin/env /usr/bin/true /usr/bin/false]).freeze
-  EXECS = Hash.new([].freeze).merge('basic' => SHELL, 'btest' => TOOLS, 'mspec-easy' => TOOLS, 'mspec-lang' => TOOLS).freeze
+  EXECS = Hash.new([].freeze).merge('basic' => SHELL, 'btest' => TOOLS, 'mspec-easy' => TOOLS, 'mspec-lang' => TOOLS,
+                                    'mspec-core' => TOOLS, 'mspec-lib' => TOOLS).freeze
   CORPUS = %w[bootstraptest basictest test/prism spec].freeze
 
   # Entry points of CRuby and mruby, plus one string that stays in a stripped CRuby binary.
@@ -89,14 +90,18 @@ module Sandbox
     SB
   end
 
+  NULL = { in: File::NULL, out: File::NULL, err: File::NULL }.freeze
+
+  def works!
+    return if system(EXEC, '-p', '(version 1)(allow default)', '/usr/bin/true', **NULL)
+    warn 'sandbox-exec does not work here (already inside a sandbox?), so no valid result is possible'
+    exit 2
+  end
+
   # The sandbox must work here, and must stop the reference itself, before any score means anything.
   def probe!(profile_path)
-    null = { in: File::NULL, out: File::NULL, err: File::NULL }
-    unless system(EXEC, '-p', '(version 1)(allow default)', '/usr/bin/true', **null)
-      warn 'sandbox-exec does not work here (already inside a sandbox?), so no valid result is possible'
-      exit 2
-    end
-    return unless system(EXEC, '-f', profile_path, REF_RUBY, '-e', 'exit 0', **null)
+    works!
+    return unless system(EXEC, '-f', profile_path, REF_RUBY, '-e', 'exit 0', **NULL)
     warn 'the sandbox let the reference ruby run: refusing to score'
     exit 2
   end

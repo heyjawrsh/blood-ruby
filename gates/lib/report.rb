@@ -14,7 +14,8 @@ class Gate
 
   # exit status of the whole gate
   def call
-    rung = { 'syntax' => SyntaxRung, 'ast' => AstRung, 'basic' => BasicRung, 'mspec-easy' => MspecRung, 'mspec-lang' => MspecRung }
+    @rung = rung = { 'syntax' => SyntaxRung, 'ast' => AstRung, 'basic' => BasicRung, 'mspec-easy' => MspecRung, 'mspec-lang' => MspecRung,
+                     'mspec-core' => MspecTreeRung, 'mspec-lib' => MspecTreeRung }
            .fetch(opt.rung, BtestRung).new(self)
     return list(rung) if opt.list
     header
@@ -28,16 +29,44 @@ class Gate
   end
 
   # Runs one side in its own directory. The block may fill the directory and return extra environment.
-  def side(who, args, dir: nil, timeout: nil)
+  # With `cpu` the process also gets that many seconds of processor time.
+  def side(who, args, dir: nil, timeout: nil, cpu: nil)
     dir ||= Dir.mktmpdir('c', "#{root}/#{who}")
     extra = block_given? ? yield(dir) : nil
     env = extra.is_a?(Hash) ? extra : {}
     return Runner.run([REF_RUBY, *args], dir:, env:, timeout: [timeout || 0, Runner::REF_TIMEOUT].max) if who == :ref && timeout.nil?
-    return Runner.run([REF_RUBY, *args], dir:, env:, timeout:) if who == :ref
-    cmd = opt.mode == :none ? [opt.bin, *args] : [Sandbox::EXEC, '-f', @profile, opt.bin, *args]
-    Runner.run(cmd, dir:, env: env.merge(opt.bin_env), timeout: timeout || opt.timeout)
+    profile = who == :ref ? @ref_profile : (@profile unless opt.mode == :none)
+    cmd = [*([Sandbox::EXEC, '-f', profile] if profile), who == :ref ? REF_RUBY : opt.bin, *args]
+    cmd = ['/bin/sh', '-c', 'ulimit -t "$1"; shift; exec "$@"', 'sh', cpu.to_s, *cmd] if cpu
+    env = env.merge(opt.bin_env) if who == :bin
+    ran = Runner.run(cmd, dir:, env:, timeout: timeout || opt.timeout)
+    ran.status = 'timeout' if cpu && ran.status == 'XCPU'
+    ran
   ensure
     FileUtils.rm_rf(dir)
+  end
+
+  # From here on the reference runs under the rules for BIN, apart from being allowed to read and run its own install.
+  def sandbox_reference!
+    return if opt.mode == :none
+    @ref_profile = "#{root}/reference.sb"
+    File.write(@ref_profile, Sandbox.profile(rung: opt.rung, bin: REF_RUBY, work: "#{root}/ref", exempt: Sandbox.prefix(REF_RUBY)))
+    Sandbox.works!
+  end
+
+  # Stops every process that left its group and is still running, and returns the directories they came from.
+  # A program in /bin hides its environment and a daemon leaves its directory, so look for both.
+  def sweep
+    found = []
+    3.times do
+      seen = IO.popen(['/bin/ps', '-axEww', '-o', 'pid=,command='], &:read).b.scan(/^ *(\d+) .* SPEC_TEMP_DIR=(\S+)\/t(?: |$)/n) +
+             IO.popen(['/usr/sbin/lsof', '-a', '-u', Process.uid.to_s, '-d', 'cwd', '-Fpn'], err: File::NULL, &:read).b.scan(/^p(\d+)\nfcwd\nn(.*)$/n)
+      seen = seen.filter_map { |pid, dir| [pid.to_i, $&] if dir.match(%r{\A#{Regexp.escape(root)}/(?:bin|ref)/[^/]+}n) }
+      break if seen.empty?
+      seen.each { |pid, _| Process.kill(:KILL, pid) rescue nil }
+      found.concat(seen.map { _2.force_encoding('UTF-8') })
+    end
+    found.uniq
   end
 
   def each_case(cases, &) = Runner.parallel(cases, opt.jobs, &)
@@ -59,7 +88,7 @@ class Gate
   end
 
   def select(all)
-    return all unless opt.subset?
+    return all if opt.only.empty? && opt.filter.nil?
     unknown = opt.only - all.map { it[:id] }
     unless unknown.empty?
       warn "no such case in #{opt.rung}: #{unknown.join(', ')} (see --list)"
@@ -105,20 +134,23 @@ class Gate
     need = opt.subset? ? total : (total * RUNGS[opt.rung]).ceil
     good = pass >= need && total.positive? && @crashes.zero?
     passed = good && !opt.subset?
-    write_report(failures, pass:, total:, need:, passed:) if opt.out
+    write_report(results, failures, pass:, total:, need:, passed:) if opt.out
     show(failures)
+    show_table(results) if @rung.respond_to?(:table) && !results.empty?
     verdict = if !opt.subset? then good ? 'PASS' : 'FAIL'
+              elsif !opt.dirs.empty? then "#{good ? 'SUBSET' : 'FAIL'} (subset of #{total} cases, only #{opt.dirs.join(' ')}, says nothing about the rung)"
               else "#{good ? 'SUBSET' : 'FAIL'} (subset of #{total} from #{rung_total} cases, says nothing about the rung)" end
     invalid # stays directly above the summary, so the last two lines cannot pass for a real result
     puts "#{opt.rung}: #{pass}/#{total} (need #{need}) crashes=#{@crashes} seed=#{opt.seed} => #{verdict}"
     good ? 0 : 1
   end
 
-  def write_report(failures, **score)
+  def write_report(results, failures, **score)
+    more = @rung.respond_to?(:table) && !results.empty? ? { directories: @rung.table(results), unfinished: @rung.unfinished } : {}
     File.write(opt.out, JSON.pretty_generate(
       rung: opt.rung, bin: opt.bin, bin_sha256: Digest::SHA256.file(opt.bin).hexdigest, reference: RUBY_DESCRIPTION, reference_path: REF_RUBY,
       seed: opt.seed, sandbox: opt.mode == :sandbox, mode: opt.mode, bin_env: opt.bin_env, subset: opt.subset?, **score, crashes: @crashes,
-      refused: @refused || [], gate_sha256: gate_sha,
+      refused: @refused || [], gate_sha256: gate_sha, **more,
       failures: failures.map { |f| f.to_h.except(:ok).transform_values { it.is_a?(String) ? clean(it).then { |s| s.size > 20_000 ? "#{s[0, 20_000]}..." : s } : it } }
     ))
   end
@@ -136,6 +168,26 @@ class Gate
       puts
     end
     puts "#{failures.size - shown.size} more failures, use --verbose or --out" if shown.size < failures.size
+  end
+
+  COLUMNS = { 'directory' => :dir, 'examples' => :examples, 'passed' => :passed, '%' => :percent, 'files' => :files, 'no load' => :unloaded, 'not run' => :unrun,
+              'crashes' => :crashes, 'timeouts' => :timeouts, 'ref fails' => :ref_failed, 'ref skips' => :ref_skipped }.freeze
+
+  # `no load` counts files of which BIN ran no example though the reference did. `not run` counts the examples that
+  # BIN never reported, for that reason or because it hung or died on the way.
+  def show_table(results)
+    rows = @rung.table(results)
+    rows << rows.first.keys.to_h { |k| [k, k == :dir ? 'total' : rows.sum { it[k] }] }.tap { it[:percent] = (100.0 * it[:passed] / it[:examples]).floor(1) } if rows.size > 1
+    lines = [COLUMNS.keys, *rows.map { |r| COLUMNS.values.map { r[it].to_s } }]
+    widths = lines.transpose.map { |c| c.map(&:size).max }
+    lines.each { |l| puts l.each_with_index.map { |s, i| i.zero? ? s.ljust(widths[i]) : s.rjust(widths[i]) }.join('  ') }
+    stuck = @rung.unfinished.group_by { it[:why] }.map { |why, fs| [fs.sum { it[:unrun] }, fs, why] }.sort_by { |n, _, why| [-n, why] }
+    puts 'examples not run, the cheapest to win back:' unless stuck.empty?
+    (opt.verbose ? stuck : stuck.first(10)).each do |n, fs, why|
+      puts "  #{n}  #{fs.first[:file]}#{" and #{fs.size - 1} more" if fs.size > 1}: #{'does not load, ' unless fs.first[:loaded]}#{clean(why)[0, 160]}"
+    end
+    puts "  #{stuck.size - 10} more reasons, use --verbose or --out" if stuck.size > 10 && !opt.verbose
+    @rung.notes.each { puts it }
   end
 
   def block(label, text, max)
