@@ -8,7 +8,7 @@ It runs the language, fibers, threads, files, processes and signals, and passes 
 libraries written in C are missing. The parser is Prism, CRuby's own, in C.
 
 ```sh
-scripts/build.sh                    # needs Blood 0.0.26, leaves dist/blood-ruby
+scripts/build.sh                    # needs Blood 0.0.30, leaves dist/blood-ruby
 dist/blood-ruby FILE                # run a program
 dist/blood-ruby -c FILE             # check the syntax
 scripts/check.sh                    # all checks, needs CRuby 4.1.0 as well
