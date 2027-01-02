@@ -55,7 +55,7 @@ test "a program runs, and its syntax errors are reported" {
         assert outcome(["t.rb", "-c"], "print ARGV, $$0")? == (0, "[\"-c\"]t.rb", "")
         assert outcome(["-e", "a = 1", "-w", "-e", "print a"], "")? == (0, "1", "")
         let (status, _, err) = outcome(["-e", "a", "-e", ")"], "")?
-        assert status == 1 && err.starts_with("-e:2: ")
+        assert status == 1 && err.starts_with("-e: -e:2: syntax error")
     }
 }
 
@@ -120,5 +120,24 @@ test "the program's warnings come before it runs" {
             == (0, "1\n", "t.rb:2: warning: key :a is duplicated and overwritten on line 2\nt.rb: warning: argument of top-level return is ignored\n")
         assert outcome(["-w", "t.rb"], "def m; x = 1; end")? == (0, "", "t.rb:1: warning: assigned but unused variable - x\n")
         assert outcome(["-W0", "t.rb"], "x = {a: 1, a: 2}")? == (0, "", "")
+    }
+}
+
+test "each error in an exit handler is printed when it comes, and that of the program last" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        let (status, out, err) = outcome(["t.rb"], "at_exit { print $$!.message; raise 'c' }\nat_exit { raise 'b' }\nraise 'a'")?
+        assert status == 1 && out == "b"
+        assert err == "t.rb:2:in 'block in <main>': b (RuntimeError)\nt.rb:1:in 'block in <main>': c (RuntimeError)\nt.rb:3:in '<main>': a (RuntimeError)\n"
+        assert outcome(["t.rb"], "at_exit { exit 3 }\nraise 'a'")? == (3, "", "t.rb:2:in '<main>': a (RuntimeError)\n")
+        assert outcome(["t.rb"], "at_exit { raise 'b' }\nexit 7")? == (1, "", "t.rb:1:in 'block in <main>': b (RuntimeError)\n")
+    }
+}
+
+test "a program that does not parse still requires what -r asks for" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        let (status, out, err) = outcome(["-rset", "-rnope", "t.rb"], "{")?
+        assert status == 1 && out == "" && err.contains("cannot load such file -- nope (LoadError)")
+        let (status, _, err) = outcome(["-rset", "t.rb"], "{")?
+        assert status == 1 && err.starts_with("t.rb: t.rb:1: syntax error")
     }
 }

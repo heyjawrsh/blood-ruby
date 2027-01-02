@@ -330,7 +330,7 @@ pub fn Vm.run_finalizers(mut vm: Vm) needs { Host } {
                 vm.root(e)
                 let shown = std.text.from_utf8_lossy(vm.quick_inspect(f))
                 vm.warn("Exception in finalizer $shown")
-                match try vm.full_message(e) { .Ok(text) => vm.write_err(text), .Err(_) => {} }
+                match try vm.full_message(e, .Nil) { .Ok(text) => vm.write_err(text), .Err(_) => {} }
             }
         }
         vm.held.truncate(before)

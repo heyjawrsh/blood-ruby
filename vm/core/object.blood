@@ -122,7 +122,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Class => .Obj(vm.class_of(me)),
         .SingletonClass => {
             if !vm.can_have_singleton(me) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
-            .Obj(vm.singleton_class(me))
+            .Obj(vm.shown_singleton(me))
         },
         .Freeze => {
             vm.heap.freeze(me)

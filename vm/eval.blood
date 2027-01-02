@@ -127,10 +127,15 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
         .Err(_) => fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory"),
     }
     if result.errors.is_empty() { return result }
-    let (out, class) = syntax_report(source, options.path, result)
+    fail vm.syntax_error(result, source, options.path)
+}
+
+/// The error for text with mistakes in it.
+pub fn Vm.syntax_error(mut vm: Vm, source: ruby.syntax.ParseResult, text: [u8], path: [u8]) -> Unwind {
+    let (out, class) = syntax_report(text, path, source)
     let u = vm.raise_bytes(class, out)
-    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(options.path.clone()) }
-    fail u
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
+    u
 }
 
 /// Prints what the parser finds odd in the program's own text.

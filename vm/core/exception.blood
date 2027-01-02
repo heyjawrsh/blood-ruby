@@ -185,13 +185,14 @@ module Library__
   end
 
   # The message with the backtrace, and the same for the causes.
-  def self.error_text(error, highlight = false, bottom = false, options = {}, place = nil)
+  def self.error_text(error, highlight = false, bottom = false, options = nil, place = nil, last = nil)
     out = String.new
     out << (highlight ? "\e[1mTraceback\e[m (most recent call last):\n" : "Traceback (most recent call last):\n") if bottom
     all = []
     while error && !all.any? { |known| known.equal?(error) }
       all << error
       error = error.cause
+      break if last && last.equal?(error)
     end
     all.reverse! if bottom
     all.each do |known|
@@ -354,8 +355,9 @@ pub fn Vm.backtrace_of(mut vm: Vm, e: Val) -> Val {
 }
 
 /// What CRuby prints for an exception that nothing rescues.
-pub fn Vm.full_message(mut vm: Vm, e: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+/// With its causes, up to `until` if that is one of them.
+pub fn Vm.full_message(mut vm: Vm, e: Val, until: Val) -> Vec<u8> needs { Host } fails { Unwind } {
     vm.root(e)
-    let text = vm.call(vm.library, vm.symbols.intern("error_text"), [e])?
+    let text = vm.call(vm.library, vm.symbols.intern("error_text"), [e, .False, .False, .Nil, .Nil, until])?
     vm.bytes_of(text)
 }

@@ -282,6 +282,14 @@ pub fn Vm.singleton_class(mut vm: Vm, v: Val) -> u32 {
     vm.attach_singleton(id, class, vm.heap.slots[vm.real_class(class)].class)
 }
 
+/// The singleton class for the program to hold. That of a class gets its own too, so that it finds the
+/// methods of those above it.
+pub fn Vm.shown_singleton(mut vm: Vm, v: Val) -> u32 {
+    let class = vm.singleton_class(v)
+    if vm.is_class(v) { let _ = vm.singleton_class(.Obj(class)) }
+    class
+}
+
 /// Works out `mro` again for `class` and everything below it.
 pub fn Vm.refresh_mro(mut vm: Vm, class: u32) {
     vm.epoch += 1
@@ -479,7 +487,7 @@ pub fn Vm.find_const(vm: Vm, class: u32, name: u32, inherit: bool) -> Option<Con
     for owner in vm.heap.classes[at].mro {
         if vm.heap.classes[vm.class_at(owner)].consts.get_cloned(name) is .Some(c) { return .Some(c) }
     }
-    if vm.heap.classes[at].kind is .Module { return vm.own_const(Cls.OBJECT, name) }
+    if vm.heap.classes[at].kind is .Module { return vm.find_const(Cls.OBJECT, name, true) }
     .None
 }
 
@@ -511,7 +519,7 @@ pub fn Vm.find_scoped_const(vm: Vm, scope: u32, name: u32) -> Option<Const> {
     }
     if innermost == NONE { innermost = Cls.OBJECT }
     if vm.find_const(innermost, name, true) is .Some(c) { return .Some(c) }
-    vm.own_const(Cls.OBJECT, name)
+    vm.find_const(Cls.OBJECT, name, true)
 }
 
 /// The module where code in `scope` finds the constant `name`.
@@ -531,7 +539,7 @@ pub fn Vm.const_owner(vm: Vm, scope: u32, name: u32) -> u32 {
     }
     if innermost != NONE {
         if vm.own_const(innermost, name) is .Some(_) { return innermost }
-        for owner in vm.heap.classes[vm.class_at(innermost)].mro { if vm.own_const(owner, name) is .Some(_) { return owner } }
+        return vm.const_holder(innermost, name)
     }
     Cls.OBJECT
 }

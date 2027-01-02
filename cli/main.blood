@@ -78,7 +78,8 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
             return 1
         },
     }
-    if !parsed.errors.is_empty() {
+    // A program that has mistakes still runs what `-r` asks for, and then the interpreter reports them.
+    if !parsed.errors.is_empty() && !(command.action is .Run) {
         // When standard error is closed, the status is all that is left to say it with.
         return match try std.sys.Stdio.write_err_bytes_no_sigpipe(error_report(options.path, parsed)) {
             .Ok(_) | .Err(_) => 1,
@@ -94,7 +95,7 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
                 split: command.split, chomp: command.chomp, prints: command.prints, globals, in_place: command.in_place.clone(),
                 record_end: command.record_end.clone(), field_end: command.field_end.clone(),
             }
-            interpret(parsed, options.path, settings)
+            interpret(parsed, source, options.path, settings)
         },
     }
 }

@@ -166,7 +166,7 @@ pub fn Vm.open_class(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             code = c
             let v = vm.top()
             if !vm.can_have_singleton(v) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
-            class = vm.singleton_class(v)
+            class = vm.shown_singleton(v)
         },
         _ => return,
     }
@@ -280,7 +280,9 @@ priv fn Vm.private_const(mut vm: Vm, base: Val, owner: u32, name: u32) -> Val ne
 
 /// The class whose own constant `name` is found in `module`.
 pub fn Vm.const_holder(vm: Vm, module: u32, name: u32) -> u32 {
-    for owner in vm.heap.classes[vm.class_at(module)].mro { if vm.own_const(owner, name) is .Some(_) { return owner } }
+    for within in [module, Cls.OBJECT] {
+        for owner in vm.heap.classes[vm.class_at(within)].mro { if vm.own_const(owner, name) is .Some(_) { return owner } }
+    }
     Cls.OBJECT
 }
 

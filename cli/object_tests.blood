@@ -20,6 +20,7 @@ test "singleton classes mirror the classes they belong to" {
             ("k = Object.new; class << k; C = 5; end; p k.clone.singleton_class::C, k.dup.singleton_class.const_defined?(:C); c = Class.new; class << c; D = 6; end; p c.clone.singleton_class::D", "5\nfalse\n6\n"),
             ("o = Object.new; s = o.singleton_class; t = s.singleton_class; o.freeze; p s.frozen?, t.frozen?; begin; def o.x; end; rescue => e; p e.message.sub(/0x\\h+/, \"\"); end\nc = Object.new.singleton_class; c.singleton_class.freeze; begin; def c.x; end; rescue => e; p e.class, e.message.gsub(/0x\\h+/, \"\"); end", "true\ntrue\n\"can't modify frozen Object: #<Object:>\"\nFrozenError\n\"can't modify frozen Class: #<Class:#<Object:>>\"\n"),
             ("c = Class.new { def initialize_dup(x) = 1; def initialize_clone(x) = 1; define_method(:initialize_copy) { |x| }; attr_reader :respond_to_missing?.to_s.chop.to_sym; def zz = 1; alias initialize zz }; p c.private_instance_methods(false).sort; o = Object.new; def o.initialize = 1; p o.initialize", "[:initialize, :initialize_clone, :initialize_copy, :initialize_dup]\n1\n"),
+            ("class C; class << self; class << self; def ham = 1; end; end; end; class D < C; end; p D.singleton_class.ham", "1\n"),
         ])?
     }
 }

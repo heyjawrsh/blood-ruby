@@ -386,9 +386,9 @@ priv fn read_entries(fd: i32, mut names: Vec<Vec<u8>>) needs { ruby.libc.Native 
 }
 
 /// Runs a parsed program and gives the exit status.
-priv fn interpret(source: ruby.syntax.ParseResult, path: [u8], options: ruby.vm.Options) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
+priv fn interpret(source: ruby.syntax.ParseResult, text: [u8], path: [u8], options: ruby.vm.Options) -> u8 needs { ruby.libc.Native, std.sys.Clock, std.sys.Random, std.sys.Stdio, ruby.syntax.Parser } {
     provide { Live } {
         let vm = ruby.vm.Vm.new(options)
-        vm.run_program(source, path)
+        vm.run_program(source, text, path)
     }
 }
