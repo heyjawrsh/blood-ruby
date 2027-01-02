@@ -205,12 +205,12 @@ priv fn math_logarithm(f: MathFn, mut vm: Vm, args: Args) -> Val needs { Host } 
     }
     if f is .Log1p {
         if x == -1.0 { return .Flo(-std.f64.INFINITY) }
-        return .Flo(if shift != 0.0 { Host.math(.Log, x, 0.0) + shift * 0.6931471805599453 } else { Host.math(.Log1p, x, 0.0) })
+        return .Flo(if shift != 0.0 { std.f64.fma(shift, 0.6931471805599453, Host.math(.Log, x, 0.0)) } else { Host.math(.Log1p, x, 0.0) })
     }
     if x == 0.0 { return .Flo(-std.f64.INFINITY) }
     .Flo(match f {
         .Log2 => Host.math(.Log2, x, 0.0) + shift,
-        .Log10 => Host.math(.Log10, x, 0.0) + shift * Host.math(.Log10, 2.0, 0.0),
-        _ => Host.math(.Log, x, 0.0) + shift * 0.6931471805599453,
+        .Log10 => std.f64.fma(shift, Host.math(.Log10, 2.0, 0.0), Host.math(.Log10, x, 0.0)),
+        _ => std.f64.fma(shift, 0.6931471805599453, Host.math(.Log, x, 0.0)),
     })
 }
