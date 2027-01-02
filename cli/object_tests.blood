@@ -23,3 +23,12 @@ test "singleton classes mirror the classes they belong to" {
         ])?
     }
 }
+
+test "defined? asks respond_to? before respond_to_missing?" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class A; def respond_to?(x) = (p x; true); def respond_to_missing?(n, a) = (p [n, a]; true); end; p defined?(A.new.foo)\nclass B; def respond_to?(x, all = false) = (p [x, all]; false); def respond_to_missing?(n, a) = (p 1; true); def bar = 1; def z = defined?(bar); end; p defined?(B.new.foo), defined?(B.new.bar), B.new.z", ":respond_to_missing?\n[:foo, false]\n\"method\"\n[:respond_to_missing?, true]\n[:bar, true]\nnil\n\"method\"\nnil\n"),
+            ("class D; def respond_to?(x) = false; end; $$stderr = $$stdout; $$VERBOSE = false; Warning[:deprecated] = true; p defined?(D.new.foo), [[D.new]].flatten.size; d = Object.new; def d.to_s = \"dee\"; def d.respond_to?(x) = false; p defined?(d.foo)", "-e:1: warning: D#respond_to?(:respond_to_missing?) uses the deprecated method signature, which takes one parameter\n-e:1: warning: respond_to? is defined here\n-e:1: warning: D#respond_to?(:to_ary) uses the deprecated method signature, which takes one parameter\n-e:1: warning: respond_to? is defined here\nnil\n1\n-e:1: warning: dee.respond_to?(:respond_to_missing?) uses the deprecated method signature, which takes one parameter\n-e:1: warning: respond_to? is defined here\nnil\n"),
+        ])?
+    }
+}

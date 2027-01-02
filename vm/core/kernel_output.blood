@@ -62,6 +62,18 @@ module Library__
   def self.warn_deprecated(text)
     Warning.warn(text, category: :deprecated) if Warning[:deprecated]
   end
+
+  # A `respond_to?` of the program's own that does not take the second argument.
+  def self.warn_respond_to(object, name)
+    return if !Warning[:deprecated] || $VERBOSE.nil?
+    method = Primitive.method_of(object, :respond_to?)
+    on = method.owner.singleton_class? ? "#{object}." : "#{method.owner}#"
+    place = Library__.caller_part(Primitive.caller_lines(nil), 0, 1, false)&.first
+    place = place ? "#{place[0, place.index(":in ") || place.size]}: " : ""
+    Warning.warn("#{place}warning: #{on}respond_to?(:#{name}) uses the deprecated method signature, which takes one parameter\n", category: :deprecated)
+    file, line = method.source_location
+    Warning.warn("#{file}:#{line}: warning: respond_to? is defined here\n", category: :deprecated) if file
+  end
 end
 
 module Warning

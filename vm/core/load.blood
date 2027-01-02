@@ -380,10 +380,12 @@ priv fn Vm.load_error(mut vm: Vm, e: OsError, path: [u8]) -> Unwind {
 /// Compiles the text of a file.
 pub fn Vm.compile_file(mut vm: Vm, source: [u8], path: [u8], label: u32) -> u32 needs { Host } fails { Unwind } {
     let parsed = vm.parse_source(source, ruby.syntax.ParseOptions { path: path.to_vec(), frozen_string_literal: vm.frozen_strings })?
+    vm.parser_warnings(parsed, path)?
     vm.files.push(path.to_vec())
     let file = vm.files.len().to_u32() - 1
     match try vm.real_path(path, [], false) { .Ok(real) => vm.real_files.insert(file, real), .Err(_) => {} }
     let code = vm.compile(parsed, file, false) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }
+    vm.compiler_warnings()?
     vm.codes[code].name = label
     code
 }

@@ -12,6 +12,7 @@ pub fn MethodFn.define(mut vm: Vm) {
     vm.def(m, "unbind", .Method(.Unbind), 0, 0)
     vm.def(Cls.UNBOUND_METHOD, "bind", .Method(.Bind), 1, 1)
     vm.def_primitive("copy_method", .Method(.Copy))
+    vm.def_primitive("method_of", .Object(.Method))
     for class in [m, Cls.UNBOUND_METHOD] {
         vm.def(class, "name", .Method(.Name), 0, 0)
         vm.def(class, "original_name", .Method(.OriginalName), 0, 0)

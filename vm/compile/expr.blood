@@ -309,10 +309,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             }
             g.constant(.Nil, want)
         },
-        .DefinedNode(n) => {
-            g.defined(mut vm, t, n.value)?
-            g.drop_unless(want)
-        },
+        .DefinedNode(n) => if want { g.defined(mut vm, t, n.value)? },
         .PostExecutionNode(n) => {
             let code = g.plain_block(mut vm, t, id, n.statements)?
             // Once, however often the program comes by.
@@ -745,14 +742,14 @@ priv fn Gen.flip_flop(
     g.load(up, slot)
     g.take(.JumpIf(running), 1)
     // Off: the left side turns it on.
-    if n.left is .Some(left) { g.branch(mut vm, t, left, no, false)? }
+    if n.left is .Some(left) { g.flip_flop_end(mut vm, t, left, no)? }
     g.push(.True)
     g.store(up, slot)
     if exclusive { g.emit(.Jump(yes)) }
     // On: the right side turns it off, but this time it still counts.
     g.bind(running)
     if n.right is .Some(right) {
-        g.branch(mut vm, t, right, yes, false)?
+        g.flip_flop_end(mut vm, t, right, yes)?
         g.push(.False)
         g.store(up, slot)
     }
@@ -765,6 +762,15 @@ priv fn Gen.flip_flop(
         g.emit(.Jump(to))
         g.bind(past)
     }
+}
+
+/// Goes to `to` when one side of a flip-flop is false. An integer there is compared with `$.`.
+priv fn Gen.flip_flop_end(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, to: u32) fails { TooDeep } {
+    if !(t.tree.node(id) is .IntegerNode(_)) { return g.branch(mut vm, t, id, to, false)? }
+    g.expr(mut vm, t, id, true)?
+    g.push(.GetGlobal(Id.LINE_NUMBER))
+    g.send(mut vm, Id.EQ, 1)
+    g.take(.JumpUnless(to), 1)
 }
 
 priv fn Gen.case_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.CaseNode, want: bool) fails { TooDeep } {

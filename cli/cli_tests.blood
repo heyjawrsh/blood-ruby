@@ -113,3 +113,12 @@ test "bad options are usage errors" {
     assert (try read_command([b"-e"])) is .Err(_)
     assert (try read_command([b"--nope"])) is .Err(_)
 }
+
+test "the program's warnings come before it runs" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        assert outcome(["t.rb"], "puts 1\nx = {a: 1, a: 2}\nreturn 5")?
+            == (0, "1\n", "t.rb:2: warning: key :a is duplicated and overwritten on line 2\nt.rb: warning: argument of top-level return is ignored\n")
+        assert outcome(["-w", "t.rb"], "def m; x = 1; end")? == (0, "", "t.rb:1: warning: assigned but unused variable - x\n")
+        assert outcome(["-W0", "t.rb"], "x = {a: 1, a: 2}")? == (0, "", "")
+    }
+}

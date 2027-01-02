@@ -390,8 +390,12 @@ module Kernel
 end
 
 class IO
-  def self.popen(environment = nil, command, mode: "r", **options)
-    command, mode, environment = environment, command, nil if String === command && !(Hash === environment) && !environment.nil?
+  def self.popen(*args, mode: "r", **options)
+    options = args.pop.merge(options) if args.size > 1 && Hash === args[-1]
+    environment = args.shift if args.size > 1 && Hash === args[0]
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" unless args.size == 1 || args.size == 2
+    command = args[0]
+    mode = args[1] || options.delete(:mode) || mode
     if Array === command && Hash === command[0]
       environment, *command = command
     end

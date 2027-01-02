@@ -138,6 +138,10 @@ pub fn Gen.run_body(mut g: Gen, mut vm: Vm, op: Op) {
 
 pub fn Gen.return_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, arguments: Option<ruby.syntax.NodeId>, want: bool) fails { TooDeep } {
     let depth = g.unit.depth
+    if g.unit.kind is .Program && !g.internal && arguments is .Some(_) {
+        // CRuby leaves the line out.
+        vm.compiler_notes.push("${std.text.from_utf8_lossy(vm.files[g.file])}: warning: argument of top-level return is ignored\n")
+    }
     g.jump_value(mut vm, t, arguments)?
     if g.unit.kind is .Block | .Eval | .Class {
         // Unwinds, because the blocks around this one can have `ensure` bodies. In `class << self` it

@@ -104,6 +104,8 @@ pub struct Vm {
     pub frozen_strings: Option<bool>
     /// From `-r`
     pub libraries: Vec<Vec<u8>>
+    /// Warnings that came up while compiling, to print before the code runs.
+    pub compiler_notes: Vec<str>
 }
 
 /// One thread of control: a value stack and the calls running on it. A fiber has its own.
@@ -150,7 +152,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
-        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), frozen_strings: options.frozen_strings,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
     vm
@@ -164,6 +166,7 @@ pub fn Vm.run_program(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -
             let feature = vm.new_bytes(name.clone())
             let _ = vm.call(vm.main, vm.symbols.intern("require"), [feature])?
         }
+        vm.parser_warnings(source, path)?
         vm.set_up_data(source, path)
         let _ = vm.run_source(source, path)?
     })
@@ -195,7 +198,13 @@ pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) ->
     let code = vm.compile(source, file, false) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
     }
+    vm.compiler_warnings()?
     vm.run_top(code)?
+}
+
+/// Prints what the compiler found odd.
+pub fn Vm.compiler_warnings(mut vm: Vm) needs { Host } fails { Unwind } {
+    for text in std.mem.take(mut vm.compiler_notes) { if !(vm.verbose is .Nil) { vm.send_warning(text)? } }
 }
 
 /// Runs `code` at the top level: `self` is `main`, and `def` makes private methods of `Object`.

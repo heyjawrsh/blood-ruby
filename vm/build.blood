@@ -138,9 +138,12 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         .DefinedCall { name, own } => {
             let me = vm.top()
-            let entry = vm.find_method(vm.dispatch_class(me), name)
-            let yes = vm.call_problem(entry, me, if own { Call.OWN } else { 0 }) is .None
-            if !yes && !entry.found() { yes = vm.responds_to_missing(me, name, own)? }
+            let yes = if own { vm.responds(me, name)? } else {
+                let entry = vm.find_method(vm.dispatch_class(me), name)
+                if entry.found() { vm.call_problem(entry, me, 0) is .None } else {
+                    vm.responds(me, Id.RESPOND_TO_MISSING_P)? && vm.responds_to_missing(me, name, false)?
+                }
+            }
             vm.set_top(Val.bool(yes))
         },
         .DefinedConstIn(name) => {

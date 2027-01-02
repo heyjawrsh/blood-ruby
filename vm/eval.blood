@@ -103,6 +103,7 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> 
     }
     options.scopes.push(ruby.syntax.ParseScope {})
     let source = vm.parse_source(vm.heap.strings[s].bytes.clone(), options)?
+    vm.parser_warnings(source, path)?
     vm.files.push(path.to_vec())
     let file = vm.files.len().to_u32() - 1
     let code = vm.compile_eval(source, file, chain) catch {
@@ -130,6 +131,15 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
     let u = vm.raise_bytes(class, out)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(options.path.clone()) }
     fail u
+}
+
+/// Prints what the parser finds odd in the program's own text.
+pub fn Vm.parser_warnings(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) needs { Host } fails { Unwind } {
+    for w in source.warnings {
+        if vm.verbose is .Nil || (w.level is .Verbose && !vm.verbose.truthy()) { continue }
+        let message = std.text.from_utf8_lossy(w.message)
+        vm.send_warning("${std.text.from_utf8_lossy(path)}:${source.lines.line(w.loc.start())}: warning: $message\n")?
+    }
 }
 
 /// Ends a native by running text in `place`. `binding` is the `Binding` that keeps new variables, or

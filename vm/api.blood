@@ -209,7 +209,11 @@ pub fn Vm.check_call(mut vm: Vm, v: Val, name: u32) -> Option<Val> needs { Host 
 pub fn Vm.responds(mut vm: Vm, v: Val, name: u32) -> bool needs { Host } fails { Unwind } {
     let class = vm.dispatch_class(v)
     let asked = vm.find_method(class, Id.RESPOND_TO_P)
-    if asked.found() && !(vm.methods[asked.method].body is .Native(_)) { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+    if asked.found() && !(vm.methods[asked.method].body is .Native(_)) {
+        if vm.entry_arity(asked) != 1 { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+        let _ = vm.call(vm.library, vm.symbols.intern("warn_respond_to"), [v, .Sym(name)])?
+        return vm.call(v, Id.RESPOND_TO_P, [.Sym(name)])?.truthy()
+    }
     if vm.find_method(class, name).found() { return true }
     vm.responds_to_missing(v, name, true)?
 }

@@ -42,3 +42,11 @@ test "a process has a group, a session, limits and times" {
         ])?
     }
 }
+
+test "IO.popen takes its options as a last hash too" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p((IO.popen(\"echo a; echo b >&2\", {err: [:child, :out]}) { |i| i.read }), (IO.popen({\"A\" => \"b\"}, \"echo $$A\", \"r\", err: :out) { |i| i.read })); [[\"a\", \"r\", 1], [], [{}, \"a\", \"r\", 1]].each { |a| begin; IO.popen(*a); rescue ArgumentError => e; puts e.message; end }", "\"a\\nb\\n\"\n\"b\\n\"\nwrong number of arguments (given 3, expected 1..2)\nwrong number of arguments (given 0, expected 1..2)\nwrong number of arguments (given 3, expected 1..2)\n"),
+        ])?
+    }
+}
