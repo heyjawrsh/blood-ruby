@@ -3,9 +3,9 @@
 Ruby 4.1, written in [Blood](https://github.com/anomalyco/blood).
 
 It runs the language, fibers, threads, files, processes and signals, and passes CRuby 4.1.0's
-`bootstraptest` and `basictest`, the Ractor and YJIT files aside. Of 26 core classes, 22 pass their gate
-against CRuby. `Encoding`, `StringIO`, refinements, `TracePoint` and the libraries written in C are
-missing. The parser is Prism, CRuby's own, in C.
+`bootstraptest` and `basictest`, the Ractor and YJIT files aside. Of 26 core classes, 24 pass their gate
+against CRuby. `StringIO` is not finished, and `Encoding`, `TracePoint` and the other libraries written
+in C are missing. The parser is Prism, CRuby's own, in C.
 
 ```sh
 scripts/build.sh                    # needs Blood 0.0.30, leaves dist/blood-ruby
