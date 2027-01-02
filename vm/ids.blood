@@ -401,7 +401,7 @@ pub const Cls.FATAL: u32 = 99
 pub const Cls.NOWHERE: u32 = 100
 
 /// `within` is the class or module that has the constant.
-pub struct KnownClass { name: str, superclass: u32 = NONE, module: bool = false, within: u32 = Cls.OBJECT }
+pub struct KnownClass { pub name: str, pub superclass: u32 = NONE, pub module: bool = false, pub within: u32 = Cls.OBJECT }
 
 priv const KNOWN_CLASSES: [KnownClass; 101] = [
     KnownClass { name: "BasicObject" },

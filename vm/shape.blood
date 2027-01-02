@@ -5,7 +5,7 @@ namespace ruby.vm
 
 /// Shape 0 has no variables. Every other one is `parent` with one more name at the end.
 @derive(Copy)
-pub struct Shape { parent: u32, name: u32, len: u32 }
+pub struct Shape { pub parent: u32, pub name: u32, pub len: u32 }
 
 pub struct Shapes {
     priv list: Vec<Shape>

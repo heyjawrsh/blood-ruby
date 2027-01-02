@@ -103,7 +103,7 @@ pub const Entry.MISSING: Entry = Entry { method: NONE, pos: 0, visibility: .Publ
 pub fn Entry.found(e: Entry) -> bool { e.method != NONE }
 
 @derive(Copy)
-pub struct CacheLine { class: u32, name: u32, epoch: u32, entry: Entry }
+pub struct CacheLine { pub class: u32, pub name: u32, pub epoch: u32, pub entry: Entry }
 
 priv const CACHE_LINES: u64 = 2048
 

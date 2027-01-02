@@ -206,11 +206,11 @@ pub fn Stat.empty() -> Stat {
 /// `struct tm`, as words.
 @derive(Copy)
 @repr(C)
-pub struct Tm { words: [i64; 7] }
+pub struct Tm { pub words: [i64; 7] }
 
 @derive(Copy)
 @repr(C)
-pub struct ShortText { words: [i64; 8] }
+pub struct ShortText { pub words: [i64; 8] }
 
 /// The name of the local time zone at a time in seconds since 1970. Empty when there is none.
 pub fn zone_name(seconds: i64) -> Vec<u8> needs { Native } {

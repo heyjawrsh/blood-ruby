@@ -23,8 +23,8 @@ pub struct Subject {
     pub val: Val
     /// Index in `heap.strings`.
     pub at: u32
-    encoding: ruby.regex.Encoding
-    range: ruby.regex.CodeRange
+    pub encoding: ruby.regex.Encoding
+    pub range: ruby.regex.CodeRange
 }
 
 /// How a search goes from its starting place.

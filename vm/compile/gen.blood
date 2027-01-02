@@ -12,20 +12,20 @@ priv const MAX_NESTING: u32 = 10_000
 
 pub struct Gen {
     /// The unit being compiled, and those around it, outermost first.
-    unit: Unit
-    outer: Vec<Unit> = []
+    pub unit: Unit
+    pub outer: Vec<Unit> = []
     /// Symbol number of each name in the tree.
-    names: Vec<u32>
-    file: u32
+    pub names: Vec<u32>
+    pub file: u32
     /// Prelude code: may use `Primitive`, and stays out of backtraces.
-    internal: bool
-    line: u32 = 1
-    nesting: u32 = 0
+    pub internal: bool
+    pub line: u32 = 1
+    pub nesting: u32 = 0
     /// The `exits` of the class body just compiled.
-    exits: Vec<Exit> = []
-    matching: Matching = Matching {}
+    pub exits: Vec<Exit> = []
+    pub matching: Matching = Matching {}
     /// The line of a `yield` outside any method, 0 for none.
-    bad_yield: u32 = 0
+    pub bad_yield: u32 = 0
 }
 
 /// `yield` where no method is around.
@@ -36,50 +36,50 @@ pub struct BadYield { pub line: u32 }
 @derive(Copy)
 pub struct Matching {
     /// It is the only one: a miss raises, with the reason in the message.
-    explain: bool = false
+    pub explain: bool = false
     /// The local variable that keeps what `deconstruct` gave, or `NONE`.
-    taken_apart: u32 = NONE
+    pub taken_apart: u32 = NONE
 }
 
 pub struct Unit {
-    kind: CodeKind = .Program
-    code: u32 = NONE
+    pub kind: CodeKind = .Program
+    pub code: u32 = NONE
     /// The body of a `for`: a block without variables of its own.
-    transparent: bool = false
-    locals: Vec<u32> = []
-    params: Params = Params {}
+    pub transparent: bool = false
+    pub locals: Vec<u32> = []
+    pub params: Params = Params {}
     /// Jump targets in here are labels until `finish`.
-    ops: Vec<Op> = []
-    lines: Vec<u32> = []
+    pub ops: Vec<Op> = []
+    pub lines: Vec<u32> = []
     /// Position of each label, `NONE` until it is bound.
-    labels: Vec<u32> = []
-    catches: Vec<Catch> = []
-    controls: Vec<Control> = []
+    pub labels: Vec<u32> = []
+    pub catches: Vec<Catch> = []
+    pub controls: Vec<Control> = []
     /// Label of the start of a block's body, for `redo`.
-    again: u32 = NONE
+    pub again: u32 = NONE
     /// Stretches where an `ensure` region does not count, because its body has just run.
-    holes: Vec<Hole> = []
+    pub holes: Vec<Hole> = []
     /// Instructions that push a position in the code, for `EnsureEnd` to go on at.
-    pcs: Vec<u32> = []
+    pub pcs: Vec<u32> = []
     /// `break`, `next` and `redo` in a class body that belong to a loop or block outside it.
-    exits: Vec<Exit> = []
+    pub exits: Vec<Exit> = []
     /// Where such jumps out of the class bodies in this unit arrive.
-    pads: Vec<LandingPad> = []
+    pub pads: Vec<LandingPad> = []
     /// Number of values above the local variables.
-    depth: u32 = 0
+    pub depth: u32 = 0
 }
 
 @derive(Copy, Eq)
 pub enum ExitKind { Break, Next, Redo }
 
 @derive(Copy)
-pub struct Exit { kind: ExitKind, pad: u32 }
+pub struct Exit { pub kind: ExitKind, pub pad: u32 }
 
 @derive(Copy)
-pub struct LandingPad { pad: u32, label: u32, depth: u32 }
+pub struct LandingPad { pub pad: u32, pub label: u32, pub depth: u32 }
 
 @derive(Copy)
-pub struct Hole { control: u32, start: u32, end: u32 }
+pub struct Hole { pub control: u32, pub start: u32, pub end: u32 }
 
 /// What a jump out of the current place has to deal with, innermost last.
 @derive(Copy)
