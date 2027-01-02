@@ -64,3 +64,11 @@ test "syntax errors are in the encoding of the source" {
         ])?
     }
 }
+
+test "a regexp for bytes warns about other text" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("$$VERBOSE = false\ndef w = (e, $$stderr = $$stderr, Class.new { def initialize = @t = +\"\"; def write(*a) = a.each { @t << _1 }; attr_reader :t }.new; yield; t = $$stderr.t; $$stderr = e; t.gsub(/\\A.*?: /, \"\"))\np w { /a/n =~ \"é\" }, w { \"é\".match?(/a/n) }, w { \"é\".index(/a/n) }, w { /a/n =~ \"a\" }, w { /a/n =~ \"é\".b }, w { /a/ =~ \"é\" }, w { /a/n =~ \"é\".encode(\"iso-8859-1\") }, w { /\\xff/n =~ \"a\" }\n$$VERBOSE = nil; p w { /a/n =~ \"é\" }\n", "\"warning: historical binary regexp match /.../n against UTF-8 string\\n\"\n\"warning: historical binary regexp match /.../n against UTF-8 string\\n\"\n\"warning: historical binary regexp match /.../n against UTF-8 string\\n\"\n\"\"\n\"\"\n\"\"\n\"warning: historical binary regexp match /.../n against ISO-8859-1 string\\n\"\n\"\"\n\"\"\n"),
+        ])?
+    }
+}

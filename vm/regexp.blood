@@ -101,8 +101,9 @@ pub fn Vm.subject(vm: Vm, str: Val) -> Subject {
 /// Searches from byte `from`, which has to be the start of a character or the end. After `true`,
 /// `vm.group` tells where the match is, until the next search. Never answers `false` when the engine
 /// gave up: that raises.
-pub fn Vm.search(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) -> bool fails { Unwind } {
+pub fn Vm.search(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) -> bool needs { Host } fails { Unwind } {
     vm.check_regexp(re)?
+    if subject.range is .Valid && !(subject.encoding is .Binary) { vm.warn_historical(re, subject.encoding)? }
     // Out of the heap while it is used: a search may compile it once more for another encoding.
     let .Regexp(pattern) = vm.take_data(re) else { return false }
     let result: Result<bool, ruby.regex.MatchError> = match how {
@@ -164,9 +165,19 @@ pub fn Vm.new_match(mut vm: Vm, re: Val, subject: Subject) -> Val {
     m
 }
 
+/// `/.../n` is for bytes. With other text it is still looked for, and with a warning.
+priv fn Vm.warn_historical(mut vm: Vm, re: Val, encoding: ruby.text.Encoding) needs { Host } fails { Unwind } {
+    let at = vm.data_at(re)
+    if vm.verbose is .Nil || at == NONE { return }
+    if vm.heap.data[at] is .Regexp(r) && r.options.no_encoding && !r.fixed && encoding.is_ascii_compatible() {
+        let (file, line) = vm.place()
+        vm.send_warning(warning_text(vm, file, line, "historical binary regexp match /.../n against ${encoding.name()} string"))?
+    }
+}
+
 /// Searches, and sets `$~` to the match or to `nil`. Gives the match or `nil`. This is the whole of
 /// what `=~`, `===` and `match` do.
-pub fn Vm.search_match(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) -> Val fails { Unwind } {
+pub fn Vm.search_match(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) -> Val needs { Host } fails { Unwind } {
     let m = if vm.search(re, subject, from, how)? { vm.new_match(re, subject) } else { .Nil }
     vm.set_match(m)
     m

@@ -9,6 +9,7 @@ These files follow the algorithms of CRuby 4.1.0 closely enough to count as deri
 | `parse_float.blood` | `object.c`, `missing/dtoa.c` (`strtod`) | 1, 2 |
 | `number.blood` | `numeric.c` (`format_float`) | 1 |
 | `inspect.blood`, `undump.blood`, `encoding.blood`, `succ.blood` | `string.c`, `symbol.c`, `encoding.c` | 1 |
+| `parts.blood`, `char_set.blood` | `string.c`, `regenc.c` | 1, 5 |
 | `case.blood` | `string.c`, `enc/unicode.c` | 1, 5 |
 | `char_class.blood` | `enc/unicode.c` | 5 |
 | `encodings.blood` | `encoding.c`, `regenc.c`, the encodings in `enc/` | 1, 5 |

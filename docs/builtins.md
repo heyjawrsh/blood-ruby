@@ -199,8 +199,9 @@ or raises the `TypeError` that CRuby raises.
 class or encoding of your own choice: `vm.heap.new_string(class, RString { bytes, encoding })`,
 `vm.heap.new_array(class, RArray.from_vec(items))`, `vm.heap.new_object(class)`.
 
-`vm.new_str` and `vm.new_bytes` make UTF-8 strings. `vm.new_ascii(bytes)` makes a US-ASCII one when the
-bytes allow it, as CRuby does for `to_s` of numbers and for much of `inspect`. `vm.new_shown(bytes)` makes a
+`vm.new_str` and `vm.new_bytes` make UTF-8 strings. `vm.new_string(bytes, encoding)` makes one in an
+encoding, see [Text and encodings](#text-and-encodings) for more. `vm.new_ascii(bytes)` makes a US-ASCII
+one when the bytes allow it, as CRuby does for `to_s` of numbers and for much of `inspect`. `vm.new_shown(bytes)` makes a
 BINARY one when it can, as CRuby does for error messages and `#<Object:0x...>`. `vm.raise` does that itself.
 
 Before making something whose size comes from the program, check it against `RString.MAX_LEN` or
@@ -422,18 +423,44 @@ vm.int_val(root)
 
 ## Text and encodings
 
-Text is in the package `ruby.text` (`blood map --sig text`): `Float#to_s`, `inspect` and `dump`, parsing
-numbers, `format`, validity. `vm/text.blood` connects it: `inspect_string(s)`, `inspect_symbol(name)`,
-`inspect_key(name)` and `vm.format(format, args)?`.
+Text is in the package `ruby.text` (`blood map --sig text`): what the 103 encodings are, characters in
+all of them, `Float#to_s`, `inspect` and `dump`, parsing numbers, `format`, case, conversion. The facts
+about encodings, letters and conversions are generated from CRuby by the programs in `text/tools`.
+`vm/text.blood` connects it: `inspect_string(s)`, `inspect_symbol(name)`, `inspect_key(name)` and
+`vm.format(format, args)?`.
 
-`RString.encoding` is a `ruby.text.Encoding`: `.Utf8`, `.UsAscii` or `.Binary`.
+`RString.encoding` is a `ruby.text.Encoding`. A string can hold any bytes in any encoding, so nothing may
+count on whole characters. `.Utf8`, `.UsAscii` and `.Binary` are most of all text. Ask for them first when
+that saves work, and never take "not UTF-8" to mean one byte for a character:
+
+- `e.is_ascii_compatible()` is false for UTF-16, UTF-32 and the encodings that Ruby only knows by name.
+  There, an ASCII byte is no ASCII character. `ruby.text.is_ascii_text(bytes, e)` asks for both.
+- In Shift_JIS, Big5, GBK and GB18030 a character can end with a byte that is a letter or `\`. To find
+  text, use `ruby.text.find_text`, and to know whether a place is between characters, `char_head`.
+- `ruby.text.char_at(bytes, at, e)` gives the character at `at` or `.None`, `char_width` how far to go in
+  any case, and `push_code(mut out, code, e)` writes one. `text/parts.blood` cuts and searches by characters.
 
 | | |
 |---|---|
-| `vm.append(mut out, v)?` | adds string `v` to an `RString`. Picks the common encoding, or raises `Encoding::CompatibilityError` |
+| `vm.append(mut out, v)?`, `vm.append_text(mut out, text)?` | adds a string, or an `RString`, to an `RString`. Picks the common encoding, or raises `Encoding::CompatibilityError` |
+| `vm.text_of(v)` | the bytes and encoding of a string |
+| `vm.new_string(bytes, e)` | a string in an encoding |
 | `vm.encoding_val(e)`, `vm.encoding_of(v)` | the `Encoding` object of an encoding, and back |
 | `vm.to_encoding(v)?` | an encoding argument, an object or a name |
 | `s.char_count()`, `s.byte_at(i)`, `s.chars_before(at)` | characters to bytes and back, on an `RString` |
+| `vm.external`, `vm.internal`, `vm.locale` | the encodings of the program |
+
+**`inspect`** answers in `vm.shown`, the default internal or else external encoding, and escapes what that
+cannot show. `vm.inspect(v)?` gives such bytes, and `vm.inspect_text(v)?` the same with their encoding.
+Messages are put together in UTF-8: use `vm.inspect_str(v)?`, `vm.class_text(class)` and
+`vm.symbols.text(name)` there. `vm.name_error` and `vm.named_message` put a name back as it was.
+
+**From outside.** Arguments, file names, the environment and what is read have an encoding that depends on the
+program and the locale, and `vm/outside.blood` knows which: `vm.new_outside(bytes, e)`, which converts to
+the default internal encoding as well, `vm.new_path(bytes, e)`, `vm.new_locale(bytes)`,
+`vm.new_external(bytes)`. `vm.to_path(v)?` gives the file system's own form of a path, and
+`vm.path_as_given(path)` what the program had. Text on its way in and out of a file goes through
+`vm/file_text.blood`.
 
 ## Regular expressions
 
@@ -457,6 +484,8 @@ let first = vm.group(1)                            // .None when group 1 took no
 - `false` always means "no match". A search that cannot be done raises: a string that is not valid in
   its encoding, encodings that do not go together, or a pattern that takes too many steps
   (`Regexp::TimeoutError`). Pass that on with `?`.
+- The engine reads text as it is, but for UTF-16, UTF-32 and CESU-8, which it takes through UTF-8. You do
+  not see that: places are always bytes of your string.
 - `subject` looks through the whole string once, to know whether it is ASCII. Make it once and use it
   for all searches in that string. It is good for as long as the string does not change.
 - For a pattern argument that is a string, search for the bytes with `find_bytes`. When it has to be a

@@ -276,8 +276,9 @@ priv fn rational_string(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind
     }
     let message = std.bytes.of_str("invalid value for convert(): ")
     message.push_bytes(vm.inspect(v)?)
+    let encoding: ruby.text.Encoding = if ruby.text.is_ascii(message) { .Binary } else { vm.shown }
     let u = vm.raise_bytes(Cls.ARGUMENT_ERROR, message)
-    vm.show_message(u)
+    vm.message_in(u, encoding)
     fail u
 }
 
