@@ -28,3 +28,11 @@ test "TOPLEVEL_BINDING sees the variables of the program" {
         ])?
     }
 }
+
+test "numbered parameters and it are no variables, but a binding has them" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p [1].map { _1; x = 1; [binding.local_variables, local_variables, binding.implicit_parameters, binding.implicit_parameter_get(:_1)] }, [2].map { it; [binding.local_variables, binding.implicit_parameters, binding.implicit_parameter_get(:it), binding.implicit_parameter_defined?(:_1)] }", "[[[:x], [:x], [:_1], 1]]\n[[[], [:it], 2, false]]\n"),
+        ])?
+    }
+}

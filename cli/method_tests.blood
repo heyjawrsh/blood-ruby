@@ -59,3 +59,12 @@ test "ruby2_keywords works for define_method and says when it does not" {
         ])?
     }
 }
+
+test "a block that the method never uses gives a warning" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("$$stderr = $$stdout; $$VERBOSE = true; def a = 1; def b(&b) = 1; def c(&) = 1; def d = [1].each { yield }; def e = block_given?; def f(...) = 1; class P; def g = 1; def self.s = 1; def initialize; end; end; class Q < P; def g = super; end\n2.times { a { } }; a { }; b { }; c { }; d { }; e { }; f { }; Q.new.g { }; P.new { }; P.s { }; a(&proc { }); a(&nil)", "-e:2: warning: the block passed to 'Object#a' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'Object#e' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'P.s' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'Object#a' defined at -e:1 may be ignored\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = false; class A; def x = yield; end; class B; def x = 1; def y = 1; end; B.new.y { }; $$VERBOSE = true; B.new.x { }; Warning[:strict_unused_block] = true; $$VERBOSE = false; class C; def x = 1; end; C.new.x { }; Warning[:strict_unused_block] = false; class D; def z = 1; end; D.new.z { }", "-e:1: warning: the block passed to 'C#x' defined at -e:1 may be ignored\n"),
+        ])?
+    }
+}

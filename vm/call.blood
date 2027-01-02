@@ -68,6 +68,7 @@ pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
         vm.sites[site].epoch = vm.epoch
         vm.sites[site].entry = entry
         vm.sites[site].start = NONE
+        if !(block is .None) && entry.found() { vm.check_block_use(site, entry)? }
         let plain = s.flags & (Call.BLOCK_ARG | Call.SPLAT | Call.KEYWORDS) == 0
         if plain && entry.found() && (s.flags & Call.OWN != 0 || entry.visibility is .Public) {
             if vm.methods[entry.method].body is .Code { code, scope } && vm.codes[code].simple && vm.codes[code].params.required == argc {
@@ -85,6 +86,28 @@ pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
         }
     }
     vm.invoke(entry, at, argc, s.flags & Call.KEYWORDS != 0, block)?
+}
+
+/// Warns when the method at a site gets a block that it never uses. Happens when the site has just looked
+/// the method up, so that the calls after that cost nothing.
+@inline(never)
+priv fn Vm.check_block_use(mut vm: Vm, site: u32, entry: Entry) needs { Host } fails { Unwind } {
+    let .Code { code, .. } = vm.methods[entry.method].body else { return }
+    if vm.codes[code].uses_block || vm.codes[code].internal || vm.codes[vm.ex.frames[vm.ex.frames.len() - 1].code].internal { return }
+    let s = vm.sites[site]
+    if !vm.unused_blocks.insert((entry.method, s.class, s.argc.to_u64() << 32 | s.flags.to_u64())) { return }
+    let strict = vm.warns_about("strict_unused_block")
+    let name = vm.codes[code].name
+    if !strict && (!(vm.verbose is .True) || vm.block_users.contains(name) || is_block_method(vm.symbols.name(name))) { return }
+    let (file, line) = vm.place()
+    let method = std.text.from_utf8_lossy(vm.method_label(entry.method))
+    let defined = "${std.text.from_utf8_lossy(vm.files[vm.codes[code].file])}:${vm.codes[code].line}"
+    vm.send_warning(warning_text(vm, file, line, "the block passed to '$method' defined at $defined may be ignored"))?
+}
+
+/// Methods that CRuby itself has in Ruby, with a `yield`.
+priv fn is_block_method(name: [u8]) -> bool {
+    match std.text.from_utf8_lossy(name) { "tap" | "then" | "loop" | "each" | "map" | "collect" | "select" | "filter" | "times" => true, _ => false }
 }
 
 /// Why a call finds no method it may use.

@@ -165,6 +165,14 @@ pub fn Gen.method_level(g: Gen) -> u32 {
     up
 }
 
+/// Notes that the method around this code uses its block.
+pub fn Gen.use_block(mut g: Gen, mut vm: Vm) {
+    let code = g.unit_at(g.method_level()).code
+    if vm.codes[code].uses_block { return }
+    vm.codes[code].uses_block = true
+    if !g.internal { let _ = vm.block_users.insert(vm.codes[code].name) }
+}
+
 /// The same for code that may get another variable. Around code for `eval` that is too late.
 pub fn Gen.open_level(g: Gen) -> u32 {
     let up: u32 = 0

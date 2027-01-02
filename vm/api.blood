@@ -621,6 +621,12 @@ pub fn warning_text(vm: Vm, file: u32, line: u32, message: str) -> str {
     "${where}warning: $message\n"
 }
 
+/// Whether the program wants the warnings of a category: `Warning[:name]`.
+pub fn Vm.warns_about(mut vm: Vm, category: str) -> bool {
+    let on = vm.ivar_get(.Obj(Cls.WARNING), vm.symbols.intern("on"))
+    vm.symbol_key(on, vm.symbols.intern(category)).truthy()
+}
+
 /// Prints a warning by way of `Warning.warn`, which the program can have changed.
 pub fn Vm.send_warning(mut vm: Vm, text: str) needs { Host } fails { Unwind } {
     let name = vm.symbols.intern("warn")

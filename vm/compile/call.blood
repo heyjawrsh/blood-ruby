@@ -183,6 +183,7 @@ pub fn Gen.yield_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ru
     let (argc, flags) = g.arguments(mut vm, t, arguments)?
     g.at_node(t, id)
     let up = g.method_level()
+    g.use_block(mut vm)
     // The parser finds this mistake itself, but not in text for `eval`.
     if g.bad_yield == 0 && !(g.unit_at(up).kind is .Method) { g.bad_yield = std.num.max(g.line, 1) }
     let site = g.site(mut vm, Site { name: Id.CALL, argc, flags, depth, up })
@@ -246,6 +247,7 @@ priv fn Gen.super_call(
     mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, argc: u32, flags: u32,
     block_node: Option<ruby.syntax.NodeId>, want: bool,
 ) fails { TooDeep } {
+    g.use_block(mut vm)
     let taken = argc + 1
     let call_flags = flags | Call.OWN
     let block = NONE
@@ -342,8 +344,13 @@ pub fn Gen.for_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby
 
 // Parameters.
 
-/// Gives every parameter its slot, in the order of `Params`.
+/// Gives every parameter its slot, in the order of `Params`, and notes whether there is one for the block.
 pub fn Gen.parameters(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parameters: Option<ruby.syntax.NodeId>) {
+    g.parameter_slots(mut vm, t, parameters)
+    if g.unit.kind is .Method && !(g.unit.params.block is .None) { g.use_block(mut vm) }
+}
+
+priv fn Gen.parameter_slots(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parameters: Option<ruby.syntax.NodeId>) {
     let .Some(id) = parameters else { return }
     let .ParametersNode(n) = t.tree.node(id) else { return }
     for p in t.tree.nodes(n.requireds) { g.positional_slot(t, p) }

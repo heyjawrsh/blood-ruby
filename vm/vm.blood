@@ -13,6 +13,11 @@ pub struct Vm {
     pub codes: Vec<Code>
     pub files: Vec<Vec<u8>>
     pub sites: Vec<Site>
+    /// Names of methods that use their block. Nobody is warned about another one of that name.
+    pub block_users: Set<u32>
+    /// Calls with a block that the method never uses, by method, class of the receiver and number of
+    /// arguments with the flags of the site. Each such shape gives at most one warning.
+    pub unused_blocks: Set<(u32, u32, u64)>
     pub ivar_sites: Vec<IvarSite>
     pub const_sites: Vec<ConstSite>
     pub literals: Vec<Val>
@@ -160,7 +165,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
     let vm = Vm {
         heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
-        codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], interned: Map.new(), pads: [], globals: Map.new(), global_aliases: Map.new(),
+        codes: [], files: [], sites: [], block_users: Set.new(), unused_blocks: Set.new(), ivar_sites: [], const_sites: [], literals: [], interned: Map.new(), pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil, program_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,

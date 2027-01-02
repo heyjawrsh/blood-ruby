@@ -271,6 +271,8 @@ pub struct Code {
     pub line: u32
     /// Part of the prelude: left out of backtraces.
     pub internal: bool = false
+    /// For a method: it does something with the block it gets. `block_given?` does not count.
+    pub uses_block: bool = false
     /// Its parameter is `it`, in the first slot, which has no name.
     pub takes_it: bool = false
     /// The body of a `for` and the like: a block that the parser does not count as a scope.
