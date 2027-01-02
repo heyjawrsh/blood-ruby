@@ -102,8 +102,9 @@ class MspecTreeRung < MspecRung
     end
   end
 
+  # Reads the output once the reference has shown which contexts a file has.
   def both(who, files)
-    super.tap { @got = it if who == :bin }
+    super.each { |f, runs| runs.each { |k, r| runs[k] = read(r.ran, @roots[k], f) } }.tap { @got = it if who == :bin }
   end
 
   def one(who, root, file)
@@ -114,7 +115,14 @@ class MspecTreeRung < MspecRung
       # some specs look their user up, and some split RUBY_FLAGS, which the mspec command would have set
       { 'RUBY_EXE' => exe, 'RUBY_FLAGS' => '', 'SPEC_TEMP_DIR' => "#{dir}/t", 'USER' => Etc.getpwuid.name }
     end
+    Report.new(nil, nil, ran)
+  end
+
+  def read(ran, root, file)
+    @contexts = (@known ||= {})[file]
+    @fresh = []
     examples, names = parse(ran.out)
+    @known[file] ||= @fresh
     skip(examples, ran.out, root, file)
     Report.new(examples, details(ran.out, names), ran)
   end
@@ -126,9 +134,12 @@ class MspecTreeRung < MspecRung
     examples.each { |k, v| examples[k] = :skip if v == :pass && names.any? { it.include?(%("#{name(k)}")) || it.include?("'#{name(k)}'") } }
   end
 
-  # mspec puts an empty line before the name of a context. Anything else was printed by the spec or its children,
-  # and must not rename the examples that follow.
-  def context?(line_before) = line_before.empty?
+  # mspec puts an empty line before the name of a context, which tells the first run, that of the reference, what the
+  # contexts are. Any other line was printed by a spec or a child of it, and must not rename the examples that follow.
+  def context?(line, before)
+    return @contexts.include?(line) if @contexts
+    before.empty? && @fresh << line
+  end
 
   def name(key) = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
 

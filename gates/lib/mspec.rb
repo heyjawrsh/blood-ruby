@@ -87,14 +87,14 @@ class MspecRung
           found[id] = number ? :fail : :pass
           names[number] = id if number
         end
-      elsif !l.empty? && context?(before) then ctx = l
+      elsif !l.empty? && context?(l, before) then ctx = l
       end
       before = l
     end
     [found, names]
   end
 
-  def context?(_line_before) = true
+  def context?(_line, _before) = true
 
   def details(out, names)
     out.dup.force_encoding('UTF-8').scrub.split(/^(\d+)\)$\n/).drop(1).each_slice(2).to_h do |n, body|
