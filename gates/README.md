@@ -48,7 +48,7 @@ A case counts only if BIN also matches the reference on a second, seeded version
 - `expr`, `lang`, and the `btest` cases of the same shape: other numbers, short strings, symbols and booleans. About one case in six has no literal to change and runs once.
 - `syntax`, `ast`: random statements appended, sometimes with a syntax error. Files get neutral names.
 - `basic`: one check in seven negated.
-- mspec: one `.should ==` in seven flipped. In `mspec-core` and `mspec-lib` also in the shared files.
+- mspec: one `.should ==` in seven flipped. In `mspec-core` and `mspec-lib` one in three, in the shared files too, since a BIN that ignores the seed could reach 90% with one in seven. It gets about 75% now.
 
 "on its seeded variant" in a failure means the original passed and this version did not.
 

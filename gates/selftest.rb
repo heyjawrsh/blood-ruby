@@ -179,7 +179,8 @@ def trees
   SH
   { 'mspec-core' => array, 'mspec-lib' => ['--no-sandbox'] }.each do |rung, opts|
     r = gate(rung, parrot, *opts)
-    expect "a BIN that repeats the upstream spec results fails #{rung}", r.failed? && r.json['failures'].all? { it['run'] == 'variant' } && r.json['failures'].size > 20, r.summary
+    share = 100 * r.json['pass'] / r.json['total']
+    expect "a BIN that repeats the upstream spec results fails #{rung} by a wide margin", r.failed? && r.json['failures'].all? { it['run'] == 'variant' } && share.between?(1, 84), "#{r.summary}, #{share}%"
   end
 
   r = gate('mspec-core', RUBY, '--sandbox-control', '--dir', 'nil', '--dir', 'true')

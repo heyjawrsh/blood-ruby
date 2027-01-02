@@ -1,7 +1,8 @@
 # Rungs mspec-core and mspec-lib: spec/ruby/core and part of spec/ruby/library, run the way mspec-lang runs
-# language/. They touch files, processes and the clock, so three things differ:
+# language/. They touch files, processes and the clock, so a few things differ:
 # - The reference runs in the same sandbox as BIN, and BIN has to do what it did there: pass, fail or skip.
-# - `.should ==` is flipped in the shared files too, where many of the examples live.
+# - One `.should ==` in three is flipped, not one in seven, and in the shared files too. Most of these examples use
+#   another matcher: with one in seven, a BIN that never looks at the flipped copy gets up to 90%. This way it gets 75%.
 # - A file is limited by processor time, so that a busy machine does not look like a hang.
 class MspecTreeRung < MspecRung
   LIBRARIES = [
@@ -18,6 +19,7 @@ class MspecTreeRung < MspecRung
     'tmpdir',   # Dir.mktmpdir and Dir.tmpdir
     'weakref'   # WeakRef
   ].freeze
+  FLIP = 3     # one `.should ==` in this many
   CPU = 20     # seconds of processor time for one file, the reference needs 2 at most
   CLOCK = 30.0 # seconds on the clock, for a file that waits instead of working. The reference needs 3 on a busy machine
 
@@ -96,7 +98,7 @@ class MspecTreeRung < MspecRung
   def flip(root)
     Dir["#{root}/{#{corpus}/**/{*_spec,shared/**/*},shared/**/*}.rb"].uniq.each do |f|
       rng = Variant.rng(@g.opt.seed, f.delete_prefix(root))
-      File.binwrite(f, File.binread(f).gsub(/\.should ==/n) { rng.rand(7).zero? ? '.should_not ==' : it })
+      File.binwrite(f, File.binread(f).gsub(/\.should ==/n) { rng.rand(FLIP).zero? ? '.should_not ==' : it })
     end
   end
 
