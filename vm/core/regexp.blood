@@ -117,6 +117,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if vm.is_regexp(me) { fail vm.raise(Cls.TYPE_ERROR, "already initialized regexp") }
             let re = vm.compile_regexp(source, options, encoding)?
             vm.set_data(me, .Regexp(re))
+            vm.warn_regexp(me)?
             if vm.class_of(me) == Cls.REGEXP { vm.heap.freeze(me) }
             let timeout = regexp_timeout(mut vm, keywords[0].or_nil())?
             vm.ivar_set(me, vm.symbols.intern("timeout"), timeout)

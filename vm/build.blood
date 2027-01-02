@@ -89,6 +89,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             if vm.heap.body(vm.top()) is .String(s) {
                 let source = vm.heap.strings[s].bytes.clone()
                 let re = vm.new_regexp(source, literal_options(flags), vm.heap.strings[s].encoding)?
+                vm.warn_regexp(re)?
                 vm.set_top(re)
             }
         },

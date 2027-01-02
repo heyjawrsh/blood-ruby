@@ -147,6 +147,7 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> 
             fail u
         },
     }
+    vm.compiler_warnings()?
     code
 }
 

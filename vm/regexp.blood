@@ -63,6 +63,24 @@ pub fn Vm.new_regexp(mut vm: Vm, source: [u8], options: ruby.regex.Options, enco
     v
 }
 
+/// Notes the warnings about a new `Regexp`, for `vm.compiler_warnings` to print.
+pub fn Vm.note_regexp(mut vm: Vm, re: Val, file: u32, line: u32) {
+    let at = vm.data_at(re)
+    if at == NONE { return }
+    let .Regexp(known) = vm.heap.data[at] else { return }
+    for w in known.warnings { vm.compiler_notes.push(warning_text(vm, file, line, "$w: /${std.text.from_utf8_lossy(known.source)}/")) }
+}
+
+/// The same for one made while the program runs, and prints them.
+pub fn Vm.warn_regexp(mut vm: Vm, re: Val) needs { Host } fails { Unwind } {
+    let (file, line) = vm.place()
+    vm.note_regexp(re, file, line)
+    if !vm.compiler_notes.is_empty() {
+        vm.root(re)
+        vm.compiler_warnings()?
+    }
+}
+
 /// Whether `v` is a `Regexp` that has been given its pattern.
 pub fn Vm.is_regexp(vm: Vm, v: Val) -> bool {
     let at = vm.data_at(v)

@@ -514,7 +514,11 @@ priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
         else if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_UTF8_ENCODING) { ruby.text.Encoding.Utf8 } else { source_encoding(t) }
     let bits = regexp_bits(flags)
     match try vm.new_regexp(t.tree.text(source), literal_options(bits), encoding) {
-        .Ok(re) => g.literal(mut vm, re),
+        .Ok(re) => {
+            g.at_node(t, id)
+            if !g.internal { vm.note_regexp(re, g.file, g.line) }
+            g.literal(mut vm, re)
+        },
         .Err(_) => {
             // The parser lets a few patterns through that the engine refuses: raises when it runs.
             let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(source).to_vec(), encoding })

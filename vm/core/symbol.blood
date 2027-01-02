@@ -221,6 +221,7 @@ priv fn symbol_match(f: SymbolFn, mut vm: Vm, id: u32, args: Args) -> Val needs 
         let encoding = vm.heap.strings[at].encoding
         pattern = vm.new_regexp(source, ruby.regex.Options {}, encoding)?
         vm.root(pattern)
+        vm.warn_regexp(pattern)?
     }
     let position = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
     let s = symbol_string(mut vm, id)?

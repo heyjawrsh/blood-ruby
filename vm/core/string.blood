@@ -881,6 +881,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 vm.new_regexp(if f is .ScanMatches | .Sub | .Gsub { vm.bytes_of(vm.quote_regexp(pattern)) } else { vm.heap.strings[p].bytes.clone() }, ruby.regex.Options {}, vm.heap.strings[p].encoding)?
             }
             vm.root(re)
+            if !vm.is_regexp(other) { vm.warn_regexp(re)? }
             let from = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
             let count = vm.heap.strings[s].char_count().to_i64()
             if from < 0 { from += count }
