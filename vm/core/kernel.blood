@@ -97,7 +97,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Throw => {
             let val = vm.arg(args, 1)
             if catch_frame(vm, first) is .Some(serial) { fail .Return { serial, val } }
-            let text = std.text.from_utf8_lossy(vm.inspect(first)?)
+            let text = vm.inspect_str(first)?
             let u = vm.raise(Cls.UNCAUGHT_THROW_ERROR, "uncaught throw $text")
             if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
                 vm.heap.exceptions[x].detail = first
@@ -109,7 +109,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let lines: Vec<Val> = []
             let trace = vm.trace_lines()
             // The first is this function's own.
-            for i in 1..trace.len() { lines.push(vm.new_bytes(vm.trace_text(trace[i]))) }
+            for i in 1..trace.len() { lines.push(vm.new_trace(trace[i])) }
             vm.new_array(lines)
         },
         .MethodName => {

@@ -581,7 +581,7 @@ pub fn SetFn.run(f: SetFn, mut vm: Vm, args: Args) -> Val needs { Host } fails {
         .Insert => {
             if vm.heap.is_frozen(me) {
                 let class = vm.class_text(vm.class_of(me))
-                let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+                let text = vm.inspect_str(me)?
                 let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
                 if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
                 fail u

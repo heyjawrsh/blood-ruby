@@ -205,7 +205,7 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .Copy => {
             if me.same(first) { return me }
             if vm.heap.is_frozen(me) {
-                let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+                let text = vm.inspect_str(me)?
                 let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen MatchData: $text")
                 if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
                 fail u
@@ -222,8 +222,8 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .Str => vm.match_string(me),
         .Regexp => vm.match_regexp(me),
         .Inspect => {
-            let out: Vec<u8> = b"#<"
-            out.push_bytes(vm.class_name(vm.class_of(me)))
+            let out = RString { bytes: b"#<", encoding: .Binary }
+            vm.append_text(mut out, RString { bytes: vm.class_name(vm.class_of(me)), encoding: vm.class_encoding(vm.class_of(me)) })?
             let labels: Vec<Vec<u8>> = []
             for i in 0..count { labels.push(std.bytes.of_str("$i")) }
             let re = vm.data_at(vm.match_regexp(me))
@@ -231,15 +231,16 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
                 for n in r.names { for k in n.numbers { if k.to_u64() < count { labels[k] = n.name.clone() } } }
             }
             for i in 0..count {
-                out.push(' ')
+                out.bytes.push(' ')
                 if i > 0 {
-                    out.push_bytes(labels[i])
-                    out.push(':')
+                    out.bytes.push_bytes(labels[i])
+                    out.bytes.push(':')
                 }
-                out.push_bytes(vm.simple_inspect(vm.match_text(me, i)) ?? [])
+                let text = vm.inspect_text(vm.match_text(me, i))?
+                vm.append_text(mut out, text)?
             }
-            out.push('>')
-            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: if ruby.text.is_ascii(out) { .Binary } else { .Utf8 } })
+            out.bytes.push('>')
+            vm.new_string(out.bytes, out.encoding)
         },
     }
 }
@@ -258,8 +259,11 @@ pub fn match_index(mut vm: Vm, m: Val, v: Val) -> Option<u64> needs { Host } fai
         return if i < 0 || i >= count { .None } else { .Some(i.to_u64()) }
     }
     if vm.named_group(m, name) is .Some(i) { return .Some(i) }
-    let text = std.text.from_utf8_lossy(name)
-    fail vm.raise(Cls.INDEX_ERROR, "undefined group name reference: $text")
+    let message = std.bytes.of_str("undefined group name reference: ")
+    message.push_bytes(name)
+    let u = vm.raise_bytes(Cls.INDEX_ERROR, message)
+    if !ruby.text.is_ascii(name) { vm.message_in(u, if v is .Sym(s) { vm.symbols.encoding(s) } else { vm.text_of(v).encoding }) }
+    fail u
 }
 
 /// The texts of the groups `from..to` as an array.
@@ -298,7 +302,7 @@ priv fn match_range_bounds(mut vm: Vm, value: Val, range: RRange, count: u64) ->
     let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
     if start < 0 { start += size }
     if start < 0 {
-        let text = std.text.from_utf8_lossy(vm.inspect(value)?)
+        let text = vm.inspect_str(value)?
         fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
     }
     if end < 0 { end += size }

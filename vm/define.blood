@@ -239,7 +239,7 @@ pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fa
     if vm.settled(vm.find_scoped_const(scope, name))? is .Some(c) {
         if c.val is .Undef {
             let owner = vm.const_owner(scope, name)
-            let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
+            let path = vm.new_string(vm.symbols.name(c.autoload).to_vec(), vm.symbols.encoding(c.autoload))
             vm.start_library("autoload", [.Obj(owner), .Sym(name), path])?
             return .Undef
         }
@@ -269,7 +269,7 @@ pub fn Vm.const_in(mut vm: Vm, base: Val, name: u32) -> Val needs { Host } fails
     if found is .Some(c) {
         if c.private {
             if !vm.is_native(vm.dispatch_class(base), Id.CONST_MISSING) { return vm.call(base, Id.CONST_MISSING, [.Sym(name)])? }
-            let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+            let path = vm.const_path_text(module, name)
             fail vm.name_error(Cls.NAME_ERROR, "private constant $path referenced", name, base)
         }
         if c.deprecated { vm.warn_deprecated(vm.const_holder(module, name), name)? }
@@ -286,7 +286,7 @@ pub fn Vm.const_holder(vm: Vm, module: u32, name: u32) -> u32 {
 
 /// The warning for the use of a constant after `deprecate_constant`.
 pub fn Vm.warn_deprecated(mut vm: Vm, owner: u32, name: u32) needs { Host } fails { Unwind } {
-    let path = std.text.from_utf8_lossy(vm.const_path(owner, name))
+    let path = vm.const_path_text(owner, name)
     let (file, line) = vm.place()
     let top = if owner == Cls.OBJECT { "::" } else { "" }
     let text = vm.new_str(warning_text(vm, file, line, "constant $top$path is deprecated"))
@@ -304,7 +304,7 @@ pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host 
         return b
     }
     if !vm.is_native(vm.dispatch_class(.Obj(module)), Id.CONST_MISSING) { return vm.call(.Obj(module), Id.CONST_MISSING, [.Sym(name)])? }
-    let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+    let path = vm.const_path_text(module, name)
     fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, .Obj(module))
 }
 
@@ -313,7 +313,7 @@ pub fn Vm.define_const(mut vm: Vm, base: Val, name: u32, val: Val) needs { Host 
     if module == Cls.NOWHERE { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
     vm.check_frozen(base)?
     if vm.own_const(module, name) is .Some(old) && !(old.val is .Undef) && !(vm.verbose is .Nil) {
-        let path = std.text.from_utf8_lossy(vm.const_path(module, name))
+        let path = vm.const_path_text(module, name)
         let (file, line) = vm.place()
         let text = warning_text(vm, file, line, "already initialized constant $path")
         let shown = vm.symbols.text(name)

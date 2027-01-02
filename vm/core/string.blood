@@ -1318,7 +1318,7 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         if args.count == 2 && vm.heap.body(first) is .Range(r) {
             let span = vm.range_span(vm.heap.ranges[r], count)?
             let .Some((a, b)) = span else {
-                let text = std.text.from_utf8_lossy(vm.inspect(first)?)
+                let text = vm.inspect_str(first)?
                 fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
             }
             start = a.to_i64()
@@ -1787,7 +1787,7 @@ priv fn string_splice_range(mut vm: Vm, string: Val, range: Val) -> (i64, i64) n
     let last = if bounds.last is .Nil { std.i64.MAX } else { vm.to_i64(bounds.last)? }
     let len = vm.bytes_of(string).len().to_i64()
     if first < 0 { first += len }
-    if first < 0 || first > len { fail vm.raise(Cls.RANGE_ERROR, "${std.text.from_utf8_lossy(vm.inspect(range)?)} out of range") }
+    if first < 0 || first > len { fail vm.raise(Cls.RANGE_ERROR, "${vm.inspect_str(range)?} out of range") }
     if last < 0 { last += len }
     if !bounds.exclusive && last < std.i64.MAX { last += 1 }
     (first, std.num.max(std.num.min(last, len), first) - first)

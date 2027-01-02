@@ -319,6 +319,7 @@ class Time
     @calendar_unknown[0] = false if complete
     format = Primitive.to_string(format)
     encoding = format.encoding
+    raise ArgumentError, 'format should have ASCII compatible encoding' unless encoding.ascii_compatible?
     format = format.b
     out = ''.b
     i = 0

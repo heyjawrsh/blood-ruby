@@ -9,6 +9,8 @@ pub struct ClassData {
     pub kind: ClassKind = .Class
     /// Full name such as `A::B`. Empty when anonymous.
     pub name: Vec<u8> = []
+    /// The encoding of the name, when it is not all ASCII.
+    pub encoding: ruby.text.Encoding = .Utf8
     /// `NONE` for `BasicObject` and for modules.
     pub superclass: u32 = NONE
     /// What a singleton class belongs to.
@@ -199,10 +201,19 @@ pub fn Vm.class_string(mut vm: Vm, class: u32) -> Val {
     let at = vm.class_at(class)
     let made = vm.heap.classes[at].name.is_empty() && !(vm.heap.classes[at].kind is .Singleton)
     let name = vm.class_name(class)
-    if made { vm.new_shown(name) } else { vm.new_ascii(name) }
+    if made { return vm.new_shown(name) }
+    vm.new_string(name, vm.class_encoding(class))
 }
 
-pub fn Vm.class_text(mut vm: Vm, class: u32) -> str { std.text.from_utf8_lossy(vm.class_name(class)) }
+/// The encoding that the name of a class has as a string.
+pub fn Vm.class_encoding(vm: Vm, class: u32) -> ruby.text.Encoding {
+    let at = vm.class_at(class)
+    while vm.heap.classes[at].kind is .Singleton && vm.heap.body(vm.heap.classes[at].attached) is .Class(of) { at = of }
+    if ruby.text.is_ascii(vm.heap.classes[at].name) { .UsAscii } else { vm.heap.classes[at].encoding }
+}
+
+/// The name for a message, which is put together in UTF-8.
+pub fn Vm.class_text(mut vm: Vm, class: u32) -> str { std.text.from_utf8_lossy(system_path(RString { bytes: vm.class_name(class), encoding: vm.class_encoding(class) })) }
 
 // Making classes.
 
@@ -519,6 +530,7 @@ pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     if vm.heap.body(val) is .Class(named) {
         if (vm.heap.classes[named].name.is_empty() || vm.heap.classes[named].temporary) && !(vm.heap.classes[named].kind is .Singleton) {
             vm.heap.classes[named].name = vm.const_path(class, name)
+            vm.heap.classes[named].encoding = if ruby.text.is_ascii(vm.symbols.name(name)) { vm.heap.classes[at].encoding } else { vm.symbols.encoding(name) }
             vm.heap.classes[named].temporary = false
         }
     }
@@ -533,6 +545,11 @@ pub fn Vm.const_path(mut vm: Vm, class: u32, name: u32) -> Vec<u8> {
     }
     path.push_bytes(vm.symbols.name(name))
     path
+}
+
+/// The same for a message, which is put together in UTF-8.
+pub fn Vm.const_path_text(mut vm: Vm, class: u32, name: u32) -> str {
+    if class == Cls.OBJECT { vm.symbols.text(name) } else { "${vm.class_text(class)}::${vm.symbols.text(name)}" }
 }
 
 // Class variables.

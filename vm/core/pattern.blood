@@ -34,11 +34,11 @@ pub fn Mismatch.values(m: Mismatch) -> (Val, Val) {
 
 priv fn mismatch_text(mut vm: Vm, m: Mismatch) -> Vec<u8> needs { Host } fails { Unwind } {
     let (a, b) = m.values()
-    let first = std.text.from_utf8_lossy(vm.inspect(a)?)
+    let first = vm.inspect_str(a)?
     let text = match m {
         .None => "",
         .Value(_, _) => {
-            let second = std.text.from_utf8_lossy(vm.inspect(b)?)
+            let second = vm.inspect_str(b)?
             "$first === $second does not return true"
         },
         .Length { least, more, .. } => "$first length mismatch (given ${vm.list_items(a).len()}, expected $least${if more { "+" } else { "" }})",
@@ -46,7 +46,7 @@ priv fn mismatch_text(mut vm: Vm, m: Mismatch) -> Vec<u8> needs { Host } fails {
         .NoDeconstructKeys(_) => "$first does not respond to #deconstruct_keys",
         .Find(_) => "$first does not match to find pattern",
         .Key => {
-            let second = std.text.from_utf8_lossy(vm.inspect(b)?)
+            let second = vm.inspect_str(b)?
             "key not found: $second"
         },
         .NotEmpty(_) => "$first is not empty",

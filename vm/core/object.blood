@@ -272,25 +272,27 @@ priv fn ivar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
 priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind } {
     if me.same(vm.main) { return vm.new_shown(b"main") }
     let names = vm.ivar_names(me)
-    let out = vm.any_to_s(me)
-    if names.is_empty() { return vm.new_shown(out) }
-    out.truncate(out.len() - 1)
+    let out = RString { bytes: vm.any_to_s(me), encoding: .Binary }
+    if !ruby.text.is_ascii(out.bytes) { out.encoding = vm.class_encoding(vm.class_of(me)) }
+    if names.is_empty() { return vm.new_string(out.bytes, out.encoding) }
+    out.bytes.truncate(out.bytes.len() - 1)
     if !vm.start_visit(me, me)? {
-        out.push_str(" ...>")
-        return vm.new_shown(out)
+        out.bytes.push_str(" ...>")
+        return vm.new_string(out.bytes, out.encoding)
     }
     let result: Result<(), Unwind> = try {
         for i in 0..names.len() {
-            out.push_str(if i == 0 { " " } else { ", " })
-            out.push_bytes(vm.symbols.name(names[i]))
-            out.push('=')
-            out.push_bytes(vm.inspect(vm.ivar_get(me, names[i]).or_nil())?)
+            out.bytes.push_str(if i == 0 { " " } else { ", " })
+            vm.append_text(mut out, RString { bytes: vm.symbols.name(names[i]).to_vec(), encoding: vm.symbols.encoding(names[i]) })?
+            out.bytes.push('=')
+            let value = vm.inspect_text(vm.ivar_get(me, names[i]).or_nil())?
+            vm.append_text(mut out, value)?
         }
     }
     vm.end_visit()
     result?
-    out.push('>')
-    vm.new_shown(out)
+    out.bytes.push('>')
+    vm.new_string(out.bytes, out.encoding)
 }
 
 /// `dup` and `clone`: a new object with the same contents, then `initialize_copy`.

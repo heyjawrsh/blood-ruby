@@ -57,6 +57,10 @@ pub fn PrimitiveFn.run(f: PrimitiveFn, mut vm: Vm, args: Args) -> Val needs { Ho
             .Nil
         },
         .DefaultInspect => vm.new_shown(vm.any_to_s(me)),
-        .Shown => vm.new_shown(vm.bytes_of(me)),
+        .Shown => {
+            let text = vm.text_of(me)
+            if ruby.text.is_ascii(text.bytes) { text.encoding = .Binary }
+            vm.new_string(text.bytes, text.encoding)
+        },
     }
 }

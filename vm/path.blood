@@ -15,22 +15,36 @@ priv fn name_start(path: [u8], end: u64) -> u64 {
     at
 }
 
-/// `File.basename`
-pub fn path_name(path: [u8], suffix: [u8]) -> Vec<u8> {
+/// `File.basename`. The suffix can be `.*` for any, or another character before the `*`.
+pub fn path_name(path: [u8], suffix: [u8], encoding: ruby.text.Encoding) -> Vec<u8> fails { ruby.num.RubyError } {
     let end = trimmed(path)
     if end == 1 && path[0] == '/' { return b"/" }
     let name = path[name_start(path, end)..end]
-    if std.bytes.eq(suffix, b".*") {
-        if std.bytes.eq(name, b"..") { return name.to_vec() }
-        let dot = name.len()
-        while dot > 1 {
-            dot -= 1
-            if name[dot] == '.' { return name[0..dot].to_vec() }
+    let size = name.len() - suffix_length(name, suffix, encoding)?
+    (if size == 0 { name } else { name[0..size] }).to_vec()
+}
+
+priv fn suffix_length(name: [u8], suffix: [u8], encoding: ruby.text.Encoding) -> u64 fails { ruby.num.RubyError } {
+    if suffix.is_empty() { return 0 }
+    let (first, first_size) = whole_char(suffix, 0, encoding)?
+    if first_size + 1 == suffix.len() && suffix[first_size] == '*' {
+        if first == '.' { return path_extension(name).len() }
+        let found = name.len()
+        let at: u64 = 0
+        while at < name.len() {
+            let (code, size) = whole_char(name, at, encoding)?
+            if code == first { found = at }
+            at += size
         }
-        return name.to_vec()
+        return name.len() - found
     }
-    if !suffix.is_empty() && suffix.len() < name.len() && std.bytes.ends_with(name, suffix) { return name[0..name.len() - suffix.len()].to_vec() }
-    name.to_vec()
+    if suffix.len() >= name.len() || !std.bytes.ends_with(name, suffix) { return 0 }
+    let start = name.len() - suffix.len()
+    if ruby.text.char_head(name, 0, start, encoding) == start { suffix.len() } else { 0 }
+}
+
+priv fn whole_char(text: [u8], at: u64, encoding: ruby.text.Encoding) -> (u32, u64) fails { ruby.num.RubyError } {
+    ruby.text.char_at(text, at, encoding) ?? fail ruby.num.RubyError.new(.Argument, "invalid byte sequence in ${encoding.name()}")
 }
 
 /// `File.dirname`
@@ -48,13 +62,15 @@ pub fn path_parent(path: [u8], levels: u64) -> Vec<u8> {
 
 /// `File.extname`
 pub fn path_extension(path: [u8]) -> Vec<u8> {
-    let name = path_name(path, [])
+    let end = trimmed(path)
+    if end == 1 && path[0] == '/' { return [] }
+    let name = path[name_start(path, end)..end]
     let first: u64 = 0
     while first < name.len() && name[first] == '.' { first += 1 }
     let dot = name.len()
     while dot > first {
         dot -= 1
-        if name[dot] == '.' { return name.view_of()[dot..].to_vec() }
+        if name[dot] == '.' { return name[dot..].to_vec() }
     }
     []
 }
@@ -106,12 +122,12 @@ pub const MATCH_ANY_CASE: i64 = 8
 pub const MATCH_BRACES: i64 = 16
 
 /// `File.fnmatch`
-pub fn path_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
+pub fn path_matches(pattern: [u8], text: [u8], flags: i64, encoding: ruby.text.Encoding = .Utf8) -> bool {
     if flags & MATCH_BRACES != 0 {
-        for p in expand_braces(pattern, flags) { if path_matches(p, text, flags & ~MATCH_BRACES) { return true } }
+        for p in expand_braces(pattern, flags) { if path_matches(p, text, flags & ~MATCH_BRACES, encoding) { return true } }
         return false
     }
-    if flags & MATCH_PATH == 0 { return name_matches(pattern, text, flags) }
+    if flags & MATCH_PATH == 0 { return name_matches(pattern, text, flags, encoding) }
     // Name by name. `**/` stands for any number of them; remember the last one to come back to.
     let p: u64 = 0
     let t: u64 = 0
@@ -124,7 +140,7 @@ pub fn path_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
         let p_end = segment_end(pattern, p)
         let t_end = segment_end(text, t)
         let last = p_end == pattern.len()
-        if name_matches(pattern[p..p_end], text[t..t_end], flags) && last == (t_end == text.len()) {
+        if name_matches(pattern[p..p_end], text[t..t_end], flags, encoding) && last == (t_end == text.len()) {
             if last { return true }
             p = p_end + 1
             t = t_end + 1
@@ -147,7 +163,7 @@ priv fn segment_end(text: [u8], from: u64) -> u64 {
 }
 
 /// Matches one name, without looking at slashes.
-pub fn name_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
+pub fn name_matches(pattern: [u8], text: [u8], flags: i64, encoding: ruby.text.Encoding = .Utf8) -> bool {
     let escapes = flags & MATCH_NO_ESCAPE == 0
     if !text.is_empty() && text[0] == '.' && flags & MATCH_DOTS == 0 {
         let literal = !pattern.is_empty() && (pattern[0] == '.' || (escapes && pattern.len() > 1 && pattern[0] == '\\' && pattern[1] == '.'))
@@ -165,10 +181,10 @@ pub fn name_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
         }
         let fits = false
         if t == text.len() { if p == pattern.len() { return true } } else if p < pattern.len() {
-            let size = std.num.max(utf8_len(text, t), 1)
+            let size = ruby.text.char_width(text, t, encoding)
             let (yes, next) = match pattern[p] {
                 '?' => (true, p + 1),
-                '[' => set_matches(pattern, p, text[t..t + size], flags),
+                '[' => set_matches(pattern, p, text[t..t + size], flags, encoding),
                 _ => {
                     let at = if escapes && pattern[p] == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
                     (same_letter(pattern[at], text[t], flags), at + 1)
@@ -184,7 +200,7 @@ pub fn name_matches(pattern: [u8], text: [u8], flags: i64) -> bool {
         let .Some((from, start)) = star else { return false }
         if start >= text.len() { return false }
         p = from
-        t = start + std.num.max(utf8_len(text, start), 1)
+        t = start + ruby.text.char_width(text, start, encoding)
         star = .Some((from, t))
     }
 }
@@ -194,19 +210,19 @@ priv fn same_letter(a: u8, b: u8, flags: i64) -> bool { a == b || (flags & MATCH
 priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
 /// `[a-z]` from `from` on. Says whether it matches, and where the pattern goes on.
-priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64) -> (bool, u64) {
+priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64, encoding: ruby.text.Encoding) -> (bool, u64) {
     let p = from + 1
     let not = p < pattern.len() && (pattern[p] == '!' || pattern[p] == '^')
     if not { p += 1 }
-    let code = ruby.text.char_code(char, .Utf8)
+    let code = ruby.text.char_code(char, encoding)
     if flags & MATCH_ANY_CASE != 0 && code < 128 { code = small(code.to_u8()).to_u32() }
     let found = false
     while p < pattern.len() && pattern[p] != ']' {
-        let (low, next) = set_letter(pattern, p, flags)
+        let (low, next) = set_letter(pattern, p, flags, encoding)
         p = next
         let high = low
         if p + 1 < pattern.len() && pattern[p] == '-' && pattern[p + 1] != ']' {
-            let (h, after) = set_letter(pattern, p + 1, flags)
+            let (h, after) = set_letter(pattern, p + 1, flags, encoding)
             high = h
             p = after
         }
@@ -218,10 +234,10 @@ priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64) -> (bool, 
 }
 
 /// The character at `at` in a set, and where the next one is.
-priv fn set_letter(pattern: [u8], at: u64, flags: i64) -> (u32, u64) {
+priv fn set_letter(pattern: [u8], at: u64, flags: i64, encoding: ruby.text.Encoding) -> (u32, u64) {
     let i = if flags & MATCH_NO_ESCAPE == 0 && pattern[at] == '\\' && at + 1 < pattern.len() { at + 1 } else { at }
-    let size = std.num.max(utf8_len(pattern, i), 1)
-    let c = ruby.text.char_code(pattern[i..i + size], .Utf8)
+    let size = ruby.text.char_width(pattern, i, encoding)
+    let c = ruby.text.char_code(pattern[i..i + size], encoding)
     (if flags & MATCH_ANY_CASE != 0 && c < 128 { small(c.to_u8()).to_u32() } else { c }, i + size)
 }
 

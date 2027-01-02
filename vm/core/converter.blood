@@ -326,16 +326,6 @@ priv fn Vm.encode(mut vm: Vm, args: Args, inplace: bool) -> Val needs { Host } f
     me
 }
 
-/// A new string from outside, in `encoding`: converted to the default internal encoding when there is one
-/// and that works.
-pub fn Vm.new_outside(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding) -> Val {
-    if vm.internal is .Some(to) && to != encoding {
-        if ruby.text.is_ascii_text(bytes, encoding) && to.is_ascii_compatible() { return vm.heap.new_string(Cls.STRING, RString { bytes, encoding: to }) }
-        if ruby.text.convert_all(bytes, encoding.name(), to.name()) is .Some(converted) { return vm.heap.new_string(Cls.STRING, RString { bytes: converted, encoding: to }) }
-    }
-    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
-}
-
 // Encoding::Converter ---------------------------------------------------------------------------------
 
 /// The arguments that `new` and `search_convpath` share: both encodings with their names, and options.

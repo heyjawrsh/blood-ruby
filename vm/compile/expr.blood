@@ -145,7 +145,10 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.drop_unless(want)
         },
         .SourceFileNode(n) => if want {
+            let encoding = g.encoding
+            g.encoding = vm.file_encodings.get_cloned(g.file) ?? .Utf8
             g.string(mut vm, t, id, n.filepath)
+            g.encoding = encoding
         },
         .SourceLineNode => {
             g.at_node(t, id)

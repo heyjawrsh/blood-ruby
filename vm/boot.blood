@@ -151,7 +151,7 @@ priv fn Vm.set_globals(mut vm: Vm, options: Options) needs { Host } {
     vm.globals.insert(Id.STDERR, stderr)
     vm.set_up_globals(options)
     let args: Vec<Val> = []
-    for a in options.args { args.push(vm.new_bytes(a.clone())) }
+    for a in options.args { args.push(vm.new_outside(a.clone(), vm.external)) }
     let argv = vm.new_array(args)
     vm.set_const(Cls.OBJECT, vm.symbols.intern("ARGV"), argv)
     vm.globals.insert(vm.symbols.intern("$$*"), argv)
@@ -160,8 +160,8 @@ priv fn Vm.set_globals(mut vm: Vm, options: Options) needs { Host } {
     let pairs: Vec<Val> = []
     for entry in options.environment {
         let at = find_bytes(entry, b"=", 0) ?? entry.len()
-        let name = vm.new_bytes(entry.view_of()[0..at].to_vec())
-        let value = vm.new_bytes(entry.view_of()[std.num.min(at + 1, entry.len())..].to_vec())
+        let name = vm.new_string(entry.view_of()[0..at].to_vec(), .Binary)
+        let value = vm.new_string(entry.view_of()[std.num.min(at + 1, entry.len())..].to_vec(), .Binary)
         vm.heap.freeze(name)
         vm.heap.freeze(value)
         pairs.push(vm.new_array([name, value]))

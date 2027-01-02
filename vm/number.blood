@@ -46,7 +46,10 @@ pub fn Vm.ruby_error(mut vm: Vm, e: ruby.num.RubyError) -> Unwind {
         .Encoding => Cls.ENCODING_ERROR,
         .Compatibility => Cls.COMPATIBILITY_ERROR,
     }
-    vm.raise_bytes(class, e.message)
+    let u = vm.raise_bytes(class, e.message)
+    // Text that these messages show is in the encoding of `inspect`.
+    if !ruby.text.is_ascii(e.message) { vm.show_message(u) }
+    u
 }
 
 /// Whether `v` is an `Integer`.

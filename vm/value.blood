@@ -112,6 +112,6 @@ pub fn Symbols.find(s: Symbols, name: [u8]) -> Option<u32> {
 pub fn Symbols.name(s: Symbols, id: u32) -> [u8] { s.names[id] }
 
 /// The symbol's name for messages. Bytes that are not UTF-8 come out as replacement characters.
-pub fn Symbols.text(s: Symbols, id: u32) -> str { std.text.from_utf8_lossy(s.names[id]) }
+pub fn Symbols.text(s: Symbols, id: u32) -> str { std.text.from_utf8_lossy(system_path(RString { bytes: s.names[id].clone(), encoding: s.encodings[id] })) }
 
 pub fn Symbols.len(s: Symbols) -> u64 { s.names.len() }

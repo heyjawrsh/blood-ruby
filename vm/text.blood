@@ -8,11 +8,15 @@ pub fn Vm.inspect_string(vm: Vm, s: RString) -> Vec<u8> { ruby.text.inspect(s.by
 pub fn Vm.inspect_symbol(vm: Vm, id: u32) -> Vec<u8> { ruby.text.symbol_inspect(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown) }
 
 /// A symbol key as `Hash#inspect` writes it: `name: `, in quotes unless it can be written so.
-pub fn Vm.inspect_key(vm: Vm, id: u32) -> Vec<u8> { inspect_key(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown) }
+pub fn Vm.inspect_key(vm: Vm, id: u32) -> RString {
+    let bytes = inspect_key(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown)
+    let plain = bytes.len() == vm.symbols.name(id).len() + 2
+    RString { bytes, encoding: if plain { vm.symbols.encoding(id) } else { vm.shown } }
+}
 
 priv fn inspect_key(name: [u8], encoding: ruby.text.Encoding, shown: ruby.text.Encoding) -> Vec<u8> {
     let simple = !name.is_empty() && ruby.text.is_plain_symbol(name, encoding, shown) && !(name[0] == '@' || name[0] == '$' || name[0] == '!')
-    if simple {
+    if simple && ruby.text.char_head(name, 0, name.len() - 1, encoding) == name.len() - 1 {
         simple = match name[name.len() - 1] {
             '+' | '-' | '*' | '/' | '`' | '%' | '^' | '&' | '|' | ']' | '<' | '=' | '>' | '~' | '@' => false,
             _ => true,
@@ -49,7 +53,9 @@ pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fai
                 if named is .Undef {
                     named = vm.call(table, vm.symbols.intern("default"), [key])?
                     if named is .Nil {
-                        let u = vm.ruby_error(f.missing_key())
+                        let e = f.missing_key()
+                        let u = vm.ruby_error(e)
+                        if !ruby.text.is_ascii(e.message) { vm.message_in(u, vm.heap.strings[s].encoding) }
                         if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
                             vm.heap.exceptions[x].receiver = table
                             vm.heap.exceptions[x].detail = key
@@ -83,9 +89,8 @@ priv fn Vm.format_value(mut vm: Vm, mut f: ruby.text.Format, v: Val, want: ruby.
             try f.put_count(n.to_i32())
         },
         .Str | .Inspect => {
-            let s = if want is .Str { vm.to_s(v)? } else { vm.new_inspected(vm.inspect(v)?) }
-            let .String(at) = vm.heap.body(s) else { return }
-            try f.put_str(vm.heap.strings[at].bytes, vm.heap.strings[at].encoding)
+            let s = if want is .Str { vm.text_of(vm.to_s(v)?) } else { vm.inspect_text(v)? }
+            try f.put_str(s.bytes, s.encoding)
         },
         .Char => {
             let text = vm.string_or_undef(v)?

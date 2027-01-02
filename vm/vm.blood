@@ -12,6 +12,8 @@ pub struct Vm {
     pub lines: Vec<u32>
     pub codes: Vec<Code>
     pub files: Vec<Vec<u8>>
+    /// The encodings of those names, as far as they are not UTF-8.
+    pub file_encodings: Map<u32, ruby.text.Encoding>
     pub sites: Vec<Site>
     pub ivar_sites: Vec<IvarSite>
     pub const_sites: Vec<ConstSite>
@@ -54,6 +56,9 @@ pub struct Vm {
     pub scratch: ruby.regex.Scratch
     /// Compound objects that `inspect`, `==` or `hash` is in the middle of.
     pub visiting: Vec<(u32, u32)>
+    /// The last paths that `to_path` took, as the file system gets them and as Ruby has them. Empty as
+    /// long as all are in UTF-8.
+    pub given_paths: Vec<(Vec<u8>, RString)>
     /// The `Encoding` objects. See `vm.encoding_val`.
     pub encodings: Vec<Val>
     /// The encoding of the locale, `Encoding.default_external` and `Encoding.default_internal`.
@@ -158,7 +163,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let external = options.external ?? locale
     let vm = Vm {
         heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
-        codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
+        codes: [], files: [], file_encodings: Map.new(), given_paths: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
@@ -177,7 +182,7 @@ pub fn Vm.run_program(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -
     vm.watch_signals()
     let status = vm.finish_program(try {
         for name in vm.libraries {
-            let feature = vm.new_bytes(name.clone())
+            let feature = vm.new_locale(name.clone())
             let _ = vm.call(vm.main, vm.symbols.intern("require"), [feature])?
         }
         vm.set_up_data(source, path)
@@ -199,14 +204,13 @@ priv fn Vm.set_up_data(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) 
     if next is .Ok(_) {
         while (try Host.read_file(fd, 1)) is .Ok(b) && b.len() == 1 { if b[0] == '\n' { break } }
     }
-    let file = vm.new_file(Cls.FILE, RFile { fd, made: true, reads: true, path: path.to_vec() })
+    let file = vm.new_file(Cls.FILE, RFile { fd, made: true, reads: true, path: path.to_vec(), path_encoding: .Binary })
     vm.set_const(Cls.OBJECT, vm.symbols.intern("DATA"), file)
 }
 
 /// Runs a parsed program and gives its last value.
 pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -> Val needs { Host } fails { Unwind } {
-    vm.files.push(path.to_vec())
-    let file = vm.files.len().to_u32() - 1
+    let file = vm.add_file(path, vm.locale)
     match try vm.real_path(path, [], false) { .Ok(real) => vm.real_files.insert(file, real), .Err(_) => {} }
     let code = vm.compile(source, file, false) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
@@ -310,10 +314,7 @@ priv fn Vm.report_uncaught(mut vm: Vm, e: Val) -> u8 needs { Host } {
     }
     vm.ex.stack.push(e)
     let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.class_name(vm.class_of(e)) }
-    let stderr = vm.get_global(Id.STDERR)
-    let s = vm.heap.new_string(Cls.STRING, RString.new(text))
-    vm.ex.stack.push(s)
-    let written = try { let _ = vm.call(stderr, Id.WRITE, [s])? }
+    let written = try vm.write_to(Id.STDERR, text)
     if written is .Err(_) { return 1 }
     if signal != 0 { vm.end_by_signal(signal) }
     1

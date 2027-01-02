@@ -1612,12 +1612,9 @@ priv fn array_inspect(mut vm: Vm, me: Val, a: u32) -> Val needs { Host } fails {
         while i < vm.heap.arrays[a].len() {
             if i > 0 { out.bytes.push_str(", ") }
             let item = vm.heap.arrays[a].get(i)
-            let text = if vm.is_native(vm.dispatch_class(item), Id.INSPECT) && !(vm.heap.body(item) is .String(_) | .Array(_)) { vm.new_ascii(vm.inspect(item)?) } else { vm.call(item, Id.INSPECT, [])? }
-            vm.root(text)
-            let strval = vm.to_s(text)?
-            vm.root(strval)
-            if i == 0 && vm.heap.body(strval) is .String(s) { out.encoding = vm.heap.strings[s].encoding }
-            vm.append(mut out, strval)?
+            let text = vm.inspect_text(item)?
+            if i == 0 { out.encoding = text.encoding }
+            vm.append_text(mut out, text)?
             i += 1
         }
     }
@@ -1974,7 +1971,7 @@ priv fn array_sequence_slice(mut vm: Vm, a: u32, seq: Val) -> Val needs { Host }
     let count = std.num.max(stop.saturating_sub(start), 0)
     if step > 1 || step < -1 {
         if start < 0 || start > n || count > n {
-            let text = std.text.from_utf8_lossy(vm.inspect(seq)?)
+            let text = vm.inspect_str(seq)?
             fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
         }
     } else if start < 0 || start > n { return .Nil }
@@ -1993,7 +1990,7 @@ priv fn array_sequence_slice(mut vm: Vm, a: u32, seq: Val) -> Val needs { Host }
 priv fn array_check_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } {
     if !vm.heap.is_frozen(me) { return }
     let class = vm.class_text(vm.class_of(me))
-    let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+    let text = vm.inspect_str(me)?
     let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
     fail u

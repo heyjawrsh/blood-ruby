@@ -418,7 +418,7 @@ priv fn real_text(mut vm: Vm, v: Val, inspect: bool) -> str needs { Host } fails
         return if inspect { "($text)" } else { text }
     }
     if vm.is_integer(v) { return vm.int_text(v, 10) }
-    if inspect { return std.text.from_utf8_lossy(vm.inspect(v)?) }
+    if inspect { return vm.inspect_str(v)? }
     let text = vm.to_s(v)?
     std.text.from_utf8_lossy(vm.bytes_of(text))
 }

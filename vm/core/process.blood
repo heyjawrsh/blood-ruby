@@ -273,10 +273,10 @@ module Process
     def __exec(words, name, environment, options)
       Dir.chdir(options[:chdir]) if options[:chdir]
       File.umask(options[:umask]) if options[:umask]
-      all = options[:unsetenv_others] ? {} : ENV.to_h
+      all = options[:unsetenv_others] ? {} : ENV.__send__(:raw).dup
       environment.each do |key, value|
-        key = Primitive.to_string(key)
-        value.nil? ? all.delete(key) : all[key] = Primitive.to_string(value)
+        key = Primitive.to_string(key).b
+        value.nil? ? all.delete(key) : all[key] = Primitive.to_string(value).b
       end
       list = all.map { |key, value| "#{key}=#{value}" }
       paths = name.include?("/") ? [name] : (ENV["PATH"] || "/usr/bin:/bin").split(":").map { |dir| "#{dir.empty? ? "." : dir}/#{name}" }

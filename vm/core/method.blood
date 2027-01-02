@@ -117,7 +117,10 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let on: u64 = if m.receiver is .Obj(id) { id.to_u64() } else { vm.hash_code(m.receiver)? }
             .Int((mix_code(mix_code(5, on), m.entry.method.to_u64()) >> 2).to_i64())
         },
-        .Inspect => vm.new_shown(method_inspect(mut vm, me)?),
+        .Inspect => {
+            let text = method_inspect(mut vm, me)?
+            vm.new_string(text.bytes, text.encoding)
+        },
         .OriginalName => {
             let m = method_of(vm, me)
             .Sym(if m.entry.found() { vm.methods[m.entry.method].name } else { m.name })
@@ -126,31 +129,31 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
 }
 
 /// `#<Method: Integer(Comparable)#between?(min, max) file:line>`
-priv fn method_inspect(mut vm: Vm, me: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+priv fn method_inspect(mut vm: Vm, me: Val) -> RString needs { Host } fails { Unwind } {
     let m = method_of(vm, me)
     let out: Vec<u8> = b"#<"
-    out.push_bytes(vm.class_name(vm.class_of(me)))
+    out.push_str(vm.class_text(vm.class_of(me)))
     out.push_str(": ")
     let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
     let single = vm.heap.body(.Obj(owner)) is .Class(at) && vm.heap.classes[at].kind is .Singleton
     if m.receiver is .Undef {
-        out.push_bytes(vm.class_name(owner))
+        out.push_str(vm.class_text(owner))
     } else if single {
-        out.push_bytes(vm.inspect(m.receiver)?)
+        out.push_str(vm.inspect_str(m.receiver)?)
     } else {
         let class = vm.real_class(m.class)
-        out.push_bytes(vm.class_name(class))
+        out.push_str(vm.class_text(class))
         if class != owner {
             out.push('(')
-            out.push_bytes(vm.class_name(owner))
+            out.push_str(vm.class_text(owner))
             out.push(')')
         }
     }
     out.push(if single && !(m.receiver is .Undef) { '.' } else { '#' })
-    out.push_bytes(vm.symbols.name(m.name))
+    out.push_str(vm.symbols.text(m.name))
     if m.entry.found() && vm.methods[m.entry.method].name != m.name {
         out.push('(')
-        out.push_bytes(vm.symbols.name(vm.methods[m.entry.method].name))
+        out.push_str(vm.symbols.text(vm.methods[m.entry.method].name))
         out.push(')')
     }
     out.push('(')
@@ -181,12 +184,14 @@ priv fn method_inspect(mut vm: Vm, me: Val) -> Vec<u8> needs { Host } fails { Un
     out.push(')')
     if m.entry.found() && vm.method_code(m.entry) is .Some(code) && !vm.codes[code].internal {
         out.push(' ')
-        out.push_bytes(vm.files[vm.codes[code].file])
+        let file = vm.codes[code].file
+        out.push_bytes(system_path(RString { bytes: vm.files[file].clone(), encoding: vm.file_encodings.get_cloned(file) ?? .Utf8 }))
         out.push(':')
         out.push_u64(vm.codes[code].line.to_u64())
     }
     out.push('>')
-    out
+    if ruby.text.is_ascii(out) { return RString { bytes: out, encoding: .Binary } }
+    text_in(out, if ruby.text.is_ascii(vm.symbols.name(m.name)) { vm.class_encoding(owner) } else { vm.symbols.encoding(m.name) })
 }
 
 /// The code of a method written in Ruby.
@@ -232,6 +237,6 @@ priv fn Vm.entry_parameters(mut vm: Vm, entry: Entry) -> Val {
 
 /// `[file, line]` of code of the program's own.
 pub fn Vm.code_place(mut vm: Vm, code: u32) -> Val {
-    let file = vm.new_bytes(vm.files[vm.codes[code].file].clone())
+    let file = vm.new_file_name(vm.codes[code].file)
     vm.new_array([file, .Int(vm.codes[code].line.to_i64())])
 }

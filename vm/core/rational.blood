@@ -273,7 +273,7 @@ priv fn rational_string(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind
             }
         }
     }
-    let shown = std.text.from_utf8_lossy(vm.inspect(v)?)
+    let shown = vm.inspect_str(v)?
     fail vm.raise(Cls.ARGUMENT_ERROR, "invalid value for convert(): $shown")
 }
 

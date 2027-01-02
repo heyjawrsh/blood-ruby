@@ -685,8 +685,7 @@ priv fn hash_create(mut vm: Vm, me: Val, items: Vec<Val>) -> Val needs { Host } 
 priv fn hash_inspect(mut vm: Vm, me: Val, h: u32) -> Val needs { Host } fails { Unwind } {
     if vm.heap.hashes[h].len() == 0 { return vm.new_ascii(b"{}") }
     if !vm.start_visit(me, me)? { return vm.new_ascii(b"{...}") }
-    let out: Vec<u8> = b"{"
-    let encoding = ruby.text.Encoding.UsAscii
+    let out = RString { bytes: b"{", encoding: .UsAscii }
     let i: u64 = 0
     vm.heap.hashes[h].walkers = vm.heap.hashes[h].walkers.saturating_add(1)
     let result: Result<(), Unwind> = try {
@@ -697,22 +696,19 @@ priv fn hash_inspect(mut vm: Vm, me: Val, h: u32) -> Val needs { Host } fails { 
             vm.root(val)
             i += 1
             if key is .Undef { continue }
-            if out.len() == 1 {
-                if vm.heap.body(key) is .String(_) || (key is .Obj(_) && !vm.is_native(vm.dispatch_class(key), Id.INSPECT)) { encoding = .Utf8 }
-            } else { out.push_str(", ") }
-            if key is .Sym(name) { out.push_bytes(vm.inspect_key(name)) } else {
-                out.push_bytes(vm.inspect(key)?)
-                out.push_str(" => ")
-            }
-            out.push_bytes(vm.inspect(val)?)
+            let text = if key is .Sym(name) { vm.inspect_key(name) } else { vm.inspect_text(key)? }
+            if out.bytes.len() == 1 { out.encoding = if key is .Sym(name) { vm.symbols.encoding(name) } else { text.encoding } } else { out.bytes.push_str(", ") }
+            vm.append_text(mut out, text)?
+            if !(key is .Sym(_)) { out.bytes.push_str(" => ") }
+            let text = vm.inspect_text(val)?
+            vm.append_text(mut out, text)?
         }
     }
     if vm.heap.hashes[h].walkers > 0 { vm.heap.hashes[h].walkers -= 1 }
     vm.end_visit()
     result?
-    out.push('}')
-    for byte in out { if byte >= 128 { encoding = .Utf8 } }
-    vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding })
+    out.bytes.push('}')
+    vm.heap.new_string(Cls.STRING, out)
 }
 
 // Hash errors use the same symbol-key notation as Hash#inspect.

@@ -256,43 +256,53 @@ pub fn Vm.new_stat(mut vm: Vm, info: FileInfo) -> Val {
     v
 }
 
-priv fn given_path(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
-    if vm.heap.body(v) is .File(f) && vm.heap.files[f].path.is_empty() { fail vm.raise(Cls.IO_ERROR, "File is unnamed (TMPFILE?)") }
-    vm.to_path(v)?
-}
-
 pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
     let second = vm.arg(args, 1)
     match f {
         .Basename => {
-            let path = vm.to_path(first)?
-            let suffix = if args.count > 1 { vm.bytes_of(vm.to_str(second)?) } else { [] }
-            vm.new_bytes(path_name(path, suffix))
+            let path = vm.path_text(first)?
+            let encoding = path.encoding
+            let suffix = RString.new([])
+            if args.count > 1 {
+                suffix = vm.text_of(vm.to_str(second)?)
+                vm.check_path_encoding(suffix)?
+                if find_bytes(suffix.bytes, b"\0", 0) is .Some(_) { fail vm.raise(Cls.ARGUMENT_ERROR, "string contains null byte") }
+                encoding = ruby.text.compatible_encoding(path.bytes, encoding, suffix.bytes, suffix.encoding) ?? encoding
+            }
+            let name = path_name(path.bytes, suffix.bytes, encoding) catch { e => fail vm.ruby_error(e) }
+            if !name.is_empty() && name.len() == path.bytes.len() { encoding = path.encoding }
+            vm.new_string(name, encoding)
         },
         .Dirname => {
             let levels = if args.count > 1 { vm.to_i32(second)? } else { 1 }
             if levels < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative level: $levels") }
-            let path = vm.to_path(first)?
-            vm.new_bytes(if levels == 0 { path } else { path_parent(path, levels.to_u64()) })
+            let path = vm.path_text(first)?
+            vm.new_string(if levels == 0 { path.bytes } else { path_parent(path.bytes, levels.to_u64()) }, path.encoding)
         },
-        .Extname => vm.new_bytes(path_extension(vm.to_path(first)?)),
-        .Expand | .Absolute => vm.new_bytes(expand(mut vm, vm.to_path(first)?, second, f is .Expand)?),
+        .Extname => {
+            let path = vm.path_text(first)?
+            vm.new_string(path_extension(path.bytes), path.encoding)
+        },
+        .Expand | .Absolute => {
+            let path = expand(mut vm, vm.path_text(first)?, second, f is .Expand)?
+            vm.new_string(path.bytes, path.encoding)
+        },
         .IsAbsolute => {
             let path = vm.to_path(first)?
             Val.bool(!path.is_empty() && path[0] == '/')
         },
         .Join => {
-            let out: Vec<u8> = []
-            let started = false
-            join(mut vm, vm.args_from(args, 0), mut out, mut started)?
-            vm.new_bytes(out)
+            let path = join(mut vm, vm.args_from(args, 0))?
+            vm.new_string(path.bytes, path.encoding)
         },
         .Matches => {
-            let pattern = vm.bytes_of(vm.to_str(first)?)
-            let path = vm.to_path(second)?
-            Val.bool(path_matches(pattern, path, if args.count > 2 { vm.to_i32(vm.arg(args, 2))? } else { 0 }))
+            let pattern = vm.text_of(vm.to_str(first)?)
+            let path = vm.path_text(second)?
+            let flags = if args.count > 2 { vm.to_i32(vm.arg(args, 2))? } else { 0 }
+            let .Some(encoding) = ruby.text.compatible_encoding(pattern.bytes, pattern.encoding, path.bytes, path.encoding) else { return .False }
+            Val.bool(path_matches(pattern.bytes, path.bytes, flags, encoding))
         },
         .StatOf | .Lstat => {
             // The receiver is the path or an `IO`, the argument the name for the error.
@@ -357,19 +367,23 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             }
             Host.path_op(op, from, to, 0) catch {
                 e => {
-                    let both: Vec<u8> = ['(']
-                    both.push_bytes(from)
+                    let given = f is .Rename
+                    let one = if given { vm.path_as_given(from) } else { RString.new(from) }
+                    let other = if given { vm.path_as_given(to) } else { RString.new(to) }
+                    let encoding = vm.join_paths(one, other)?
+                    let both = std.bytes.of_str("@ $place - (")
+                    both.push_bytes(one.bytes)
                     both.push_str(", ")
-                    both.push_bytes(to)
+                    both.push_bytes(other.bytes)
                     both.push(')')
-                    fail vm.path_error(e, place, both)
+                    fail vm.os_error(e, both, encoding)
                 },
             }
             .Int(0)
         },
         .Readlink => {
             let path = vm.to_path(first)?
-            vm.new_bytes(Host.read_link(path) catch { e => fail vm.path_error(e, "rb_readlink", path) })
+            vm.new_path(Host.read_link(path) catch { e => fail vm.path_error(e, "rb_readlink", path) }, vm.external)
         },
         .Chmod => {
             let mode = vm.to_i64(first)?
@@ -390,7 +404,7 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             vm.flush_file(at)?
             let value = vm.to_i64(first)?
             Host.file_op(if f is .ChmodSelf { .Chmod } else { .Truncate }, vm.heap.files[at].fd, value) catch {
-                e => fail vm.os_error(e, vm.heap.files[at].path.clone()),
+                e => fail vm.file_error(e, at),
             }
             .Int(0)
         },
@@ -404,7 +418,7 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
                     .Ok(_) => return .Int(0),
                     .Err(e) => {
                         if e.code == 35 && how & 4 != 0 { return .False }
-                        if e.code != 35 && e.code != 4 { fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+                        if e.code != 35 && e.code != 4 { fail vm.file_error(e, at) }
                     },
                 }
                 vm.pause(1_000_000)?
@@ -432,57 +446,116 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Realpath | .Realdirpath => {
             let path = vm.to_path(first)?
             let base: Vec<u8> = if second is .Nil { [] } else { vm.to_path(second)? }
-            vm.new_bytes(vm.real_path(path, base, f is .Realdirpath)?)
+            let encoding = vm.path_as_given(path).encoding
+            vm.new_path(vm.real_path(path, base, f is .Realdirpath)?, encoding)
         },
-        .ToPath => vm.new_bytes(vm.to_path(me)?),
-        .Path => vm.new_bytes(given_path(mut vm, first)?),
+        .ToPath | .Path => {
+            if f is .Path && vm.heap.body(first) is .File(at) && vm.heap.files[at].path.is_empty() { fail vm.raise(Cls.IO_ERROR, "File is unnamed (TMPFILE?)") }
+            let path = vm.path_text(if f is .Path { first } else { me })?
+            vm.new_string(path.bytes, path.encoding)
+        },
     }
 }
 
 /// `~` and the current directory come in here.
-priv fn expand(mut vm: Vm, path: [u8], base: Val, home: bool) -> Vec<u8> needs { Host } fails { Unwind } {
-    if home && !path.is_empty() && path[0] == '~' {
-        let end = find_bytes(path, b"/", 0) ?? path.len()
+priv fn expand(mut vm: Vm, path: RString, base: Val, home: bool) -> RString needs { Host } fails { Unwind } {
+    let bytes = visible_path(path.bytes)
+    if !(base is .Nil) { let _ = vm.path_text(base)? }
+    if home && !bytes.is_empty() && bytes[0] == '~' {
+        let end = find_bytes(bytes, b"/", 0) ?? bytes.len()
         if end > 1 {
-            let user = std.text.from_utf8_lossy(path[1..end])
-            fail vm.raise(Cls.ARGUMENT_ERROR, "user $user doesn't exist")
+            let text: Vec<u8> = b"user "
+            text.push_bytes(bytes.view_of()[1..end])
+            text.push_str(" doesn't exist")
+            fail vm.raise_bytes(Cls.ARGUMENT_ERROR, text)
         }
         let at = vm.home_directory()?
-        return path_expand(path[std.num.min(end + 1, path.len())..], at)
+        let whole = RString { bytes: path_expand(bytes.view_of()[std.num.min(end + 1, bytes.len())..], at), encoding: vm.external }
+        let _ = vm.join_paths(path, whole)?
+        return whole
     }
-    if !path.is_empty() && path[0] == '/' { return path_expand(path, []) }
-    let from = if base is .Nil { vm.current_directory()? } else { expand(mut vm, vm.to_path(base)?, .Nil, home)? }
-    path_expand(path, from)
+    if !bytes.is_empty() && bytes[0] == '/' {
+        return RString { bytes: path_expand(bytes, []), encoding: path.encoding }
+    }
+    if !(base is .Nil) {
+        let given = vm.path_text(base)?
+        let size = given.bytes.len()
+        let from = expand(mut vm, given, .Nil, home)?
+        let encoding = vm.join_paths(from, path)?
+        // CRuby copies a base that got longer into another string, which forgets its encoding.
+        if from.bytes.len() > size && ruby.text.is_ascii(from.bytes) { encoding = path.encoding }
+        return RString { bytes: path_expand(bytes, from.bytes), encoding }
+    }
+    let here = vm.current_directory()?
+    let encoding = vm.join_paths(path, RString { bytes: here.clone(), encoding: if ruby.text.is_ascii(here) { .Utf8 } else { vm.external } })?
+    if encoding != vm.external && !ruby.text.is_ascii(here) { here = ruby.text.convert_all(here, vm.external.name(), encoding.name()) ?? here }
+    RString { bytes: path_expand(bytes, here), encoding }
+}
+
+/// The path without signs that show nothing, which the file system takes no notice of either.
+priv fn visible_path(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < path.len() {
+        let hidden = path.len() - at >= 3 && match path[at] {
+            0xe2 => match path[at + 1] {
+                0x80 => (path[at + 2] >= 0x8c && path[at + 2] <= 0x8f) || (path[at + 2] >= 0xaa && path[at + 2] <= 0xae),
+                0x81 => path[at + 2] >= 0xaa && path[at + 2] <= 0xaf,
+                _ => false,
+            },
+            0xef => path[at + 1] == 0xbb && path[at + 2] == 0xbf,
+            _ => false,
+        }
+        if hidden { at += 3 } else {
+            out.push(path[at])
+            at += 1
+        }
+    }
+    out
 }
 
 pub fn Vm.current_directory(mut vm: Vm) -> Vec<u8> needs { Host } fails { Unwind } {
-    Host.working_directory() catch { e => fail vm.path_error(e, "rb_dir_getwd", []) }
+    composed_name(Host.working_directory() catch { e => fail vm.path_error(e, "rb_dir_getwd", []) })
 }
 
 /// What `HOME` says.
 pub fn Vm.home_directory(mut vm: Vm) -> Vec<u8> needs { Host } fails { Unwind } {
     let env = vm.const_of(Cls.OBJECT, "ENV")
+    let all = vm.call(env, vm.symbols.intern("raw"), [])?
     let name = vm.new_str("HOME")
-    vm.root(name)
-    let home = vm.call(env, Id.AREF, [name])?
+    let home = vm.hash_get(all, name)?.or_nil()
     if home is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "couldn't find HOME environment -- expanding '~'") }
     vm.bytes_of(home)
 }
 
-priv fn join(mut vm: Vm, parts: [Val], mut out: Vec<u8>, mut started: bool) needs { Host } fails { Unwind } {
-    for v in parts {
-        if vm.heap.body(v) is .Array(_) {
-            if !vm.start_visit(v, v)? { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array") }
-            let items = vm.list_items(v)
-            let result = try join(mut vm, items, mut out, mut started)
-            vm.end_visit()
-            result?
-            continue
+priv fn join(mut vm: Vm, parts: [Val]) -> RString needs { Host } fails { Unwind } {
+    if parts.is_empty() { return RString { bytes: [], encoding: .Binary } }
+    for v in parts { if vm.heap.body(v) is .String(_) { vm.check_path_encoding(vm.text_of(v))? } }
+    let out = RString.new([])
+    for i in 0..parts.len() {
+        let v = parts[i]
+        let part = match vm.heap.body(v) {
+            .Array(_) => {
+                if !vm.start_visit(v, v)? { fail vm.raise(Cls.ARGUMENT_ERROR, "recursive array") }
+                let items = vm.list_items(v)
+                let result = try join(mut vm, items)
+                vm.end_visit()
+                result?
+            },
+            .String(_) => {
+                let text = vm.text_of(v)
+                if find_bytes(text.bytes, b"\0", 0) is .Some(_) { fail vm.raise(Cls.ARGUMENT_ERROR, "string contains null byte") }
+                text
+            },
+            _ => vm.path_text(v)?,
         }
-        let part = vm.to_path(v)?
-        if started { path_join(mut out, part) } else { out.push_bytes(part) }
-        started = true
+        if i == 0 { out = part } else {
+            let encoding = vm.join_paths(out, part)?
+            path_join(mut out.bytes, part.bytes)
+            out.encoding = encoding
+        }
     }
+    out
 }
 
 /// The path without symbolic links. `loose` lets the last name be missing.

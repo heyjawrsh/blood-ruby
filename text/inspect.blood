@@ -112,6 +112,28 @@ pub fn inspect(bytes: [u8], encoding: Encoding, shown: Encoding) -> Vec<u8> {
     out
 }
 
+/// Writes everything but plain ASCII as escapes, without the quotes of `inspect`: what becomes of text that
+/// an `inspect` of the program gives in another encoding than the one for output.
+pub fn escape(bytes: [u8], encoding: Encoding) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some((c, len)) = char_at(bytes, at, encoding) else {
+            let end = std.num.min(at + encoding.min_length(), bytes.len())
+            for b in bytes[at..end] { push_byte_escape(mut out, b) }
+            at = end
+            continue
+        }
+        at += len
+        let letter = escape_letter(c)
+        if letter != 0 {
+            out.push_byte('\\')
+            out.push_byte(letter)
+        } else if c >= 0x20 && c < 0x7f { out.push_byte(c.to_u8()) } else if encoding.is_unicode() { push_unicode_escape(mut out, c) } else { push_code_escape(mut out, c) }
+    }
+    out
+}
+
 /// `String#dump`: like `inspect` but ASCII only, and byte by byte in all encodings but UTF-8. Gives the
 /// encoding of the result too.
 pub fn dump(bytes: [u8], encoding: Encoding) -> (Vec<u8>, Encoding) {
@@ -197,6 +219,28 @@ priv fn is_name_byte(b: u8) -> bool { is_name_start(b) || (b >= '0' && b <= '9')
 
 /// Whether the bytes spell an operator method, a variable, a constant or a method name.
 /// CRuby's `rb_enc_symname_type`.
+/// Whether a name starts like that of a constant: with a capital letter, or with one that has a small form.
+pub fn starts_constant(name: [u8], encoding: Encoding) -> bool {
+    if name.is_empty() { return false }
+    if name[0] < 128 { return name[0] >= 'A' && name[0] <= 'Z' }
+    let .Some((c, _)) = char_at(name, 0, encoding) else { return false }
+    if is_class(c, .Upper, encoding) { return true }
+    if is_class(c, .Lower, encoding) { return false }
+    let first = name[0..char_width(name, 0, encoding)]
+    let small: Result<Option<Vec<u8>>, ruby.num.RubyError> = try { map_case(first, encoding, .Downcase, CaseOptions.parse([], .Downcase)?)? }
+    small is .Ok(.Some(bytes)) && !std.bytes.eq(bytes, first)
+}
+
+/// Whether the name could be that of a constant.
+pub fn is_constant_name(name: [u8], encoding: Encoding) -> bool {
+    starts_constant(name, encoding) && is_symbol_name(name, encoding) && is_name_byte(name[name.len() - 1])
+}
+
+/// Whether the name could be that of a local variable or a constant.
+pub fn is_variable_name(name: [u8], encoding: Encoding) -> bool {
+    !name.is_empty() && is_name_start(name[0]) && is_symbol_name(name, encoding) && is_name_byte(name[name.len() - 1])
+}
+
 priv fn is_symbol_name(name: [u8], encoding: Encoding) -> bool {
     let first = byte_or_nul(name, 0)
     let second = byte_or_nul(name, 1)

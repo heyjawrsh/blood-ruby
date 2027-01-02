@@ -90,15 +90,20 @@ pub fn Vm.new_shown(mut vm: Vm, move bytes: Vec<u8>) -> Val {
 /// `Encoding::CompatibilityError` when the two do not go together.
 pub fn Vm.append(mut vm: Vm, mut out: RString, v: Val) fails { Unwind } {
     let .String(s) = vm.heap.body(v) else { return }
-    if out.encoding != vm.heap.strings[s].encoding {
-        let joined: Result<ruby.text.Encoding, ruby.num.RubyError> =
-            try ruby.text.join_encoding(out.bytes, out.encoding, vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)
+    if out.encoding != vm.heap.strings[s].encoding { return vm.append_text(mut out, vm.heap.strings[s].clone())? }
+    out.bytes.push_bytes(vm.heap.strings[s].bytes)
+}
+
+/// The same for text that is no Ruby string yet.
+pub fn Vm.append_text(mut vm: Vm, mut out: RString, text: RString) fails { Unwind } {
+    if out.encoding != text.encoding {
+        let joined: Result<ruby.text.Encoding, ruby.num.RubyError> = try ruby.text.join_encoding(out.bytes, out.encoding, text.bytes, text.encoding)
         match joined {
             .Ok(e) => out.encoding = e,
             .Err(e) => fail vm.ruby_error(e),
         }
     }
-    out.bytes.push_bytes(vm.heap.strings[s].bytes)
+    out.bytes.push_bytes(text.bytes)
 }
 
 pub fn Vm.new_array(mut vm: Vm, move items: Vec<Val>) -> Val { vm.heap.new_array(Cls.ARRAY, RArray.from_vec(items)) }
@@ -232,7 +237,7 @@ pub fn Vm.check_frozen(mut vm: Vm, v: Val) fails { Unwind } {
         vm.heap.slots[id].flags &= ~Flag.LITERAL
         return
     }
-    fail vm.frozen_error(v, std.text.from_utf8_lossy(vm.quick_inspect(v)))
+    fail vm.frozen_error(v, vm.quick_inspect(v))
 }
 
 /// The same with the object's own `inspect` in the message, for objects of the program's classes.
@@ -243,18 +248,20 @@ pub fn Vm.check_open(mut vm: Vm, v: Val) needs { Host } fails { Unwind } {
     }
     // Its own `inspect` can come here again.
     let mark: Val = .Obj(Cls.FROZEN_ERROR)
-    let text = " ..."
+    let text: Vec<u8> = b" ..."
     if vm.start_visit(v, mark)? {
         let shown = try vm.inspect(v)
         vm.end_visit()
-        text = std.text.from_utf8_lossy(shown?)
+        text = shown?
     }
     fail vm.frozen_error(v, text)
 }
 
-priv fn Vm.frozen_error(mut vm: Vm, v: Val, text: str) -> Unwind {
-    let class = vm.class_text(vm.class_of(v))
-    let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
+priv fn Vm.frozen_error(mut vm: Vm, v: Val, text: [u8]) -> Unwind {
+    let message = std.bytes.of_str("can't modify frozen ${vm.class_text(vm.class_of(v))}: ")
+    message.push_bytes(text)
+    let u = vm.raise_bytes(Cls.FROZEN_ERROR, message)
+    if !ruby.text.is_ascii(text) { vm.show_message(u) }
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = v }
     u
 }
@@ -437,7 +444,7 @@ pub fn Vm.range_bounds(mut vm: Vm, v: Val, range: RRange, len: u64) -> (u64, u64
     let end = if range.last is .Nil { -1 } else { vm.to_i64(range.last)? }
     if start < 0 { start += n }
     if start < 0 {
-        let text = std.text.from_utf8_lossy(vm.inspect(v)?)
+        let text = vm.inspect_str(v)?
         fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
     }
     if end < 0 { end += n }
@@ -450,8 +457,13 @@ pub fn Vm.to_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     if v is .Sym(name) { return name }
     if vm.heap.body(v) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
     if vm.convert(v, Id.TO_STR, "String")? is .Some(r) && vm.heap.body(r) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
-    let text = std.text.from_utf8_lossy(vm.inspect(v)?)
+    let text = vm.inspect_str(v)?
     fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
+}
+
+/// A string's bytes and encoding, copied. Empty for anything else.
+pub fn Vm.text_of(vm: Vm, v: Val) -> RString {
+    if vm.heap.body(v) is .String(s) { RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding } } else { RString.new([]) }
 }
 
 /// A string's bytes, copied. Empty for anything else.
@@ -469,9 +481,30 @@ pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
 
 /// The bytes that `inspect` gives.
 pub fn Vm.inspect(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
-    if vm.is_native(vm.dispatch_class(v), Id.INSPECT) && vm.simple_inspect(v) is .Some(text) { return text }
-    let s = vm.call(v, Id.INSPECT, [])?
-    vm.bytes_of(vm.to_s(s)?)
+    vm.inspect_text(v)?.bytes
+}
+
+/// The same with its encoding. Text that `inspect` gives in another encoding than `vm.shown` comes with
+/// escapes, as from CRuby's `rb_inspect`.
+pub fn Vm.inspect_text(mut vm: Vm, v: Val) -> RString needs { Host } fails { Unwind } {
+    if vm.is_native(vm.dispatch_class(v), Id.INSPECT) {
+        if vm.heap.body(v) is .String(s) { return RString { bytes: vm.inspect_string(vm.heap.strings[s]), encoding: vm.shown } }
+        if v is .Sym(id) {
+            let encoding = vm.symbols.encoding(id)
+            if !ruby.text.is_plain_symbol(vm.symbols.name(id), encoding, vm.shown) { encoding = vm.shown }
+            return RString { bytes: vm.inspect_symbol(id), encoding }
+        }
+        if !(vm.heap.body(v) is .Class(_)) && vm.simple_inspect(v) is .Some(bytes) { return RString { bytes, encoding: .UsAscii } }
+    }
+    let text = vm.text_of(vm.to_s(vm.call(v, Id.INSPECT, [])?)?)
+    if text.encoding == vm.shown || ruby.text.is_ascii_text(text.bytes, text.encoding) { return text }
+    RString { bytes: ruby.text.escape(text.bytes, text.encoding), encoding: .UsAscii }
+}
+
+/// The same for a message, which is put together in UTF-8.
+pub fn Vm.inspect_str(mut vm: Vm, v: Val) -> str needs { Host } fails { Unwind } {
+    let text = vm.inspect_text(v)?
+    std.text.from_utf8_lossy(system_path(text))
 }
 
 /// `#<Class:0x...>`, or `#<Class ...>` for a class of its own. What `to_s` gives unless redefined.
@@ -565,11 +598,33 @@ pub fn Vm.quick_inspect(mut vm: Vm, v: Val) -> Vec<u8> {
 
 // Errors.
 
+/// Gives the message of an error the encoding of `inspect`, which its text came from.
+pub fn Vm.show_message(mut vm: Vm, u: Unwind) { if !(vm.shown is .UsAscii) { vm.message_in(u, vm.shown) } }
+
+/// Gives the message of an error another encoding.
+pub fn Vm.message_in(mut vm: Vm, u: Unwind, encoding: ruby.text.Encoding) {
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.heap.body(vm.heap.exceptions[x].message) is .String(s) { vm.heap.strings[s].encoding = encoding }
+}
+
 /// A `NameError` or `NoMethodError` about `name`.
 pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
     let u = vm.raise(class, message)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
-        vm.heap.exceptions[x].message = vm.new_ascii(std.bytes.of_str(message))
+        let text = vm.new_ascii(std.bytes.of_str(message))
+        // The message is put together in UTF-8. A name in another encoding goes in as it is.
+        let known = std.bytes.of_str(vm.symbols.text(name))
+        let bytes = vm.symbols.name(name).to_vec()
+        if !ruby.text.is_ascii(bytes) && !(vm.symbols.encoding(name) is .Utf8 && std.bytes.eq(known, bytes)) && find_bytes(std.bytes.of_str(message), known, 0) is .Some(at) {
+            let encoding = vm.symbols.encoding(name)
+            let whole = text_in(std.bytes.of_str(message), encoding)
+            if whole.encoding != encoding {
+                whole = RString { bytes: std.bytes.of_str(message).view_of()[0..at].to_vec(), encoding }
+                whole.bytes.push_bytes(bytes)
+                whole.bytes.push_bytes(std.bytes.of_str(message).view_of()[at + known.len()..])
+            }
+            text = vm.new_string(whole.bytes, encoding)
+        }
+        vm.heap.exceptions[x].message = text
         vm.heap.exceptions[x].detail = .Sym(name)
         vm.heap.exceptions[x].receiver = receiver
     }

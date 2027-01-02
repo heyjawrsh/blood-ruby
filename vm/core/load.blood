@@ -172,10 +172,10 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let .Some(i) = vm.caller_frame() else { return .Nil }
             let code = vm.ex.frames[i].code
             let file = vm.codes[code].file
-            if vm.real_files.get_cloned(file) is .Some(real) { return vm.new_bytes(path_parent(real, 1)) }
+            if vm.real_files.get_cloned(file) is .Some(real) { return vm.new_string(path_parent(real, 1), vm.file_encodings.get_cloned(file) ?? .Utf8) }
             let path = vm.files[file].clone()
             if std.bytes.starts_with(path, b"(eval at ") { return .Nil }
-            vm.new_bytes(path_parent(path, 1))
+            vm.new_string(path_parent(path, 1), vm.file_encodings.get_cloned(file) ?? .Utf8)
         },
         .CallerPath => {
             let .Some(i) = vm.caller_frame() else { return .Nil }
@@ -203,7 +203,8 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
                 if vm.own_const(class, name) is .Some(c) && !(c.val is .Undef) { return .Nil }
                 vm.set_const(class, name, .Undef)
                 let at = vm.class_at(class)
-                let path = vm.symbols.intern(vm.bytes_of(vm.arg(args, 1)))
+                let given = vm.text_of(vm.arg(args, 1))
+                let path = vm.symbols.intern_in(given.bytes, given.encoding)
                 if vm.heap.classes[at].consts.get_cloned(name) is .Some(c) { vm.heap.classes[at].consts.insert(name, Const { autoload: path, ..c }) }
             }
             .Nil
@@ -220,7 +221,7 @@ pub fn LoadFn.run(f: LoadFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let .Obj(class) = me else { return .Nil }
             let .Sym(name) = first else { return .Nil }
             let .Some(c) = vm.find_const(class, name, vm.arg(args, 1).truthy()) else { return .Nil }
-            if c.val is .Undef { vm.new_bytes(vm.symbols.name(c.autoload).to_vec()) } else { .Nil }
+            if c.val is .Undef { vm.new_string(vm.symbols.name(c.autoload).to_vec(), vm.symbols.encoding(c.autoload)) } else { .Nil }
         },
         .Traces => {
             let .Sym(name) = me else { return .Nil }
@@ -401,7 +402,7 @@ pub fn Vm.start_library(mut vm: Vm, name: str, with: [Val]) needs { Host } fails
 /// that.
 pub fn Vm.const_value(mut vm: Vm, module: u32, name: u32, c: Const) -> Val needs { Host } fails { Unwind } {
     if !(c.val is .Undef) { return c.val }
-    let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
+    let path = vm.new_string(vm.symbols.name(c.autoload).to_vec(), vm.symbols.encoding(c.autoload))
     vm.root(path)
     vm.call(vm.library, vm.symbols.intern("autoload"), [.Obj(module), .Sym(name), path])?
 }
@@ -424,7 +425,7 @@ pub fn Vm.const_to_open(mut vm: Vm, module: u32, name: u32) -> Option<Const> nee
     let found = vm.settled(if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) })?
     let .Some(c) = found else { return .None }
     if !(c.val is .Undef) { return found }
-    let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
+    let path = vm.new_string(vm.symbols.name(c.autoload).to_vec(), vm.symbols.encoding(c.autoload))
     vm.root(path)
     let _ = vm.call(vm.library, vm.symbols.intern("load_constant"), [.Obj(module), .Sym(name), path])?
     if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) }

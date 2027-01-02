@@ -212,9 +212,10 @@ pub fn Vm.raise(mut vm: Vm, class: u32, message: str) -> Unwind {
     .Raise(e)
 }
 
-/// The string for an error message, in the encoding that CRuby gives it. What the system and the parsers
-/// say is in UTF-8, and so is what implicit conversions say.
+/// The string for an error message, in the encoding that CRuby gives it. What the system says is in the
+/// encoding of the locale, what the parsers say in UTF-8, and so is what implicit conversions say.
 pub fn Vm.error_message(mut vm: Vm, class: u32, move text: Vec<u8>) -> Val {
+    if vm.inherits(class, Cls.SYSTEM_CALL_ERROR) && ruby.text.is_ascii(text) { return vm.new_locale(text) }
     let plain = vm.inherits(class, Cls.SYSTEM_CALL_ERROR) || vm.inherits(class, Cls.SYNTAX_ERROR) || class == Cls.REGEXP_ERROR
         || (class == Cls.TYPE_ERROR && (std.bytes.starts_with(text, b"no implicit conversion of ") || std.bytes.starts_with(text, b"can't convert ")))
     if class == Cls.NO_MATCHING_PATTERN_ERROR || class == Cls.NO_MATCHING_PATTERN_KEY_ERROR || class == Cls.SYSTEM_STACK_ERROR { vm.new_ascii(text) } else if plain { vm.new_bytes(text) } else { vm.new_shown(text) }
@@ -296,8 +297,28 @@ pub fn Vm.trace_text(mut vm: Vm, t: TraceLine) -> Vec<u8> {
     out
 }
 
+/// The same as a string.
+pub fn Vm.new_trace(mut vm: Vm, t: TraceLine) -> Val {
+    let text = vm.trace_text(t)
+    let file = vm.codes[t.code].file
+    let encoding = vm.file_encodings.get_cloned(file) ?? .Utf8
+    if ruby.text.is_ascii(vm.files[file]) && !ruby.text.is_ascii(text) { encoding = vm.label_encoding(t) }
+    vm.new_string(text, encoding)
+}
+
 /// The line of the instruction before `pc`.
 pub fn Vm.line_at(vm: Vm, pc: u32) -> u32 { if pc == 0 { 0 } else { vm.lines[pc - 1] } }
+
+/// The encoding of a label that is not all ASCII.
+priv fn Vm.label_encoding(vm: Vm, t: TraceLine) -> ruby.text.Encoding {
+    if t.method != NONE {
+        let m = vm.methods[t.method]
+        return if ruby.text.is_ascii(vm.symbols.name(m.name)) { vm.class_encoding(m.owner) } else { vm.symbols.encoding(m.name) }
+    }
+    let code = t.code
+    while vm.codes[code].kind is .Block | .Eval && vm.codes[code].parent != NONE { code = vm.codes[code].parent }
+    vm.symbols.encoding(vm.codes[code].name)
+}
 
 priv fn Vm.trace_label(mut vm: Vm, t: TraceLine) -> Vec<u8> {
     if t.method != NONE { return vm.method_label(t.method) }

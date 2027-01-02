@@ -1,0 +1,141 @@
+/// Text from outside, such as paths, arguments and the environment: the encodings that CRuby gives it,
+/// and the spelling that the file system takes.
+namespace ruby.vm
+
+/// A new string of bytes from outside in `encoding`, converted to the default internal encoding if there
+/// is one. What cannot be converted stays as it is, and US-ASCII that is none becomes BINARY.
+pub fn Vm.new_outside(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding) -> Val {
+    if encoding is .Binary || (encoding is .UsAscii && !ruby.text.is_ascii(bytes)) { return vm.new_string(bytes, .Binary) }
+    if vm.internal is .Some(to) && to != encoding {
+        if encoding is .UsAscii || ruby.text.is_ascii_text(bytes, encoding) { return vm.new_string(bytes, to) }
+        if ruby.text.convert_all(bytes, encoding.name(), to.name()) is .Some(converted) { return vm.new_string(converted, to) }
+    }
+    vm.new_string(bytes, encoding)
+}
+
+/// A new string in the given encoding.
+pub fn Vm.new_string(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding) -> Val { vm.heap.new_string(Cls.STRING, RString { bytes, encoding }) }
+
+/// A path from the file system, which is in UTF-8, as a string in `encoding`. It stays UTF-8 if it has to.
+pub fn Vm.new_path(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding) -> Val {
+    if encoding is .Binary || ruby.text.is_ascii_text(bytes, encoding) { return vm.new_string(bytes, encoding) }
+    if !(encoding is .Utf8) && ruby.text.convert_all(bytes, "UTF-8", encoding.name()) is .Some(converted) { return vm.new_string(converted, encoding) }
+    vm.new_bytes(bytes)
+}
+
+/// The default external encoding for names of files, which is BINARY instead of US-ASCII.
+pub fn Vm.file_system_encoding(vm: Vm) -> ruby.text.Encoding { if vm.external is .UsAscii { .Binary } else { vm.external } }
+
+/// A new string in the encoding of the locale.
+pub fn Vm.new_locale(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.new_string(bytes, vm.locale) }
+
+/// A name for source code that is about to be compiled.
+pub fn Vm.add_file(mut vm: Vm, path: [u8], encoding: ruby.text.Encoding) -> u32 {
+    vm.files.push(path.to_vec())
+    let file = vm.files.len().to_u32() - 1
+    if !(encoding is .Utf8) { vm.file_encodings.insert(file, encoding) }
+    file
+}
+
+/// The path of a source file, in the encoding it came in.
+pub fn Vm.new_file_name(mut vm: Vm, file: u32) -> Val {
+    let encoding = vm.file_encodings.get_cloned(file) ?? .Utf8
+    vm.new_string(vm.files[file].clone(), encoding)
+}
+
+/// A path argument: a string, or anything with `to_path`. The bytes are as Ruby has them.
+pub fn Vm.path_text(mut vm: Vm, v: Val) -> RString needs { Host } fails { Unwind } {
+    let given = v
+    if !(vm.heap.body(v) is .String(_)) && vm.check_call(v, vm.symbols.intern("to_path"))? is .Some(p) {
+        vm.root(p)
+        given = p
+    }
+    let path = vm.text_of(vm.to_str(given)?)
+    if !vm.internal.is_none() && !(path.encoding is .UsAscii | .Binary) && path.encoding != vm.external && !ruby.text.is_ascii_text(path.bytes, path.encoding) {
+        if ruby.text.convert_all(path.bytes, path.encoding.name(), vm.external.name()) is .Some(bytes) { path = RString { bytes, encoding: vm.external } }
+    }
+    vm.check_path_encoding(path)?
+    for b in path.bytes { if b == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "path name contains null byte") } }
+    path
+}
+
+pub fn Vm.check_path_encoding(mut vm: Vm, path: RString) fails { Unwind } {
+    if path.encoding.is_ascii_compatible() { return }
+    let text = std.bytes.of_str("path name must be ASCII-compatible (${path.encoding.name()}): ")
+    ruby.text.push_inspect(mut text, path.bytes, path.encoding, vm.shown)
+    fail vm.raise_bytes(Cls.COMPATIBILITY_ERROR, text)
+}
+
+/// A path argument as the file system takes it, which is in UTF-8 here. `vm.path_as_given` finds the way
+/// back.
+pub fn Vm.to_path(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
+    let path = vm.path_text(v)?
+    let plain = path.encoding is .Utf8
+    if plain && vm.given_paths.is_empty() { return path.bytes }
+    let bytes = system_path(path)
+    // A call takes two paths at most.
+    if vm.given_paths.len() > 1 { vm.given_paths = [vm.given_paths[vm.given_paths.len() - 1].clone()] }
+    vm.given_paths.push((bytes.clone(), path))
+    bytes
+}
+
+/// A path in UTF-8, or as it is when that is impossible.
+pub fn system_path(path: RString) -> Vec<u8> {
+    if path.encoding is .Utf8 | .Binary || ruby.text.is_ascii(path.bytes) { return path.bytes.clone() }
+    ruby.text.convert_all(path.bytes, path.encoding.name(), "UTF-8") ?? path.bytes.clone()
+}
+
+/// Text that was put together in UTF-8, in the encoding that the names in it have for the program.
+pub fn text_in(text: [u8], encoding: ruby.text.Encoding) -> RString {
+    if !(encoding is .Utf8 | .UsAscii | .Binary) && !ruby.text.is_ascii(text) && ruby.text.convert_all(text, "UTF-8", encoding.name()) is .Some(bytes) { return RString { bytes, encoding } }
+    RString.new(text.to_vec())
+}
+
+/// The string that `to_path` made this path from.
+pub fn Vm.path_as_given(vm: Vm, path: [u8]) -> RString {
+    for i in 0..vm.given_paths.len() {
+        let (bytes, given) = vm.given_paths[vm.given_paths.len() - 1 - i].clone()
+        if std.bytes.eq(bytes, path) { return given }
+    }
+    RString.new(path.to_vec())
+}
+
+/// The encoding of two paths put together. Raises `Encoding::CompatibilityError` when they do not go
+/// together.
+pub fn Vm.join_paths(mut vm: Vm, a: RString, b: RString) -> ruby.text.Encoding fails { Unwind } {
+    let encoding = ruby.text.join_encoding(a.bytes, a.encoding, b.bytes, b.encoding) catch { e => fail vm.ruby_error(e) }
+    if !(encoding is .UsAscii) { encoding } else if a.encoding is .UsAscii { b.encoding } else { a.encoding }
+}
+
+/// A name from the file system, with letters and their accents in one character. The signs for which
+/// that loses something stay as they are.
+pub fn composed_name(name: [u8]) -> Vec<u8> {
+    if ruby.text.is_ascii(name) { return name.to_vec() }
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let .Some((code, size)) = ruby.text.char_at(name, at, .Utf8) else {
+            push_composed(mut out, name[from..at])
+            out.push_str("\u{FFFD}")
+            at += 1
+            from = at
+            continue
+        }
+        if (code >= 0x2000 && code <= 0x2fff) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0x2f800 && code <= 0x2faff) {
+            push_composed(mut out, name[from..at])
+            out.push_bytes(name[at..at + size])
+            from = at + size
+        }
+        at += size
+    }
+    push_composed(mut out, name[from..])
+    out
+}
+
+priv fn push_composed(mut out: Vec<u8>, text: [u8]) {
+    match try ruby.text.unicode_normalize(text, .Utf8, .Nfc) {
+        .Ok(bytes) => out.push_bytes(bytes),
+        .Err(_) => out.push_bytes(text),
+    }
+}

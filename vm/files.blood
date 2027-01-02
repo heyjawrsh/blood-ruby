@@ -15,6 +15,7 @@ pub struct RFile {
     /// `initialize` has run.
     pub made: bool = false
     pub path: Vec<u8> = []
+    pub path_encoding: ruby.text.Encoding = .Utf8
     /// The encodings of text, and what converts it. See file_text.blood.
     pub text: FileText = FileText {}
     pub converters: FileConverters = FileConverters {}
@@ -42,39 +43,43 @@ priv const CHUNK: u64 = 16_384
 priv const OUTPUT_CHUNK: u64 = 65_536
 
 /// The exception for a failed call to the system. `detail` comes after its text, as in
-/// `No such file or directory @ rb_sysopen - name`.
-pub fn Vm.os_error(mut vm: Vm, e: OsError, detail: [u8]) -> Unwind {
+/// `No such file or directory @ rb_sysopen - name`. The message is in the encoding of the locale until
+/// `detail` needs its own.
+pub fn Vm.os_error(mut vm: Vm, e: OsError, detail: [u8], encoding: ruby.text.Encoding = .Utf8) -> Unwind {
     let text = std.bytes.of_str(errno_text(e.code.to_i64()))
     if !detail.is_empty() {
         text.push_str(if detail[0] == '@' { " " } else { " - " })
         text.push_bytes(detail)
     }
     let u = vm.raise_bytes(errno_class(mut vm, e.code.to_i64()), text)
-    if u is .Raise(x) && vm.heap.body(x) is .Exception(at) { vm.heap.exceptions[at].detail = .Int(e.code.to_i64()) }
+    if u is .Raise(x) && vm.heap.body(x) is .Exception(at) {
+        vm.heap.exceptions[at].detail = .Int(e.code.to_i64())
+        if !ruby.text.is_ascii(detail) && vm.heap.body(vm.heap.exceptions[at].message) is .String(s) { vm.heap.strings[s].encoding = encoding }
+    }
     u
 }
+
+/// The places that CRuby names with the path as it was given, and not as the file system takes it.
+priv const GIVEN_PATH_PLACES: [str; 9] = [
+    "rb_sysopen", "dir_initialize", "dir_s_mkdir", "dir_s_rmdir", "rb_file_s_size", "rb_file_s_mtime", "rb_file_s_atime", "rb_file_s_ctime", "rb_file_s_birthtime",
+]
 
 /// The same with the name CRuby gives for the place, and the path.
 pub fn Vm.path_error(mut vm: Vm, e: OsError, place: str, path: [u8]) -> Unwind {
     let detail = std.bytes.of_str("@ $place - ")
-    detail.push_bytes(path)
-    vm.os_error(e, detail)
+    let given = vm.path_as_given(path)
+    let as_given = false
+    for name in GIVEN_PATH_PLACES { if name == place { as_given = true } }
+    if !as_given { given = RString { bytes: path.to_vec(), encoding: if given.encoding is .Binary { .Binary } else { .Utf8 } } }
+    detail.push_bytes(given.bytes)
+    vm.os_error(e, detail, given.encoding)
 }
+
+/// The same for an open file.
+pub fn Vm.file_error(mut vm: Vm, e: OsError, f: u32) -> Unwind { vm.os_error(e, vm.heap.files[f].path.clone(), vm.heap.files[f].path_encoding) }
 
 /// For calls whose failure changes nothing, such as closing a descriptor for good.
 pub fn ignore(result: Result<(), OsError>) {}
-
-/// A path argument: a string, or anything with `to_path`.
-pub fn Vm.to_path(mut vm: Vm, v: Val) -> Vec<u8> needs { Host } fails { Unwind } {
-    let given = v
-    if !(vm.heap.body(v) is .String(_)) && vm.check_call(v, vm.symbols.intern("to_path"))? is .Some(p) {
-        vm.root(p)
-        given = p
-    }
-    let path = vm.bytes_of(vm.to_str(given)?)
-    for b in path { if b == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "path name contains null byte") } }
-    path
-}
 
 /// An `IO` object for a descriptor.
 pub fn Vm.new_file(mut vm: Vm, class: u32, move f: RFile) -> Val { vm.heap.new_file(class, f) }
@@ -152,8 +157,9 @@ pub fn Vm.fill_file(mut vm: Vm, f: u32) -> bool needs { Host } fails { Unwind } 
             OsError { code } => {
                 // EINTR, EAGAIN
                 if code == 4 || code == 35 { continue }
-                let path = vm.heap.files[f].path.clone()
-                fail vm.path_error(OsError { code }, "io_fread", path)
+                let detail: Vec<u8> = b"@ io_fread - "
+                detail.push_bytes(vm.heap.files[f].path)
+                fail vm.os_error(OsError { code }, detail, vm.heap.files[f].path_encoding)
             },
         }
         if more.is_empty() { return false }
@@ -317,7 +323,7 @@ priv fn Vm.pass_on(mut vm: Vm, f: u32, again: bool) needs { Host } fails { Unwin
         let problem = vm.push_some(f, fd, shared)
         if shared { let _ = Host.file_control(fd, 4, flags) catch { OsError { .. } => 0 } }
         if problem is .Some(e) {
-            if e.code != 35 { fail vm.os_error(e, vm.heap.files[f].path.clone()) }
+            if e.code != 35 { fail vm.file_error(e, f) }
             if again { vm.wait_again(Wait { fd, write: true })? } else { vm.wait_here(Wait { fd, write: true })? }
         }
     }
@@ -482,6 +488,8 @@ pub fn Vm.set_up_file(mut vm: Vm, f: u32, fd: i32, move mode: OpenMode, path: [u
     vm.heap.files[f].marked = mode.marked
     vm.heap.files[f].text = mode.text
     vm.heap.files[f].converters = FileConverters {}
-    vm.heap.files[f].path = path.to_vec()
+    let given = vm.path_as_given(path)
+    vm.heap.files[f].path = given.bytes
+    vm.heap.files[f].path_encoding = given.encoding
     vm.heap.files[f].waits = match try Host.file_info(fd) { .Ok(i) => i.mode & 0xf000 != 0x8000, .Err(_) => true }
 }

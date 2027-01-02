@@ -109,7 +109,7 @@ priv fn data_key(mut vm: Vm, key: Val) -> Val needs { Host } fails { Unwind } {
     if key is .Sym(_) || vm.heap.body(key) is .String(_) { return key }
     let converted = vm.string_or_undef(key)?
     if !(converted is .Undef) { return converted }
-    let text = std.text.from_utf8_lossy(vm.inspect(key)?)
+    let text = vm.inspect_str(key)?
     fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
 }
 
@@ -121,7 +121,7 @@ priv fn data_position(mut vm: Vm, names: [Val], key: Val) -> Option<u64> needs {
 
 priv fn data_keyword_error(mut vm: Vm, kind: str, keys: [Val]) -> Unwind needs { Host } fails { Unwind } {
     let texts: Vec<str> = []
-    for key in keys { texts.push(std.text.from_utf8_lossy(vm.inspect(key)?)) }
+    for key in keys { texts.push(vm.inspect_str(key)?) }
     vm.raise(Cls.ARGUMENT_ERROR, "$kind keyword${if keys.len() == 1 { "" } else { "s" }}: ${std.text.join(texts, ", ")}")
 }
 
@@ -285,34 +285,25 @@ pub fn DataFn.run(f: DataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Inspect => {
             let class = vm.class_text(vm.class_of(me))
             let out: Vec<u8> = b"#<data"
-            let encoding: ruby.text.Encoding = .Binary
-            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding }) }
-            if !class.starts_with("#") { out.push_str(" $class") }
+            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.new_shown(out) }
+            let text = RString { bytes: out, encoding: .Binary }
+            if !class.starts_with("#") {
+                text.bytes.push(' ')
+                vm.append_text(mut text, RString { bytes: vm.class_name(vm.class_of(me)), encoding: vm.class_encoding(vm.class_of(me)) })?
+            }
             let result: Result<(), Unwind> = try {
                 for i in 0..names.len() {
-                    out.push_str(if i == 0 { " " } else { ", " })
-                    if names[i] is .Sym(id) {
-                        let text = vm.symbols.text(id)
-                        let key = vm.inspect_key(id)
-                        let simple = !text.ends_with("?") && !text.ends_with("!") && key.len() == text.len() + 2 && key.view_of()[0..text.len()] == std.bytes.of_str(text).view_of()
-                        out.push_bytes(if simple { std.bytes.of_str(text) } else { vm.inspect_symbol(id) })
-                    }
-                    out.push('=')
-                    let value = data_slot(mut vm, me, i)
-                    let rendered = vm.call(value, Id.INSPECT, [])?
-                    vm.root(rendered)
-                    let rendered = vm.to_s(rendered)?
-                    vm.root(rendered)
-                    if vm.heap.body(rendered) is .String(at) {
-                        encoding = ruby.text.join_encoding(out, encoding, vm.heap.strings[at].bytes, vm.heap.strings[at].encoding) catch { e => fail vm.ruby_error(e) }
-                        out.push_bytes(vm.heap.strings[at].bytes)
-                    }
+                    text.bytes.push_str(if i == 0 { " " } else { ", " })
+                    if names[i] is .Sym(id) { vm.append_member(mut text, id)? }
+                    text.bytes.push('=')
+                    let value = vm.inspect_text(data_slot(mut vm, me, i))?
+                    vm.append_text(mut text, value)?
                 }
             }
             vm.end_visit()
             result?
-            out.push('>')
-            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding })
+            text.bytes.push('>')
+            vm.new_string(text.bytes, text.encoding)
         },
         _ => .Nil,
     }

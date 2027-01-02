@@ -279,6 +279,6 @@ priv fn convert_exception(mut vm: Vm, args: Args) -> bool needs { Host } fails {
     let value = vm.named(args, ["exception"])?[0]
     if value is .Undef | .True { return true }
     if value is .False { return false }
-    let shown = std.text.from_utf8_lossy(vm.inspect(value)?)
+    let shown = vm.inspect_str(value)?
     fail vm.raise(Cls.ARGUMENT_ERROR, "expected true or false as exception: $shown")
 }

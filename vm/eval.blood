@@ -81,10 +81,11 @@ priv fn Vm.is_variable(vm: Vm, name: u32) -> bool {
 }
 
 /// Compiles text for the scope `env`. Raises `SyntaxError` when it is not Ruby.
-pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> u32 needs { Host } fails { Unwind } {
+pub fn Vm.compile_in(mut vm: Vm, text: Val, path: RString, line: i32, env: u32) -> u32 needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(text) else { return NONE }
+    if !vm.heap.strings[s].encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid source encoding") }
     let chain = vm.env_chain(env)
-    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: vm.heap.strings[s].encoding.name(), frozen_string_literal: vm.frozen_strings }
+    let options = ruby.syntax.ParseOptions { path: path.bytes.clone(), line, encoding: vm.heap.strings[s].encoding.name(), frozen_string_literal: vm.frozen_strings }
     let i = chain.len()
     while i > 0 {
         i -= 1
@@ -103,15 +104,14 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> 
     }
     options.scopes.push(ruby.syntax.ParseScope {})
     let source = vm.parse_source(vm.heap.strings[s].bytes.clone(), options)?
-    vm.files.push(path.to_vec())
-    let file = vm.files.len().to_u32() - 1
+    let file = vm.add_file(path.bytes, path.encoding)
     let code = vm.compile_eval(source, file, chain) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
         BadYield { line: at } => {
-            let message = path.to_vec()
+            let message = path.bytes.clone()
             message.push_str(":$at: Invalid yield")
             let u = vm.raise_bytes(Cls.SYNTAX_ERROR, message)
-            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
+            if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_file_name(file) }
             fail u
         },
     }
@@ -134,7 +134,7 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
 
 /// Ends a native by running text in `place`. `binding` is the `Binding` that keeps new variables, or
 /// `nil`.
-pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: [u8], line: i32, place: EvalPlace, binding: Val) -> Val needs { Host } fails { Unwind } {
+pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: RString, line: i32, place: EvalPlace, binding: Val) -> Val needs { Host } fails { Unwind } {
     let code = vm.compile_in(text, path, line, place.env)?
     let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope: place.scope })
     vm.root(p)
@@ -149,15 +149,18 @@ pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: [u8], line: i32, pl
 
 /// The file name and line that `eval` and its relatives take after the text, from argument `from` on.
 /// Without them the text says where it was run.
-pub fn Vm.eval_origin(mut vm: Vm, args: Args, from: u32) -> (Vec<u8>, i32) needs { Host } fails { Unwind } {
-    let path: Vec<u8> = []
+pub fn Vm.eval_origin(mut vm: Vm, args: Args, from: u32) -> (RString, i32) needs { Host } fails { Unwind } {
+    let path = RString { bytes: [], encoding: .Binary }
     if vm.arg(args, from) is .Nil {
         let (file, line) = vm.place()
-        path.push_str("(eval at ")
-        if file != NONE { path.push_bytes(vm.files[file]) }
-        path.push_str(":$line)")
+        path.bytes.push_str("(eval at ")
+        if file != NONE {
+            path.bytes.push_bytes(vm.files[file])
+            if !ruby.text.is_ascii(path.bytes) { path.encoding = vm.file_encodings.get_cloned(file) ?? .Utf8 }
+        }
+        path.bytes.push_str(":$line)")
     } else {
-        path = vm.bytes_of(vm.to_str(vm.arg(args, from))?)
+        path = vm.text_of(vm.to_str(vm.arg(args, from))?)
     }
     let line = if args.count > from + 1 { vm.to_i32(vm.arg(args, from + 1))?.to_i32() } else { 1 }
     (path, line)

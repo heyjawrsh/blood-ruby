@@ -74,7 +74,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Converter(f) => f.run(mut vm, args)?,
         .Enumerable(f) => f.run(mut vm, args)?,
         .Enumerator(f) => f.run(mut vm, args),
-        .Env(f) => f.run(mut vm, args)?,
+        .Env(f) => f.run(mut vm, args),
         .Errno(f) => f.run(mut vm, args)?,
         .Exception(f) => f.run(mut vm, args)?,
         .Fiber(f) => f.run(mut vm, args)?,
@@ -230,8 +230,10 @@ priv const PRELUDE: [(str, str); 50] = [
 // limit. The interpreter checks the number before it runs the native.
 
 /// A public method.
-pub fn Vm.def(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) {
-    let id = vm.symbols.intern(name)
+pub fn Vm.def(mut vm: Vm, class: u32, name: str, native: Native, min: u32, max: u32) { vm.def_symbol(class, vm.symbols.intern(name), native, min, max) }
+
+/// The same by the number of the symbol.
+pub fn Vm.def_symbol(mut vm: Vm, class: u32, id: u32, native: Native, min: u32, max: u32) {
     let _ = vm.add_method(class, id, Method { name: id, owner: class, visibility: .Public, body: .Native(native), min, max })
 }
 

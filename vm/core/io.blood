@@ -326,7 +326,11 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             if vm.named_or(args, "autoclose") is .False { vm.heap.files[at].keep = true }
             if fd <= 2 { vm.heap.files[at].keep = true }
             let path = vm.named_or(args, "path")
-            if !(path is .Undef | .Nil) { vm.heap.files[at].path = vm.to_path(path)? }
+            if !(path is .Undef | .Nil) {
+                let name = vm.path_text(path)?
+                vm.heap.files[at].path = name.bytes
+                vm.heap.files[at].path_encoding = name.encoding
+            }
             if appends { let _ = Host.seek_file(fd, 0, 2) catch { OsError { .. } => 0 } }
             .Nil
         },
@@ -357,7 +361,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let fd = Host.copy_file(vm.heap.files[from].fd, -1) catch { e => fail vm.os_error(e, []) }
             let _ = Host.file_control(fd, 2, 1) catch { OsError { .. } => 0 }
             vm.heap.files[at] = RFile {
-                fd, made: true, reads: vm.heap.files[from].reads, writes: vm.heap.files[from].writes, path: vm.heap.files[from].path.clone(),
+                fd, made: true, reads: vm.heap.files[from].reads, writes: vm.heap.files[from].writes, path: vm.heap.files[from].path.clone(), path_encoding: vm.heap.files[from].path_encoding,
                 text: vm.heap.files[from].text.clone(), binary: vm.heap.files[from].binary, waits: vm.heap.files[from].waits, sync: vm.heap.files[from].sync,
                 line: vm.heap.files[from].line,
             }
@@ -411,7 +415,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
                 match try Host.write_file(vm.heap.files[at].target(), bytes) {
                     .Ok(n) => return .Int(n.to_i64()),
                     .Err(e) => {
-                        if e.code == 35 && f is .Syswrite { vm.wait_for(vm.heap.files[at].target(), true)? } else if e.code != 4 { fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+                        if e.code == 35 && f is .Syswrite { vm.wait_for(vm.heap.files[at].target(), true)? } else if e.code != 4 { fail vm.file_error(e, at) }
                     },
                 }
             }
@@ -580,7 +584,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         .Fsync => {
             let at = vm.open_file(me)?
             vm.flush_file(at)?
-            Host.file_op(.Sync, vm.heap.files[at].fd, 0) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            Host.file_op(.Sync, vm.heap.files[at].fd, 0) catch { e => fail vm.file_error(e, at) }
             .Int(0)
         },
         .Fileno => .Int(vm.heap.files[vm.open_file(me)?].fd.to_i64()),
@@ -595,7 +599,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         .Tell => {
             let at = vm.open_file(me)?
             vm.flush_file(at)?
-            let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.file_error(e, at) }
             .Int(pos - vm.input_ready(at).to_i64())
         },
         .Seek => {
@@ -615,7 +619,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let offset = vm.to_i64(first)?
             vm.flush_file(at)?
             vm.drop_input(at)
-            let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.file_error(e, at) }
             if pos == 0 && vm.heap.files[at].marked { let _ = vm.set_encoding_by_mark(at)? }
             // `pos=` and `sysseek` give the position.
             .Int(if args.count == 1 || from != 0 { if args.count == 2 && !(how is .Nil) { 0 } else { pos } } else { 0 })
@@ -624,7 +628,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let at = vm.open_file(me)?
             vm.flush_file(at)?
             vm.drop_input(at)
-            let _ = Host.seek_file(vm.heap.files[at].fd, 0, 0) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            let _ = Host.seek_file(vm.heap.files[at].fd, 0, 0) catch { e => fail vm.file_error(e, at) }
             if vm.heap.files[at].marked { let _ = vm.set_encoding_by_mark(at)? }
             vm.heap.files[at].line = 0
             .Int(0)
@@ -669,7 +673,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         },
         .Info => {
             let at = vm.open_file(me)?
-            let info = Host.file_info(vm.heap.files[at].fd) catch { e => fail vm.os_error(e, vm.heap.files[at].path.clone()) }
+            let info = Host.file_info(vm.heap.files[at].fd) catch { e => fail vm.file_error(e, at) }
             vm.new_stat(info)
         },
         .Reopen => reopen(mut vm, me, args)?,
@@ -701,12 +705,12 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             }
             if !open { out.push_str(if vm.heap.files[at].path.is_empty() { "(closed)" } else { " (closed)" }) }
             out.push('>')
-            vm.new_shown(out)
+            vm.new_string(out, if ruby.text.is_ascii(vm.heap.files[at].path) { .Binary } else { vm.heap.files[at].path_encoding })
         },
         .ToIo => me,
         .Path => {
             let .File(at) = vm.heap.body(me) else { return .Nil }
-            if vm.heap.files[at].path.is_empty() { .Nil } else { vm.new_bytes(vm.heap.files[at].path.clone()) }
+            if vm.heap.files[at].path.is_empty() { .Nil } else { vm.new_string(vm.heap.files[at].path.clone(), vm.heap.files[at].path_encoding) }
         },
         .Autoclose => Val.bool(!vm.heap.files[vm.open_file(me)?].keep),
         .SetAutoclose => {
@@ -884,6 +888,7 @@ priv fn reopen(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Un
         vm.heap.files[at].writes = vm.heap.files[from].writes
         vm.heap.files[at].waits = vm.heap.files[from].waits
         vm.heap.files[at].path = vm.heap.files[from].path.clone()
+        vm.heap.files[at].path_encoding = vm.heap.files[from].path_encoding
         if fd > 2 { let _ = Host.file_control(fd, 2, 1) catch { OsError { .. } => 0 } }
         return me
     }

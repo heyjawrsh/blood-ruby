@@ -660,7 +660,7 @@ priv fn sio_line_args(mut vm: Vm, me: Val, given: [Val], options: Val) -> Val ne
         for key in keys { vm.root(key) }
         let unknown: Vec<str> = []
         for key in keys {
-            if !(key is .Undef) && !key.same(vm.sym("chomp")) { unknown.push(std.text.from_utf8_lossy(vm.inspect(key)?)) }
+            if !(key is .Undef) && !key.same(vm.sym("chomp")) { unknown.push(vm.inspect_str(key)?) }
         }
         if !unknown.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "unknown keyword${if unknown.len() > 1 { "s" } else { "" }}: ${std.text.join(unknown, ", ")}") }
     }

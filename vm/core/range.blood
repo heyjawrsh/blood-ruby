@@ -667,38 +667,22 @@ pub fn RangeFn.run(f: RangeFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
 
 priv fn range_string(mut vm: Vm, r: RRange, inspect: bool) -> Val needs { Host } fails { Unwind } {
     let out = RString { bytes: [], encoding: if inspect && r.first is .Nil && !(r.last is .Nil) { .Binary } else { .UsAscii } }
-    if !(inspect && r.first is .Nil && !(r.last is .Nil)) {
-        let text = if inspect { range_inspect_part(mut vm, r.first)? } else { vm.to_s(r.first)? }
-        vm.root(text)
-        if vm.heap.body(text) is .String(at) { out = vm.heap.strings[at].clone() }
-    }
+    if !(inspect && r.first is .Nil && !(r.last is .Nil)) { out = if inspect { vm.inspect_text(r.first)? } else { vm.text_of(vm.to_s(r.first)?) } }
     out.bytes.push_str(if r.exclusive { "..." } else { ".." })
-    if !(inspect && r.last is .Nil) || (r.first is .Nil && r.last is .Nil && inspect) {
-        let text = if inspect { range_inspect_part(mut vm, r.last)? } else { vm.to_s(r.last)? }
-        vm.root(text)
-        vm.append(mut out, text)?
+    if !(inspect && r.last is .Nil) || r.first is .Nil {
+        let text = if inspect { vm.inspect_text(r.last)? } else { vm.text_of(vm.to_s(r.last)?) }
+        vm.append_text(mut out, text)?
     }
     vm.heap.new_string(Cls.STRING, out)
 }
 
 priv fn range_check_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } {
     if me is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
-    let text = std.text.from_utf8_lossy(vm.inspect(me)?)
+    let text = vm.inspect_str(me)?
     let class = vm.class_text(vm.class_of(me))
     let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = me }
     fail u
-}
-
-priv fn range_inspect_part(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
-    if vm.is_native(vm.dispatch_class(v), Id.INSPECT) {
-        if vm.heap.body(v) is .String(at) {
-            return vm.heap.new_string(Cls.STRING, RString { bytes: vm.inspect_string(vm.heap.strings[at]), encoding: vm.shown })
-        }
-        if v is .Nil { return vm.new_ascii(b"nil") }
-        if vm.is_real(v) || v is .Sym(_) { return vm.new_ascii(vm.inspect(v)?) }
-    }
-    vm.call(v, Id.INSPECT, [])?
 }
 
 priv fn range_float_size(b: f64, e: f64, unit: f64, exclusive: bool) -> f64 {

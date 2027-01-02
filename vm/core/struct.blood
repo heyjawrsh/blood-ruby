@@ -252,8 +252,8 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 if match name { "" | "+" | "-" | "*" | "/" | "%" | "**" | "<" | ">" | "<=" | ">=" | "<=>" | "==" | "===" | "!=" | "=~" | "!~" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!" | "+@" | "-@" | "`" | "=" => true, _ => false } {
                     fail vm.name_error(Cls.NAME_ERROR, "cannot make operator ID :$name attrset", id, made)
                 }
-                vm.def(c, name, .Struct(.Accessor(i)), 0, 0)
-                vm.def(c, if name == "[]" || name == "[]=" { "[]=" } else { "$name=" }, .Struct(.Writer(i)), 1, 1)
+                vm.def_symbol(c, id, .Struct(.Accessor(i)), 0, 0)
+                vm.def_symbol(c, if name == "[]" || name == "[]=" { Id.ASET } else { vm.longer_name([], id, b"=") }, .Struct(.Writer(i)), 1, 1)
             }
         }
         vm.def_single(c, "inspect", .Struct(.ClassInspect), 0, 0)
@@ -267,7 +267,7 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let name = vm.to_str(inputs[0])?
             let id = vm.to_name(name)?
             let text = vm.symbols.text(id)
-            if !is_attribute_name(text) || text.byte(0) < 'A' || text.byte(0) > 'Z' { fail vm.name_error(Cls.NAME_ERROR, "identifier $text needs to be constant", id, me) }
+            if !ruby.text.is_constant_name(vm.symbols.name(id), vm.symbols.encoding(id)) { fail vm.name_error(Cls.NAME_ERROR, "identifier $text needs to be constant", id, me) }
             vm.set_const(parent, id, made)
         }
         return made
@@ -358,37 +358,38 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Inspect => {
             let class = vm.class_text(vm.class_of(me))
             let out: Vec<u8> = b"#<struct"
-            let encoding: ruby.text.Encoding = .Binary
-            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding }) }
-            if !class.starts_with("#") { out.push_str(" $class") }
+            if !vm.start_visit(me, me)? { out.push_str(" $class:...>"); return vm.new_shown(out) }
+            let text = RString { bytes: out, encoding: .Binary }
+            if !class.starts_with("#") {
+                text.bytes.push(' ')
+                vm.append_text(mut text, RString { bytes: vm.class_name(vm.class_of(me)), encoding: vm.class_encoding(vm.class_of(me)) })?
+            }
             let result: Result<(), Unwind> = try {
                 for i in 0..names.len() {
-                    out.push_str(if i == 0 { " " } else { ", " })
-                    if names[i] is .Sym(id) {
-                        let text = vm.symbols.text(id)
-                        let key = vm.inspect_key(id)
-                        let simple = !text.ends_with("?") && !text.ends_with("!") && key.len() == text.len() + 2 && key.view_of()[0..text.len()] == std.bytes.of_str(text).view_of()
-                        out.push_bytes(if simple { std.bytes.of_str(text) } else { vm.inspect_symbol(id) })
-                    }
-                    out.push('=')
-                    let value = struct_slot(mut vm, me, i)
-                    let rendered = vm.call(value, Id.INSPECT, [])?
-                    vm.root(rendered)
-                    let rendered = vm.to_s(rendered)?
-                    vm.root(rendered)
-                    if vm.heap.body(rendered) is .String(at) {
-                        encoding = ruby.text.join_encoding(out, encoding, vm.heap.strings[at].bytes, vm.heap.strings[at].encoding) catch { e => fail vm.ruby_error(e) }
-                        out.push_bytes(vm.heap.strings[at].bytes)
-                    }
+                    text.bytes.push_str(if i == 0 { " " } else { ", " })
+                    if names[i] is .Sym(id) { vm.append_member(mut text, id)? }
+                    text.bytes.push('=')
+                    let value = vm.inspect_text(struct_slot(mut vm, me, i))?
+                    vm.append_text(mut text, value)?
                 }
             }
             vm.end_visit()
             result?
-            out.push('>')
-            vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding })
+            text.bytes.push('>')
+            vm.new_string(text.bytes, text.encoding)
         },
         _ => .Nil,
     }
+}
+
+/// Adds a member to what `inspect` gives for a struct: its name alone if it could be that of a variable
+/// or constant.
+pub fn Vm.append_member(mut vm: Vm, mut out: RString, id: u32) fails { Unwind } {
+    let name = vm.symbols.name(id).to_vec()
+    let encoding = vm.symbols.encoding(id)
+    let plain = ruby.text.is_variable_name(name, encoding)
+    let text = if plain { RString { bytes: name, encoding } } else { RString { bytes: vm.inspect_symbol(id), encoding: vm.shown } }
+    vm.append_text(mut out, text)?
 }
 
 /// Frozen errors use Struct's structural representation, including for subclasses overriding inspect.

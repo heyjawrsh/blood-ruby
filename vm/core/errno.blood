@@ -88,17 +88,19 @@ priv fn initialize(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails 
         number = .Int(vm.to_i32(errno_of(mut vm, class))?)
     }
     let out = std.bytes.of_str(if number is .Int(code) { errno_text(code) } else { "unknown error" })
+    let encoding = vm.locale
     if !(message is .Nil) {
-        let text = vm.bytes_of(vm.to_str(message)?)
+        let text = vm.text_of(vm.to_str(message)?)
         let place = vm.arg(args, most - 1)
         if !(place is .Nil) {
             out.push_str(" @ ")
             out.push_bytes(vm.bytes_of(vm.to_s(place)?))
         }
         out.push_str(" - ")
-        out.push_bytes(text)
+        out.push_bytes(text.bytes)
+        if !ruby.text.is_ascii(text.bytes) { encoding = text.encoding }
     }
-    let v = vm.new_bytes(out)
+    let v = vm.new_string(out, encoding)
     if vm.heap.body(me) is .Exception(x) {
         vm.heap.exceptions[x].message = v
         vm.heap.exceptions[x].detail = number

@@ -98,8 +98,8 @@ pub fn BindingFn.run(f: BindingFn, mut vm: Vm, args: Args) -> Val needs { Host }
         .Location => {
             let file = vm.ivar_get(me, vm.symbols.intern("file"))
             let line = vm.ivar_get(me, vm.symbols.intern("line"))
-            let path = if file is .Int(n) && n < vm.files.len().to_i64() { vm.files[n.to_u64()].clone() } else { [] }
-            vm.new_array([vm.new_bytes(path), line])
+            let path = if file is .Int(n) && n < vm.files.len().to_i64() { vm.new_file_name(n.to_u32()) } else { vm.new_str("") }
+            vm.new_array([path, line])
         },
     }
 }

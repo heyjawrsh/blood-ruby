@@ -106,7 +106,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     match f {
         .Name => {
             if vm.heap.classes[at].name.is_empty() { return .Nil }
-            let s = vm.new_ascii(vm.heap.classes[at].name.clone())
+            let s = vm.new_string(vm.heap.classes[at].name.clone(), vm.class_encoding(class))
             vm.heap.freeze(s)
             s
         },
@@ -175,9 +175,9 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 let name = vm.to_name(v)?
                 let text = vm.symbols.text(name)
                 if !is_attribute_name(text) { fail vm.name_error(Cls.NAME_ERROR, "invalid attribute name '$text'", name, me) }
-                let ivar = vm.symbols.intern("@$text")
+                let ivar = vm.longer_name(b"@", name, [])
                 if f is .AttrReader | .AttrAccessor { made.push(attribute(mut vm, class, name, .Reader(ivar))?) }
-                if f is .AttrWriter | .AttrAccessor { made.push(attribute(mut vm, class, vm.symbols.intern("$text="), .Writer(ivar))?) }
+                if f is .AttrWriter | .AttrAccessor { made.push(attribute(mut vm, class, vm.longer_name([], name, b"="), .Writer(ivar))?) }
             }
             vm.new_array(made)
         },
@@ -210,28 +210,28 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 vm.heap.classes[at].temporary = false
                 return me
             }
-            let name = vm.bytes_of(vm.to_str(first)?)
+            let RString { bytes: name, encoding } = vm.text_of(vm.to_str(first)?)
             if name.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "empty class/module name") }
             if is_constant_path(name) { fail vm.raise(Cls.ARGUMENT_ERROR, "the temporary name must not be a constant path to avoid confusion") }
             vm.heap.classes[at].name = name
+            vm.heap.classes[at].encoding = encoding
             vm.heap.classes[at].temporary = true
             me
         },
         .IsSingletonClass => Val.bool(vm.heap.classes[at].kind is .Singleton),
         .ConstPlace => {
             let inherit = args.count < 2 || vm.arg(args, 1).truthy()
-            let text = vm.symbols.text(const_path_name(mut vm, first)?)
+            let parts = const_parts(mut vm, first)?
             let c = class
             let place: Option<Const> = .None
-            for part in text.split("::") {
-                if part.is_empty() { continue }
-                place = vm.find_const(c, vm.symbols.intern(part), inherit)
+            for part in parts {
+                place = vm.find_const(c, part, inherit)
                 let .Some(k) = place else { return .Nil }
                 if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
             }
             let .Some(k) = place else { return .Nil }
             if k.file == NONE { return vm.new_array([]) }
-            let file = vm.new_bytes(vm.files[k.file].clone())
+            let file = vm.new_file_name(k.file)
             vm.new_array([file, .Int(k.line.to_i64())])
         },
         .Ruby2Keywords => {
@@ -367,11 +367,10 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .IsConstDefined => {
             let inherit = args.count < 2 || vm.arg(args, 1).truthy()
-            let text = vm.symbols.text(const_path_name(mut vm, first)?)
+            let parts = const_parts(mut vm, first)?
             let c = class
-            for part in text.split("::") {
-                if part.is_empty() { continue }
-                let found = vm.find_const(c, vm.symbols.intern(part), inherit)
+            for part in parts {
+                let found = vm.find_const(c, part, inherit)
                 let .Some(k) = vm.settled(found)? else { return .False }
                 if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
             }
@@ -394,7 +393,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .RemoveConst => {
             let name = const_name(mut vm, first)?
             let .Some(old) = vm.heap.classes[at].consts.shift_remove(name) else {
-                let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+                let path = vm.const_path_text(class, name)
                 fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
             }
             vm.const_epoch += 1
@@ -403,14 +402,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .ConstMissing => {
             let name = vm.to_name(first)?
-            let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+            let path = vm.const_path_text(class, name)
             fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, me)
         },
         .PrivateConstant | .PublicConstant | .DeprecateConstant => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 let .Some(c) = vm.own_const(class, name) else {
-                    let path = std.text.from_utf8_lossy(vm.const_path(class, name))
+                    let path = vm.const_path_text(class, name)
                     fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
                 }
                 vm.heap.classes[at].consts.insert(name, if f is .DeprecateConstant { Const { deprecated: true, ..c } } else { Const { private: f is .PrivateConstant, ..c } })
@@ -582,7 +581,7 @@ priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibil
 priv fn const_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     let name = vm.to_name(v)?
     let text = vm.symbols.text(name)
-    if !is_attribute_name(text) || (text.byte(0) >= 'a' && text.byte(0) <= 'z') || text.byte(0) == '_' {
+    if !ruby.text.is_constant_name(vm.symbols.name(name), vm.symbols.encoding(name)) {
         fail vm.name_error(Cls.NAME_ERROR, "wrong constant name $text", name, v)
     }
     name
@@ -596,7 +595,35 @@ priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
 }
 
 /// The name of a constant, or a path such as `A::B`.
-priv fn const_path_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } { vm.to_name(if v is .Sym(_) { v } else { vm.to_str(v)? })? }
+priv fn const_path_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+    if v is .Sym(name) { return name }
+    let text = vm.to_str(v)?
+    if !vm.text_of(text).encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid class path encoding (non ASCII)") }
+    vm.to_name(text)?
+}
+
+/// The names in the path of a constant.
+priv fn const_parts(mut vm: Vm, v: Val) -> Vec<u32> needs { Host } fails { Unwind } {
+    let whole = const_path_name(mut vm, v)?
+    let encoding = vm.symbols.encoding(whole)
+    let name = vm.symbols.name(whole).to_vec()
+    let parts: Vec<u32> = []
+    let from: u64 = 0
+    while from < name.len() {
+        let end = find_bytes(name, b"::", from) ?? name.len()
+        if end > from { parts.push(vm.symbols.intern_in(name.view_of()[from..end], encoding)) }
+        from = end + 2
+    }
+    parts
+}
+
+/// The symbol with something before or after its name.
+pub fn Vm.longer_name(mut vm: Vm, before: [u8], name: u32, after: [u8]) -> u32 {
+    let bytes = before.to_vec()
+    bytes.push_bytes(vm.symbols.name(name))
+    bytes.push_bytes(after)
+    vm.symbols.intern_in(bytes, vm.symbols.encoding(name))
+}
 
 /// Whether text could name a constant, as in `A::B`.
 priv fn is_constant_path(name: [u8]) -> bool {
@@ -621,12 +648,11 @@ priv fn is_constant_path(name: [u8]) -> bool {
 }
 
 priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { Host } fails { Unwind } {
-    let text = vm.symbols.text(const_path_name(mut vm, v)?)
+    let parts = const_parts(mut vm, v)?
     let on = class
     let result: Val = .Obj(class)
-    for part in text.split("::") {
-        if part.is_empty() { continue }
-        let name = const_name(mut vm, vm.sym(part))?
+    for part in parts {
+        let name = const_name(mut vm, .Sym(part))?
         if !(vm.heap.body(result) is .Class(_)) {
             let shown = std.text.from_utf8_lossy(vm.quick_inspect(result))
             fail vm.raise(Cls.TYPE_ERROR, "$shown does not refer to class/module")

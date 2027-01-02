@@ -107,7 +107,7 @@ class Thread
         @label = cut ? line[cut + 5, line.size - cut - 6] : nil
         # Put together from more than one name or not, as CRuby's encodings show.
         if @label
-          joined = @label.include?(" ") || @label.include?("#")
+          joined = @label != "singleton class" && (@label.include?(" ") || @label.include?("#") || @label.include?("."))
           @label = joined ? Primitive.shown(@label) : @label.ascii_only? ? @label.force_encoding("US-ASCII").freeze : @label.freeze
         end
         colon = place.rindex(":")
@@ -124,10 +124,11 @@ class Thread
         name = @label
         at = name.rindex(" in ")
         name = name[at + 4, name.size] if at
-        return name if name.start_with?("<")
-        at = name.index("#") || name.rindex(".")
-        return name if at.nil? && name.equal?(@label)
-        name = name[at + 1, name.size] if at
+        unless name.start_with?("<")
+          at = name.index("#") || name.rindex(".")
+          name = name[at + 1, name.size] if at
+        end
+        return name if name.equal?(@label)
         (name.ascii_only? ? name.force_encoding("US-ASCII") : name).freeze
       end
 
@@ -161,7 +162,7 @@ module Library__
   # `message (Class)`, with the class at the end of the first line.
   def self.decorate(message, type, highlight)
     name = type.to_s
-    if message.empty?
+    if message.empty? || !message.encoding.ascii_compatible?
       name = "unhandled exception" if type == RuntimeError
       return highlight ? "\e[1;4m#{name}\e[m" : name
     end
@@ -233,7 +234,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
         if file == NONE { return .Nil }
         let text = vm.files[file].clone()
         text.push_str(":$line")
-        return vm.new_bytes(text)
+        return vm.new_string(text, vm.file_encodings.get_cloned(file) ?? .Utf8)
     }
     if f is .MakeException {
         // `Class.exception` is `new`.
@@ -283,15 +284,17 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .Detailed => Val.bool(vm.heap.exceptions[x].backtrace is .Undef || !vm.heap.exceptions[x].trace.is_empty()),
         .Inspect => {
             let class = vm.class_name(vm.class_of(me))
-            let text = vm.bytes_of(vm.to_s(me)?)
-            if text.is_empty() { return vm.new_ascii(class) }
-            let out: Vec<u8> = b"#<"
-            out.push_bytes(class)
-            out.push_str(": ")
+            let text = vm.text_of(vm.to_s(me)?)
+            if text.bytes.is_empty() { return vm.new_ascii(class) }
+            let out = RString { bytes: b"#<", encoding: .Binary }
+            vm.append_text(mut out, RString { bytes: class, encoding: vm.class_encoding(vm.class_of(me)) })?
+            out.bytes.push_str(": ")
+            let _ = vm.join_paths(text, RString { bytes: b"\n", encoding: .Binary })?
             // A message with line breaks is shown as a string literal.
-            if text.contains('\n') { out.push_bytes(vm.inspect_string(RString.new(text))) } else { out.push_bytes(text) }
-            out.push('>')
-            vm.new_shown(out)
+            if text.bytes.contains('\n') { text = RString { bytes: vm.inspect_string(text), encoding: vm.shown } }
+            vm.append_text(mut out, text)?
+            out.bytes.push('>')
+            vm.new_string(out.bytes, out.encoding)
         },
         .Backtrace => vm.backtrace_of(me),
         .SetTrace => {
@@ -347,7 +350,7 @@ pub fn Vm.backtrace_of(mut vm: Vm, e: Val) -> Val {
     if !(vm.heap.exceptions[x].backtrace is .Undef) { return vm.heap.exceptions[x].backtrace }
     if vm.heap.exceptions[x].trace.is_empty() { return .Nil }
     let lines: Vec<Val> = []
-    for t in vm.heap.exceptions[x].trace.clone() { lines.push(vm.new_bytes(vm.trace_text(t))) }
+    for t in vm.heap.exceptions[x].trace.clone() { lines.push(vm.new_trace(t)) }
     let list = vm.new_array(lines)
     vm.heap.exceptions[x].backtrace = list
     list

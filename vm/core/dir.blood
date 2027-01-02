@@ -24,7 +24,7 @@ class Dir
 
   class << self
     def open(path, encoding: nil)
-      dir = new(path)
+      dir = new(path, encoding: encoding)
       return dir unless block_given?
       begin
         yield dir
@@ -36,7 +36,7 @@ class Dir
     def chdir(path = (missing = true; Primitive.dir_home(nil)))
       return Primitive.dir_enter(path) unless block_given?
       back = pwd
-      Primitive.dir_enter(path)
+      Primitive.dir_enter(path, true)
       begin
         yield(missing ? path : Primitive.to_path(path))
       ensure
@@ -47,32 +47,33 @@ class Dir
     def exist?(path) = File.directory?(path)
 
     def empty?(path)
-      File.directory?(path) && Primitive.dir_names(path).empty?
+      File.directory?(path) && Primitive.dir_names(path, nil).size == 2
     end
 
-    def children(path, encoding: nil) = Primitive.dir_names(path)
-    def entries(path, encoding: nil) = [".", ".."].concat(Primitive.dir_names(path))
+    def children(path, encoding: nil) = Primitive.dir_names(path, encoding).drop(2)
+    def entries(path, encoding: nil) = Primitive.dir_names(path, encoding)
 
     def each_child(path, encoding: nil, &block)
-      return to_enum(:each_child, path) unless block
-      children(path).each(&block)
+      return to_enum(:each_child, path, **(encoding ? { encoding: encoding } : {})) unless block
+      children(path, encoding: encoding).each(&block)
       nil
     end
 
     def foreach(path, encoding: nil, &block)
-      return to_enum(:foreach, path) unless block
-      entries(path).each(&block)
+      return to_enum(:foreach, path, **(encoding ? { encoding: encoding } : {})) unless block
+      entries(path, encoding: encoding).each(&block)
       nil
     end
 
     def [](*patterns, base: nil, sort: true)
-      patterns.flatten.flat_map { |pattern| Primitive.dir_glob(pattern, 0, base, sort) }
+      patterns = patterns.flatten if (one = patterns.size == 1 && String === patterns[0]) == false
+      patterns.flat_map { |pattern| Primitive.dir_glob(pattern, 0, base, sort, one) }
     end
 
     def glob(patterns, flags = 0, base: nil, sort: true, &block)
       raise ArgumentError, "expected true or false as sort: #{sort.inspect}" unless sort == true || sort == false
-      patterns = [patterns] unless Array === patterns
-      found = patterns.flat_map { |pattern| Primitive.dir_glob(pattern, flags, base, sort) }
+      patterns = [patterns] if (one = !(Array === patterns))
+      found = patterns.flat_map { |pattern| Primitive.dir_glob(pattern, flags, base, sort, one) }
       return found unless block
       found.each(&block)
       nil
@@ -86,7 +87,7 @@ class Dir
 
   def initialize(path, encoding: nil)
     @path = Primitive.to_path(path)
-    @names = [".", ".."].concat(Primitive.dir_names(path))
+    @names = Primitive.dir_names(path, encoding)
     @at = 0
   end
 
@@ -108,6 +109,7 @@ class Dir
 
   def each
     return to_enum(:each) unless block_given?
+    rewind
     while (name = read)
       yield name
     end
@@ -159,10 +161,10 @@ pub fn DirFn.run(f: DirFn, mut vm: Vm, args: Args) -> Val needs { Host } fails {
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
     match f {
-        .Pwd => vm.new_bytes(vm.current_directory()?),
+        .Pwd => vm.new_path(vm.current_directory()?, vm.file_system_encoding()),
         .Enter => {
             let path = vm.to_path(me)?
-            Host.path_op(.Enter, path, [], 0) catch { e => fail vm.path_error(e, "chdir_path", path) }
+            Host.path_op(.Enter, path, [], 0) catch { e => fail vm.path_error(e, if first is .True { "dir_chdir0" } else { "chdir_path" }, path) }
             .Int(0)
         },
         .Make => {
@@ -179,25 +181,32 @@ pub fn DirFn.run(f: DirFn, mut vm: Vm, args: Args) -> Val needs { Host } fails {
         .Names => {
             let path = vm.to_path(me)?
             let names = Host.directory_entries(path) catch { e => fail vm.path_error(e, "dir_initialize", path) }
-            let out: Vec<Val> = []
-            for n in names { out.push(vm.new_bytes(n.clone())) }
+            let encoding = if first is .Nil { vm.external } else { vm.to_encoding(first)? }
+            let out: Vec<Val> = [vm.new_outside(b".", encoding), vm.new_outside(b"..", encoding)]
+            for n in names { out.push(vm.new_outside(composed_name(n), encoding)) }
             vm.new_array(out)
         },
         .Glob => {
-            let pattern = vm.to_path(me)?
             let base_arg = vm.arg(args, 1)
-            let base: Vec<u8> = if base_arg is .Nil { [] } else { vm.to_path(base_arg)? }
+            let base = if base_arg is .Nil { RString.new([]) } else { vm.path_text(base_arg)? }
+            // A single string is not treated as the path that it could be.
+            let given = if vm.arg(args, 3).truthy() && vm.heap.body(me) is .String(_) { vm.text_of(me) } else { vm.path_text(me)? }
+            if find_bytes(given.bytes, b"\0", 0) is .Some(_) && given.encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "nul-separated glob pattern is deprecated") }
+            let _ = vm.join_paths(given, RString { bytes: b"/", encoding: .UsAscii })?
+            if vm.heap.body(base_arg) is .String(_) { let _ = vm.join_paths(given, base)? }
+            let encoding = vm.internal ?? if given.encoding is .UsAscii { vm.file_system_encoding() } else { given.encoding }
+            let pattern = system_path(given)
             let flags = if first is .Int(n) { n } else { 0 }
             let sorted = vm.arg(args, 2).truthy()
             let out: Vec<Val> = []
             for p in expand_braces(pattern, flags) {
                 let found: Vec<Vec<u8>> = []
-                glob(p, base, flags, sorted, mut found)
-                for name in found { out.push(vm.new_bytes(name.clone())) }
+                glob(p, system_path(base), flags, sorted, mut found)
+                for name in found { out.push(vm.new_path(name.clone(), encoding)) }
             }
             vm.new_array(out)
         },
-        .Home => vm.new_bytes(vm.home_directory()?),
+        .Home => vm.new_string(vm.home_directory()?, vm.external),
     }
 }
 

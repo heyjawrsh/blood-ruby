@@ -30,7 +30,7 @@ pub fn Vm.set_up_globals(mut vm: Vm, options: Options) needs { Host } {
     vm.globals.insert(vm.symbols.intern("$$VERBOSE"), vm.verbose)
     vm.globals.insert(vm.symbols.intern("$$DEBUG"), .False)
     for name in ["$$,", "$$;", "$$\\"] { vm.globals.insert(vm.symbols.intern(name), .Nil) }
-    let newline = vm.new_str("\n")
+    let newline = vm.new_ascii(b"\n")
     vm.heap.freeze(newline)
     vm.globals.insert(vm.symbols.intern("$$/"), newline)
     if options.record_end is .Some(end) {
@@ -45,11 +45,11 @@ pub fn Vm.set_up_globals(mut vm: Vm, options: Options) needs { Host } {
         let end = vm.globals.get_cloned(vm.symbols.intern("$$/")) ?? .Nil
         vm.globals.insert(vm.symbols.intern("$$\\"), end)
     }
-    let program = vm.new_bytes(options.program_name.clone())
+    let program = vm.new_locale(options.program_name.clone())
     vm.globals.insert(Id.PROGRAM_NAME, program)
     let path: Vec<Val> = []
     for dir in options.load_path {
-        match try vm.current_directory() { .Ok(here) => path.push(vm.new_bytes(path_expand(dir, here))), .Err(_) => {} }
+        match try vm.current_directory() { .Ok(here) => path.push(vm.new_locale(path_expand(dir, here))), .Err(_) => {} }
     }
     let load_path = vm.new_array(path)
     vm.globals.insert(vm.symbols.intern("$$:"), load_path)
@@ -59,7 +59,7 @@ pub fn Vm.set_up_globals(mut vm: Vm, options: Options) needs { Host } {
     vm.globals.insert(vm.symbols.intern("$$-l"), Val.bool(options.chomp))
     vm.globals.insert(vm.symbols.intern("$$-p"), Val.bool(options.prints))
     for (name, value) in options.globals {
-        let v = if value is .Some(text) { vm.new_bytes(text.clone()) } else { Val.True }
+        let v = if value is .Some(text) { vm.new_locale(text.clone()) } else { Val.True }
         vm.globals.insert(vm.symbols.intern(name), v)
     }
 }
