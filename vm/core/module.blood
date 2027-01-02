@@ -7,7 +7,7 @@ pub enum ModuleFn {
     PrependFeatures, ExtendObject, Hook, IncludedModules, IsIncluded, AttrReader, AttrWriter, AttrAccessor, DefineMethod, AliasMethod
     RemoveMethod, UndefMethod, InstanceMethods, PublicInstanceMethods, PrivateInstanceMethods, ProtectedInstanceMethods, UndefinedInstanceMethods, InstanceMethod, IsDefined, IsPublic
     IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
-    Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, DeprecateConstant, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
+    Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, DeprecateConstant, CopyMethods, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
     ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants, PublicInstanceMethod, RemoveCvar, SetTemporaryName, IsSingletonClass, ConstPlace, Ruby2Keywords, ConstantsHere
 }
 
@@ -87,6 +87,8 @@ pub fn ModuleFn.define(mut vm: Vm) {
     vm.def(m, "hash", .Module(.Hash), 0, 0)
     vm.def(m, "descendants", .Module(.Descendants), 0, 0)
     vm.def_single(m, "new", .Module(.New), 0, 0)
+    // Gives a class or module the methods of another one as its own, private ones if asked.
+    vm.def_primitive("copy_methods", .Module(.CopyMethods))
     vm.def_single(m, "nesting", .Module(.Nesting), 0, 0)
     let main = vm.singleton_class(vm.main)
     vm.def_private(main, "include", .Module(.MainInclude), 1, NONE)
@@ -320,6 +322,19 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Protected => set_visibility(mut vm, class, args, .Protected)?,
         .MainPublic => set_visibility(mut vm, Cls.OBJECT, args, .Public)?,
         .MainPrivate => set_visibility(mut vm, Cls.OBJECT, args, .Private)?,
+        .CopyMethods => {
+            let to = if first is .Obj(id) { id } else { class }
+            let names: Vec<u32> = []
+            for name in vm.list_items(vm.arg(args, 1)) { if name is .Sym(n) { names.push(n) } }
+            for name in names {
+                let .Some(number) = vm.heap.classes[at].methods.get_cloned(name) else { continue }
+                let method = vm.methods[number]
+                method.owner = to
+                if vm.arg(args, 2).truthy() { method.visibility = .Private }
+                let _ = vm.add_method(to, name, method)
+            }
+            .Nil
+        },
         .ModuleFunction => {
             if !(vm.heap.classes[at].kind is .Module) {
                 fail vm.raise(Cls.TYPE_ERROR, "module_function must be called for modules")

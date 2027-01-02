@@ -41,6 +41,8 @@ pub fn SymbolFn.define(mut vm: Vm) {
 
 pub const SYMBOL_RUBY: str = r##"
 class Symbol
+  include Comparable
+
   def self.all_symbols
     Primitive.symbol_all_symbols(self)
   end

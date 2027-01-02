@@ -16,15 +16,15 @@ pub fn ProcessFn.define(mut vm: Vm) {
     vm.function("abort", .Process(.Abort), 0, 1)
     vm.function("at_exit", .Process(.AtExit), 0, 0)
     let p = Cls.PROCESS
-    vm.def_function(p, "exit", .Process(.Exit), 0, 1)
-    vm.def_function(p, "exit!", .Process(.ExitNow), 0, 1)
-    vm.def_function(p, "abort", .Process(.Abort), 0, 1)
+    vm.def_single(p, "exit", .Process(.Exit), 0, 1)
+    vm.def_single(p, "exit!", .Process(.ExitNow), 0, 1)
+    vm.def_single(p, "abort", .Process(.Abort), 0, 1)
     vm.def_function(p, "kill", .Process(.Kill), 2, NONE)
     let ids: [(str, IdKind); 6] = [
         ("pid", .Process), ("ppid", .Parent), ("uid", .User), ("euid", .EffectiveUser), ("gid", .Group), ("egid", .EffectiveGroup),
     ]
     for (name, kind) in ids { vm.def_function(p, name, .Process(.ProcessId(kind)), 0, 0) }
-    vm.def_function(p, "last_status", .Process(.LastStatus), 0, 0)
+    vm.def_single(p, "last_status", .Process(.LastStatus), 0, 0)
     // The nanoseconds for `sleep`, `nil` for ever.
     vm.def_primitive("sleep_time", .Process(.Sleep))
     vm.def_primitive("process_fork", .Process(.Fork))
@@ -327,8 +327,9 @@ module Process
         value.to_io.fileno
       end
     end
-    private :__words, :__number
+    private :__words, :__number, :__start, :__exec, :__redirect
   end
+  Primitive.copy_methods(singleton_class, self, singleton_class.instance_methods(false) - %i[abort exit exit! exec fork spawn last_status], true)
 end
 
 module Kernel
@@ -358,14 +359,14 @@ module Kernel
     raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if command.empty?
     words, name = Process.__send__(:__words, command)
     Primitive.process_flush(nil)
-    Process.__redirect(options)
-    Process.__exec(words, name, environment, options)
+    Process.__send__(:__redirect, options)
+    Process.__send__(:__exec, words, name, environment, options)
   end
 
-  def spawn(*command, **options) = Process.__start(command, options)
+  def spawn(*command, **options) = Process.__send__(:__start, command, options)
 
   def system(*command, exception: false, **options)
-    pid = Process.__start(command, options)
+    pid = Process.__send__(:__start, command, options)
     Process.wait(pid)
     return true if $?.success?
     raise "Command failed with exit #{$?.exitstatus}: #{command.find { |word| String === word }}" if exception
@@ -377,7 +378,7 @@ module Kernel
 
   def `(command)
     read, write = IO.pipe
-    pid = Process.__start([Primitive.to_string(command)], { out: write.fileno })
+    pid = Process.__send__(:__start, [Primitive.to_string(command)], { out: write.fileno })
     write.close
     text = read.read
     read.close
@@ -411,7 +412,7 @@ class IO
       Primitive.process_flush(nil)
       pid = Primitive.process_fork(nil)
       if pid == 0
-        Process.__redirect(options)
+        Process.__send__(:__redirect, options)
         [from_child, to_child].each { |ends| ends&.each { |fd| Primitive.process_close(fd) } }
         return nil unless block_given?
         begin
@@ -423,7 +424,7 @@ class IO
     else
       words = Array === command ? command : [command]
       words = [environment, *words] if environment
-      pid = Process.__start(words, options)
+      pid = Process.__send__(:__start, words, options)
     end
     Primitive.process_close(to_child[0]) if writes
     Primitive.process_close(from_child[1]) if reads

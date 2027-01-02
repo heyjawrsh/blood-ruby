@@ -10,3 +10,11 @@ test "a deprecated constant gives a warning" {
         ])?
     }
 }
+
+test "native functions show in the lists of methods" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p Math.singleton_methods(false).sort.first(4), Math.private_instance_methods(false).include?(:sqrt), Integer.singleton_methods(false).sort, Math.method(:sqrt), Math.respond_to?(:sqrt), FileTest.singleton_methods(false).size, FileTest.private_instance_methods(false).include?(:exist?), File.singleton_methods(false).include?(:exist?), File.method(:exist?).owner, Process.singleton_methods.grep(/\\A__/), Process.private_instance_methods(false).include?(:exit), Marshal.singleton_methods.sort, Comparable.singleton_methods", "[:acos, :acosh, :asin, :asinh]\ntrue\n[:sqrt, :try_convert]\n#<Method: Math.sqrt(_)>\ntrue\n26\ntrue\ntrue\n#<Class:File>\n[]\nfalse\n[:dump, :load, :restore]\n[]\n"),
+        ])?
+    }
+}

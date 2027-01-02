@@ -201,7 +201,7 @@ class File
       a && b ? a.dev == b.dev && a.ino == b.ino : false
     end
   end
-  extend Questions__
+  Primitive.copy_methods(Questions__, singleton_class, Questions__.instance_methods(false), false)
 
   class << self
     def stat(path) = Primitive.file_stat(path, "rb_file_s_stat")
@@ -240,7 +240,8 @@ class IO
 end
 
 module FileTest
-  extend File::Questions__
+  Primitive.copy_methods(File::Questions__, singleton_class, File::Questions__.instance_methods(false), false)
+  Primitive.copy_methods(File::Questions__, self, File::Questions__.instance_methods(false), true)
 end
 
 class File
