@@ -261,17 +261,9 @@ pub fn Vm.set_binary(mut vm: Vm, f: u32) {
 pub fn Vm.read_mark(mut vm: Vm, f: u32) -> Option<ruby.text.Encoding> needs { Host } fails { Unwind } {
     if !vm.heap.files[f].reads { return .None }
     while vm.input_ready(f) < 4 && vm.fill_file(f)? {}
-    let found: Option<(ruby.text.Encoding, u64)> = .None
-    let start = vm.heap.files[f].input.view_of()[vm.heap.files[f].at..]
-    let marks: Vec<(Vec<u8>, ruby.text.Encoding)> = [
-        (b"\xef\xbb\xbf", .Utf8), (b"\xff\xfe\0\0", .Utf32le), (b"\0\0\xfe\xff", .Utf32be), (b"\xfe\xff", .Utf16be), (b"\xff\xfe", .Utf16le),
-    ]
-    for (mark, encoding) in marks { if found is .None && std.bytes.starts_with(start, mark) { found = .Some((encoding, mark.len())) } }
-    if found is .Some((encoding, size)) {
-        vm.heap.files[f].at += size
-        return .Some(encoding)
-    }
-    .None
+    let .Some((encoding, size)) = ruby.text.byte_order_mark(vm.heap.files[f].input.view_of()[vm.heap.files[f].at..]) else { return .None }
+    vm.heap.files[f].at += size
+    .Some(encoding)
 }
 
 /// Takes the encoding of a file from its mark, if it has one.

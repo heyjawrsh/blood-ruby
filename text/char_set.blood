@@ -142,10 +142,23 @@ pub fn squeeze_chars(bytes: [u8], encoding: Encoding, set: Option<CharSet>, byte
     if out.len() == bytes.len() { .None } else { .Some(out) }
 }
 
-/// `String#tr` and `#tr_s`: the new text and its encoding, or `.None` when nothing changes. `to` is not empty.
-pub fn translate(bytes: [u8], encoding: Encoding, from: [u8], from_encoding: Encoding, to: [u8], to_encoding: Encoding, squeeze: bool) -> Option<(Vec<u8>, Encoding)>
-    fails { ruby.num.RubyError }
-{
+/// What `String#tr` puts for which characters.
+pub struct Translation {
+    /// The encodings of the text and of the result.
+    own: Encoding
+    result: Encoding
+    negated: bool
+    /// Text and result are read byte by byte.
+    bytewise: bool
+    /// By number, what takes the place of the character; `KEEP` for itself.
+    low: Vec<u32>
+    high: Map<u32, u32>
+    /// What takes the place of all others when the selection is negated.
+    last: u32
+}
+
+/// Reads the arguments of `String#tr` for a text. `to` is not empty.
+pub fn Translation.new(bytes: [u8], encoding: Encoding, from: [u8], from_encoding: Encoding, to: [u8], to_encoding: Encoding) -> Translation fails { ruby.num.RubyError } {
     let bytewise = reads_bytes(bytes, encoding)
     let own = join_encoding(bytes, encoding, from, from_encoding)?
     let result = join_encoding(bytes, encoding, to, to_encoding)?
@@ -153,7 +166,6 @@ pub fn translate(bytes: [u8], encoding: Encoding, from: [u8], from_encoding: Enc
     let source = Selector { text: from.to_vec(), encoding: result }
     let target = Selector { text: to.to_vec(), encoding: result }
     let negated = source.negated()
-    // By number, what takes the place of the character; `KEEP` for itself.
     let low: Vec<u32> = Vec.filled(256, KEEP)
     let high: Map<u32, u32> = Map.new()
     let last: u32 = 0
@@ -172,6 +184,12 @@ pub fn translate(bytes: [u8], encoding: Encoding, from: [u8], from_encoding: Enc
             } else { high.insert(c, r) }
         }
     }
+    Translation { own, result, negated, bytewise, low: move low, high: move high, last }
+}
+
+/// `String#tr`, and `#tr_s` with `squeeze`: the new text and its encoding, or `.None` when nothing changes.
+pub fn Translation.apply(t: Translation, bytes: [u8], squeeze: bool) -> Option<(Vec<u8>, Encoding)> fails { ruby.num.RubyError } {
+    let Translation { own, result, negated, bytewise, low, high, last } = t
     let changed = false
     if !squeeze && (result.max_length() == 1 || (bytewise && high.is_empty())) {
         let out = bytes.to_vec()

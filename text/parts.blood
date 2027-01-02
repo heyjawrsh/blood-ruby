@@ -10,7 +10,14 @@ pub fn previous_char(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> Op
 /// `at` if a character begins there, and otherwise where the one around it ends.
 pub fn char_head_after(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> u64 {
     let head = char_head(bytes, start, at, encoding)
-    if head < at { head + char_width(bytes, head, encoding) } else { head }
+    if head >= at { return head }
+    // Onigmo's `enclen`.
+    if encoding.min_length() == encoding.max_length() { return head + encoding.min_length() }
+    match char_length(bytes, head, encoding) {
+        .Whole(n) => head + n,
+        .Missing(_) => bytes.len(),
+        .Invalid => head + 1,
+    }
 }
 
 /// Whether a character begins at byte `at`, or the text ends there.

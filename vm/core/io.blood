@@ -5,7 +5,7 @@ namespace ruby.vm
 pub enum IoFn {
     Initialize, FileInitialize, Copied, Sysopen, Pipe, Select, Write, Print, Puts, Append, Syswrite, Read, Readpartial, ReadNonblock, WriteNonblock, Pread, Pwrite
     Gets, Readline, Line, Getc, Readchar, Getbyte, Readbyte, Ungetc, Ungetbyte, IsEof, Close, CloseRead, CloseWrite, IsClosed, Flush, Fsync, Fileno, IsTty, Sync, SetSync, Tell
-    Seek, Rewind, Lineno, SetLineno, Binmode, IsBinmode, External, Internal, SetEncoding, PipeEncoding, ByMark, Info, Reopen, Pid, Inspect, ToIo, Autoclose, SetAutoclose, OnExec, SetOnExec, Path
+    Seek, SysSeek, Rewind, Lineno, SetLineno, Binmode, IsBinmode, External, Internal, SetEncoding, PipeEncoding, ByMark, Info, Reopen, Pid, Inspect, ToIo, Autoclose, SetAutoclose, OnExec, SetOnExec, Path
     Fcntl, Wait, SetChild
 }
 
@@ -58,7 +58,7 @@ pub fn IoFn.define(mut vm: Vm) {
     vm.def(c, "tell", .Io(.Tell), 0, 0)
     vm.def(c, "pos=", .Io(.Seek), 1, 1)
     vm.def(c, "seek", .Io(.Seek), 1, 2)
-    vm.def(c, "sysseek", .Io(.Seek), 1, 2)
+    vm.def(c, "sysseek", .Io(.SysSeek), 1, 2)
     vm.def(c, "rewind", .Io(.Rewind), 0, 0)
     vm.def(c, "lineno", .Io(.Lineno), 0, 0)
     vm.def(c, "lineno=", .Io(.SetLineno), 1, 1)
@@ -602,8 +602,9 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.file_error(e, at) }
             .Int(pos - vm.input_ready(at).to_i64())
         },
-        .Seek => {
+        .Seek | .SysSeek => {
             let at = vm.open_file(me)?
+            if f is .SysSeek && vm.input_ready(at) > 0 { fail vm.raise(Cls.IO_ERROR, "sysseek for buffered IO") }
             let how = vm.arg(args, 1)
             let from: i32 = if how is .Sym(s) {
                 match vm.symbols.text(s) {
@@ -620,8 +621,9 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             vm.flush_file(at)?
             vm.drop_input(at)
             let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.file_error(e, at) }
+            if f is .SysSeek { return .Int(pos) }
             if pos == 0 && vm.heap.files[at].marked { let _ = vm.set_encoding_by_mark(at)? }
-            // `pos=` and `sysseek` give the position.
+            // `pos=` gives the position.
             .Int(if args.count == 1 || from != 0 { if args.count == 2 && !(how is .Nil) { 0 } else { pos } } else { 0 })
         },
         .Rewind => {

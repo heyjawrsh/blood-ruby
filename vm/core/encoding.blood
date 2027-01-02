@@ -4,7 +4,7 @@ namespace ruby.vm
 @derive(Copy)
 pub enum EncodingFn {
     Name, Inspect, Names, IsDummy, IsAsciiCompatible, Dump, List, NameList, Aliases, Find, Compatible, External, SetExternal, Internal, SetInternal,
-    LocaleCharmap, Load
+    LocaleCharmap, Load, Convert
 }
 
 /// Names that stand for an encoding the program runs with.
@@ -30,6 +30,7 @@ pub fn EncodingFn.define(mut vm: Vm) {
     vm.def_single(c, "default_internal=", .Encoding(.SetInternal), 1, 1)
     vm.def_single(c, "locale_charmap", .Encoding(.LocaleCharmap), 0, 0)
     vm.def_single(c, "_load", .Encoding(.Load), 1, 1)
+    vm.def_primitive("to_encoding", .Encoding(.Convert))
     let number = vm.symbols.intern("number")
     for i in 0..ruby.text.Encoding.COUNT {
         let e = vm.heap.new_object(c)
@@ -102,21 +103,13 @@ pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host
             for name in AMBIENT_NAMES { if vm.ambient_encoding(name) is .Some(e) { add_alias(mut vm, out, name, e.name())? } }
             out
         },
+        .Convert => {
+            let e = vm.to_encoding(vm.recv(args))?
+            vm.encoding_val(e)
+        },
         .Find => {
             if vm.encoding_of(other) is .Some(_) { return other }
-            let name = vm.to_str(other)?
-            let found = vm.find_encoding(name) catch {
-                u => {
-                    // The error shows what was given, and not the string it gave.
-                    if !name.same(other) && u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.class_of(e) == Cls.ARGUMENT_ERROR {
-                        vm.root(e)
-                        let text = std.bytes.of_str("unknown encoding name - ")
-                        text.push_bytes(vm.bytes_of(vm.to_s(other)?))
-                        vm.heap.exceptions[x].message = vm.new_shown(text)
-                    }
-                    fail u
-                },
-            }
+            let found = vm.encoding_by_name(other)?
             if found is .Some(e) { vm.encoding_val(e) } else { .Nil }
         },
         .Compatible => if compatible(mut vm, other, vm.arg(args, 1)) is .Some(e) { vm.encoding_val(e) } else { .Nil },
@@ -195,8 +188,23 @@ pub fn Vm.to_encoding(mut vm: Vm, v: Val) -> ruby.text.Encoding needs { Host } f
         vm.use_encoding(e)
         return e
     }
+    vm.encoding_by_name(v)? ?? .Binary
+}
+
+/// The same by a name. The error shows what was given, and not the string it gave.
+priv fn Vm.encoding_by_name(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> needs { Host } fails { Unwind } {
     let name = vm.to_str(v)?
-    vm.find_encoding(name)? ?? .Binary
+    vm.find_encoding(name) catch {
+        u => {
+            if !name.same(v) && u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.class_of(e) == Cls.ARGUMENT_ERROR {
+                vm.root(e)
+                let text = std.bytes.of_str("unknown encoding name - ")
+                text.push_bytes(vm.bytes_of(vm.to_s(v)?))
+                vm.heap.exceptions[x].message = vm.new_shown(text)
+            }
+            fail u
+        },
+    }
 }
 
 /// The encoding with the name in a string, `.None` for `internal` when that is not set.

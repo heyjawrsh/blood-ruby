@@ -93,6 +93,16 @@ pub fn is_ascii(bytes: [u8]) -> bool {
 @inline
 pub fn is_ascii_text(bytes: [u8], encoding: Encoding) -> bool { encoding.is_ascii_compatible() && is_ascii(bytes) }
 
+/// The encoding that a mark at the start of a text tells, and the length of the mark.
+pub fn byte_order_mark(text: [u8]) -> Option<(Encoding, u64)> {
+    if std.bytes.starts_with(text, b"\xef\xbb\xbf") { return .Some((.Utf8, 3)) }
+    if std.bytes.starts_with(text, b"\xfe\xff") { return .Some((.Utf16be, 2)) }
+    if std.bytes.starts_with(text, b"\xff\xfe\0\0") { return .Some((.Utf32le, 4)) }
+    if std.bytes.starts_with(text, b"\xff\xfe") { return .Some((.Utf16le, 2)) }
+    if std.bytes.starts_with(text, b"\0\0\xfe\xff") { return .Some((.Utf32be, 4)) }
+    .None
+}
+
 /// What is at `at`. At the end that is a character with a byte missing.
 pub fn char_length(bytes: [u8], at: u64, encoding: Encoding) -> CharLength {
     if at >= bytes.len() { return .Missing(1) }

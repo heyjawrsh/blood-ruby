@@ -403,7 +403,7 @@ pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host
     if f is .Putc {
         let text = if vm.heap.body(first) is .String(s) {
             let bytes = vm.heap.strings[s].bytes.clone()
-            let len = if bytes.is_empty() { 0 } else if vm.heap.strings[s].encoding is .Utf8 { std.num.max(1, utf8_len(bytes, 0)) } else { 1 }
+            let len = if bytes.is_empty() { 0 } else { vm.heap.strings[s].char_len(0) }
             vm.heap.new_string(Cls.STRING, RString { bytes: bytes.view_of()[0..len].to_vec(), encoding: vm.heap.strings[s].encoding })
         } else { vm.heap.new_string(Cls.STRING, RString { bytes: [(vm.to_i64(first)? & 255).to_u8()], encoding: .Binary }) }
         vm.root(text)
@@ -444,7 +444,7 @@ pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host
                 vm.heap.arrays[a].set(1, .Int((pos + len).to_i64()))
                 return .Int(point.to_i64())
             }
-            let len = if f is .Getbyte || !(encoding is .Utf8) { 1u64 } else { sio_char_len(bytes, pos) }
+            let len = if f is .Getbyte { 1u64 } else { sio_char_len(bytes, pos, encoding) }
             vm.heap.arrays[a].set(1, .Int((pos + len).to_i64()))
             if f is .Getbyte { .Int(bytes[pos].to_i64()) } else { sio_output(mut vm, bytes.view_of()[pos..pos + len].to_vec(), encoding, .Nil, true) }
         },
@@ -457,7 +457,7 @@ pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host
                 if sio_access(mut vm, me, a) & 3 == 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
                 if args.count < 1 || args.count > 2 { fail vm.wrong_arguments(args.count, 1, 2) }
             }
-            let selected: Option<ruby.text.Encoding> = if f is .Binmode { .Some(.Binary) } else if first is .Nil { .Some(.Utf8) } else if vm.encoding_of(first) is .Some(e) { .Some(e) } else {
+            let selected: Option<ruby.text.Encoding> = if f is .Binmode { .Some(.Binary) } else if first is .Nil { .Some(vm.external) } else if vm.encoding_of(first) is .Some(e) { .Some(e) } else {
                 let bytes = vm.bytes_of(vm.to_str(first)?)
                 let end = find_bytes(bytes, b":", 0) ?? bytes.len()
                 ruby.text.Encoding.named(bytes.view_of()[0..end])
@@ -573,7 +573,15 @@ priv fn sio_write(mut vm: Vm, me: Val, value: Val) -> i64 needs { Host } fails {
     let a = sio_check(mut vm, me, 2, true)?
     let string = sio_string(vm, a)
     let .String(s) = vm.heap.body(string) else { return 0 }
-    let bytes = vm.bytes_of(text)
+    let external = sio_encoding(mut vm, a)
+    let given = vm.text_of(text)
+    let incoming = given.encoding
+    if external != incoming && !(external is .Binary | .UsAscii) {
+        if sio_converted(given, external) is .Some(bytes) { given = RString { bytes, encoding: external } } else if !(incoming is .Binary | .UsAscii) {
+            fail vm.raise(Cls.COMPATIBILITY_ERROR, "incompatible character encodings: ${external.label()} and ${incoming.label()}")
+        }
+    }
+    let bytes = given.bytes
     if bytes.is_empty() { return 0 }
     sio_modifiable(mut vm, a)?
     let out = vm.heap.strings[s].bytes.clone()
@@ -581,10 +589,8 @@ priv fn sio_write(mut vm: Vm, me: Val, value: Val) -> i64 needs { Host } fails {
     if sio_num(vm, a, 3) & 4 != 0 { vm.heap.arrays[a].set(1, .Int(pos.to_i64())) }
     if pos > RString.MAX_LEN || bytes.len() > RString.MAX_LEN - pos { fail vm.raise(Cls.ARGUMENT_ERROR, "string size too big") }
     let end = pos + bytes.len()
-    if pos == out.len() && vm.heap.body(text) is .String(t) {
-        let external = sio_encoding(mut vm, a)
-        let incoming = vm.heap.strings[t].encoding
-        let encoding = ruby.text.join_encoding(out, vm.heap.strings[s].encoding, bytes, if external is .Binary || incoming is .Binary { external } else { incoming }) catch { e => fail vm.ruby_error(e) }
+    if pos == out.len() {
+        let encoding = ruby.text.join_encoding(out, vm.heap.strings[s].encoding, bytes, if external is .Binary || incoming is .Binary { external } else { given.encoding }) catch { e => fail vm.ruby_error(e) }
         vm.heap.strings[s].encoding = encoding
     }
     if out.len() < end { out.resize_u8(end, 0) }
@@ -647,9 +653,11 @@ priv fn sio_line_args(mut vm: Vm, me: Val, given: [Val], options: Val) -> Val ne
     if vm.heap.body(separator) is .String(s) && !(sio_string(vm, a) is .Nil) {
         let encoding = sio_encoding(mut vm, a)
         let other = vm.heap.strings[s].encoding
-        if encoding != other && !ruby.text.is_ascii(vm.heap.strings[s].bytes) {
+        if encoding != other && (!ruby.text.is_ascii_text(vm.heap.strings[s].bytes, other) || (!vm.heap.strings[s].bytes.is_empty() && !encoding.is_ascii_compatible())) {
             if separator.same(vm.get_global(vm.symbols.intern("$$/"))) {
-                separator = vm.heap.new_string(Cls.STRING, RString { bytes: b"\n", encoding })
+                let newline: Vec<u8> = []
+                let _ = ruby.text.push_code(mut newline, '\n', encoding)
+                separator = vm.heap.new_string(Cls.STRING, RString { bytes: newline, encoding })
                 vm.root(separator)
             } else { fail vm.raise(Cls.ARGUMENT_ERROR, "encoding mismatch: ${encoding.name()} IO with ${other.name()} RS") }
         }
@@ -667,21 +675,13 @@ priv fn sio_line_args(mut vm: Vm, me: Val, given: [Val], options: Val) -> Val ne
     vm.new_array([separator, .Int(limit), Val.bool(respect && chomp.truthy_or(false))])
 }
 
-priv fn sio_char_len(bytes: [u8], pos: u64) -> u64 {
-    let valid = utf8_len(bytes, pos)
-    if valid > 0 { return valid }
-    let first = bytes[pos]
-    let expected: u64 = if first >= 0xc2 && first < 0xe0 { 2 } else if first >= 0xe0 && first < 0xf0 { 3 } else if first >= 0xf0 && first < 0xf5 { 4 } else { 1 }
-    if bytes.len() - pos < expected {
-        let tail = true
-        for i in pos + 1..bytes.len() { if bytes[i] & 0xc0 != 0x80 { tail = false } }
-        if bytes.len() - pos > 1 {
-            let second = bytes[pos + 1]
-            if (first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) || (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90) { tail = false }
-        }
-        if tail { return bytes.len() - pos }
+/// What `getc` takes: a character, what there is of one at the end, or a broken byte.
+priv fn sio_char_len(bytes: [u8], pos: u64, encoding: ruby.text.Encoding) -> u64 {
+    match ruby.text.char_length(bytes, pos, encoding) {
+        .Whole(n) => n,
+        .Missing(_) => bytes.len() - pos,
+        .Invalid => 1,
     }
-    1
 }
 
 priv fn sio_line(mut vm: Vm, me: Val, config: Val) -> Val fails { Unwind } {
@@ -706,7 +706,7 @@ priv fn sio_line(mut vm: Vm, me: Val, config: Val) -> Val fails { Unwind } {
     let end = bytes.len()
     if limit > 0 && limit.to_u64() < end - start {
         end = start + limit.to_u64()
-        if encoding is .Utf8 { end = sio_right_head(bytes, start, end) }
+        end = std.num.min(ruby.text.char_head_after(bytes, start, end, encoding), bytes.len())
     }
     let width: u64 = 0
     if !(separator is .Nil) {
@@ -715,10 +715,7 @@ priv fn sio_line(mut vm: Vm, me: Val, config: Val) -> Val fails { Unwind } {
         let found: Option<u64> = .None
         while from < end {
             let .Some(at) = find_bytes(bytes.view_of()[0..end], needle, from) else { break }
-            let boundary = at
-            if encoding is .Utf8 {
-                if needle.len() == 1 { boundary = sio_right_head(bytes, start, at) } else { while boundary > start && bytes[boundary] & 0xc0 == 0x80 { boundary -= 1 } }
-            }
+            let boundary = if needle.len() == 1 { ruby.text.char_head_after(bytes, start, at, encoding) } else { ruby.text.char_head(bytes, start, at, encoding) }
             if boundary == at { found = .Some(at); break }
             from = std.num.max(at + 1, boundary)
         }
@@ -735,6 +732,12 @@ priv fn sio_line(mut vm: Vm, me: Val, config: Val) -> Val fails { Unwind } {
     vm.heap.arrays[a].set(1, .Int(end.to_i64()))
     vm.heap.arrays[a].set(2, .Int(sio_num(vm, a, 2).wrapping_add(1)))
     out
+}
+
+/// Text in another encoding, `.None` when it has no such form: `rb_str_conv_enc`.
+priv fn sio_converted(text: RString, to: ruby.text.Encoding) -> Option<Vec<u8>> {
+    if text.encoding == to || (to.is_ascii_compatible() && ruby.text.is_ascii_text(text.bytes, text.encoding)) { return .Some(text.bytes.clone()) }
+    ruby.text.convert_all(text.bytes, text.encoding.name(), to.name())
 }
 
 priv fn sio_unget(mut vm: Vm, me: Val, value: Val, byte: bool) -> Val needs { Host } fails { Unwind } {
@@ -757,16 +760,13 @@ priv fn sio_unget(mut vm: Vm, me: Val, value: Val, byte: bool) -> Val needs { Ho
                     text.push((0x80u32 | ((code >> 6) & 63)).to_u8())
                     text.push((0x80u32 | (code & 63)).to_u8())
                 } else { let _ = text.push_scalar(code) }
-            } else {
-                if code > 255 {
-                    let hex: Vec<u8> = []
-                    hex.push_hex(code.to_u64(), 0, .Upper)
-                    fail vm.raise(Cls.RANGE_ERROR, "invalid codepoint 0x${std.text.from_utf8_lossy(hex)} in ${encoding.name()}")
-                }
-                text.push(code.to_u8())
-            }
+            } else if ruby.text.code_length(code, encoding) is .Bytes(size) { ruby.text.push_raw_code(mut text, code, size, encoding) } else { vm.push_char(mut text, code, encoding)? }
         }
-    } else { text = vm.bytes_of(vm.to_str(value)?) }
+    } else {
+        let given = vm.text_of(vm.to_str(value)?)
+        let own = if vm.heap.body(sio_string(vm, sio_check(mut vm, me, 1, true)?)) is .String(s) { vm.heap.strings[s].encoding } else { given.encoding }
+        text = if own is .Binary { given.bytes } else { sio_converted(given, own) ?? given.bytes }
+    }
     let a = sio_check(mut vm, me, 1, true)?
     sio_modifiable(mut vm, a)?
     let .String(s) = vm.heap.body(sio_string(vm, a)) else { return .Nil }
@@ -789,11 +789,12 @@ priv fn sio_unget(mut vm: Vm, me: Val, value: Val, byte: bool) -> Val needs { Ho
 priv fn sio_bom(mut vm: Vm, me: Val, a: u32) -> Val fails { Unwind } {
     let bytes = vm.bytes_of(sio_string(vm, a))
     vm.heap.arrays[a].set(4, .Nil)
-    if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") {
-        let encoding = vm.encoding_val(.Utf8)
+    if ruby.text.byte_order_mark(bytes) is .Some((found, size)) {
+        let encoding = vm.encoding_val(found)
+        vm.use_encoding(found)
         vm.heap.arrays[a].set(4, encoding)
-        vm.heap.arrays[a].set(1, .Int(3))
-        if sio_num(vm, a, 3) & 2 != 0 && vm.heap.body(sio_string(vm, a)) is .String(s) { vm.check_frozen(sio_string(vm, a))?; vm.heap.strings[s].encoding = .Utf8 }
+        vm.heap.arrays[a].set(1, .Int(size.to_i64()))
+        if sio_num(vm, a, 3) & 2 != 0 && vm.heap.body(sio_string(vm, a)) is .String(s) { vm.check_frozen(sio_string(vm, a))?; vm.heap.strings[s].encoding = found }
         return encoding
     }
     .Nil
@@ -825,14 +826,6 @@ priv fn sio_mode(mut vm: Vm, mut value: Val) -> OpenMode needs { Host } fails { 
     let mode = vm.open_mode(text)?
     if end < bytes.len() { mode.text.encoding = sio_mode_encoding(bytes.view_of()[end + 1..]) }
     mode
-}
-
-// Ruby's line limits adjust from the byte at the boundary, including malformed UTF-8.
-priv fn sio_right_head(bytes: [u8], start: u64, pos: u64) -> u64 {
-    if pos >= bytes.len() || pos <= start { return pos }
-    let head = pos
-    while head > start && bytes[head] & 0xc0 == 0x80 { head -= 1 }
-    if head < pos { head + sio_char_len(bytes, head) } else { pos }
 }
 
 // StringIO exposes IO's selected encoding, which is the internal name when present.

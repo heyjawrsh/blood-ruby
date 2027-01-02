@@ -42,6 +42,10 @@ ARGF.class.class_eval do
       @out = File.open(@name, "w", @io.stat.mode & 07777)
       $stdout = @out
     end
+    if IO === @io
+      @io.binmode if @binmode
+      @io.set_encoding(*@encodings, **@encoding_options) if @encodings
+    end
     true
   end
   private :__advance
@@ -121,17 +125,51 @@ ARGF.class.class_eval do
   end
   alias each each_line
 
-  def read(length = nil)
-    out = +""
-    while (length.nil? || out.bytesize < length) && __advance
-      part = @io.read(length && length - out.bytesize)
-      out << part if part
-      break if length && out.bytesize >= length
-      break if @io.equal?($stdin) && ARGV.empty?
-      __finish
+  def read(length = nil, buffer = nil)
+    buffer&.replace("")
+    while __advance
+      part = @io.read(length && length - (buffer ? buffer.bytesize : 0))
+      if buffer.nil?
+        buffer = part
+      elsif part
+        buffer << part
+      end
+      if part.nil? || length.nil?
+        break if @io.equal?($stdin) && ARGV.empty?
+        __finish
+      elsif buffer.bytesize >= length
+        break
+      end
     end
-    out
+    buffer
   end
+
+  def readpartial(length, buffer = nil) = __part(buffer, true) { @io.readpartial(length, *buffer) }
+
+  def read_nonblock(length, buffer = nil, exception: true)
+    __part(buffer, exception) { @io.read_nonblock(length, *buffer, exception: exception) }
+  end
+
+  # What the block reads from the file. At the end of one that is not the last, that is nothing.
+  def __part(buffer, exception)
+    part = nil
+    if __advance
+      begin
+        part = yield
+      rescue EOFError
+      end
+      return part if part
+      unless @io.equal?($stdin) && ARGV.empty?
+        __finish
+        return buffer || "".b unless ARGV.empty?
+      end
+      raise EOFError, "end of file reached" if exception
+    else
+      buffer&.clear
+      raise EOFError, "end of file reached"
+    end
+  end
+  private :__part
 
   def __take(name)
     while __advance
@@ -152,6 +190,16 @@ ARGF.class.class_eval do
     return to_enum(:each_char) unless block_given?
     while (char = getc)
       yield char
+    end
+    self
+  end
+
+  def each_codepoint(&block)
+    return to_enum(:each_codepoint) unless block
+    while __advance
+      @io.each_codepoint(&block)
+      break if @io.equal?($stdin) && ARGV.empty?
+      __finish
     end
     self
   end
@@ -196,18 +244,33 @@ ARGF.class.class_eval do
   end
   def seek(*args) = file.seek(*args)
   def rewind = file.rewind
-  def binmode = self
-  def binmode? = false
-  def external_encoding = Encoding.default_external
-  def internal_encoding = nil
 
-  def set_encoding(*encodings)
-    file.set_encoding(*encodings)
+  def binmode
+    @binmode = true
+    __advance
+    @io&.binmode
+    self
+  end
+
+  def binmode? = !!@binmode
+  def external_encoding = @io ? @io.external_encoding : Encoding.default_external
+  def internal_encoding = @io ? @io.internal_encoding : Encoding.default_external
+
+  # For the files after this one as well.
+  def set_encoding(*encodings, **options)
+    raise ArgumentError, "no stream to set encoding" unless __advance
+    @io.set_encoding(*encodings, **options)
+    first = encodings[0]
+    known = Encoding === first || (first && Encoding.find(first.to_str[/\A(?:bom\|)?([^:]*)/i, 1]) rescue nil)
+    @encodings = known ? [@io.external_encoding, @io.internal_encoding] : nil
+    @encoding_options = options
     self
   end
   def write(*parts) = $stdout.write(*parts)
   def print(*parts) = $stdout.print(*parts)
   def puts(*parts) = $stdout.puts(*parts)
+  def printf(*parts) = $stdout.printf(*parts)
+  def putc(char) = $stdout.putc(char)
 end
 
 module Kernel

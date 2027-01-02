@@ -8,7 +8,7 @@ pub enum StringFn {
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
     Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, Hex, Oct, Encoding, Tr
     IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
-    ForceEncoding, B, UpcaseSelf, DowncaseSelf, CapitalizeSelf, SwapcaseSelf, SuccSelf, Casecmp, CasecmpP, Dump, Rindex, Byteindex, Byterindex, Partition, Rpartition, MatchObject, MatchP, ScanMatches, ByteSlice, Setbyte, Codepoints, SliceSelf, DeleteSuffix, DeleteSuffixSelf, ReverseSelf, Chr, ChompSelf, ChopSelf, Freeze, TryConvert, TrSelf, TrS, TrSSelf, DeleteSelf, SqueezeSelf, StripSelf, LstripSelf, RstripSelf, BitNot, BitNotSelf, BitAnd, BitAndSelf, BitOr, BitOrSelf, BitXor, BitXorSelf, Sum, AppendBytes, Replacement, ScrubParts, ScrubReplacement, Put, BitInteger, ByteSplice, ReadRational, ReadComplex, Undump, Normalize, NormalizeSelf, IsNormalized, Graphemes
+    ForceEncoding, B, UpcaseSelf, DowncaseSelf, CapitalizeSelf, SwapcaseSelf, SuccSelf, Casecmp, CasecmpP, Dump, Rindex, Byteindex, Byterindex, Partition, Rpartition, MatchObject, MatchP, ScanMatches, ByteSlice, Setbyte, Codepoints, SliceSelf, DeleteSuffix, DeleteSuffixSelf, ReverseSelf, Chr, ChompSelf, ChopSelf, Freeze, TryConvert, TrSelf, TrS, TrSSelf, DeleteSelf, SqueezeSelf, StripSelf, LstripSelf, RstripSelf, BitNot, BitNotSelf, BitAnd, BitAndSelf, BitOr, BitOrSelf, BitXor, BitXorSelf, Sum, AppendBytes, Replacement, ScrubParts, ScrubReplacement, Put, Pattern, BitInteger, ByteSplice, ReadRational, ReadComplex, Undump, Normalize, NormalizeSelf, IsNormalized, Graphemes
 }
 
 pub fn StringFn.define(mut vm: Vm) {
@@ -133,6 +133,7 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def_primitive("string_replacement", .String(.Replacement))
     vm.def_primitive("string_scrub_parts", .String(.ScrubParts))
     vm.def_primitive("string_bit_integer", .String(.BitInteger))
+    vm.def_primitive("string_pattern", .String(.Pattern))
     vm.def_primitive("string_scrub_replacement", .String(.ScrubReplacement))
     vm.def_primitive("string_codepoints", .String(.Codepoints))
     vm.def(c, "tr", .String(.Tr), 1, 2)
@@ -183,6 +184,8 @@ class String
   end
 
   def initialize(source = (missing = true; nil), encoding: (no_encoding = true; nil), capacity: (no_capacity = true; nil))
+    encoding = Primitive.to_encoding(encoding) unless no_encoding
+    source = Primitive.to_string(source) unless missing
     Primitive.to_long(capacity) unless no_capacity
     if missing
       Primitive.string_initialize(self)
@@ -202,23 +205,23 @@ class String
   def split(separator = nil, limit = 0)
     parts = Primitive.string_split(self, separator, limit)
     return parts unless block_given?
-    original = dup
+    size = bytesize
     parts.each do |part|
       yield part
-      raise RuntimeError, 'string modified' if self != original
+      raise RuntimeError, 'string modified' if bytesize != size
     end
     self
   end
 
   def scan(pattern)
-    original = dup
+    size = bytesize
     matches = Primitive.string_scan(self, pattern)
     out = []
     matches.each do |found|
       $~ = found
       item = found.size == 1 ? found[0] : found.captures
       block_given? ? yield(item) : out << item
-      raise RuntimeError, 'string modified' if self != original
+      raise RuntimeError, 'string modified' if bytesize != size
     end
     $~ = matches[-1]
     block_given? ? self : out
@@ -241,6 +244,7 @@ class String
   end
 
   def bit_set?(target, lsb_first: true)
+    Primitive.to_long(target) if Range === target
     value = __bits(:get, target, nil, true, nil, lsb_first)
     value.nil? ? nil : value == 1
   end
@@ -345,15 +349,15 @@ class String
 
   def scrub(replacement = nil)
     raise ArgumentError, 'both of block and replacement given' if block_given? && replacement
-    replacement = Primitive.string_scrub_replacement(self, replacement) unless block_given? || ascii_only?
     return String.new(self) if valid_encoding? || encoding.dummy?
+    replacement = Primitive.string_scrub_replacement(self, replacement) unless block_given?
     original = dup
     out = byteslice(0, 0)
     Primitive.string_scrub_parts(self).each do |part|
       if part.valid_encoding?
         out << part
       else
-        value = block_given? ? yield(part) : replacement
+        value = block_given? ? Primitive.to_string(yield(part)) : replacement
         raise RuntimeError, 'string modified' if self != original
         out << Primitive.string_scrub_replacement(self, value)
       end
@@ -399,8 +403,12 @@ class String
     __substitute(pattern, replacement, !missing, true, false)
   end
 
-  def gsub!(pattern, replacement = (missing = true; nil))
+  def gsub!(*arguments)
     Primitive.check_frozen(self)
+    count = arguments.size
+    raise ArgumentError, "wrong number of arguments (given #{count}, expected 1..2)" if count == 0 || count > 2
+    pattern, replacement = arguments
+    missing = count == 1
     return to_enum(:gsub!, pattern) if missing && !block_given?
     return __substitute(pattern, replacement, !missing, true, true) { |x| yield x } if block_given?
     __substitute(pattern, replacement, !missing, true, true)
@@ -417,18 +425,20 @@ class String
         replacement = Primitive.to_string(replacement)
       end
     end
+    pattern = Primitive.string_pattern(self, pattern)
     Primitive.check_frozen(self) if destructive
-    original = dup
+    size = bytesize
     matches = global ? Primitive.string_gsub_matches(self, pattern) : Primitive.string_sub_matches(self, pattern)
     $~ = matches[-1]
     return destructive ? nil : String.new(self) if matches.empty?
     unless global
+      source = destructive ? self : dup
       found = $~
       value = supplied && !table ? Primitive.string_replacement(replacement, found) : (table ? replacement[found[0]] : yield(found[0])).to_s
-      raise RuntimeError, 'string modified' if destructive && self != original
+      raise RuntimeError, 'string modified' if destructive && bytesize != size
       $~ = found
       start = found.pre_match.bytesize
-      out = Primitive.string_put(original, value, start, start + found[0].bytesize)
+      out = Primitive.string_put(source, value, start, start + found[0].bytesize)
       return destructive ? replace(out) : out
     end
     out = byteslice(0, 0)
@@ -437,17 +447,16 @@ class String
       $~ = found
       start = found.pre_match.bytesize
       finish = start + found[0].bytesize
-      out << original.byteslice(offset, start - offset)
       if supplied && !table
-        out << Primitive.string_replacement(replacement, found)
+        value = Primitive.string_replacement(replacement, found)
       else
-        value = table ? replacement[found[0]] : yield(found[0])
-        raise RuntimeError, 'string modified' if self != original
-        out << value.to_s
+        value = (table ? replacement[found[0]] : yield(found[0])).to_s
+        raise RuntimeError, 'string modified' if bytesize != size
       end
+      out << byteslice(offset, start - offset) << value
       offset = finish
     end
-    out << original.byteslice(offset, original.bytesize - offset)
+    out << byteslice(offset, size - offset)
     $~ = matches[-1]
     destructive ? replace(out) : out
   end
@@ -490,14 +499,15 @@ class String
 
   def each_codepoint
     return to_enum(:each_codepoint) { size } unless block_given?
-    if encoding == Encoding::US_ASCII
+    if ascii_only? || encoding == Encoding::US_ASCII
       each_byte { |byte| yield byte }
       return self
     end
+    text = dup
     at = 0
-    while at < bytesize
+    while at < text.bytesize
       # No character is longer.
-      char = byteslice(at, 6)[0]
+      char = text.byteslice(at, 6)[0]
       yield char.ord
       at += char.bytesize
     end
@@ -619,7 +629,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     let code = vm.char_number(v)?
                     if added.encoding is .UsAscii | .Binary {
                         if code > 255 { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
-                        if added.encoding is .UsAscii && code >= 128 && ruby.text.is_ascii(vm.heap.strings[s].bytes) { added.encoding = .Binary }
+                        if added.encoding is .UsAscii && code >= 128 && (args.count > 1 || ruby.text.is_ascii(vm.heap.strings[s].bytes)) { added.encoding = .Binary }
                         added.bytes.push(code.to_u8())
                     } else { vm.push_char(mut added.bytes, code, added.encoding)? }
                 } else {
@@ -790,6 +800,10 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let bytes = vm.heap.strings[s].bytes.clone()
             if wide { bytes = vm.converted_text(bytes, encoding, .Utf8, ConvertOptions {})? }
             let through: ruby.text.Encoding = if wide { .Utf8 } else { encoding }
+            if encoding is .UsAscii {
+                if f is .NormalizeSelf { vm.check_frozen(me)? }
+                return if f is .IsNormalized { .True } else { me }
+            }
             if f is .IsNormalized {
                 return Val.bool(ruby.text.is_unicode_normalized(bytes, through, form) catch { e => fail normalize_error(mut vm, e) })
             }
@@ -863,7 +877,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .MatchObject | .MatchP | .ScanMatches | .Sub | .Gsub => {
             if f is .Sub | .Gsub | .ScanMatches && !vm.is_regexp(other) { return string_literal_matches(f, mut vm, me, s, other)? }
             let re = if vm.is_regexp(other) { other } else {
-                let pattern = vm.to_str(other)?
+                let pattern = string_pattern(mut vm, other)?
                 let .String(p) = vm.heap.body(pattern) else { return .Nil }
                 vm.new_regexp(vm.heap.strings[p].bytes.clone(), ruby.regex.Options {}, vm.heap.strings[p].encoding)?
             }
@@ -916,9 +930,9 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let value = vm.to_integer(vm.arg(args, 1))?
             let n = vm.heap.strings[s].bytes.len().to_i64()
             let original = at
+            vm.check_frozen(me)?
             if at < 0 { at += n }
             if at < 0 || at >= n { fail vm.raise(Cls.INDEX_ERROR, "index $original out of string") }
-            vm.check_frozen(me)?
             let byte = vm.int_of(value).modulo(ruby.num.Int.from_i64(256)) catch { e => fail vm.ruby_error(e) }
             vm.heap.strings[s].bytes[at.to_u64()] = (byte.to_i64() ?? 0).to_u8()
             vm.arg(args, 1)
@@ -1117,6 +1131,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 return me }
             vm.heap.new_string(Cls.STRING, RString { bytes, encoding: .Binary })
         },
+        .Pattern => if vm.is_regexp(other) { other } else { string_pattern(mut vm, other)? },
         .ScrubReplacement => {
             if other is .Nil {
                 let encoding = vm.heap.strings[s].encoding
@@ -1375,7 +1390,8 @@ priv fn string_cut_span(mut vm: Vm, me: Val, s: u32, args: Args) -> Option<(u64,
         vm.root(m)
         if m is .Nil { return .None }
         let group: Option<u64> = if args.count == 2 { if vm.arg(args, 1) is .Int(n) && n < 0 && n + vm.match_count(m).to_i64() <= 0 { .None } else { match_index(mut vm, m, vm.arg(args, 1))? } } else { .Some(0) }
-        return if group is .Some(g) { vm.match_group(m, g) } else { .None }
+        // A group that took no part is empty, and not nothing.
+        return if group is .Some(g) { .Some(vm.match_group(m, g) ?? (0, 0)) } else { .None }
     }
     if args.count == 1 && vm.heap.body(first) is .String(p) {
         if string_find(mut vm, s, first, 0, false)? is .Some(a) { return .Some((a, a + vm.heap.strings[p].bytes.len())) }
@@ -1474,8 +1490,9 @@ priv fn string_charset(f: StringFn, mut vm: Vm, me: Val, s: u32, args: Args) -> 
             let set = string_set(mut vm, s, Args { count: 1, keywords: false, ..args })?
             changed = string_delete(mut vm, s, set)?
         } else {
-            let text = vm.heap.strings[s]
-            let made = ruby.text.translate(text.bytes, text.encoding, from.bytes, from.encoding, to.bytes, to.encoding, f is .TrS | .TrSSelf) catch { e => fail vm.ruby_error(e) }
+            let table = ruby.text.Translation.new(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, from.bytes, from.encoding, to.bytes, to.encoding) catch { e => fail vm.ruby_error(e) }
+            if inplace { vm.check_frozen(me)? }
+            let made = table.apply(vm.heap.strings[s].bytes, f is .TrS | .TrSSelf) catch { e => fail vm.ruby_error(e) }
             if made is .Some((bytes, encoding)) { changed = .Some(RString { bytes, encoding }) }
         }
     } else {
@@ -1622,9 +1639,15 @@ priv fn string_replacement(mut vm: Vm, s: u32, m: Val) -> Val needs { Host } fai
     vm.heap.new_string(Cls.STRING, out)
 }
 
-priv fn string_literal_matches(f: StringFn, mut vm: Vm, me: Val, s: u32, given: Val) -> Val needs { Host } fails { Unwind } {
+/// A pattern that is no regexp, as a string.
+priv fn string_pattern(mut vm: Vm, given: Val) -> Val needs { Host } fails { Unwind } {
     let pattern = vm.string_or_undef(given)?
     if pattern is .Undef { vm.check_regexp(given)? }
+    pattern
+}
+
+priv fn string_literal_matches(f: StringFn, mut vm: Vm, me: Val, s: u32, given: Val) -> Val needs { Host } fails { Unwind } {
+    let pattern = string_pattern(mut vm, given)?
     let bytes = vm.bytes_of(pattern)
     if vm.heap.body(pattern) is .String(p) && !ruby.text.is_valid(bytes, vm.heap.strings[p].encoding) {
         let _ = vm.new_regexp(bytes, ruby.regex.Options {}, vm.heap.strings[p].encoding)?
@@ -1654,7 +1677,7 @@ priv fn string_literal_matches(f: StringFn, mut vm: Vm, me: Val, s: u32, given: 
 }
 
 priv fn string_splice_range(mut vm: Vm, string: Val, range: Val) -> (i64, i64) needs { Host } fails { Unwind } {
-    let .Range(r) = vm.heap.body(range) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.class_text(vm.class_of(range))} (expected Range)") }
+    let .Range(r) = vm.heap.body(range) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.type_text(range)} (expected Range)") }
     let bounds = vm.heap.ranges[r]
     let first = if bounds.first is .Nil { 0 } else { vm.to_i64(bounds.first)? }
     let last = if bounds.last is .Nil { std.i64.MAX } else { vm.to_i64(bounds.last)? }
