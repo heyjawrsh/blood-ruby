@@ -2172,4 +2172,3 @@ priv fn string_unpack_raise(mut vm: Vm, class: u32, message: str) -> Unwind {
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].message = vm.heap.new_string(Cls.STRING, RString { bytes: std.bytes.of_str(message), encoding: .Binary }) }
     u
 }
-
