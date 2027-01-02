@@ -22,7 +22,7 @@ Black-box checks for a Ruby 4.1 implementation. `BIN` is driven through argv, st
 | `basic` | basictest/test.rb | 895 | 100% |
 | `btest` | bootstraptest without Ractor and YJIT | 1293 | 95% |
 | `mspec-easy` | 22 language spec files | 299 | 100% |
-| `mspec-lang` | all language spec files | 2955 | 90% |
+| `mspec-lang` | all language spec files | 2955 | 95% |
 
 Any crash fails the rung: exit status 101, or a signal such as SEGV, BUS, ABRT or ILL, where the reference did not do the same.
 

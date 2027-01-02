@@ -14,7 +14,7 @@ SRC = File.realpath(ENV['GATE_REF'] || '/Users/jawrsh/Work/OSS/blood-ruby/.ref/r
 
 RUNGS = { # rung => share of cases that must pass
   'expr' => 1r, 'syntax' => 1r, 'ast' => 1r, 'lang' => 1r, 'basic' => 1r,
-  'btest' => 95/100r, 'mspec-easy' => 1r, 'mspec-lang' => 90/100r
+  'btest' => 95/100r, 'mspec-easy' => 1r, 'mspec-lang' => 95/100r
 }.freeze
 
 # Names --bin-env may not set: the gate sets these itself, and DYLD_* could load a library into BIN.
