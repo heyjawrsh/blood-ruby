@@ -15,6 +15,7 @@ require_relative 'lib/btest'
 require_relative 'lib/files'
 require_relative 'lib/basic'
 require_relative 'lib/mspec'
+require_relative 'lib/mspec_tree'
 require_relative 'lib/report'
 
 $stdout.sync = true
