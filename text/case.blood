@@ -228,7 +228,8 @@ priv fn case_step(c: u32, column: u64) -> i32 {
 
 priv fn push_step(mut out: Vec<u8>, c: u32, step: i32, encoding: Encoding) {
     if step < SEQUENCE_BASE {
-        let _ = push_code(mut out, (c.to_i32() + step).to_u32(), encoding)
+        let code = (c.to_i32() + step).to_u32()
+        if encoding is .Utf8 { push_code_point(mut out, code) } else { let _ = push_code(mut out, code, encoding) }
         return
     }
     let at = (step - SEQUENCE_BASE).to_u64()

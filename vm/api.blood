@@ -90,7 +90,10 @@ pub fn Vm.new_shown(mut vm: Vm, move bytes: Vec<u8>) -> Val {
 /// `Encoding::CompatibilityError` when the two do not go together.
 pub fn Vm.append(mut vm: Vm, mut out: RString, v: Val) fails { Unwind } {
     let .String(s) = vm.heap.body(v) else { return }
-    if out.encoding != vm.heap.strings[s].encoding { return vm.append_text(mut out, vm.heap.strings[s].clone())? }
+    let own = vm.heap.strings[s].encoding
+    if out.encoding != own {
+        out.encoding = ruby.text.join_encoding(out.bytes, out.encoding, vm.heap.strings[s].bytes, own) catch { e => fail vm.ruby_error(e) }
+    }
     out.bytes.push_bytes(vm.heap.strings[s].bytes)
 }
 

@@ -199,6 +199,13 @@ pub fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> {
     let first = bytes[at]
     if encoding is .Binary { return .Some((first.to_u32(), 1)) }
     if encoding is .Utf8 | .UsAscii && first < 0x80 { return .Some((first.to_u32(), 1)) }
+    if encoding is .Utf8 {
+        return try {
+            let found = std.bytes.decode_utf8_at(bytes, at)?
+            let c: u32 = found.c
+            .Some((c, found.len))
+        } catch { std.Malformed { .. } => .None }
+    }
     let .Whole(n) = char_length(bytes, at, encoding) else { return .None }
     .Some((char_code(bytes[at..at + n], encoding), n))
 }

@@ -66,6 +66,11 @@ pub fn push_inspect(mut out: Vec<u8>, bytes: [u8], encoding: Encoding, shown: En
     let from: u64 = 0
     while at < bytes.len() {
         let start = at
+        let byte = bytes[at]
+        if plain && byte >= 0x20 && byte < 0x7f && byte != '"' && byte != '\\' && byte != '#' {
+            at += 1
+            continue
+        }
         let .Some((c, len)) = char_at(bytes, at, encoding) else {
             out.push_bytes(bytes[from..start])
             at = std.num.min(at + min, bytes.len())

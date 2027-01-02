@@ -7,6 +7,21 @@ pub fn previous_char(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> Op
     if at <= start { .None } else { .Some(char_head(bytes, start, at - 1, encoding)) }
 }
 
+/// `String#reverse`
+pub fn reverse(bytes: [u8], encoding: Encoding) -> Vec<u8> {
+    let out = bytes.to_vec()
+    let at: u64 = 0
+    // The place of the character before, counted from the end.
+    let to = bytes.len()
+    while at < bytes.len() {
+        let n: u64 = if bytes[at] < 128 && encoding.is_ascii_compatible() { 1 } else { char_width(bytes, at, encoding) }
+        to -= n
+        for i in 0..n { out[to + i] = bytes[at + i] }
+        at += n
+    }
+    out
+}
+
 /// `at` if a character begins there, and otherwise where the one around it ends.
 pub fn char_head_after(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> u64 {
     let head = char_head(bytes, start, at, encoding)

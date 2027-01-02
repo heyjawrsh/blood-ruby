@@ -623,6 +623,12 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Append | .Concat | .Prepend => {
             vm.check_frozen(me)?
+            if f is .Append && vm.heap.body(other) is .String(o) && o != s && vm.heap.strings[o].encoding == vm.heap.strings[s].encoding {
+                let bytes = vm.heap.strings[o].bytes.clone()
+                if bytes.len() > RString.MAX_LEN - vm.heap.strings[s].bytes.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "string size too big") }
+                vm.heap.strings[s].bytes.push_bytes(bytes)
+                return me
+            }
             let added = RString { bytes: [], encoding: vm.heap.strings[s].encoding }
             for v in vm.args_from(args, 0) {
                 if vm.is_integer(v) && !(f is .Prepend) {
@@ -761,13 +767,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Reverse | .ReverseSelf => {
             if f is .ReverseSelf { vm.check_frozen(me)? }
-            let chars = vm.heap.strings[s].chars()
-            let out: Vec<u8> = []
-            let i = chars.len()
-            while i > 0 {
-                i -= 1
-                out.push_bytes(chars[i])
-            }
+            let out = ruby.text.reverse(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)
             if f is .ReverseSelf {
                 vm.heap.strings[s].bytes = out
                 return me
@@ -979,7 +979,13 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Chars => {
             let out: Vec<Val> = []
             let encoding = vm.heap.strings[s].encoding
-            for c in vm.heap.strings[s].chars() { out.push(vm.heap.new_string(Cls.STRING, RString { bytes: c.clone(), encoding })) }
+            let at: u64 = 0
+            while at < vm.heap.strings[s].bytes.len() {
+                let n = vm.heap.strings[s].char_len(at)
+                let bytes: Vec<u8> = vm.heap.strings[s].bytes.view_of()[at..at + n].to_vec()
+                out.push(vm.heap.new_string(Cls.STRING, RString { bytes, encoding }))
+                at += n
+            }
             vm.new_array(out)
         },
         .Bytes => {
@@ -1201,27 +1207,49 @@ priv fn normalize_error(mut vm: Vm, e: ruby.num.RubyError) -> Unwind {
 
 /// Length of the character at byte `at`: 1 for a byte that starts none.
 pub fn RString.char_len(s: RString, at: u64) -> u64 {
-    if s.encoding is .Utf8 { return if s.bytes[at] < 128 { 1 } else { std.num.max(utf8_len(s.bytes, at), 1) } }
+    if s.encoding is .Utf8 { return utf8_step(s.bytes, at) }
     if s.encoding is .Binary | .UsAscii { 1 } else { ruby.text.char_width(s.bytes, at, s.encoding) }
 }
 
 pub fn RString.char_count(s: RString) -> u64 {
     if s.encoding is .Binary | .UsAscii { return s.bytes.len() }
     if !(s.encoding is .Utf8) { return ruby.text.char_count(s.bytes, s.encoding) }
-    if ruby.text.is_ascii(s.bytes) { s.bytes.len() } else { s.chars_before(s.bytes.len()) }
+    if ruby.text.is_ascii(s.bytes) { s.bytes.len() } else { utf8_count(s.bytes, s.bytes.len()) }
+}
+
+/// Number of characters in UTF-8 that start before byte `end`. Each broken byte counts as one.
+priv fn utf8_count(bytes: [u8], end: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        at += utf8_step(bytes, at)
+        n += 1
+    }
+    n
+}
+
+/// How far to go for the next character of UTF-8: 1 for a byte that starts none.
+@inline
+priv fn utf8_step(bytes: [u8], at: u64) -> u64 {
+    let c = bytes[at]
+    if c < 0x80 { return 1 }
+    let left = bytes.len() - at
+    if c < 0xe0 { return if c >= 0xc2 && left > 1 && bytes[at + 1] & 0xc0 == 0x80 { 2 } else { 1 } }
+    if c < 0xf0 {
+        if left < 3 || bytes[at + 2] & 0xc0 != 0x80 { return 1 }
+        let d = bytes[at + 1]
+        let low: u8 = if c == 0xe0 { 0xa0 } else { 0x80 }
+        let high: u8 = if c == 0xed { 0x9f } else { 0xbf }
+        return if d >= low && d <= high { 3 } else { 1 }
+    }
+    std.num.max(utf8_len(bytes, at), 1)
 }
 
 /// Number of characters that start before byte `end`.
 pub fn RString.chars_before(s: RString, end: u64) -> u64 {
     if s.encoding is .Binary | .UsAscii { return end }
     if !(s.encoding is .Utf8) { return ruby.text.char_count(s.bytes.view_of()[..std.num.min(end, s.bytes.len())], s.encoding) }
-    let at: u64 = 0
-    let n: u64 = 0
-    while at < end && at < s.bytes.len() {
-        at += s.char_len(at)
-        n += 1
-    }
-    n
+    utf8_count(s.bytes, std.num.min(end, s.bytes.len()))
 }
 
 /// Byte position of character `index`, or the end.
@@ -1231,10 +1259,18 @@ pub fn RString.byte_at(s: RString, index: u64) -> u64 {
         let width = s.encoding.min_length()
         if width == s.encoding.max_length() { return if index > s.bytes.len() / width { s.bytes.len() } else { index * width } }
     }
+    let bytes = s.bytes.view_of()
     let at: u64 = 0
+    if s.encoding is .Utf8 {
+        for _ in 0..index {
+            if at >= bytes.len() { break }
+            at += utf8_step(bytes, at)
+        }
+        return at
+    }
     for _ in 0..index {
-        if at >= s.bytes.len() { break }
-        at += s.char_len(at)
+        if at >= bytes.len() { break }
+        at += ruby.text.char_width(bytes, at, s.encoding)
     }
     at
 }
