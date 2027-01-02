@@ -313,8 +313,14 @@ priv fn ask_process(op: ruby.vm.ProcessOp, a: i64, b: i64, c: i64) -> Vec<i64> n
         .SetGroup => [ruby.libc.Native.setpgid(which, other)?.to_i64()],
         .Session => [ruby.libc.Native.getsid(which)?.to_i64()],
         .NewSession => [ruby.libc.Native.setsid()?.to_i64()],
-        // -1 is an answer too, so a mistake does not show.
-        .Priority => [ruby.libc.Native.getpriority(which, (b & 0xffff_ffff).to_u32()).to_i64()],
+        // -1 is an answer too. It is a mistake when the error of the call before is gone, "bad file".
+        .Priority => {
+            let _ = ruby.libc.Native.close(-1) catch { std.os.Errno { .. } => 0 }
+            let got = ruby.libc.Native.getpriority(which, (b & 0xffff_ffff).to_u32()) catch {
+                std.os.Errno { code } => if code == 9 { -1 } else { fail std.os.Errno { code: code } },
+            }
+            [got.to_i64()]
+        },
         .SetPriority => [ruby.libc.Native.setpriority(which, (b & 0xffff_ffff).to_u32(), c.to_i32())?.to_i64()],
         .Limit => {
             let limit = ruby.libc.Limit { soft: 0, hard: 0 }

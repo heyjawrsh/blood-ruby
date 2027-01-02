@@ -38,6 +38,7 @@ test "a process has a group, a session, limits and times" {
         check_programs([
             ("p Process.getpgid(0) == Process.getpgrp, Process.getsid.class, Process.getpriority(Process::PRIO_PROCESS, 0), Process.times.class, Process::Tms.members; fork { Process.setsid; exit(Process.getsid == $$$$ ? 3 : 4) }; Process.wait; p $$?.exitstatus", "true\nInteger\n0\nProcess::Tms\n[:utime, :stime, :cutime, :cstime]\n3\n"),
             ("def t; p yield; rescue SystemCallError, ArgumentError => e; p e.class, e.message; end; t { Process.setrlimit(:NOFILE, 200, 4000) }; t { Process.getrlimit(:NOFILE) }; t { Process.getrlimit(:XX) }; t { Process.getrlimit(77) }; t { Process.setrlimit(:NOFILE, 100, 50) }", "nil\n[200, 4000]\nArgumentError\n\"invalid resource name: XX\"\nErrno::EINVAL\n\"Invalid argument - getrlimit\"\nErrno::EINVAL\n\"Invalid argument - setrlimit\"\n"),
+            ("[[0, -1], [1, 99999], [9, 0]].each { |a, b| begin; Process.getpriority(a, b); rescue => e; p e; end }; fork { Process.setpriority(0, 0, 1); exit(Process.getpriority(0, 0) == 1 ? 3 : 4) }; Process.wait; p $$?.exitstatus", "#<Errno::EINVAL: Invalid argument>\n#<Errno::ESRCH: No such process>\n#<Errno::EPERM: Operation not permitted>\n3\n"),
         ])?
     }
 }
