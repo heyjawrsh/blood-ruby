@@ -80,6 +80,33 @@ DEFECTS = [
   ['a crash under GC stress only', 'Set', 'Set#reset', /Set#reset;.*crashes/, 'if ENV["BLOOD_RUBY_GC_STRESS"]; class Set; def reset; exit!(101); end; end; end']
 ].freeze
 
+# StringIO as somebody in a hurry would write it. Its methods lean on each other and streams are prepared
+# with them, so a defect shows in more methods than its own.
+# name, methods that have to be blamed at least, a call that has to be among the wrong ones, the defect
+STREAMS = [
+  ['gets without its limit', %w[gets readline], %(r = StringIO.new("hello")\nr.gets(2)),
+   'class StringIO; alias old_gets gets; def gets(*a, **k); a.pop if a.size == 2 || Integer === a[0]; old_gets(*a, **k); end; end'],
+  ['write that does not advance pos', %w[write << print puts syswrite], %(r = StringIO.new("hello")\n[r.write("XY"), r.string, r.pos]),
+   'class StringIO; alias old_write write; def write(*a); at = pos; n = old_write(*a); self.pos = at; n; end; end'],
+  ['a thin fake with five methods', %w[string read write puts gets seek close], %(r = StringIO.new("a\\nb\\n")\nr.gets), <<~'FAKE'],
+    Object.send(:remove_const, :StringIO)
+    class StringIO
+      attr_reader :string
+      def initialize(string = +'', mode = nil) = (@string, @at = string, 0)
+      def read(n = nil) = @string[@at, n || @string.size].tap { @at += it.size }
+      def write(text) = (@string << text.to_s; text.to_s.size)
+      def puts(text = '') = (write(text.to_s.chomp + "\n"); nil)
+      def gets = @at < @string.size ? @string[@at..][/.*\n?/].tap { @at += it.size } : nil
+    end
+  FAKE
+  ['a copy of the string instead of the string', %w[new write], 's = +"abc"; i = StringIO.new(s); i.string.equal?(s)',
+   'class StringIO; alias old_init initialize; def initialize(s = +"", *a, **k); s = s.dup if String === s && !s.frozen?; old_init(s, *a, **k); end; end'],
+  ['read(n) in the encoding of the string', %w[read], 'StringIO.new("hello").read(2).encoding',
+   'class StringIO; alias old_read read; def read(*a); s = old_read(*a); s.force_encoding(external_encoding) if s && external_encoding; s; end; end'],
+  ['a write past the end without zero fill', %w[write], %(r = StringIO.new("abc")\nr.pos = 6; r.write("x"); r.string),
+   'class StringIO; alias old_write write; def write(*a); self.pos = string.bytesize if string && pos > string.bytesize && !closed_write?; old_write(*a); end; end']
+].freeze
+
 Dir.mktmpdir('selftest') do |dir|
   @tmp = File.realpath(dir)
   every = Open3.capture2(RUBY, GATE, '--classes').first.split
@@ -105,6 +132,18 @@ Dir.mktmpdir('selftest') do |dir|
     next unless known[c]
     r = gate(c, sabotaged("defect#{i}", ruby), '--no-sandbox', '--timeout', 2, '--seed', 11)
     expect "#{name} (#{method})", r.failed? && r.blamed == [method] && r.why.match?(why), "#{r.why} | blamed: #{r.blamed.join(', ')} | #{r.summary} (#{r.took}s)"
+  end
+
+  if known['StringIO']
+    puts '-- a StringIO written in a hurry'
+    STREAMS.each_with_index do |(name, methods, call, ruby), i|
+      r = gate('StringIO', sabotaged("stream#{i}", "require 'stringio'\n#{ruby}"), '--no-sandbox', '--timeout', 2, '--seed', 11)
+      spared = methods.reject { r.blamed.include?("StringIO#{it == 'new' ? '.' : '#'}#{it}") }
+      found = r.json['failures'].to_a.any? { it['call'].end_with?(call) }
+      expect name, r.failed? && spared.empty? && r.crashes.zero? && found, "#{r.summary} blamed: #{r.blamed.size}#{", but not #{spared.join(', ')}" unless spared.empty?}#{', and not for the call it breaks' unless found} (#{r.took}s)"
+    end
+    r = gate('StringIO', sabotaged('unloadable', "$LOADED_FEATURES.reject! { it.include?('stringio') }; module Kernel; alias old_require require; def require(x) = x == 'stringio' ? raise(LoadError, 'cannot load such file -- stringio') : old_require(x); end"), '--no-sandbox')
+    expect 'a BIN that cannot load it fails and does not crash', r.failed? && r.crashes.zero? && r.json['ok'].zero? && r.json['present'].zero? && r.out.include?("note: require 'stringio': LoadError"), r.summary
   end
 
   if known['Set']
