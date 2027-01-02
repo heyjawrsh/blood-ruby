@@ -1,0 +1,476 @@
+/// The libraries `prettyprint` and `pp`: layout of nested values in lines of a limited width.
+namespace ruby.vm
+
+/// What is written waits while it may still have to be broken into lines. When it gets too wide for the
+/// line, the outermost group with places to break becomes one line for each of them.
+pub const PRETTY_PRINT_RUBY: str = r##"
+class PrettyPrint
+  VERSION = "0.2.1"
+
+  # The prelude's instance variables are out of sight, for `attr_reader` too.
+  def output = @output
+  def maxwidth = @maxwidth
+  def newline = @newline
+  def genspace = @genspace
+  def indent = @indent
+
+  def self.format(output = +"", maxwidth = 79, newline = "\n", genspace = ->(n) { " " * n })
+    q = new(output, maxwidth, newline, &genspace)
+    yield q
+    q.flush
+    output
+  end
+
+  def self.singleline_format(output = +"", maxwidth = nil, newline = nil, genspace = nil)
+    yield SingleLine.new(output)
+    output
+  end
+
+  def initialize(output = +"", maxwidth = 79, newline = "\n", &genspace)
+    @output = output
+    @maxwidth = maxwidth
+    @newline = newline
+    @genspace = genspace || ->(n) { " " * n }
+    @column = 0
+    @indent = 0
+    # Texts as `[text, width]`, and breakables as `[separator, width, indent, group]`.
+    @waiting = []
+    @waiting_width = 0
+    root = Group.new(0)
+    @around = [root]
+    # By depth, the groups that are not broken and may still be.
+    @unbroken = [[root]]
+  end
+
+  def current_group = @around.last
+
+  def text(object, width = object.length)
+    if @waiting.empty?
+      @output << object
+      @column += width
+    else
+      wait([object, width])
+    end
+  end
+
+  def breakable(separator = " ", width = separator.length)
+    group = @around.last
+    if group.break?
+      flush
+      new_line(@indent)
+    else
+      group.waiting += 1
+      wait([separator, width, @indent, group])
+    end
+  end
+
+  def fill_breakable(separator = " ", width = separator.length)
+    group { breakable(separator, width) }
+  end
+
+  def group(indent = 0, open = "", close = "", open_width = open.length, close_width = close.length, &block)
+    text(open, open_width)
+    group_sub { nest(indent, &block) }
+    text(close, close_width)
+  end
+
+  def group_sub
+    group = Group.new(@around.last.depth + 1)
+    @around << group
+    (@unbroken[group.depth] ||= []) << group
+    yield
+  ensure
+    @around.pop
+    settle(group) if group.waiting == 0
+  end
+
+  def nest(indent)
+    @indent += indent
+    yield
+  ensure
+    @indent -= indent
+  end
+
+  def flush
+    put(@waiting.shift) until @waiting.empty?
+    @waiting_width = 0
+  end
+
+  def break_outmost_groups
+    while @column + @waiting_width > @maxwidth
+      group = outermost or return
+      put(@waiting.shift) while group.waiting > 0
+      # Text up to the next place to break can go as well.
+      put(@waiting.shift) while !@waiting.empty? && @waiting[0].size == 2
+    end
+  end
+
+  private
+
+  def wait(part)
+    @waiting << part
+    @waiting_width += part[1]
+    break_outmost_groups
+  end
+
+  def put(part)
+    string, width, indent, group = part
+    @waiting_width -= width
+    if group
+      group.waiting -= 1
+      return new_line(indent) if group.break?
+      settle(group) if group.waiting == 0
+    end
+    @output << string
+    @column += width
+  end
+
+  def new_line(indent)
+    @output << @newline << @genspace.call(indent)
+    @column = indent
+  end
+
+  def settle(group) = @unbroken[group.depth]&.delete(group)
+
+  # Breaks the group to break next, and those around it that have nothing waiting.
+  def outermost
+    @unbroken.each do |groups|
+      if at = groups.rindex { |group| group.waiting > 0 }
+        return groups.delete_at(at).tap(&:break)
+      end
+      groups.each(&:break).clear
+    end
+    nil
+  end
+
+  class Group
+    def depth = @depth
+    def waiting = @waiting
+    def waiting=(count)
+      @waiting = count
+    end
+
+    def initialize(depth)
+      @depth = depth
+      @waiting = 0
+      @broken = @asked = false
+    end
+
+    def break = @broken = true
+    def break? = @broken
+
+    def first?
+      return false if @asked
+      @asked = true
+    end
+  end
+  private_constant :Group
+
+  class SingleLine
+    def initialize(output, maxwidth = nil, newline = nil)
+      @output = output
+      @first = [true]
+    end
+
+    def text(object, width = nil) = @output << object
+    def breakable(separator = " ", width = nil) = @output << separator
+    def fill_breakable(separator = " ", width = nil) = @output << separator
+    def nest(indent) = yield
+    def group_sub = yield
+    def break_outmost_groups = nil
+    def flush = nil
+
+    def group(indent = nil, open = "", close = "", open_width = nil, close_width = nil)
+      @first << true
+      @output << open
+      yield
+      @output << close
+      @first.pop
+    end
+
+    def first?
+      first = @first[-1]
+      @first[-1] = false
+      first
+    end
+  end
+end
+"##
+
+pub const PP_RUBY: str = r##"
+require "prettyprint"
+
+class PP < PrettyPrint
+  VERSION = "0.6.4"
+
+  class << self
+    def sharing_detection = Ractor.current[:pp_sharing_detection]
+    def sharing_detection=(on)
+      Ractor.current[:pp_sharing_detection] = on
+    end
+
+    def width_for(out)
+      columns = out.winsize[1] if out.respond_to?(:winsize)
+      (columns || ENV["COLUMNS"]&.to_i&.nonzero? || 80) - 1
+    rescue SystemCallError
+      79
+    end
+
+    def pp(object, out = $stdout, width = width_for(out))
+      q = new(out, width)
+      q.guard_inspect_key { q.pp(object) }
+      q.flush
+      out << "\n"
+    end
+
+    def singleline_pp(object, out = $stdout)
+      q = SingleLine.new(out)
+      q.guard_inspect_key { q.pp(object) }
+      q.flush
+      out
+    end
+
+    def mcall(object, mod, name, ...) = mod.instance_method(name).bind_call(object, ...)
+  end
+
+  module PPMethods
+    # The objects that are being printed, by identity.
+    def guard_inspect_key
+      state = Thread.current[:__recursive_key__] ||= {}.compare_by_identity
+      before = state[:inspect]
+      state[:inspect] = {}.compare_by_identity
+      yield
+    ensure
+      state[:inspect] = before
+    end
+
+    def check_inspect_key(object) = Thread.current[:__recursive_key__]&.[](:inspect)&.include?(object) || false
+    def push_inspect_key(object) = Thread.current[:__recursive_key__][:inspect][object] = true
+    def pop_inspect_key(object) = Thread.current[:__recursive_key__][:inspect].delete(object)
+
+    def pp(object)
+      object = object.__getobj__ if defined?(::Delegator) && ::Delegator === object
+      return group { object.pretty_print_cycle(self) } if check_inspect_key(object)
+      return guard_inspect_key { pp(object) } unless Thread.current[:__recursive_key__]&.[](:inspect)
+      push_inspect_key(object)
+      begin
+        group do
+          object.pretty_print(self)
+        rescue NoMethodError
+          text PP.mcall(object, Kernel, :inspect)
+        end
+      ensure
+        pop_inspect_key(object) unless PP.sharing_detection
+      end
+    end
+
+    def object_group(object, &block) = group(1, "#<#{object.class.name}", ">", &block)
+    def object_address_group(object, &block) = group(1, PP.mcall(object, Kernel, :to_s).chomp(">"), ">", &block)
+
+    def comma_breakable
+      text ","
+      breakable
+    end
+
+    def seplist(list, separator = nil, method = :each)
+      separator ||= -> { comma_breakable }
+      first = true
+      list.__send__(method) do |*values|
+        first ? first = false : separator.call
+        yield(*values)
+      end
+    end
+
+    def pp_object(object)
+      object_address_group(object) do
+        seplist(object.pretty_print_instance_variables, -> { text "," }) do |name|
+          breakable
+          pp_named(name) { object.instance_variable_get(name) }
+        end
+      end
+    end
+
+    # `name=value`, with the value on a line of its own if it is long.
+    def pp_named(name)
+      text name.to_s
+      text "="
+      group(1) do
+        breakable ""
+        pp(yield)
+      end
+    end
+
+    def pp_hash(hash)
+      group(1, "{", "}") do
+        seplist(hash, nil, :each_pair) { |key, value| group { pp_hash_pair(key, value) } }
+      end
+    end
+
+    def pp_hash_pair(key, value)
+      if Symbol === key
+        # As in `inspect`: an operator and the like goes in quotes.
+        text({ key => 0 }.inspect[1...-3])
+      else
+        pp key
+        text " "
+        text "=>"
+      end
+      group(1) do
+        breakable
+        pp value
+      end
+    end
+  end
+
+  include PPMethods
+
+  class SingleLine < PrettyPrint::SingleLine
+    include PPMethods
+  end
+
+  module ObjectMixin
+    def pretty_print(q)
+      found = begin
+        PP.mcall(self, Kernel, :method, :inspect)
+      rescue NameError
+        nil
+      end
+      if found ? found.owner != Kernel : respond_to?(:inspect)
+        q.text inspect
+      else
+        q.pp_object(self)
+      end
+    end
+
+    def pretty_print_cycle(q)
+      q.object_address_group(self) do
+        q.breakable
+        q.text "..."
+      end
+    end
+
+    def pretty_print_instance_variables
+      chosen = instance_variables_to_inspect if respond_to?(:instance_variables_to_inspect, true)
+      (chosen || instance_variables).sort
+    end
+
+    def pretty_print_inspect
+      raise "pretty_print is not overridden for #{self.class}" if PP.mcall(self, Kernel, :method, :pretty_print).owner == ObjectMixin
+      PP.singleline_pp(self, +"")
+    end
+  end
+end
+
+class Object
+  include PP::ObjectMixin
+end
+
+class Array
+  def pretty_print(q) = q.group(1, "[", "]") { q.seplist(self) { |item| q.pp(item) } }
+  def pretty_print_cycle(q) = q.text(empty? ? "[]" : "[...]")
+end
+
+class Hash
+  def pretty_print(q) = q.pp_hash(self)
+  def pretty_print_cycle(q) = q.text(empty? ? "{}" : "{...}")
+end
+
+class Set
+  def pretty_print(q) = q.group(1, "#{self.class.name}[", "]") { q.seplist(self) { |item| q.pp(item) } }
+  def pretty_print_cycle(q) = q.text("#{self.class.name}[#{"..." unless empty?}]")
+end
+
+class << ENV
+  def pretty_print(q) = q.pp_hash(to_h.sort.to_h)
+end
+
+class Struct
+  def pretty_print(q)
+    q.group(1, "#<struct #{PP.mcall(self, Kernel, :class).name}", ">") do
+      q.seplist(PP.mcall(self, Struct, :members), -> { q.text "," }) do |member|
+        q.breakable
+        q.pp_named(member) { self[member] }
+      end
+    end
+  end
+
+  def pretty_print_cycle(q) = q.text("#<struct #{PP.mcall(self, Kernel, :class).name}:...>")
+end
+
+class Data
+  def pretty_print(q)
+    type = PP.mcall(self, Kernel, :class)
+    q.group(1, "#<data#{" #{type.name}" if type.name}", ">") do
+      # A member whose reader is gone is left out.
+      known = type.members.filter_map do |member|
+        [member, __send__(member)]
+      rescue NoMethodError
+        nil
+      end
+      q.seplist(known, -> { q.text "," }) do |member, value|
+        q.breakable
+        q.pp_named(member) { value }
+      end
+    end
+  end
+
+  def pretty_print_cycle(q) = q.text("#<data #{PP.mcall(self, Kernel, :class).name}:...>")
+end
+
+class Range
+  def pretty_print(q)
+    from, to = self.begin, self.end
+    q.pp(from) if !from.nil? || to.nil?
+    q.breakable ""
+    q.text(exclude_end? ? "..." : "..")
+    q.breakable ""
+    q.pp(to) if !to.nil? || from.nil?
+  end
+end
+
+class String
+  def pretty_print(q)
+    parts = lines
+    return q.text(inspect) if parts.size < 2
+    between = lambda do
+      q.text " +"
+      q.breakable
+    end
+    q.group(0, "", "") { q.seplist(parts, between) { |line| q.pp(line) } }
+  end
+end
+
+class MatchData
+  def pretty_print(q)
+    names = []
+    regexp.named_captures.each { |name, places| places.each { |i| names[i] = name } }
+    q.object_group(self) do
+      q.breakable
+      q.seplist(0...size, -> { q.breakable }) do |i|
+        if i > 0
+          names[i] ? q.text(names[i]) : q.pp(i)
+          q.text ":"
+        end
+        q.pp(self[i])
+      end
+    end
+  end
+end
+
+[Numeric, Symbol, FalseClass, TrueClass, NilClass, Module].each do |type|
+  type.class_eval do
+    def pretty_print_cycle(q) = q.text(inspect)
+    def pretty_print(q) = q.text(inspect)
+  end
+end
+
+module Kernel
+  def pretty_inspect = PP.pp(self, +"")
+
+  def pp(*objects)
+    objects.each { |object| PP.pp(object) }
+    objects.size <= 1 ? objects.first : objects
+  end
+  module_function :pp
+end
+"##

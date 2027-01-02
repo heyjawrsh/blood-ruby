@@ -3,9 +3,9 @@
 namespace ruby.vm
 
 /// Names without `.rb`, and the code. It is compiled like the prelude, so `Primitive` works.
-pub const LIBRARY: [(str, str); 7] = [
+pub const LIBRARY: [(str, str); 9] = [
     ("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY), ("tmpdir", TMPDIR_RUBY), ("tempfile", TEMPFILE_RUBY), ("weakref", WEAKREF_RUBY),
-    ("stringio", STRING_IO_RUBY), ("rbconfig", RBCONFIG_RUBY),
+    ("stringio", STRING_IO_RUBY), ("rbconfig", RBCONFIG_RUBY), ("prettyprint", PRETTY_PRINT_RUBY), ("pp", PP_RUBY),
 ]
 
 /// Defines the natives of a library that has some, before its Ruby part runs. In CRuby those are

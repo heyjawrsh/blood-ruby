@@ -25,10 +25,10 @@ module Kernel
     $stdout.putc(char)
   end
 
-  # Without the line breaks that the library puts into long values.
+  # The library has the real one.
   def pp(*values)
-    values.each { |value| $stdout.puts(value.inspect) }
-    values.size > 1 ? values : values[0]
+    require "pp"
+    pp(*values)
   end
 
   def warn(*messages, uplevel: nil, category: nil)
