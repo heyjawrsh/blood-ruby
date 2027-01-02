@@ -45,8 +45,7 @@ module RbConfig
     "RUBY_BASE_NAME" => "ruby", "RUBY_SO_NAME" => "", "RUBY_API_VERSION" => "$(MAJOR).$(MINOR)", "RUBY_PROGRAM_VERSION" => "4.1.0",
     "ruby_version" => "4.1.0", "arch" => RUBY_PLATFORM.dup, "sitearch" => "$(arch)", "EXEEXT" => "", "OBJEXT" => "o", "DLEXT" => "bundle",
     "SOEXT" => "dylib", "LIBEXT" => "a", "PATH_SEPARATOR" => ":", "SHELL" => "/bin/sh", "ENABLE_SHARED" => "no",
-    # What others load from a `.bundle` is part of the program.
-    "EXTSTATIC" => "static",
+    "EXTSTATIC" => "",
     "host" => "arm64-apple-darwin25", "host_cpu" => "arm64", "host_vendor" => "apple", "host_os" => "darwin25",
     "target" => "arm64-apple-darwin25", "target_cpu" => "arm64", "target_vendor" => "apple", "target_os" => "darwin25",
     "build" => "arm64-apple-darwin25", "build_cpu" => "arm64", "build_vendor" => "apple", "build_os" => "darwin25",

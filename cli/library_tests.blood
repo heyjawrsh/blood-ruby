@@ -9,3 +9,11 @@ test "pp breaks long values into lines" {
         ])?
     }
 }
+
+test "RbConfig says that extensions are not built in" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p RbConfig::CONFIG['EXTSTATIC'], RbConfig::CONFIG['DLEXT']", "\"\"\n\"bundle\"\n"),
+        ])?
+    }
+}
