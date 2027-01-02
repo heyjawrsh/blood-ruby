@@ -20,6 +20,7 @@ pub fn Gen.loop_node(
     if !t.tree.flags(id).has(ruby.syntax.LoopFlags.BEGIN_MODIFIER) { g.emit(.Jump(next)) }
     g.bind(again)
     g.emit(.Safepoint)
+    let _ = g.start_here()
     g.unit.controls.push(.Loop { depth, next, stop, again, want })
     g.maybe(mut vm, t, body, false)?
     g.bind(next)
@@ -179,7 +180,7 @@ pub fn Gen.begin_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: rub
     let depth = g.unit.depth
     let body = g.label()
     let after = g.label()
-    let start = g.here()
+    let start = g.start_here()
     let control = g.unit.controls.len().to_u32()
     g.unit.controls.push(.Ensure { depth, body })
     g.rescue_part(mut vm, t, n, true)?
@@ -188,6 +189,7 @@ pub fn Gen.begin_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: rub
     g.unit.pcs.push(g.here())
     g.push(.Int(after.to_i32()))
     g.bind(body)
+    g.unit.started = NONE
     g.unit.controls.push(.EnsureBody { depth })
     g.maybe(mut vm, t, ensure_node.statements, false)?
     g.pop_control()
@@ -208,10 +210,13 @@ priv fn Gen.rescue_part(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: r
     let handler = g.label()
     let done = g.label()
     g.bind(start)
-    let from = g.here()
+    let from = g.start_here()
     g.maybe(mut vm, t, n.statements, want && n.else_clause is .None)?
     g.catch_range(from, g.here(), handler, depth, .Rescue, NONE)
-    if n.else_clause is .Some(e) { g.expr(mut vm, t, e, want)? }
+    if n.else_clause is .Some(e) {
+        let _ = g.start_here()
+        g.expr(mut vm, t, e, want)?
+    }
     g.emit(.Jump(done))
 
     // The earlier `$!` and the exception.
@@ -239,6 +244,7 @@ priv fn Gen.rescue_part(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: r
         }
         g.emit(.Jump(next))
         g.bind(body)
+        g.unit.started = NONE
         if r.reference is .Some(target) {
             g.emit(.Dup)
             g.unit.depth += 1
@@ -273,7 +279,7 @@ pub fn Gen.rescue_modifier(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n
     let body = g.label()
     let done = g.label()
     g.bind(start)
-    let from = g.here()
+    let from = g.start_here()
     g.expr(mut vm, t, n.expression, want)?
     g.catch_range(from, g.here(), handler, depth, .Rescue, NONE)
     g.emit(.Jump(done))
@@ -284,6 +290,7 @@ pub fn Gen.rescue_modifier(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n
     g.rescue_match(mut vm, body, false)
     g.emit(.Reraise(depth))
     g.bind(body)
+    g.unit.started = NONE
     g.expr(mut vm, t, n.rescue_expression, true)?
     g.emit(.RescueEnd(depth))
     g.unit.depth = depth + 1
@@ -297,7 +304,7 @@ pub fn Gen.defined(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     let depth = g.unit.depth
     let no = g.label()
     let done = g.label()
-    let from = g.here()
+    let from = g.start_here()
     let text = g.defined_check(mut vm, t, id, no)?
     let to = g.here()
     let s = vm.new_str(text)

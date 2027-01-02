@@ -67,6 +67,8 @@ pub struct Unit {
     pub pads: Vec<LandingPad> = []
     /// Number of values above the local variables.
     pub depth: u32 = 0
+    /// Where the last `start_here` was.
+    pub started: u32 = NONE
 }
 
 @derive(Copy, Eq)
@@ -115,9 +117,15 @@ pub fn Gen.label(mut g: Gen) -> u32 {
 }
 
 /// Puts `label` here.
-pub fn Gen.bind(mut g: Gen, label: u32) { g.unit.labels[label] = g.unit.ops.len().to_u32() }
+pub fn Gen.bind(mut g: Gen, label: u32) { g.unit.labels[label] = g.start_here() }
 
 pub fn Gen.here(g: Gen) -> u32 { g.unit.ops.len().to_u32() }
+
+/// The same where something starts that is jumped to or has a handler.
+pub fn Gen.start_here(mut g: Gen) -> u32 {
+    g.unit.started = g.here()
+    g.unit.started
+}
 
 /// A nameless local variable. Returns its slot.
 pub fn Unit.hidden_local(mut u: Unit) -> u32 {

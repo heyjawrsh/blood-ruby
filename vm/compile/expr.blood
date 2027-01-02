@@ -435,10 +435,10 @@ priv fn Gen.each_void(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: 
 // Literals.
 
 /// Whether a range literal is the same each time: between integers, or between strings. CRuby makes a new one
-/// with strings when it is the first thing that a block does.
+/// with strings when it is the first thing in a block, a loop, a `begin` with `rescue` and the like.
 priv fn Gen.is_plain_range(g: Gen, t: ruby.syntax.ParseResult, n: ruby.syntax.RangeNode) -> bool {
     if n.left is .Some(a) && n.right is .Some(b) && t.tree.node(a) is .StringNode(_) && t.tree.node(b) is .StringNode(_) {
-        return !(g.unit.kind is .Block && g.unit.ops.is_empty())
+        return g.unit.started != g.here()
     }
     for end in [n.left, n.right] { if end is .Some(e) && !(t.tree.node(e) is .IntegerNode(_) | .NilNode) { return false } }
     true
@@ -863,6 +863,7 @@ priv fn Gen.def_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: rub
     g.parameters(mut vm, t, n.parameters)
     g.add_locals(t, n.locals)
     g.parameter_values(mut vm, t, n.parameters)?
+    g.unit.started = NONE
     g.maybe(mut vm, t, n.body, true)?
     g.emit(.Ret)
     let code = g.finish(mut vm)
