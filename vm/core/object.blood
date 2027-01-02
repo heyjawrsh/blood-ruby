@@ -315,12 +315,8 @@ pub fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails
             table.walkers = 0
             vm.heap.new_hash(class, table)
         },
-        .Range(r) => {
-            let made = vm.heap.new_range(class, vm.heap.ranges[r])
-            // Unlike the range itself.
-            if made is .Obj(n) { vm.heap.slots[n].flags &= ~Flag.FROZEN }
-            made
-        },
+        // Its `initialize_copy` takes the values over, and only once.
+        .Range(_) => vm.heap.new_object(class),
         .Proc(p) => vm.heap.new_proc(class, vm.heap.procs[p]),
         .Exception(x) => {
             let e = RException {

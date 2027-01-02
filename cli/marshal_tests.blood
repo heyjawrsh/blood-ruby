@@ -71,3 +71,11 @@ test "a clone of String is dumped and loaded with its class" {
         ])?
     }
 }
+
+test "data objects are dumped and loaded" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("D = Data.define(:x, :y); d = D.new(x: 1, y: [2]); s = Marshal.dump(d); p s, Marshal.load(s), Marshal.load(s) == d, Marshal.load(s).frozen?; class S < String; attr_accessor :z; end; q = S.new(\"ab\"); q.z = 3; t = Marshal.load(Marshal.dump(q)); p t.class, t, t.z", "\"\\x04\\bS:\\x06D\\a:\\x06xi\\x06:\\x06y[\\x06i\\a\"\n#<data D x=1, y=[2]>\ntrue\ntrue\nS\n\"ab\"\n3\n"),
+        ])?
+    }
+}

@@ -457,10 +457,10 @@ module Marshal
             out << 'U'
             work << [:value, payload, next_depth]
             work << [:value, __name(klass).to_sym, depth]
-          elsif Struct === value
+          elsif Struct === value || Data === value
             out << 'S'
             fields = []
-            value.members.each { |name| fields << name << value[name] }
+            value.to_h.each { |name, item| fields << name << item }
             work << [:ivars, fields, next_depth]
             work << [:value, __name(klass).to_sym, depth]
           else
@@ -722,6 +722,7 @@ module Marshal
         when :fields
           tag, klass, value, n, index, raw, fields, i = task[1], task[2], task[3], task[4], task[5], task[6], task[7], task[8]
           if n == 0
+            value.freeze if Data === value
             if fields
               value = Primitive.marshal_range(nil, [fields[:excl], fields[:begin], fields[:end]])
               Primitive.marshal_reclass(value, klass) unless klass == Range
@@ -751,7 +752,7 @@ module Marshal
           if fields
             fields[name] = item
           elsif tag == 83
-            Primitive.struct_put(value, i, item)
+            Data === value ? Primitive.hidden_set(value, :"data_slot_#{i}", item) : Primitive.struct_put(value, i, item)
           else
             Primitive.marshal_set_ivar(value, name, item)
           end
