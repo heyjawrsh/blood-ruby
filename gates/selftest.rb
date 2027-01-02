@@ -169,6 +169,10 @@ def trees
     MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? && b.source_location[0].end_with?("/clear_spec.rb") ? (MSpec.skips << [SkippedSpecError.new("no"), b]; false) : super })
   RB
   expect 'skipping an example that the reference runs is a failure', r.failed? && files[r] == ['array/clear_spec.rb'], r.summary
+  whole = size[r, 'array/clear_spec.rb']
+
+  r = gate('mspec-core', broken['dies', on_load['array/clear_spec.rb' => 'MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? ? exit!(101) : super })']], *array)
+  expect 'the example in which BIN dies does not count as passed', r.crashes == 2 && size[r, 'array/clear_spec.rb'] == whole && r.out.include?('dies (101) in: '), "#{r.summary}, #{whole} of #{whole} lost"
 
   r = gate('mspec-core', broken['noise', on_load['array/clear_spec.rb' => <<~'RB'.lines(chomp: true).join('; ')]], *array)
     MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = (at.nil? && !$noise && (STDOUT.puts("stray", "line"); STDOUT.flush; $noise = true); super) })

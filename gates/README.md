@@ -66,13 +66,15 @@ Both print `SUBSET` or `FAIL`, never `PASS`. Above the summary stands a table, t
 | `examples`, `passed`, `%` | as in the summary line |
 | `files` | spec files with at least one example |
 | `no load` | files that run on the reference and report nothing on BIN. Each costs all of its examples |
-| `not run` | examples that BIN never reported, because the file did not load or BIN hung or died on the way |
+| `not run` | examples that BIN did not finish, because the file did not load or BIN hung or died on the way |
 | `crashes`, `timeouts` | runs, and each file has two: the real one and the seeded one |
 | `ref fails`, `ref skips` | examples that CRuby itself fails or skips here. BIN has to do the same, so there is nothing to fix |
 
 Under the table are the reasons for `not run`, the most examples first. Start there, one missing `require` can hold back a whole file. `unfinished` in the JSON has all of them.
 
 Here the reference runs in the same sandbox as BIN. What it cannot do there is mostly running a file it just wrote, sockets, setuid bits and asking `id` who it is. `process/daemon_spec.rb` does not load at all without `sw_vers`.
+
+Flaky on CRuby itself: now and then one example of `process/wait_spec.rb` or `process/status/wait_spec.rb`, where a flipped check leaves a child behind for the next example to find.
 
 A file gets 20 seconds of processor time and 30 on the clock. A process that outlives its file is stopped and the file is named. If the reference runs out of time the gate exits 2, since half an answer would lower the total.
 

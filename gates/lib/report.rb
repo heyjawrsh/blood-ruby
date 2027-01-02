@@ -174,7 +174,7 @@ class Gate
               'crashes' => :crashes, 'timeouts' => :timeouts, 'ref fails' => :ref_failed, 'ref skips' => :ref_skipped }.freeze
 
   # `no load` counts files of which BIN ran no example though the reference did. `not run` counts the examples that
-  # BIN never reported, for that reason or because it hung or died on the way.
+  # BIN did not finish, for that reason or because it hung or died on the way.
   def show_table(results)
     rows = @rung.table(results)
     rows << rows.first.keys.to_h { |k| [k, k == :dir ? 'total' : rows.sum { it[k] }] }.tap { it[:percent] = (100.0 * it[:passed] / it[:examples]).floor(1) } if rows.size > 1

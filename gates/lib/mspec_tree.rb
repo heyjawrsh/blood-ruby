@@ -73,7 +73,7 @@ class MspecTreeRung < MspecRung
     rows.sort_by { [it[:passed] - it[:examples], it[:dir]] }
   end
 
-  # Files with examples that BIN never reported, the most first. `why` is what stopped it, as far as it can be told.
+  # Files with examples that BIN did not get to the end of, the most first. `why` is what stopped it, as far as it can be told.
   def unfinished
     @all.group_by { it[:file] }.filter_map { |f, cs| { file: f, examples: cs.size, unrun: cs.count { unrun?(it) }, loaded: !unloaded?(f), why: why(f) } if cs.any? { unrun?(it) } }
         .sort_by { [-it[:unrun], it[:file]] }
@@ -84,11 +84,11 @@ class MspecTreeRung < MspecRung
   private
 
   def unloaded?(file) = @got[file][:real].examples.empty?
-  def unrun?(c) = !@got[c[:file]][:real].examples.key?(c[:key])
+  def unrun?(c) = [nil, :unfinished].include?(@got[c[:file]][:real].examples[c[:key]])
 
   def why(file)
     examples, ran = @got[file][:real].then { [it.examples, it.ran] }
-    last = examples.empty? ? 'before the first example' : "in or after: #{name(examples.keys.last)}"
+    last = examples.empty? ? 'before the first example' : "#{examples.values.last == :unfinished ? 'in' : 'after'}: #{name(examples.keys.last)}"
     return "#{ran.status == 'timeout' ? 'hangs' : "dies (#{ran.status})"} #{last}" unless [0, 1].include?(ran.status)
     out, err = [ran.out, ran.err].map { it.dup.force_encoding('UTF-8').scrub.gsub(%r{#{Regexp.escape(@g.root)}/in/[^/]+/}, '') }
     said = out[/^An exception occurred during: (?!Mock|before :each|after ).*\n(.+)/, 1] || (err.lines.grep(/Error/).first if examples.empty?)
@@ -123,6 +123,9 @@ class MspecTreeRung < MspecRung
     @fresh = []
     examples, names = parse(ran.out)
     @known[file] ||= @fresh
+    # the name is printed before the example runs, so without a line end it hung or died in there
+    last = examples.keys.last
+    examples[last] = :unfinished if examples[last] == :pass && ran.out.b.match?(/^- [^\n]*\z/n)
     skip(examples, ran.out, root, file)
     Report.new(examples, details(ran.out, names), ran)
   end
