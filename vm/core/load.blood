@@ -269,8 +269,8 @@ priv fn find_feature(mut vm: Vm, path: [u8]) -> Val needs { Host } fails { Unwin
     }
     let found = vm.find_in_load_path(path, true)?
     if found is .Nil {
-        for (name, _) in LIBRARY { if std.bytes.eq(std.bytes.of_str(name), plain) { return vm.new_str("$name.rb") } }
-        return .Nil
+        let .Some(name) = find_library(path) else { return .Nil }
+        found = vm.new_str(library_file(name))
     }
     let real = vm.bytes_of(found)
     for v in features { if vm.heap.body(v) is .String(s) && std.bytes.eq(vm.heap.strings[s].bytes, real) { return .False } }
@@ -312,7 +312,8 @@ priv fn run_file(mut vm: Vm, args: Args, path: [u8], around: Val) -> Val needs {
     let label = vm.symbols.intern("<top (required)>")
     let code = NONE
     for (name, text) in LIBRARY {
-        if std.bytes.eq(std.bytes.of_str("$name.rb"), path) {
+        if std.bytes.eq(std.bytes.of_str(library_file(name)), path) {
+            vm.define_library(name)
             let parsed = vm.parse_source(text, ruby.syntax.ParseOptions { path: path.to_vec() })?
             vm.files.push(std.bytes.of_str("<internal:$name>"))
             code = vm.compile(parsed, vm.files.len().to_u32() - 1, true) catch { TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep") }

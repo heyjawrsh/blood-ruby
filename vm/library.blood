@@ -3,7 +3,28 @@
 namespace ruby.vm
 
 /// Names without `.rb`, and the code. It is compiled like the prelude, so `Primitive` works.
-pub const LIBRARY: [(str, str); 5] = [("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY), ("tmpdir", TMPDIR_RUBY), ("tempfile", TEMPFILE_RUBY), ("weakref", WEAKREF_RUBY)]
+pub const LIBRARY: [(str, str); 6] = [
+    ("monitor", MONITOR_RUBY), ("timeout", TIMEOUT_RUBY), ("tmpdir", TMPDIR_RUBY), ("tempfile", TEMPFILE_RUBY), ("weakref", WEAKREF_RUBY),
+    ("stringio", STRING_IO_RUBY),
+]
+
+/// Defines the natives of a library that has some, before its Ruby part runs. In CRuby those are
+/// written in C, and have a file with another ending.
+pub fn Vm.define_library(mut vm: Vm, name: str) { if name == "stringio" { StringIoFn.define(mut vm) } }
+
+priv fn is_native_library(name: str) -> bool { name == "stringio" }
+
+/// What `$LOADED_FEATURES` has for a library.
+pub fn library_file(name: str) -> str { if is_native_library(name) { "$name.bundle" } else { "$name.rb" } }
+
+/// The library that `require path` means, by name.
+pub fn find_library(path: [u8]) -> Option<str> {
+    for (name, _) in LIBRARY {
+        let endings: [str; 3] = if is_native_library(name) { ["", ".so", ".bundle"] } else { ["", ".rb", ".rb"] }
+        for ending in endings { if std.bytes.eq(std.bytes.of_str("$name$ending"), path) { return .Some(name.clone()) } }
+    }
+    .None
+}
 
 priv const MONITOR_RUBY: str = r##"
 class Monitor

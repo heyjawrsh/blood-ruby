@@ -1,0 +1,23 @@
+/// `StringIO`: pairs of a program and the output CRuby 4.1.0 gives.
+namespace ruby.cli
+
+test "StringIO is there once it is required" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p defined?(StringIO); begin; StringIO; rescue NameError => e; puts e.message; end; p require('stringio'), defined?(StringIO), require('stringio'), require('stringio.so')", "nil\nuninitialized constant StringIO\ntrue\n\"constant\"\nfalse\nfalse\n"),
+            ("require 'stringio'; p File.basename($$\".last), $$\".last.frozen?", "\"stringio.bundle\"\ntrue\n"),
+            ("begin; require 'stringio.rb'; rescue LoadError => e; puts e.message, e.path; end; p defined?(StringIO)", "cannot load such file -- stringio.rb\nstringio.rb\nnil\n"),
+            ("require 'stringio'; p StringIO.ancestors, StringIO::VERSION, StringIO::MAX_LENGTH, StringIO.name, Object.const_defined?(:StringIO)", "[StringIO, IO::generic_writable, IO::generic_readable, Enumerable, Object, Kernel, BasicObject]\n\"3.2.3\"\n9223372036854775807\n\"StringIO\"\ntrue\n"),
+        ])?
+    }
+}
+
+test "StringIO writes to a string and reads from one" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("require 'stringio'; io = StringIO.new; io.puts 1, [2, [nil]]; io.print 'a', :b; p io.write('xy', 3), io.string", "3\n\"1\\n2\\n\\nabxy3\"\n"),
+            ("require 'stringio'; io = StringIO.new(\"one\\ntwo\"); p io.gets, io.read, io.gets, io.read; io.rewind; p io.read", "\"one\\n\"\n\"two\"\nnil\n\"\"\n\"one\\ntwo\"\n"),
+            ("require 'stringio'; s = +'abcdef'; io = StringIO.new(s); io.write('XY'); p s, io.read; $$stdout = io; puts 'hi'; $$stdout = STDOUT; p s", "\"XYcdef\"\n\"cdef\"\n\"XYcdefhi\\n\"\n"),
+        ])?
+    }
+}
