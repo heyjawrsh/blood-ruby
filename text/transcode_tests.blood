@@ -1,0 +1,38 @@
+/// Each look into the tables takes long in a debug build, so there are few here. `cli/converter_tests.blood`
+/// has the options and the errors.
+namespace ruby.text
+
+test "text goes through the tables and back" {
+    let cases: Vec<(str, Vec<u8>, str, Vec<u8>)> = [
+        ("UTF-8", b"a\xe3\x81\x82", "EUC-JP", b"a\xa4\xa2"), ("UTF-8", b"a\xe3\x81\x82", "UTF-16", b"\xfe\xff\0a\x30\x42"),
+        ("UTF-8", b"\xf0\x9f\x98\x80", "UTF-16LE", b"\x3d\xd8\0\xde"), ("UTF-8", b"\xe3\x81\x82", "Shift_JIS", b"\x82\xa0"),
+        ("EUC-JP", b"\xa4\xa2", "ISO-2022-JP", b"\x1b$B$\"\x1b(B"), ("UTF-8", b"\xea\xb0\x80", "CP949", b"\xb0\xa1"),
+        ("UTF-8", b"\xe4\xb8\x80", "Big5", b"\xa4\x40"), ("UTF-8", b"\xe4\xb8\x80\xf0\x9f\x98\x80", "GB18030", b"\xd2\xbb\x94\x39\xfc\x36"),
+        ("UTF-8", b"\xe2\x82\xac", "Windows-1252", b"\x80"), ("UTF-8", b"\xc3\xa9", "IBM037", b"\x51"),
+    ]
+    for (from, text, to, want) in cases {
+        assert convert_all(text, from, to) is .Some(got) && std.bytes.eq(got, want)
+        assert convert_all(want, to, from) is .Some(back) && std.bytes.eq(back, text)
+    }
+}
+
+test "the way between encodings is the shortest" {
+    assert conversion_path("ISO-8859-1", "EUC-JP") == .Some([("ISO-8859-1", "UTF-8"), ("UTF-8", "EUC-JP")])
+    assert conversion_path("euc-jp", "shift_jis") == .Some([("EUC-JP", "Shift_JIS")])
+    assert conversion_path("UTF-8", "nope") is .None && conversion_path("UTF-8", "utf-8") is .None
+}
+
+test "a converter stops when its output is full and goes on from there" {
+    if Converter.open("UTF-8", "ISO-2022-JP", 0) is .Some(c) {
+        let at: u64 = 0
+        let out: Vec<u8> = []
+        let stops: u64 = 0
+        let size: u64 = 0
+        while c.convert(b"\xe3\x81\x82a", mut at, mut out, size) != .Finished {
+            assert c.error.outcome == .DestinationBufferFull && out.len() == size
+            stops += 1
+            size += 1
+        }
+        assert std.bytes.eq(out, b"\x1b$B$\"\x1b(Ba") && stops == 10
+    }
+}
