@@ -40,3 +40,13 @@ test "procs copy, compose and curry" {
         ])?
     }
 }
+
+test "an alias belongs to the class that made it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = Class.new { def m = 1 }; b = Class.new(a) { alias n m }; p b.instance_method(:n).owner == b, b.instance_methods(false), b.instance_method(:n).original_name, b.new.n", "true\n[:n]\n:m\n1\n"),
+            ("class Array; alias my_entry each_entry; end; p Array.instance_method(:my_entry).owner, [].method(:my_entry), [].method(:my_entry).unbind", "Array\n#<Method: Array(Enumerable)#my_entry(each_entry)(*)>\n#<UnboundMethod: Array(Enumerable)#my_entry(each_entry)(*)>\n"),
+            ("class A; def m = \"A\"; end; class B < A; def m = \"B\" + super; alias n m; end; class C < B; alias o n; def m = \"C\"; end; p C.new.o, C.new.method(:o).owner, C.instance_method(:n).owner", "\"BA\"\nC\nB\n"),
+        ])?
+    }
+}

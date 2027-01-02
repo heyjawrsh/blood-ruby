@@ -16,7 +16,8 @@ pub struct ClassData {
     /// Name to number in `Vm.methods`, in order of definition.
     pub methods: Map<u32, u32> = Map.new()
     pub consts: Map<u32, Const> = Map.new()
-    /// `name` is from `set_temporary_name`, and gives way to a constant's.
+    /// `name` is from `set_temporary_name`, or goes through a module that has no name for good. It gives
+    /// way to a constant's.
     pub temporary: bool = false
     pub cvars: Map<u32, Val> = Map.new()
     /// This class's own part of its ancestry: prepended modules, itself, included modules.
@@ -60,6 +61,8 @@ pub struct Method {
     pub name: u32
     /// The name it goes by, when that is another one.
     pub called: u32 = NONE
+    /// The class that an `alias` put it in, when that is another one than `owner`.
+    pub home: u32 = NONE
     /// The class or module it was defined in.
     pub owner: u32
     pub visibility: Visibility
@@ -380,6 +383,9 @@ pub fn Vm.forget_dead_classes(mut vm: Vm) {
 
 // Methods.
 
+/// The class or module that has the method, as far as programs can tell.
+pub fn Method.holder(m: Method) -> u32 { if m.home != NONE { m.home } else { m.owner } }
+
 /// Adds a method to `class`, replacing one of the same name.
 pub fn Vm.add_method(mut vm: Vm, class: u32, name: u32, method: Method) -> u32 {
     let number = vm.methods.len().to_u32()
@@ -466,6 +472,16 @@ pub fn Vm.find_const(vm: Vm, class: u32, name: u32, inherit: bool) -> Option<Con
     .None
 }
 
+/// Looks `name` up as `class::name` does, and gives its owner too. What `Object` itself has is only
+/// reached through `Object`.
+pub fn Vm.find_const_in(vm: Vm, class: u32, name: u32) -> Option<(u32, Const)> {
+    if vm.own_const(class, name) is .Some(c) { return .Some((class, c)) }
+    for owner in vm.heap.classes[vm.class_at(class)].mro {
+        if vm.own_const(owner, name) is .Some(c) { return if owner == Cls.OBJECT { .None } else { .Some((owner, c)) } }
+    }
+    .None
+}
+
 /// Looks `name` up as code in `scope` sees it.
 pub fn Vm.find_scoped_const(vm: Vm, scope: u32, name: u32) -> Option<Const> {
     let s = scope
@@ -518,8 +534,29 @@ pub fn Vm.set_const(mut vm: Vm, class: u32, name: u32, val: Val) {
     vm.heap.classes[at].consts.insert(name, Const { val, private, file, line, deprecated })
     if vm.heap.body(val) is .Class(named) {
         if (vm.heap.classes[named].name.is_empty() || vm.heap.classes[named].temporary) && !(vm.heap.classes[named].kind is .Singleton) {
-            vm.heap.classes[named].name = vm.const_path(class, name)
-            vm.heap.classes[named].temporary = false
+            vm.name_class(named, class, name)
+        }
+    }
+}
+
+/// Names a class or module after its constant. One that is named for good now passes that on to those
+/// inside it.
+priv fn Vm.name_class(mut vm: Vm, named: u32, within: u32, name: u32) {
+    let work: Vec<(u32, u32, u32)> = [(named, within, name)]
+    while (try work.pop()) is .Ok((at, parent, called)) {
+        // Under two names, the first one counts.
+        if !vm.heap.classes[at].name.is_empty() && !vm.heap.classes[at].temporary { continue }
+        let p = vm.class_at(parent)
+        let temporary = vm.heap.classes[p].name.is_empty() || vm.heap.classes[p].temporary
+        if temporary && !vm.heap.classes[at].name.is_empty() { return }
+        vm.heap.classes[at].name = vm.const_path(parent, called)
+        vm.heap.classes[at].temporary = temporary
+        if temporary { return }
+        for i in 0..vm.heap.classes[at].consts.len() {
+            let inner = vm.heap.classes[at].consts.values_view()[i].val
+            if vm.heap.body(inner) is .Class(c) && vm.heap.classes[c].temporary && !(vm.heap.classes[c].kind is .Singleton) {
+                work.push((c, vm.heap.classes[at].id, vm.heap.classes[at].consts.keys_view()[i]))
+            }
         }
     }
 }

@@ -146,7 +146,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .DefinedConstIn(name) => {
             let base = vm.top()
             let yes = if vm.heap.body(base) is .Class(_) && base is .Obj(id) {
-                vm.find_const(id, name, true) is .Some(_)
+                vm.find_const_in(id, name) is .Some((_, c)) && !c.private
             } else {
                 vm.find_method(vm.dispatch_class(base), name).found()
             }

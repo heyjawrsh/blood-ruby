@@ -417,15 +417,14 @@ pub fn Vm.settled(mut vm: Vm, c: Option<Const>) -> Option<Const> needs { Host } 
     c
 }
 
-/// The constant `name` of `module` for `class` or `module`, which define it when it is not there. Loads
-/// the file for it first if there is one.
+/// The constant `name` of `module` itself for `class` or `module`, which define it when it is not there.
+/// Loads the file for it first if there is one.
 pub fn Vm.const_to_open(mut vm: Vm, module: u32, name: u32) -> Option<Const> needs { Host } fails { Unwind } {
-    let inherit = module == Cls.OBJECT
-    let found = vm.settled(if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) })?
+    let found = vm.settled(vm.own_const(module, name))?
     let .Some(c) = found else { return .None }
     if !(c.val is .Undef) { return found }
     let path = vm.new_bytes(vm.symbols.name(c.autoload).to_vec())
     vm.root(path)
     let _ = vm.call(vm.library, vm.symbols.intern("load_constant"), [.Obj(module), .Sym(name), path])?
-    if inherit { vm.find_const(module, name, true) } else { vm.own_const(module, name) }
+    vm.own_const(module, name)
 }

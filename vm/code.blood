@@ -140,9 +140,10 @@ pub enum Op {
     /// Stack: the object.
     DefSingleton { name: u32, code: u32 }
     /// Stack: module, superclass or `Undef`.
-    ClassBody { name: u32, code: u32 }
+    /// With `path` the module was written out, as in `class A::B`.
+    ClassBody { name: u32, code: u32, path: bool }
     /// Stack: module.
-    ModuleBody { name: u32, code: u32 }
+    ModuleBody { name: u32, code: u32, path: bool }
     /// Stack: the object.
     SingletonBody(u32)
     /// Stack: new name, old name.

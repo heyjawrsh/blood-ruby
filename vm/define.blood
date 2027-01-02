@@ -113,7 +113,7 @@ pub fn Vm.alias_method(mut vm: Vm, class: u32, new_name: u32, old_name: u32) nee
     let m = vm.methods[entry.method]
     // Core methods with two names are defined twice in CRuby, so neither is an alias.
     let name = if vm.booted { m.name } else { new_name }
-    let _ = vm.add_method(class, new_name, Method { visibility: entry.visibility, name, called: new_name, ..m })
+    let _ = vm.add_method(class, new_name, Method { visibility: entry.visibility, name, called: new_name, home: class, ..m })
     vm.method_added(class, new_name)?
 }
 
@@ -152,14 +152,14 @@ pub fn Vm.open_class(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
     let code = NONE
     let at = n - 1
     match op {
-        .ClassBody { name, code: c } => {
+        .ClassBody { name, code: c, path } => {
             code = c
             at = n - 2
-            class = vm.class_for(vm.ex.stack[n - 2], name, vm.ex.stack[n - 1])?
+            class = vm.class_for(vm.ex.stack[n - 2], name, vm.ex.stack[n - 1], path)?
         },
-        .ModuleBody { name, code: c } => {
+        .ModuleBody { name, code: c, path } => {
             code = c
-            class = vm.module_for(vm.ex.stack[n - 1], name)?
+            class = vm.module_for(vm.ex.stack[n - 1], name, path)?
         },
         .SingletonBody(c) => {
             code = c
@@ -181,19 +181,25 @@ priv fn Vm.base_module(mut vm: Vm, base: Val) -> u32 fails { Unwind } {
     fail vm.raise(Cls.TYPE_ERROR, "$text is not a class/module")
 }
 
-priv fn Vm.class_for(mut vm: Vm, base: Val, name: u32, superclass: Val) -> u32 needs { Host } fails { Unwind } {
+/// What is there already for `class` or `module` to open. With `path`, as in `class A::B`, it has to be public.
+priv fn Vm.opened(mut vm: Vm, base: Val, within: u32, name: u32, path: bool) -> Option<Const> needs { Host } fails { Unwind } {
+    let existing = vm.const_to_open(within, name)?
+    if path && existing is .Some(c) && c.private { return .Some(Const { val: vm.private_const(base, within, name)?, ..c }) }
+    existing
+}
+
+priv fn Vm.class_for(mut vm: Vm, base: Val, name: u32, superclass: Val, path: bool) -> u32 needs { Host } fails { Unwind } {
     let within = vm.base_module(base)?
     if !(superclass is .Undef) && !vm.is_class(superclass) { fail vm.raise(Cls.TYPE_ERROR, "superclass must be an instance of Class (given an instance of ${vm.class_text(vm.class_of(superclass))})") }
     if within == Cls.NOWHERE { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
-    let existing = vm.const_to_open(within, name)?
+    let existing = vm.opened(base, within, name, path)?
     if existing is .Some(c) {
-        let path = vm.symbols.text(name)
         let val = c.val
         if !vm.is_class(val) { fail vm.wrong_kind(c, name, "class") }
         let .Obj(id) = val else { return Cls.OBJECT }
         if superclass is .Obj(wanted) {
             let above = vm.heap.classes[vm.class_at(id)].superclass
-            if above != wanted { fail vm.raise(Cls.TYPE_ERROR, "superclass mismatch for class $path") }
+            if above != wanted { fail vm.raise(Cls.TYPE_ERROR, "superclass mismatch for class ${vm.symbols.text(name)}") }
         }
         return id
     }
@@ -215,10 +221,10 @@ priv fn Vm.wrong_kind(mut vm: Vm, c: Const, name: u32, kind: str) -> Unwind {
     vm.raise(Cls.TYPE_ERROR, "$text is not a $kind\n$where: previous definition of $text was here")
 }
 
-priv fn Vm.module_for(mut vm: Vm, base: Val, name: u32) -> u32 needs { Host } fails { Unwind } {
+priv fn Vm.module_for(mut vm: Vm, base: Val, name: u32, path: bool) -> u32 needs { Host } fails { Unwind } {
     let within = vm.base_module(base)?
     if within == Cls.NOWHERE { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
-    let existing = vm.const_to_open(within, name)?
+    let existing = vm.opened(base, within, name, path)?
     if existing is .Some(c) {
         let val = c.val
         if vm.is_module(val) && val is .Obj(id) { return id }
@@ -256,26 +262,19 @@ pub fn Vm.load_const(mut vm: Vm, site: u32, scope: u32) -> Val needs { Host } fa
 /// `module::Name`
 pub fn Vm.const_in(mut vm: Vm, base: Val, name: u32) -> Val needs { Host } fails { Unwind } {
     let module = vm.base_module(base)?
-    let found: Option<Const> = .None
-    // `Object`'s own constants are not reached through another class, only through `Object`.
-    for owner in vm.heap.classes[vm.class_at(module)].mro {
-        if owner == Cls.OBJECT && module != Cls.OBJECT { break }
-        if vm.own_const(owner, name) is .Some(c) {
-            found = .Some(c)
-            break
-        }
-    }
-    found = vm.settled(found)?
-    if found is .Some(c) {
-        if c.private {
-            if !vm.is_native(vm.dispatch_class(base), Id.CONST_MISSING) { return vm.call(base, Id.CONST_MISSING, [.Sym(name)])? }
-            let path = std.text.from_utf8_lossy(vm.const_path(module, name))
-            fail vm.name_error(Cls.NAME_ERROR, "private constant $path referenced", name, base)
-        }
-        if c.deprecated { vm.warn_deprecated(vm.const_holder(module, name), name)? }
-        return vm.const_value(module, name, c)?
-    }
-    vm.const_missing(module, name)?
+    let .Some((owner, found)) = vm.find_const_in(module, name) else { return vm.const_missing(module, name)? }
+    let .Some(c) = vm.settled(.Some(found))? else { return vm.const_missing(module, name)? }
+    if c.private { return vm.private_const(base, owner, name)? }
+    if c.deprecated { vm.warn_deprecated(owner, name)? }
+    vm.const_value(module, name, c)?
+}
+
+/// `base::Name` where `owner` has it as a private constant: what `const_missing` gives, or an error.
+priv fn Vm.private_const(mut vm: Vm, base: Val, owner: u32, name: u32) -> Val needs { Host } fails { Unwind } {
+    if !vm.is_native(vm.dispatch_class(base), Id.CONST_MISSING) { return vm.call(base, Id.CONST_MISSING, [.Sym(name)])? }
+    let text = vm.symbols.text(name)
+    let on = vm.class_text(owner)
+    fail vm.name_error(Cls.NAME_ERROR, "private constant $on::$text referenced", name, .Obj(owner))
 }
 
 /// The class whose own constant `name` is found in `module`.
@@ -304,8 +303,22 @@ pub fn Vm.const_missing(mut vm: Vm, module: u32, name: u32) -> Val needs { Host 
         return b
     }
     if !vm.is_native(vm.dispatch_class(.Obj(module)), Id.CONST_MISSING) { return vm.call(.Obj(module), Id.CONST_MISSING, [.Sym(name)])? }
-    let path = std.text.from_utf8_lossy(vm.const_path(module, name))
-    fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, .Obj(module))
+    fail vm.uninitialized_const(module, name)
+}
+
+/// The error for a constant that is nowhere. It names the module by its own `name` or else `inspect`.
+pub fn Vm.uninitialized_const(mut vm: Vm, module: u32, name: u32) -> Unwind needs { Host } {
+    let constant = vm.symbols.text(name)
+    if module == Cls.OBJECT { return vm.name_error(Cls.NAME_ERROR, "uninitialized constant $constant", name, .Obj(module)) }
+    let on = vm.class_text(module)
+    for method in [Id.NAME, Id.INSPECT] {
+        // Whatever goes wrong in there, it is this error that counts.
+        if (try vm.call(.Obj(module), method, [])) is .Ok(v) && vm.heap.body(v) is .String(s) {
+            on = std.text.from_utf8_lossy(vm.heap.strings[s].bytes)
+            break
+        }
+    }
+    vm.name_error(Cls.NAME_ERROR, "uninitialized constant $on::$constant", name, .Obj(module))
 }
 
 pub fn Vm.define_const(mut vm: Vm, base: Val, name: u32, val: Val) needs { Host } fails { Unwind } {

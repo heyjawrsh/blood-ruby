@@ -855,7 +855,7 @@ priv fn Gen.class_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: r
     let name = g.name(n.name)
     let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
     g.unit.depth -= 1
-    g.run_body(mut vm, .ClassBody { name, code })
+    g.run_body(mut vm, .ClassBody { name, code, path: t.tree.node(n.constant_path) is .ConstantPathNode(_) })
     g.drop_unless(want)
 }
 
@@ -863,7 +863,7 @@ priv fn Gen.module_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: 
     g.definition_base(mut vm, t, n.constant_path)?
     let name = g.name(n.name)
     let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
-    g.run_body(mut vm, .ModuleBody { name, code })
+    g.run_body(mut vm, .ModuleBody { name, code, path: t.tree.node(n.constant_path) is .ConstantPathNode(_) })
     g.drop_unless(want)
 }
 

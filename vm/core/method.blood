@@ -76,7 +76,7 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Name => .Sym(method_of(vm, me).name),
         .Owner => {
             let m = method_of(vm, me)
-            .Obj(if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class })
+            .Obj(if m.entry.found() { vm.methods[m.entry.method].holder() } else { m.class })
         },
         .Receiver => method_of(vm, me).receiver,
         .Arity => .Int(vm.entry_arity(method_of(vm, me).entry)),
@@ -99,7 +99,7 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Bind => {
             let m = method_of(vm, me)
-            let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
+            let owner = if m.entry.found() { vm.methods[m.entry.method].holder() } else { m.class }
             if !vm.is_module(.Obj(owner)) && !vm.is_a(first, owner) {
                 let class = vm.class_text(owner)
                 fail vm.raise(Cls.TYPE_ERROR, "bind argument must be an instance of $class")
@@ -134,7 +134,13 @@ priv fn method_inspect(mut vm: Vm, me: Val) -> Vec<u8> needs { Host } fails { Un
     let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
     let single = vm.heap.body(.Obj(owner)) is .Class(at) && vm.heap.classes[at].kind is .Singleton
     if m.receiver is .Undef {
-        out.push_bytes(vm.class_name(owner))
+        let holder = if m.entry.found() { vm.methods[m.entry.method].holder() } else { owner }
+        out.push_bytes(vm.class_name(holder))
+        if holder != owner {
+            out.push('(')
+            out.push_bytes(vm.class_name(owner))
+            out.push(')')
+        }
     } else if single {
         out.push_bytes(vm.inspect(m.receiver)?)
     } else {
