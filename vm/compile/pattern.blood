@@ -358,7 +358,7 @@ priv fn Gen.key_list(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, element
     g.push(.NewArray(0))
     for e in elements {
         if t.tree.node(e) is .AssocNode(a) && t.tree.node(a.key) is .SymbolNode(s) {
-            g.push(.Sym(vm.symbols.intern(t.tree.text(s.unescaped))))
+            g.push(.Sym(g.symbol(mut vm, t, a.key, s.unescaped)))
             g.take(.ArrayPush, 1)
         }
     }

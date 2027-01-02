@@ -7,6 +7,7 @@ Package {
         Dep { name: "ruby.libc", allow_ffi: true }
         Dep { name: "ruby.prism", allow_ffi: true }
         Dep { name: "ruby.syntax" }
+        Dep { name: "ruby.text" }
         Dep { name: "ruby.vm" }
     ]
     // No C here. This lets the interpreter's thread provide `ruby.prism.Live`, which otherwise only

@@ -4,11 +4,12 @@ namespace ruby.vm
 
 /// Compiles a whole program. Returns its code.
 pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, internal: bool) -> u32 fails { TooDeep } {
+    let encoding = source_encoding(source)
     let names: Vec<u32> = []
     for i in 0..source.tree.constant_count() {
-        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern(source.tree.constant(id))) }
+        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern_in(source.tree.constant(id), encoding)) }
     }
-    let g = Gen { unit: Unit {}, names, file, internal }
+    let g = Gen { unit: Unit {}, names, file, encoding, internal }
     let .ProgramNode(n) = source.tree.node(source.root) else { return NONE }
     let main = vm.symbols.intern("<main>")
     g.open_unit(mut vm, .Program, main, 1)
@@ -22,11 +23,12 @@ pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, intern
 /// Compiles text for `eval`, as a block in the scopes `chain`: indices in `heap.envs`, innermost
 /// first.
 pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, chain: [u32]) -> u32 fails { TooDeep, BadYield } {
+    let encoding = source_encoding(source)
     let names: Vec<u32> = []
     for i in 0..source.tree.constant_count() {
-        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern(source.tree.constant(id))) }
+        if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern_in(source.tree.constant(id), encoding)) }
     }
-    let g = Gen { unit: Unit {}, names, file, internal: false }
+    let g = Gen { unit: Unit {}, names, file, encoding, internal: false }
     let .ProgramNode(n) = source.tree.node(source.root) else { return NONE }
     let i = chain.len()
     while i > 0 {
@@ -132,13 +134,13 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.literal(mut vm, v)
         },
         .StringNode(n) => if want { g.string(mut vm, t, id, n.unescaped) },
-        .SymbolNode(n) => if want { g.push(.Sym(vm.symbols.intern(t.tree.text(n.unescaped)))) },
+        .SymbolNode(n) => if want { g.push(.Sym(g.symbol(mut vm, t, id, n.unescaped))) },
         .InterpolatedStringNode(n) => {
-            g.interpolated(mut vm, t, n.parts)?
+            g.interpolated(mut vm, t, n.parts, .None)?
             g.drop_unless(want)
         },
         .InterpolatedSymbolNode(n) => {
-            g.interpolated(mut vm, t, n.parts)?
+            g.interpolated(mut vm, t, n.parts, .None)?
             g.emit(.Intern)
             g.drop_unless(want)
         },
@@ -349,7 +351,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.constant(.Nil, want)
         },
 
-        .SourceEncodingNode => if want { g.literal(mut vm, vm.encoding_val(source_encoding(t))) },
+        .SourceEncodingNode => if want { g.literal(mut vm, vm.encoding_val(g.encoding)) },
         .RegularExpressionNode(n) => if want { g.regexp(mut vm, t, id, n.unescaped) },
         .InterpolatedRegularExpressionNode(n) => {
             g.interpolated_regexp(mut vm, t, id, n.parts)?
@@ -382,7 +384,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
         },
         .InterpolatedXStringNode(n) => {
             g.push(.SelfVal)
-            g.interpolated(mut vm, t, n.parts)?
+            g.interpolated(mut vm, t, n.parts, .None)?
             g.backquotes(mut vm, want)
         },
         // Parts of other nodes, compiled with those. They are never an expression of their own.
@@ -445,19 +447,26 @@ priv fn Vm.rational_literal(mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.synt
     vm.reduced_rational(numerator, denominator)
 }
 
-/// The encoding a magic comment gives the program. UTF-8 for one that strings cannot have here.
-priv fn source_encoding(t: ruby.syntax.ParseResult) -> ruby.text.Encoding {
-    match t.encoding { "US-ASCII" => .UsAscii, "ASCII-8BIT" => .Binary, _ => .Utf8 }
+priv fn source_encoding(t: ruby.syntax.ParseResult) -> ruby.text.Encoding { ruby.text.Encoding.named(std.bytes.of_str(t.encoding)) ?? .Utf8 }
+
+/// The encoding of a string literal: bytes and escapes above ASCII can decide it.
+priv fn Gen.string_encoding(g: Gen, flags: ruby.syntax.Flags) -> ruby.text.Encoding {
+    if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { return .Binary }
+    if flags.has(ruby.syntax.StringFlags.FORCED_UTF8_ENCODING) { .Utf8 } else { g.encoding }
 }
 
-priv fn string_encoding(t: ruby.syntax.ParseResult, flags: ruby.syntax.Flags) -> ruby.text.Encoding {
-    if flags.has(ruby.syntax.StringFlags.FORCED_BINARY_ENCODING) { return .Binary }
-    if flags.has(ruby.syntax.StringFlags.FORCED_UTF8_ENCODING) { .Utf8 } else { source_encoding(t) }
+/// The symbol of a `SymbolNode` with this name.
+pub fn Gen.symbol(g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, name: ruby.syntax.Text) -> u32 {
+    let flags = t.tree.flags(id)
+    let encoding = if flags.has(ruby.syntax.SymbolFlags.FORCED_UTF8_ENCODING) { ruby.text.Encoding.Utf8 }
+        else if flags.has(ruby.syntax.SymbolFlags.FORCED_BINARY_ENCODING) { ruby.text.Encoding.Binary }
+        else if flags.has(ruby.syntax.SymbolFlags.FORCED_US_ASCII_ENCODING) { ruby.text.Encoding.UsAscii } else { g.encoding }
+    vm.symbols.intern_in(t.tree.text(name), encoding)
 }
 
 priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, text: ruby.syntax.Text) {
     let flags = t.tree.flags(id)
-    let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(t, flags) })
+    let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: g.string_encoding(flags) })
     vm.heap.freeze(s)
     if !flags.has(ruby.syntax.StringFlags.MUTABLE) && s is .Obj(made) { vm.heap.slots[made].flags |= Flag.LITERAL }
     vm.literals.push(s)
@@ -465,27 +474,47 @@ priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     g.push(if flags.has(ruby.syntax.StringFlags.FROZEN) { .Literal(at) } else { .Str(at) })
 }
 
-/// Pushes the joined parts of a string with `#{}` in it.
-priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parts: ruby.syntax.NodeList) fails { TooDeep } {
+/// Pushes the joined parts of a string with `#{}` in it. `regexp` has the flags of a regexp node when this
+/// is its source.
+priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, parts: ruby.syntax.NodeList, regexp: Option<ruby.syntax.Flags>) fails { TooDeep } {
     let list = t.tree.nodes(parts)
     let n = list.len().to_u32()
+    let forced: Option<ruby.text.Encoding> = .None
+    if regexp is .Some(flags) {
+        forced = regexp_encoding(flags)
+        if forced is .None && g.encoding is .UsAscii { forced = .Some(.Binary) }
+    }
     if list.len() == 0 || !(t.tree.node(list[0]) is .StringNode(_)) {
         // The encoding of the source counts, even when all parts have another one.
-        let empty = vm.heap.new_string(Cls.STRING, RString { bytes: [], encoding: source_encoding(t) })
+        let empty = vm.heap.new_string(Cls.STRING, RString { bytes: [], encoding: forced ?? g.encoding })
         vm.heap.freeze(empty)
         g.literal(mut vm, empty)
         n += 1
     }
-    for id in list { g.string_part(mut vm, t, id)? }
-    g.emit(.Concat(n))
+    for id in list {
+        if forced is .Some(encoding) && t.tree.node(id) is .StringNode(s) {
+            let text = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(s.unescaped).to_vec(), encoding })
+            vm.heap.freeze(text)
+            g.literal(mut vm, text)
+        } else { g.string_part(mut vm, t, id)? }
+    }
+    g.emit(if regexp is .Some(flags) { .ConcatRegexp { count: n, flags: regexp_bits(flags) } } else { .Concat(n) })
     g.unit.depth = g.unit.depth - n + 1
+}
+
+/// The encoding that the letters and escapes of a regexp literal give its text.
+priv fn regexp_encoding(flags: ruby.syntax.Flags) -> Option<ruby.text.Encoding> {
+    if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_BINARY_ENCODING) || flags.has(ruby.syntax.RegularExpressionFlags.ASCII_8BIT) { return .Some(.Binary) }
+    if flags.has(ruby.syntax.RegularExpressionFlags.UTF_8) { return .Some(.Utf8) }
+    if flags.has(ruby.syntax.RegularExpressionFlags.EUC_JP) { return .Some(.EucJp) }
+    if flags.has(ruby.syntax.RegularExpressionFlags.WINDOWS_31J) { return .Some(.Windows31j) }
+    .None
 }
 
 /// Pushes a regexp literal, which is one object however often it runs.
 priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, source: ruby.syntax.Text) {
     let flags = t.tree.flags(id)
-    let encoding = if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_BINARY_ENCODING) { ruby.text.Encoding.Binary }
-        else if flags.has(ruby.syntax.RegularExpressionFlags.FORCED_UTF8_ENCODING) { ruby.text.Encoding.Utf8 } else { source_encoding(t) }
+    let encoding = regexp_encoding(flags) ?? g.encoding
     let bits = regexp_bits(flags)
     match try vm.new_regexp(t.tree.text(source), literal_options(bits), encoding) {
         .Ok(re) => g.literal(mut vm, re),
@@ -504,22 +533,24 @@ priv fn regexp_bits(flags: ruby.syntax.Flags) -> u32 {
     let bits: u32 = 0
     for bit in [
         ruby.syntax.RegularExpressionFlags.IGNORE_CASE, ruby.syntax.RegularExpressionFlags.MULTI_LINE, ruby.syntax.RegularExpressionFlags.EXTENDED,
-        ruby.syntax.RegularExpressionFlags.UTF_8, ruby.syntax.RegularExpressionFlags.ASCII_8BIT,
+        ruby.syntax.RegularExpressionFlags.UTF_8, ruby.syntax.RegularExpressionFlags.ASCII_8BIT, ruby.syntax.RegularExpressionFlags.EUC_JP,
+        ruby.syntax.RegularExpressionFlags.WINDOWS_31J,
     ] { if flags.has(bit) { bits |= bit.to_u32() } }
     bits
 }
 
 priv fn Gen.interpolated_regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, parts: ruby.syntax.NodeList) fails { TooDeep } {
     let done = g.label()
-    let once = t.tree.flags(id).has(ruby.syntax.RegularExpressionFlags.ONCE)
+    let flags = t.tree.flags(id)
+    let once = flags.has(ruby.syntax.RegularExpressionFlags.ONCE)
     let literal = vm.literals.len().to_u32()
     if once {
         vm.literals.push(.Undef)
         g.emit(.Once { literal, to: done })
     }
-    g.interpolated(mut vm, t, parts)?
+    g.interpolated(mut vm, t, parts, .Some(flags))?
     g.at_node(t, id)
-    g.emit(.NewRegexp(regexp_bits(t.tree.flags(id))))
+    g.emit(.NewRegexp(regexp_bits(flags)))
     if once { g.emit(.KeepOnce(literal)) }
     g.bind(done)
 }

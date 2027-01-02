@@ -96,6 +96,12 @@ pub shareable extern service Native {
     /// Processor time in units of `CLOCKS_PER_SEC`, which POSIX sets to a million.
     fn clock() -> i64 = "clock"
     fn localtime_r(mut seconds: i64, mut tm: Tm) -> i64 = "localtime_r"
+    /// Takes the locale of the environment when `name` is empty. The address of its name, 0 when there is none.
+    fn setlocale(category: i32, @ptr name: [u8]) -> u64 = "setlocale"
+    /// The address of the text.
+    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo"
+    /// Copies the text at an address that came from C.
+    fn strlcpy(@ptr mut out: [u8], from: u64, room: u64) -> u64 = "strlcpy"
     /// `format` is the C string itself, up to seven bytes of it.
     fn strftime(mut out: ShortText, max: u64, mut format: i64, mut tm: Tm) -> u64 = "strftime"
 }
@@ -224,4 +230,15 @@ pub fn zone_name(seconds: i64) -> Vec<u8> needs { Native } {
     let name: Vec<u8> = []
     for i in 0..size { name.push(((out.words[i / 8] >> ((i % 8) * 8).to_i64()) & 255).to_u8()) }
     name
+}
+
+/// The name of the character set of the environment's locale, such as `UTF-8`.
+pub fn locale_charset() -> str needs { Native } {
+    // LC_CTYPE, CODESET
+    let _ = Native.setlocale(2, c_text([]))
+    let from = Native.nl_langinfo(0)
+    if from == 0 { return "US-ASCII" }
+    let out: Vec<u8> = Vec.filled(64, 0)
+    let size = std.num.min(Native.strlcpy(mut out, from, 64), 63)
+    std.text.from_utf8_lossy(out.view_of()[0..size])
 }

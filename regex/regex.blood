@@ -76,6 +76,17 @@ pub fn Regex.compile(source: [u8], options: Options, written: ruby.text.Encoding
     Regex { source: source.to_vec(), options, encoding: to, fixed, names: move names, main: move main, other: .None }
 }
 
+/// The encoding that characters or escapes in a part of a pattern tie the whole to, if they do.
+pub fn tied_encoding(part: [u8], options: Options, written: ruby.text.Encoding) -> Option<ruby.text.Encoding> fails { CompileError } {
+    let enc = written
+    if options.no_encoding && enc != .Binary {
+        if !std.bytes.is_ascii(part) { fail CompileError { why: .NonAsciiInNoEncoding, quoted: [] } }
+        enc = .Binary
+    }
+    let found = unescape_pattern(part, enc, options.extended) catch { f => fail refuse(f, []) }
+    found.fixed
+}
+
 priv fn refuse(f: Fault, text: [u8]) -> CompileError {
     let to: u64 = std.num.min(f.to, text.len())
     CompileError { why: f.why, quoted: if f.from < to { text[f.from..to].to_vec() } else { [] } }

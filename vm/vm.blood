@@ -154,7 +154,7 @@ pub struct Options {
 /// An interpreter with the core classes and no program yet.
 pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
-    let locale: ruby.text.Encoding = ruby.text.Encoding.named(std.bytes.of_str(options.locale)) ?? .UsAscii
+    let locale: ruby.text.Encoding = ruby.text.Encoding.named(std.bytes.of_str(options.locale)) ?? .Utf8
     let external = options.external ?? locale
     let vm = Vm {
         heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],

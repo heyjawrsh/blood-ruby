@@ -78,6 +78,32 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             let v = vm.heap.new_string(Cls.STRING, out)
             vm.push(v)
         },
+        .ConcatRegexp { count, flags } => {
+            let options = literal_options(flags)
+            let from = vm.ex.stack.len() - count.to_u64()
+            let out = RString.new([])
+            let tied: Option<ruby.text.Encoding> = .None
+            for i in from..vm.ex.stack.len() {
+                let .String(s) = vm.heap.body(vm.ex.stack[i]) else { continue }
+                let own = ruby.regex.tied_encoding(vm.heap.strings[s].bytes, options, vm.heap.strings[s].encoding) catch {
+                    e => {
+                        let text = std.bytes.of_str(ruby.regex.Refusal.template(e.why))
+                        fail vm.raise_bytes(if e.why is .NonAsciiInNoEncoding { Cls.REGEXP_ERROR } else { Cls.ARGUMENT_ERROR }, text)
+                    },
+                }
+                if own is .Some(next) {
+                    if tied is .Some(before) && before != next {
+                        fail vm.raise(Cls.REGEXP_ERROR, "encoding mismatch in dynamic regexp : ${before.name()} and ${next.name()}")
+                    }
+                    tied = own
+                }
+                if i == from { out = vm.heap.strings[s].clone() } else { vm.append(mut out, vm.ex.stack[i])? }
+            }
+            if tied is .Some(encoding) { out.encoding = encoding }
+            vm.ex.stack.truncate(from)
+            let v = vm.heap.new_string(Cls.STRING, out)
+            vm.push(v)
+        },
         .Intern => {
             if vm.heap.body(vm.top()) is .String(s) {
                 ruby.text.check_symbol(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown) catch { e => fail vm.ruby_error(e) }
@@ -171,13 +197,15 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
     }
 }
 
+priv const FIXED_ENCODINGS: u32 = (ruby.syntax.RegularExpressionFlags.UTF_8 | ruby.syntax.RegularExpressionFlags.EUC_JP | ruby.syntax.RegularExpressionFlags.WINDOWS_31J).to_u32()
+
 /// The options of a regexp literal, from the flags the parser gives it.
 pub fn literal_options(flags: u32) -> ruby.regex.Options {
     ruby.regex.Options {
         ignore_case: flags & ruby.syntax.RegularExpressionFlags.IGNORE_CASE.to_u32() != 0,
         multiline: flags & ruby.syntax.RegularExpressionFlags.MULTI_LINE.to_u32() != 0,
         extended: flags & ruby.syntax.RegularExpressionFlags.EXTENDED.to_u32() != 0,
-        fixed_encoding: flags & ruby.syntax.RegularExpressionFlags.UTF_8.to_u32() != 0,
+        fixed_encoding: flags & FIXED_ENCODINGS != 0,
         no_encoding: flags & ruby.syntax.RegularExpressionFlags.ASCII_8BIT.to_u32() != 0,
     }
 }

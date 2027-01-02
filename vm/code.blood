@@ -124,6 +124,8 @@ pub enum Op {
     Intern
     /// Makes the string on top a `Regexp`, with the options of a literal: `RegularExpressionFlags`.
     NewRegexp(u32)
+    /// Joins so many strings on top to the source of such a `Regexp`.
+    ConcatRegexp { count: u32, flags: u32 }
     /// Stores the top value as a literal, and leaves it.
     KeepOnce(u32)
     /// `$1` and up: a group of `$~` by number.

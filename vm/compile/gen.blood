@@ -17,6 +17,8 @@ pub struct Gen {
     /// Symbol number of each name in the tree.
     pub names: Vec<u32>
     pub file: u32
+    /// Of the source, and of its literals when they don't say otherwise.
+    pub encoding: ruby.text.Encoding
     /// Prelude code: may use `Primitive`, and stays out of backtraces.
     pub internal: bool
     pub line: u32 = 1

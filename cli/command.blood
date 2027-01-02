@@ -28,6 +28,12 @@ priv struct Command {
     /// `-0` and `-F`
     record_end: Option<Option<Vec<u8>>> = .None
     field_end: Option<Vec<u8>> = .None
+    /// `-E`, `-U` and `-K`, as the words say it, and the encoding of the program from `-K`
+    external: str = ""
+    internal: str = ""
+    source: str = ""
+    /// The character set of the environment's locale.
+    locale: str = "UTF-8"
     /// `-I`, `-r` and `-C`
     load_path: Vec<Vec<u8>> = []
     libraries: Vec<Vec<u8>> = []
@@ -77,7 +83,14 @@ priv fn read_options(mut c: Command, args: [Vec<u8>], mut inline: Option<Vec<u8>
         at += 1
         if arg[1] == '-' {
             if arg.len() == 2 { break }
-            read_long(mut c, std.text.from_utf8_lossy(arg))?
+            let word = std.text.from_utf8_lossy(arg)
+            // `--encoding X` is `--encoding=X`.
+            if ENCODING_OPTIONS.any({ option => option == word }) {
+                if at >= args.len() { fail UsageError { message: "missing argument for $word" } }
+                word = "$word=${std.text.from_utf8_lossy(args[at])}"
+                at += 1
+            }
+            read_long(mut c, word)?
             continue
         }
         // Single letters can follow each other in one word.
@@ -88,14 +101,14 @@ priv fn read_options(mut c: Command, args: [Vec<u8>], mut inline: Option<Vec<u8>
             // Most of those that take a value also take it from the next word.
             let value: Option<Vec<u8>> = .None
             match letter {
-                'e' | 'I' | 'r' | 'C' => {
+                'e' | 'I' | 'r' | 'C' | 'E' => {
                     if i < arg.len() { value = .Some(arg[i..].to_vec()) } else if at < args.len() {
                         value = .Some(args[at].clone())
                         at += 1
                     }
                     i = arg.len()
                 },
-                'i' | 'F' | 'K' | 'E' | 'x' => {
+                'i' | 'F' | 'x' => {
                     value = .Some(arg[i..].to_vec())
                     i = arg.len()
                 },
@@ -147,8 +160,26 @@ priv fn read_options(mut c: Command, args: [Vec<u8>], mut inline: Option<Vec<u8>
                     c.embedded = true
                     if value is .Some(dir) && !dir.is_empty() { c.directory = dir }
                 },
-                // Source is in UTF-8 unless it says otherwise.
-                'K' | 'E' | 'U' | 'S' => {},
+                'E' => {
+                    let .Some(names) = value else { fail UsageError { message: "missing argument for -E" } }
+                    set_encodings(mut c, "-E", std.text.from_utf8_lossy(names))?
+                },
+                'U' => set_once("default_internal", mut c.internal, "UTF-8")?,
+                'K' => if i < arg.len() {
+                    let name = match arg[i] {
+                        'E' | 'e' => "EUC-JP",
+                        'S' | 's' => "Windows-31J",
+                        'U' | 'u' => "UTF-8",
+                        'N' | 'n' | 'A' | 'a' => "ASCII-8BIT",
+                        _ => "",
+                    }
+                    i += 1
+                    if name != "" {
+                        c.source = name.clone()
+                        if c.external == "" { c.external = name }
+                    }
+                },
+                'S' => {},
                 '0' => {
                     let code: u32 = 0
                     let digits: u32 = 0
@@ -170,7 +201,40 @@ priv fn read_options(mut c: Command, args: [Vec<u8>], mut inline: Option<Vec<u8>
     at
 }
 
+priv const ENCODING_OPTIONS: [str; 3] = ["--encoding", "--external-encoding", "--internal-encoding"]
+
+/// `-E external:internal`. Either can be empty.
+priv fn set_encodings(mut c: Command, option: str, names: str) fails { UsageError } {
+    let parts = names.split(":")
+    if parts.len() > 2 { fail UsageError { message: "extra argument for $option: ${names[parts[0].len() + parts[1].len() + 2..]}" } }
+    if parts[0] != "" { set_once("default_external", mut c.external, parts[0])? }
+    if parts.len() > 1 && parts[1] != "" { set_once("default_internal", mut c.internal, parts[1])? }
+}
+
+priv fn set_once(what: str, mut name: str, to: str) fails { UsageError } {
+    if name != "" && !ruby.text.same_ignoring_case(std.bytes.of_str(name), std.bytes.of_str(to)) { fail UsageError { message: "$what already set to $name" } }
+    name = to.clone()
+}
+
+/// The encoding that an option names. None for no name.
+priv fn encoding_option(name: str) -> Option<ruby.text.Encoding> fails { UsageError } {
+    if name == "" { return .None }
+    let found = ruby.text.Encoding.named(std.bytes.of_str(name))
+    if found is .Some(encoding) && encoding.is_dummy() { fail UsageError { message: "dummy encoding is not acceptable - $name " } }
+    if found is .None { fail UsageError { message: "unknown encoding name - $name" } }
+    found
+}
+
 priv fn read_long(mut c: Command, arg: str) fails { UsageError } {
+    for option in ENCODING_OPTIONS {
+        if !arg.starts_with(option) || arg.len() == option.len() || !arg[option.len()..].starts_with("=") { continue }
+        let names = arg[option.len() + 1..].clone()
+        return match option {
+            "--encoding" => set_encodings(mut c, option, names)?,
+            "--external-encoding" => set_once("default_external", mut c.external, names)?,
+            _ => set_once("default_internal", mut c.internal, names)?,
+        }
+    }
     match arg {
         "--ast-stats" => c.action = .AstStats,
         "--version" => c.version = true,
@@ -179,7 +243,7 @@ priv fn read_long(mut c: Command, arg: str) fails { UsageError } {
         "--disable-frozen-string-literal" | "--disable=frozen-string-literal" => c.frozen_strings = .Some(false),
         _ => {
             // Features that this interpreter does not have cannot be switched on or off either.
-            if arg.starts_with("--enable") || arg.starts_with("--disable") || arg.starts_with("--encoding") || arg.starts_with("--external-encoding") || arg.starts_with("--parser") { return }
+            if arg.starts_with("--enable") || arg.starts_with("--disable") || arg.starts_with("--parser") { return }
             fail UsageError { message: "invalid option $arg  (-h will show valid options)" }
         },
     }

@@ -23,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     // The main thread's stack is too small for deep programs, and its size is not ours to set.
     let options = std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }
     provide { ruby.libc.Native, ruby.prism.Native } {
+        command.locale = ruby.libc.locale_charset()
         // Signals go to the interpreter's thread.
         let _ = hold_signals(~FAULTS)
         let thread = match move std.sys.Thread.spawn(command, options, { move command => execute(command) }) {
@@ -67,6 +68,12 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
     }
     let globals = take_switches(mut command)
     if command.debug { globals.push((b"$DEBUG", .None)) }
+    let (external, internal) = default_encodings(command) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("blood-ruby: $message (RuntimeError)")
+            return 1
+        },
+    }
     let options = program_options(command)
     let parsed = ruby.syntax.Parser.parse(source, options) catch {
         ruby.syntax.ParseFailure.TooLarge => {
@@ -93,10 +100,18 @@ priv fn run(mut command: Command) -> u8 needs { ruby.libc.Native, std.sys.Clock,
                 environment: command.environment.clone(), frozen_strings: command.frozen_strings, load_path: command.load_path.clone(), libraries: command.libraries.clone(),
                 split: command.split, chomp: command.chomp, prints: command.prints, globals, in_place: command.in_place.clone(),
                 record_end: command.record_end.clone(), field_end: command.field_end.clone(),
+                locale: command.locale.clone(), external, internal,
             }
             interpret(parsed, options.path, settings)
         },
     }
+}
+
+/// The default external and internal encoding of the options, if they say.
+priv fn default_encodings(command: Command) -> (Option<ruby.text.Encoding>, Option<ruby.text.Encoding>) fails { UsageError } {
+    let external = encoding_option(command.external)?
+    let internal = encoding_option(command.internal)?
+    (external, internal)
 }
 
 /// Writes to standard output. The exit status: 1 when it could not be written.
@@ -122,11 +137,13 @@ priv fn program_options(command: Command) -> ruby.syntax.ParseOptions {
     if command.loops { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_N }
     if command.prints { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_P }
     if command.embedded { command_line |= ruby.syntax.ParseOptions.COMMAND_LINE_X }
+    // Text typed at the command line is in the encoding of the locale.
+    let typed = if command.source != "" { command.source.clone() } else { (ruby.text.Encoding.named(std.bytes.of_str(command.locale)) ?? .Utf8).name() }
     match command.program {
-        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), main_script, frozen_string_literal, command_line },
+        .File(path) => ruby.syntax.ParseOptions { path: path.clone(), encoding: command.source.clone(), main_script, frozen_string_literal, command_line },
         .Inline(_) => ruby.syntax.ParseOptions {
-            path: b"-e", main_script, frozen_string_literal, command_line: command_line | ruby.syntax.ParseOptions.COMMAND_LINE_E,
+            path: b"-e", encoding: typed, main_script, frozen_string_literal, command_line: command_line | ruby.syntax.ParseOptions.COMMAND_LINE_E,
         },
-        .Stdin => ruby.syntax.ParseOptions { path: b"-", main_script, frozen_string_literal, command_line },
+        .Stdin => ruby.syntax.ParseOptions { path: b"-", encoding: typed, main_script, frozen_string_literal, command_line },
     }
 }
