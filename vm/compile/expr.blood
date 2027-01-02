@@ -156,6 +156,13 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.hash(mut vm, t, n.elements)?
             g.drop_unless(want)
         },
+        .RangeNode(n) if is_plain_range(t, n) => if want {
+            // One object, however often it runs.
+            let first = vm.plain_value(t, n.left)
+            let last = vm.plain_value(t, n.right)
+            let r = vm.heap.new_range(Cls.RANGE, RRange { first, last, exclusive: t.tree.flags(id).has(ruby.syntax.RangeFlags.EXCLUDE_END) })
+            g.literal(mut vm, r)
+        },
         .RangeNode(n) => {
             g.maybe(mut vm, t, n.left, true)?
             g.maybe(mut vm, t, n.right, true)?
@@ -371,7 +378,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             }
         },
         .BackReferenceReadNode(n) => g.constant(.GetGlobal(g.name(n.name)), want),
-        .NumberedReferenceReadNode(n) => g.constant(.LastGroup(n.number), want),
+        // A number that is too big comes as 0, and there is never such a group.
+        .NumberedReferenceReadNode(n) => g.constant(if n.number == 0 { .Nil } else { .LastGroup(n.number) }, want),
         .XStringNode(n) => {
             g.push(.SelfVal)
             g.string(mut vm, t, id, n.unescaped)
@@ -422,6 +430,22 @@ priv fn Gen.each_void(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: 
 
 // Literals.
 
+/// Whether a range literal is the same each time: between integers, or between strings.
+priv fn is_plain_range(t: ruby.syntax.ParseResult, n: ruby.syntax.RangeNode) -> bool {
+    if n.left is .Some(a) && n.right is .Some(b) && t.tree.node(a) is .StringNode(_) && t.tree.node(b) is .StringNode(_) { return true }
+    for end in [n.left, n.right] { if end is .Some(e) && !(t.tree.node(e) is .IntegerNode(_) | .NilNode) { return false } }
+    true
+}
+
+priv fn Vm.plain_value(mut vm: Vm, t: ruby.syntax.ParseResult, id: Option<ruby.syntax.NodeId>) -> Val {
+    let .Some(e) = id else { return .Nil }
+    match t.tree.node(e) {
+        .IntegerNode(n) => vm.integer_literal(t, n.value),
+        .StringNode(n) => vm.interned_string(vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(n.unescaped).to_vec(), encoding: string_encoding(t, t.tree.flags(e)) })),
+        _ => .Nil,
+    }
+}
+
 priv fn Gen.integer(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.Integer) {
     if t.tree.integer_i64(n) is .Some(i) && i >= std.i32.MIN.to_i64() && i <= std.i32.MAX.to_i64() {
         g.push(.Int(i.to_i32()))
@@ -456,6 +480,7 @@ priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     let flags = t.tree.flags(id)
     let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(t, flags) })
     vm.heap.freeze(s)
+    if flags.has(ruby.syntax.StringFlags.FROZEN) { s = vm.interned_string(s) }
     if !flags.has(ruby.syntax.StringFlags.MUTABLE) && s is .Obj(made) { vm.heap.slots[made].flags |= Flag.LITERAL }
     vm.literals.push(s)
     let at = vm.literals.len().to_u32() - 1

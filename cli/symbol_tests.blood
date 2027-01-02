@@ -32,3 +32,11 @@ test "symbols preserve names, encodings, matching and Unicode conversions" {
         ])?
     }
 }
+
+test "a symbol with interpolation has to be valid" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("[-> { :\"#{\"\\xFF\"}\" }, -> { %I[a #{\"\\xFF\"}] }].each { |f| begin; f.(); rescue EncodingError => e; puts e.message; end }; p :\"a#{\"\\u00e9\"}\".size", "invalid symbol in encoding UTF-8 :\"\\xFF\"\ninvalid symbol in encoding UTF-8 :\"\\xFF\"\n2\n"),
+        ])?
+    }
+}

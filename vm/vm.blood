@@ -16,6 +16,9 @@ pub struct Vm {
     pub ivar_sites: Vec<IvarSite>
     pub const_sites: Vec<ConstSite>
     pub literals: Vec<Val>
+    /// Frozen strings that stand for all with the same contents, by encoding and bytes: literals and what
+    /// `String#-@` gives. Does not keep them alive.
+    priv interned: Map<Vec<u8>, Val>
     pub pads: Vec<Pad>
     pub globals: Map<u32, Val>
     /// `alias $new $old`
@@ -147,7 +150,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
     let vm = Vm {
         heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
-        codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
+        codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], interned: Map.new(), pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil, program_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
@@ -412,5 +415,6 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.trace()
     vm.heap.clean_weak()
     vm.forget_dead_classes()
+    if !vm.interned.is_empty() { vm.forget_dead_strings() }
     vm.heap.sweep()
 }

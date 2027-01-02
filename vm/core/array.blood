@@ -1159,7 +1159,7 @@ pub fn ArrayFn.run(f: ArrayFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
             array_compare(mut vm, me, a, list, b)?
         },
         .Hash => .Int((vm.default_hash(me)? >> 2).to_i64()),
-        .Join => array_join(mut vm, me, first)?,
+        .Join => array_join(mut vm, me, if first is .Nil { vm.default_separator("$$,")? } else { first })?,
         .Inspect => array_inspect(mut vm, me, a)?,
         .ToA => if vm.class_of(me) == Cls.ARRAY { me } else { vm.copy_array(me) },
         .Itself => me,

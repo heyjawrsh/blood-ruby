@@ -80,6 +80,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         .Intern => {
             if vm.heap.body(vm.top()) is .String(s) {
+                ruby.text.check_symbol(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) }
                 let id = vm.symbols.intern(vm.heap.strings[s].bytes)
                 vm.set_top(.Sym(id))
             }
@@ -189,6 +190,29 @@ pub fn Vm.copy_literal(mut vm: Vm, literal: Val) -> Val {
     let .String(s) = vm.heap.body(literal) else { return literal }
     let copy = RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }
     vm.heap.new_string(Cls.STRING, copy)
+}
+
+/// The one frozen string with the contents of `v`, a plain string. That can be `v` itself.
+pub fn Vm.interned_string(mut vm: Vm, v: Val) -> Val {
+    let .String(s) = vm.heap.body(v) else { return v }
+    let key = std.bytes.of_str(vm.heap.strings[s].encoding.label())
+    key.push(0)
+    key.push_bytes(vm.heap.strings[s].bytes)
+    if vm.interned.get_cloned(key) is .Some(known) { return known }
+    let kept = if vm.heap.is_frozen(v) { v } else { vm.copy_literal(v) }
+    vm.heap.freeze(kept)
+    vm.interned.insert(key, kept)
+    kept
+}
+
+/// Runs between marking and sweeping.
+pub fn Vm.forget_dead_strings(mut vm: Vm) {
+    let alive: Map<Vec<u8>, Val> = Map.new()
+    for i in 0..vm.interned.len() {
+        let v = vm.interned.values_view()[i]
+        if v is .Obj(id) && vm.heap.slots[id].flags & Flag.MARKED != 0 { alive.insert(vm.interned.keys_view()[i].clone(), v) }
+    }
+    vm.interned = alive
 }
 
 pub fn Vm.copy_array(mut vm: Vm, list: Val) -> Val {

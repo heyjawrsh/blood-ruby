@@ -60,7 +60,7 @@ end
 
 module Library__
   def self.warn_deprecated(text)
-    Warning.warn(text, category: :deprecated) if Warning[:deprecated]
+    Warning.warn(text, category: :deprecated) if Warning[:deprecated] && !$VERBOSE.nil?
   end
 
   # A `respond_to?` of the program's own that does not take the second argument.

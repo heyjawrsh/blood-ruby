@@ -93,6 +93,28 @@ pub fn Vm.get_global(mut vm: Vm, name: u32) -> Val needs { Host } {
     }
 }
 
+/// `$,` or `$;` for a method that got no separator.
+pub fn Vm.default_separator(mut vm: Vm, name: str) -> Val needs { Host } fails { Unwind } {
+    let v = vm.get_global(vm.symbols.intern(name))
+    if !(v is .Nil) { vm.deprecated("$name is set to non-nil value")? }
+    v
+}
+
+/// What the program gets for a global variable that came out as `nil`, with the warning about it if there is
+/// one.
+pub fn Vm.odd_global(mut vm: Vm, name: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.symbols.name(name).eq(b"$=") {
+        vm.deprecated("variable $$= is no longer effective")?
+        return .False
+    }
+    if vm.verbose is .True && !vm.is_global_defined(vm.global_aliases.get_cloned(name) ?? name) {
+        let (file, line) = vm.place()
+        let variable = vm.symbols.text(name)
+        vm.send_warning(warning_text(vm, file, line, "global variable '$variable' not initialized"))?
+    }
+    .Nil
+}
+
 pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unwind } {
     let id = vm.global_aliases.get_cloned(name) ?? name
     let text = vm.symbols.name(id).to_vec()
@@ -140,14 +162,23 @@ pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unw
                     vm.globals.insert(id, vm.verbose)
                     return
                 },
-                "$$/" | "$$," | "$$\\" => if !(val is .Nil) && !(vm.heap.body(val) is .String(_)) {
+                "$$/" | "$$," | "$$\\" => if !(val is .Nil) {
                     let variable = vm.symbols.text(name)
-                    fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String")
+                    let .String(s) = vm.heap.body(val) else { fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String") }
+                    if id == Id.RECORD_END && !(vm.heap.is_frozen(val) && vm.class_of(val) == Cls.STRING && vm.ivar_names(val).is_empty()) {
+                        let copy = vm.copy_literal(val)
+                        vm.heap.freeze(copy)
+                        vm.globals.insert(id, copy)
+                        return vm.deprecated("non-nil '$variable' is deprecated")?
+                    }
+                    vm.deprecated("non-nil '$variable' is deprecated")?
                 },
-                "$$;" => if !(val is .Nil) && !(vm.heap.body(val) is .String(_)) && !vm.is_a(val, Cls.REGEXP) {
+                "$$;" => if !(val is .Nil) {
                     let variable = vm.symbols.text(name)
-                    fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String or Regexp")
+                    if !vm.is_a(val, Cls.REGEXP) && vm.string_or_undef(val)? is .Undef { fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String or Regexp") }
+                    vm.deprecated("non-nil '$variable' is deprecated")?
                 },
+                "$$=" => return vm.deprecated("variable $$= is no longer effective; ignored")?,
                 _ => {},
             }
             vm.globals.insert(id, val)

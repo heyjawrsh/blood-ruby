@@ -289,9 +289,14 @@ pub fn Vm.const_holder(vm: Vm, module: u32, name: u32) -> u32 {
 /// The warning for the use of a constant after `deprecate_constant`.
 pub fn Vm.warn_deprecated(mut vm: Vm, owner: u32, name: u32) needs { Host } fails { Unwind } {
     let path = std.text.from_utf8_lossy(vm.const_path(owner, name))
-    let (file, line) = vm.place()
     let top = if owner == Cls.OBJECT { "::" } else { "" }
-    let text = vm.new_str(warning_text(vm, file, line, "constant $top$path is deprecated"))
+    vm.deprecated("constant $top$path is deprecated")?
+}
+
+/// Prints a warning about something deprecated, if the program wants those.
+pub fn Vm.deprecated(mut vm: Vm, message: str) needs { Host } fails { Unwind } {
+    let (file, line) = vm.place()
+    let text = vm.new_str(warning_text(vm, file, line, message))
     vm.root(text)
     let _ = vm.call(vm.library, vm.symbols.intern("warn_deprecated"), [text])?
 }

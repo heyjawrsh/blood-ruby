@@ -265,6 +265,10 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 },
                 .GetGlobal(name) => {
                     let v = vm.get_global(name)
+                    if v is .Nil {
+                        vm.ex.frames[top].pc = pc
+                        v = vm.odd_global(name)?
+                    }
                     vm.push(v)
                 },
                 .SetGlobal(name) => {
