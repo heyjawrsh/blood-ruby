@@ -153,10 +153,10 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     let part = vm.heap.strings[at].bytes.clone()
                     let encoding = vm.heap.strings[at].encoding
                     let name = vm.symbols.name(id).to_vec()
-                    let _ = ruby.text.join_encoding(name, vm.symbols.encoding(id), part, encoding) catch { e => fail vm.ruby_error(e) }
-                    if f is .StartWith {
-                        if std.bytes.starts_with(name, part) { return .True }
-                    } else if std.bytes.ends_with(name, part) { return .True }
+                    let yes = if f is .StartWith { ruby.text.starts_with(name, vm.symbols.encoding(id), part, encoding) catch { e => fail vm.ruby_error(e) } } else {
+                        ruby.text.ends_with(name, vm.symbols.encoding(id), part, encoding) catch { e => fail vm.ruby_error(e) }
+                    }
+                    if yes { return .True }
                 }
             }
             .False

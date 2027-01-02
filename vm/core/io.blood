@@ -535,7 +535,10 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let at = vm.file_to_read(me)?
             if first is .Nil { return .Nil }
             if f is .Ungetbyte { vm.check_byte_reading(at)? }
-            let bytes: Vec<u8> = if first is .Int(n) && f is .Ungetbyte { [(n & 255).to_u8()] } else if first is .Int(_) {
+            let bytes: Vec<u8> = if f is .Ungetbyte && vm.is_integer(first) {
+                let byte = vm.int_of(first).modulo(ruby.num.Int.from_i64(256)) catch { e => fail vm.ruby_error(e) }
+                [(byte.to_i64() ?? 0).to_u8()]
+            } else if first is .Int(_) {
                 let char: Vec<u8> = []
                 vm.push_char(mut char, vm.char_number(first)?, vm.read_encoding(at))?
                 char
@@ -670,13 +673,13 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         },
         .IsBinmode => Val.bool(vm.heap.files[vm.open_file(me)?].binary),
         .External => {
-            let at = vm.open_file(me)?
+            let at = vm.made_file(me)?
             if vm.heap.files[at].text.outside is .Some(e) { return vm.encoding_val(e) }
             if vm.heap.files[at].writes && vm.heap.files[at].text.encoding is .None { return .Nil }
             vm.encoding_val(vm.read_encoding(at))
         },
         .Internal => {
-            let at = vm.open_file(me)?
+            let at = vm.made_file(me)?
             if vm.heap.files[at].text.outside is .None { .Nil } else { vm.encoding_val(vm.read_encoding(at)) }
         },
         .SetEncoding => {

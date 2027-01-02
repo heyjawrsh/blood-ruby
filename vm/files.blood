@@ -96,12 +96,18 @@ pub fn Vm.new_file(mut vm: Vm, class: u32, move f: RFile) -> Val { vm.heap.new_f
 
 /// The place in `heap.files` of an `IO` that is open. Raises `IOError` for one that is not.
 pub fn Vm.open_file(mut vm: Vm, io: Val) -> u32 fails { Unwind } {
+    let f = vm.made_file(io)?
+    if vm.heap.files[f].fd < 0 && vm.heap.files[f].write_fd < 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
+    f
+}
+
+/// The same for one that can be closed as well.
+pub fn Vm.made_file(mut vm: Vm, io: Val) -> u32 fails { Unwind } {
     let .File(f) = vm.heap.body(io) else {
         let class = vm.type_text(io)
         fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected File)")
     }
     if !vm.heap.files[f].made { fail vm.raise(Cls.IO_ERROR, "uninitialized stream") }
-    if vm.heap.files[f].fd < 0 && vm.heap.files[f].write_fd < 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
     f
 }
 

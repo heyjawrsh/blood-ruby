@@ -260,10 +260,11 @@ module Process
       words.each { |word| raise ArgumentError, "string contains null byte" if word.include?("\0") }
       if words.size == 1
         text = words[0]
-        raise Errno::ENOENT, text if text.strip.empty?
-        words = text.split
+        bytes = text.b
+        raise Errno::ENOENT, "" if bytes.strip.empty?
+        words = bytes.split
         special = "*?{}[]<>()~&|\\$;'`\"\n#=%"
-        if text.each_char.any? { |char| special.include?(char) } || SHELL_WORDS__.include?(words[0])
+        if bytes.each_char.any? { |char| special.include?(char) } || SHELL_WORDS__.include?(words[0])
           return [["sh", "-c", text], "/bin/sh"]
         end
       end

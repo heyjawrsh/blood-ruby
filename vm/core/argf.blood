@@ -14,7 +14,11 @@ ARGF = Primitive.name_argf(Class.new).new
 ARGF.class.class_eval do
   include Enumerable
 
-  def argv = ARGV
+  def initialize(*files)
+    @argv = files unless files.empty?
+  end
+
+  def argv = @argv || ARGV
   def to_s = Primitive.shown("ARGF")
   alias inspect to_s
 
@@ -24,14 +28,14 @@ ARGF.class.class_eval do
     if !@started
       @started = true
       @line ||= 0
-      if ARGV.empty?
+      if argv.empty?
         @name = "-"
         @io = $stdin
         return true
       end
     end
-    return false if ARGV.empty?
-    @name = ARGV.shift
+    return false if argv.empty?
+    @name = argv.shift
     @io = @name == "-" ? $stdin : File.open(@name)
     if @inplace && @name != "-"
       if @inplace.empty?
@@ -91,7 +95,7 @@ ARGF.class.class_eval do
       line = @io.gets(*args, chomp: chomp)
       break if line
       # At the end of standard input there is nothing after it.
-      if @io.equal?($stdin) && ARGV.empty?
+      if @io.equal?($stdin) && argv.empty?
         break
       end
       __finish
@@ -135,7 +139,7 @@ ARGF.class.class_eval do
         buffer << part
       end
       if part.nil? || length.nil?
-        break if @io.equal?($stdin) && ARGV.empty?
+        break if @io.equal?($stdin) && argv.empty?
         __finish
       elsif buffer.bytesize >= length
         break
@@ -159,9 +163,9 @@ ARGF.class.class_eval do
       rescue EOFError
       end
       return part if part
-      unless @io.equal?($stdin) && ARGV.empty?
+      unless @io.equal?($stdin) && argv.empty?
         __finish
-        return buffer || "".b unless ARGV.empty?
+        return buffer || "".b unless argv.empty?
       end
       raise EOFError, "end of file reached" if exception
     else
@@ -175,7 +179,7 @@ ARGF.class.class_eval do
     while __advance
       value = @io.__send__(name)
       return value if value
-      return nil if @io.equal?($stdin) && ARGV.empty?
+      return nil if @io.equal?($stdin) && argv.empty?
       __finish
     end
   end
@@ -198,7 +202,7 @@ ARGF.class.class_eval do
     return to_enum(:each_codepoint) unless block
     while __advance
       @io.each_codepoint(&block)
-      break if @io.equal?($stdin) && ARGV.empty?
+      break if @io.equal?($stdin) && argv.empty?
       __finish
     end
     self

@@ -549,7 +549,7 @@ priv fn sio_initialize(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fa
         selected = if text is .Undef { .Some(vm.to_encoding(encoding_option)?) } else { sio_mode_encoding(vm.bytes_of(text)) }
         if !(text is .Undef) && std.text.ascii_lower_str(std.text.from_utf8_lossy(vm.bytes_of(text))).contains("bom|utf-8") { bom = true }
     }
-    let string = if args.count == 0 { vm.new_str("") } else if vm.arg(args, 0) is .Nil { Val.Nil } else { vm.to_str(vm.arg(args, 0))? }
+    let string = if args.count == 0 { vm.new_string([], vm.external) } else if vm.arg(args, 0) is .Nil { Val.Nil } else { vm.to_str(vm.arg(args, 0))? }
     vm.root(string)
     vm.check_frozen(me)?
     let bits: i64 = match parsed.flags & 3 { 0 => 1, 1 => 2, 2 => 3, _ => 0 }

@@ -449,7 +449,16 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             let path = vm.to_path(first)?
             let base: Vec<u8> = if second is .Nil { [] } else { vm.to_path(second)? }
             let encoding = vm.path_as_given(path).encoding
-            vm.new_path(vm.real_path(path, base, f is .Realdirpath)?, encoding)
+            let found = vm.new_path(vm.real_path(path, base, f is .Realdirpath)?, encoding)
+            // A name that cannot be converted keeps its bytes.
+            if vm.heap.body(found) is .String(s) {
+                let choices: [ruby.text.Encoding; 3] = [encoding, vm.file_system_encoding(), .Binary]
+                for e in choices {
+                    vm.heap.strings[s].encoding = e
+                    if ruby.text.is_valid(vm.heap.strings[s].bytes, e) { break }
+                }
+            }
+            found
         },
         .ToPath | .Path => {
             if f is .Path && vm.heap.body(first) is .File(at) && vm.heap.files[at].path.is_empty() { fail vm.raise(Cls.IO_ERROR, "File is unnamed (TMPFILE?)") }

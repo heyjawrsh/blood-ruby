@@ -1616,6 +1616,8 @@ priv fn string_tr_pairs(f: StringFn, mut vm: Vm, me: Val, s: u32, hash: Val) -> 
     }
     let pairs: Vec<(u32, RString)> = []
     let encoding = vm.heap.strings[s].encoding
+    // The last text that is not ASCII. All of them have to go together.
+    let seen = RString { bytes: [], encoding }
     for (key, value) in entries {
         let k = vm.to_str(key)?
         let v = vm.to_str(value)?
@@ -1626,6 +1628,11 @@ priv fn string_tr_pairs(f: StringFn, mut vm: Vm, me: Val, s: u32, hash: Val) -> 
         if vm.heap.strings[ki].char_count() != 1 { fail vm.raise(Cls.ARGUMENT_ERROR, "keys must be of size 1") }
         let .Some((c, _)) = ruby.text.char_at(vm.heap.strings[ki].bytes, 0, vm.heap.strings[ki].encoding) else { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${vm.heap.strings[ki].encoding.label()}") }
         encoding = ruby.text.join_encoding(vm.heap.strings[s].bytes, encoding, vm.heap.strings[vi].bytes, vm.heap.strings[vi].encoding) catch { e => fail vm.ruby_error(e) }
+        for part in [vm.heap.strings[ki].clone(), vm.heap.strings[vi].clone()] {
+            if ruby.text.is_ascii_text(part.bytes, part.encoding) { continue }
+            let _ = ruby.text.join_encoding(seen.bytes, seen.encoding, part.bytes, part.encoding) catch { e => fail vm.ruby_error(e) }
+            seen = part.clone()
+        }
         pairs.push((c, vm.heap.strings[vi].clone()))
     }
     let result = RString { bytes: [], encoding }
