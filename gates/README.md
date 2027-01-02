@@ -52,6 +52,8 @@ A case counts only if BIN also matches the reference on a second, seeded version
 
 An mspec example that BIN skips, or hangs or dies in, has failed. mspec itself prints such an example like one that passed.
 
+mspec lists the skips at the end, each by where its block starts. When BIN lists one that the gate cannot tie to an example of the file, every example of that file that looked passed fails, and the `note` says why. A `Proc#source_location` that is nil or wrong does that, and so does a skip in an example whose name has `#{}` in it. If the reference lists one, the gate exits 2.
+
 "on its seeded variant" in a failure means the original passed and this version did not.
 
 ## The core and library rungs
