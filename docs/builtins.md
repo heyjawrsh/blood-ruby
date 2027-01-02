@@ -87,6 +87,7 @@ Where things are when the name does not say it:
 | `enumerator.blood` | `Enumerator` and the classes in it, `to_enum` |
 | `errno.blood` | `SystemCallError` and `Errno`, complete |
 | `binding.blood` | `Binding`, `Kernel#binding` |
+| `stringio.blood` | `StringIO`, which is only there after `require "stringio"`: `define` makes the class then |
 | `rational.blood`, `complex.blood` | also `Rational()` and `Complex()` |
 
 ### Defining natives

@@ -52,6 +52,7 @@ pub enum Native {
     Set(SetFn)
     Signal(SignalFn)
     String(StringFn)
+    StringIo(StringIoFn)
     Struct(StructFn)
     Symbol(SymbolFn)
     Thread(ThreadFn)
@@ -108,6 +109,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Set(f) => f.run(mut vm, args)?,
         .Signal(f) => f.run(mut vm, args)?,
         .String(f) => f.run(mut vm, args)?,
+        .StringIo(f) => f.run(mut vm, args)?,
         .Struct(f) => f.run(mut vm, args)?,
         .Symbol(f) => f.run(mut vm, args)?,
         .Thread(f) => f.run(mut vm, args)?,

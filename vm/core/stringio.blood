@@ -1,0 +1,848 @@
+/// StringIO is installed only by `require 'stringio'`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum StringIoFn {
+    Initialize, Reopen, Copy, Finalize, Text, Codepoint, String, SetString, Write, Read, Pread, Gets, LineArgs, Line, Getc, Getbyte, Ungetc, Ungetbyte, Putc
+    Pos, SetPos, Lineno, SetLineno, Rewind, Seek, Truncate, Size, Close, CloseRead, CloseWrite, Closed, ClosedRead, ClosedWrite, Eof
+    Binmode, Encoding, SetEncoding, Bom, Internal, Nil, False, True, Itself, Zero, First, Fcntl
+}
+
+pub fn StringIoFn.define(mut vm: Vm) {
+    let c = vm.new_class(Cls.OBJECT)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("StringIO"), .Obj(c))
+    let _ = vm.include_module(c, Cls.ENUMERABLE)
+    let readable = vm.new_module()
+    vm.heap.classes[vm.class_at(readable)].name = b"IO::generic_readable"
+    let _ = vm.include_module(c, readable)
+    let writable = vm.new_module()
+    vm.heap.classes[vm.class_at(writable)].name = b"IO::generic_writable"
+    let _ = vm.include_module(c, writable)
+    vm.def_keywords(c, "initialize", .StringIo(.Initialize), 0, NONE)
+    vm.def_keywords(c, "reopen", .StringIo(.Reopen), 0, NONE)
+    vm.def_private(c, "initialize_copy", .StringIo(.Copy), 1, 1)
+    vm.def(c, "string", .StringIo(.String), 0, 0)
+    vm.def(c, "string=", .StringIo(.SetString), 1, 1)
+    vm.def(c, "write", .StringIo(.Write), 0, NONE)
+    vm.def(c, "read", .StringIo(.Read), 0, 2)
+    vm.def(c, "pread", .StringIo(.Pread), 2, 3)
+    vm.def_keywords(c, "gets", .StringIo(.Gets), 0, 2)
+    vm.def(c, "getc", .StringIo(.Getc), 0, 0)
+    vm.def(c, "getbyte", .StringIo(.Getbyte), 0, 0)
+    vm.def(c, "ungetc", .StringIo(.Ungetc), 1, 1)
+    vm.def(c, "ungetbyte", .StringIo(.Ungetbyte), 1, 1)
+    vm.def(c, "putc", .StringIo(.Putc), 1, 1)
+    vm.def(c, "pos", .StringIo(.Pos), 0, 0)
+    vm.def(c, "tell", .StringIo(.Pos), 0, 0)
+    vm.def(c, "pos=", .StringIo(.SetPos), 1, 1)
+    vm.def(c, "lineno", .StringIo(.Lineno), 0, 0)
+    vm.def(c, "lineno=", .StringIo(.SetLineno), 1, 1)
+    vm.def(c, "rewind", .StringIo(.Rewind), 0, 0)
+    vm.def(c, "seek", .StringIo(.Seek), 1, 2)
+    vm.def(c, "truncate", .StringIo(.Truncate), 1, 1)
+    vm.def(c, "size", .StringIo(.Size), 0, 0)
+    vm.def(c, "length", .StringIo(.Size), 0, 0)
+    vm.def(c, "close", .StringIo(.Close), 0, 0)
+    vm.def(c, "close_read", .StringIo(.CloseRead), 0, 0)
+    vm.def(c, "close_write", .StringIo(.CloseWrite), 0, 0)
+    vm.def(c, "closed?", .StringIo(.Closed), 0, 0)
+    vm.def(c, "closed_read?", .StringIo(.ClosedRead), 0, 0)
+    vm.def(c, "closed_write?", .StringIo(.ClosedWrite), 0, 0)
+    vm.def(c, "eof", .StringIo(.Eof), 0, 0)
+    vm.def(c, "eof?", .StringIo(.Eof), 0, 0)
+    vm.def(c, "binmode", .StringIo(.Binmode), 0, 0)
+    vm.def(c, "external_encoding", .StringIo(.Encoding), 0, 0)
+    vm.def(c, "internal_encoding", .StringIo(.Internal), 0, 0)
+    vm.def_keywords(c, "set_encoding", .StringIo(.SetEncoding), 0, NONE)
+    vm.def(c, "set_encoding_by_bom", .StringIo(.Bom), 0, 0)
+    vm.def(c, "pid", .StringIo(.Nil), 0, 0)
+    vm.def(c, "fileno", .StringIo(.Nil), 0, 0)
+    vm.def(c, "isatty", .StringIo(.False), 0, 0)
+    vm.def(c, "tty?", .StringIo(.False), 0, 0)
+    vm.def(c, "sync", .StringIo(.True), 0, 0)
+    vm.def(c, "sync=", .StringIo(.First), 1, 1)
+    vm.def(c, "flush", .StringIo(.Itself), 0, 0)
+    vm.def(c, "fsync", .StringIo(.Zero), 0, 0)
+    vm.def(c, "fcntl", .StringIo(.Fcntl), 0, NONE)
+    vm.def_primitive("stringio_read", .StringIo(.Read))
+    vm.def_primitive("stringio_getc", .StringIo(.Getc))
+    vm.def_primitive("stringio_getbyte", .StringIo(.Getbyte))
+    vm.def_primitive("stringio_encoding", .StringIo(.Encoding))
+    vm.def_primitive("stringio_text", .StringIo(.Text))
+    vm.def_primitive("stringio_codepoint", .StringIo(.Codepoint))
+    vm.def_primitive("stringio_finalize", .StringIo(.Finalize))
+    vm.def_primitive("stringio_copy", .StringIo(.Copy))
+    vm.def_primitive("stringio_line_args", .StringIo(.LineArgs))
+    vm.def_primitive("stringio_line", .StringIo(.Line))
+}
+
+pub const STRING_IO_RUBY: str = r##"
+class StringIO
+  VERSION = "3.2.3".b
+  MAX_LENGTH = 9223372036854775807
+  private :initialize
+
+  def self.new(*args, **options)
+    warn "#{self}::new() does not take block; use #{self}::open() instead", uplevel: 0 if block_given?
+    super(*args, **options)
+  end
+
+  def self.open(*args, **options, &block)
+    io = Class.instance_method(:new).bind_call(self, *args, **options, &block)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      Primitive.stringio_finalize(io)
+    end
+  end
+
+  def each_line(*args, **options)
+    return to_enum(__callee__, *args, **options) unless block_given?
+    config = Primitive.stringio_line_args(self, args, options)
+    raise ArgumentError, "invalid limit: 0 for each_line" if config[1] == 0
+    while (line = Primitive.stringio_line(self, config))
+      yield line
+    end
+    self
+  end
+  alias each each_line
+
+  def readlines(*args, **options)
+    config = Primitive.stringio_line_args(self, args, options)
+    raise ArgumentError, "invalid limit: 0 for readlines" if config[1] == 0
+    result = []
+    while (line = Primitive.stringio_line(self, config))
+      result << line
+    end
+    result
+  end
+
+  def each_char
+    return to_enum(__callee__) unless block_given?
+    while (char = Primitive.stringio_getc(self))
+      yield char
+    end
+    self
+  end
+
+  def each_byte
+    return to_enum(__callee__) unless block_given?
+    while (byte = Primitive.stringio_getbyte(self))
+      yield byte
+    end
+    self
+  end
+
+  def each_codepoint
+    return to_enum(__callee__) unless block_given?
+    encoding = Primitive.stringio_encoding(self)
+    while (point = Primitive.stringio_codepoint(self, encoding))
+      yield point
+    end
+    self
+  end
+end
+
+StringIO.ancestors[2].class_eval do
+  def readchar
+    result = getc
+    raise EOFError, "end of file reached" if result.nil?
+    result
+  end
+
+  def readbyte
+    result = getbyte
+    raise EOFError, "end of file reached" if result.nil?
+    result
+  end
+
+  def readline(*args, **options)
+    result = gets(*args, **options)
+    raise EOFError, "end of file reached" if result.nil?
+    result
+  end
+
+  def sysread(*args)
+    result = read(*args)
+    raise EOFError, "end of file reached" if result.nil?
+    result
+  end
+  alias readpartial sysread
+
+  def read_nonblock(length, buffer = nil, **options)
+    result = Primitive.stringio_read(self, length, buffer)
+    raise EOFError, "end of file reached" if result.nil? && options[:exception] != false
+    result
+  end
+end
+
+StringIO.ancestors[1].class_eval do
+  def <<(value)
+    write(value)
+    self
+  end
+
+  def puts(*values)
+    if values.empty?
+      write(Library__::STRINGIO_NEWLINE)
+    else
+      values.each { |value| Library__.stringio_puts(self, value) }
+    end
+    nil
+  end
+
+  def print(*values)
+    values << $_ if values.empty?
+    values.each_with_index do |value, i|
+      write($,) if i > 0 && $,
+      write(value)
+    end
+    write($\) if $\
+    nil
+  end
+
+  def printf(*values)
+    raise ArgumentError, "too few arguments" if values.empty?
+    write(sprintf(*values))
+    nil
+  end
+
+  def syswrite(value)
+    write(value)
+  end
+
+  def write_nonblock(value, **options)
+    write(value)
+  end
+end
+module Library__
+  STRINGIO_NEWLINE = "\n".force_encoding("US-ASCII").freeze
+  def self.stringio_puts(io, value)
+    array = Array.try_convert(value) unless String === value
+    if array
+      if Primitive.start_visit(array, array)
+        begin
+          array.each { |item| stringio_puts(io, item) }
+        ensure
+          Primitive.end_visit(nil)
+        end
+      else
+        io.write("[...]", STRINGIO_NEWLINE)
+      end
+    else
+      text = Primitive.stringio_text(value)
+      if text.empty?
+        io.write(STRINGIO_NEWLINE)
+      elsif text.end_with?("\n")
+        io.write(text)
+      else
+        io.write(text, STRINGIO_NEWLINE)
+      end
+    end
+    nil
+  end
+end
+
+"##
+
+// State is shared by dup/reopen; the access bits belong to each individual stream.
+// Slots: underlying string, byte position, line number, mode bits, external encoding.
+priv fn sio_state(mut vm: Vm, me: Val) -> u32 fails { Unwind } {
+    let value = vm.ivar_get(me, vm.symbols.intern("stringio_state"))
+    if vm.heap.body(value) is .Array(a) && vm.heap.arrays[a].len() == 5 { return a }
+    fail vm.raise(Cls.IO_ERROR, "uninitialized stream")
+}
+
+priv fn sio_num(vm: Vm, a: u32, slot: u64) -> i64 { if vm.heap.arrays[a].get(slot) is .Int(n) { n } else { 0 } }
+priv fn sio_string(vm: Vm, a: u32) -> Val { vm.heap.arrays[a].get(0) }
+priv fn sio_access(mut vm: Vm, me: Val, a: u32) -> i64 {
+    let bits = vm.ivar_get(me, vm.symbols.intern("stringio_access"))
+    (if bits is .Int(n) { n } else { 0 }) & sio_num(vm, a, 3)
+}
+priv fn sio_check(mut vm: Vm, me: Val, bit: i64, frozen: bool) -> u32 fails { Unwind } {
+    if frozen { vm.check_frozen(me)? }
+    let a = sio_state(mut vm, me)?
+    if bit != 0 && sio_access(mut vm, me, a) & bit == 0 {
+        fail vm.raise(Cls.IO_ERROR, if bit == 1 { "not opened for reading" } else { "not opened for writing" })
+    }
+    a
+}
+priv fn sio_encoding(mut vm: Vm, a: u32) -> ruby.text.Encoding {
+    if vm.encoding_of(vm.heap.arrays[a].get(4)) is .Some(e) { return e }
+    if vm.heap.body(sio_string(vm, a)) is .String(s) { return vm.heap.strings[s].encoding }
+    .Utf8
+}
+priv fn sio_modifiable(mut vm: Vm, a: u32) fails { Unwind } {
+    let string = sio_string(vm, a)
+    if string is .Nil { return }
+    if vm.heap.is_frozen(string) { fail vm.raise(Cls.IO_ERROR, "not modifiable string") }
+    vm.check_frozen(string)?
+}
+priv fn sio_capacity(mut vm: Vm, n: u64) fails { Unwind } {
+    if n > RString.MAX_LEN { fail vm.raise(Cls.ARGUMENT_ERROR, "string size too big") }
+}
+priv fn sio_output(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding, buffer: Val, copy_encoding: bool) -> Val {
+    if vm.heap.body(buffer) is .String(s) {
+        vm.heap.strings[s].bytes = bytes
+        if copy_encoding { vm.heap.strings[s].encoding = encoding }
+        return buffer
+    }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+priv fn sio_buffer(mut vm: Vm, me: Val, buffer: Val) -> Val needs { Host } fails { Unwind } {
+    if buffer is .Nil { return buffer }
+    let out = vm.to_str(buffer)?
+    vm.check_frozen(out)?
+    let a = sio_state(mut vm, me)?
+    if out.same(sio_string(vm, a)) { fail vm.raise(Cls.ARGUMENT_ERROR, "cannot read into the underlying string") }
+    out
+}
+
+pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let first = vm.arg(args, 0)
+    if f is .Text { return vm.to_s(me)? }
+    if f is .Internal { return .Nil }
+    if f is .Initialize { return sio_initialize(mut vm, me, args)? }
+    if f is .Reopen {
+        vm.check_frozen(me)?
+        if args.count == 1 && !args.keywords && !(vm.heap.body(first) is .String(_)) { return StringIoFn.run(.Copy, mut vm, args)? }
+        return sio_initialize(mut vm, me, args)?
+    }
+    if f is .Copy {
+        if me.same(first) { return me }
+        let other = first
+        let base = vm.const_of(Cls.OBJECT, "StringIO")
+        let known = if base is .Obj(c) { vm.is_a(other, c) } else { false }
+        if !known {
+            let name = vm.symbols.intern("to_strio")
+            if vm.check_call(first, name)? is .Some(v) {
+                other = v
+                let valid = if base is .Obj(c) { vm.is_a(other, c) } else { false }
+                if !valid { fail vm.wrong_conversion(first, name, "StringIO", other) }
+            } else {
+                let kind = vm.type_text(first)
+                fail vm.raise(Cls.TYPE_ERROR, "can't convert $kind into StringIO")
+            }
+        }
+        if me.same(other) { return me }
+        vm.check_frozen(me)?
+        let _ = sio_state(mut vm, other)?
+        vm.ivar_set(me, vm.symbols.intern("stringio_state"), vm.ivar_get(other, vm.symbols.intern("stringio_state")))
+        vm.ivar_set(me, vm.symbols.intern("stringio_access"), vm.ivar_get(other, vm.symbols.intern("stringio_access")))
+        return me
+    }
+    if f is .Read | .Pread { return sio_read(mut vm, me, args, f is .Pread)? }
+    if f is .Gets {
+        let words = vm.args_from(args, 0)
+        let config = sio_line_args(mut vm, me, words, vm.keywords(args))?
+        vm.root(config)
+        let line = sio_line(mut vm, me, config)?
+        if !(vm.heap.body(config) is .Array(c) && sio_num(vm, c, 1) == 0) { vm.set_last_line(line) }
+        return line
+    }
+    if f is .LineArgs { return sio_line_args(mut vm, me, vm.list_items(first), vm.arg(args, 1))? }
+    if f is .Line { return sio_line(mut vm, me, first)? }
+    if f is .Write {
+        let total: i64 = 0
+        for value in vm.args_from(args, 0) { total += sio_write(mut vm, me, value)? }
+        return .Int(total)
+    }
+    if f is .SetPos | .Seek | .Truncate {
+        let n = vm.to_i64(first)?
+        let whence: i64 = 0
+        if f is .Seek {
+            let value = vm.arg(args, 1)
+            if value is .Sym(s) {
+                let name = vm.symbols.text(s)
+                if name == "CUR" { whence = 1 } else if name == "END" { whence = 2 } else if name != "SET" { whence = vm.to_i64(value)? }
+            } else if !(value is .Nil) { whence = vm.to_i64(value)? }
+        }
+        let a = sio_check(mut vm, me, if f is .Truncate { 2 } else { 0 }, true)?
+        if f is .Truncate {
+            if n < 0 { fail vm.system_error("EINVAL", "negative length") }
+            if sio_string(vm, a) is .Nil { return .False }
+            if vm.heap.body(sio_string(vm, a)) is .String(s) {
+                vm.check_frozen(sio_string(vm, a))?
+                sio_capacity(mut vm, n.to_u64())?
+                let bytes = vm.heap.strings[s].bytes.clone()
+                if n.to_u64() < bytes.len() { bytes.truncate(n.to_u64()) }
+                while bytes.len() < n.to_u64() { bytes.push(0) }
+                vm.heap.strings[s].bytes = bytes
+            }
+            return .Int(0)
+        }
+        let base: i64 = 0
+        if f is .Seek {
+            if sio_access(mut vm, me, a) & 3 == 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
+            if whence == 1 { base = sio_num(vm, a, 1) } else if whence == 2 { base = vm.bytes_of(sio_string(vm, a)).len().to_i64() } else if whence != 0 { fail vm.system_error("EINVAL", "invalid whence") }
+        }
+        if n > std.i64.MAX - base || n < -base { fail vm.system_error("EINVAL", "") }
+        vm.heap.arrays[a].set(1, .Int(base + n))
+        return if f is .SetPos { first } else { .Int(0) }
+    }
+    if f is .SetString {
+        vm.check_frozen(me)?
+        let value = vm.to_str(first)?
+        let a = sio_check(mut vm, me, 0, true)?
+        vm.heap.arrays[a].set(0, value)
+        vm.heap.arrays[a].set(1, .Int(0))
+        vm.heap.arrays[a].set(2, .Int(0))
+        vm.heap.arrays[a].set(3, .Int(if vm.heap.is_frozen(value) { 1 } else { 3 }))
+        return value
+    }
+    if f is .SetLineno {
+        let _ = sio_check(mut vm, me, 1, true)?
+        let n = vm.to_i64(first)?
+        let a = sio_check(mut vm, me, 1, true)?
+        vm.heap.arrays[a].set(2, .Int(n))
+        return first
+    }
+    if f is .Ungetc | .Ungetbyte { return sio_unget(mut vm, me, first, f is .Ungetbyte)? }
+    if f is .Putc {
+        let text = if vm.heap.body(first) is .String(s) {
+            let bytes = vm.heap.strings[s].bytes.clone()
+            let len = if bytes.is_empty() { 0 } else if vm.heap.strings[s].encoding is .Utf8 { std.num.max(1, utf8_len(bytes, 0)) } else { 1 }
+            vm.heap.new_string(Cls.STRING, RString { bytes: bytes.view_of()[0..len].to_vec(), encoding: vm.heap.strings[s].encoding })
+        } else { vm.heap.new_string(Cls.STRING, RString { bytes: [(vm.to_i64(first)? & 255).to_u8()], encoding: .Binary }) }
+        vm.root(text)
+        let a = sio_check(mut vm, me, 2, true)?
+        sio_modifiable(mut vm, a)?
+        let _ = sio_write(mut vm, me, text)?
+        return first
+    }
+    if f is .Finalize && vm.ivar_get(me, vm.symbols.intern("stringio_state")) is .Undef { return .Nil }
+    let changing = f is .Rewind | .Close | .CloseRead | .CloseWrite | .Binmode | .SetEncoding | .Bom | .Getc | .Getbyte | .Codepoint
+    let a = sio_check(mut vm, me, if f is .Getc | .Getbyte | .Codepoint { 1 } else { 0 }, changing)?
+    let string = sio_string(vm, a)
+    let pos = sio_num(vm, a, 1).to_u64()
+    match f {
+        .String => string,
+        .Pos => vm.heap.arrays[a].get(1),
+        .Lineno => vm.heap.arrays[a].get(2),
+        .Size => .Int(vm.bytes_of(string).len().to_i64()),
+        .Rewind => { vm.heap.arrays[a].set(1, .Int(0)); vm.heap.arrays[a].set(2, .Int(0)); .Int(0) },
+        .Close | .CloseRead | .CloseWrite => {
+            let bit: i64 = if f is .CloseRead { 1 } else if f is .CloseWrite { 2 } else { 3 }
+            if !(f is .Close) && sio_num(vm, a, 3) & bit == 0 { fail vm.raise(Cls.IO_ERROR, if bit == 1 { "closing non-duplex IO for reading" } else { "closing non-duplex IO for writing" }) }
+            let access = vm.ivar_get(me, vm.symbols.intern("stringio_access"))
+            let old = if access is .Int(n) { n } else { 0 }
+            vm.ivar_set(me, vm.symbols.intern("stringio_access"), .Int(old & ~bit))
+            .Nil
+        },
+        .Closed => Val.bool(sio_access(mut vm, me, a) & 3 == 0),
+        .ClosedRead => Val.bool(sio_access(mut vm, me, a) & 1 == 0),
+        .ClosedWrite => Val.bool(sio_access(mut vm, me, a) & 2 == 0),
+        .Eof => { let _ = sio_check(mut vm, me, 1, false)?; Val.bool(pos >= vm.bytes_of(string).len()) },
+        .Getc | .Getbyte | .Codepoint => {
+            let bytes = vm.bytes_of(string)
+            if pos >= bytes.len() { return .Nil }
+            let encoding = if f is .Codepoint && vm.encoding_of(first) is .Some(e) { e } else { sio_encoding(mut vm, a) }
+            if f is .Codepoint {
+                let .Some((point, len)) = ruby.text.char_at(bytes, pos, encoding) else { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${encoding.name()}") }
+                vm.heap.arrays[a].set(1, .Int((pos + len).to_i64()))
+                return .Int(point.to_i64())
+            }
+            let len = if f is .Getbyte || !(encoding is .Utf8) { 1u64 } else { sio_char_len(bytes, pos) }
+            vm.heap.arrays[a].set(1, .Int((pos + len).to_i64()))
+            if f is .Getbyte { .Int(bytes[pos].to_i64()) } else { sio_output(mut vm, bytes.view_of()[pos..pos + len].to_vec(), encoding, .Nil, true) }
+        },
+        .Finalize => { vm.heap.arrays[a].set(0, .Nil); vm.heap.arrays[a].set(3, .Int(0)); me },
+        .Encoding => {
+            if vm.heap.arrays[a].get(4) is .Nil && string is .Nil { .Nil } else { vm.encoding_val(sio_encoding(mut vm, a)) }
+        },
+        .Binmode | .SetEncoding => {
+            if f is .SetEncoding {
+                if sio_access(mut vm, me, a) & 3 == 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
+                if args.count < 1 || args.count > 2 { fail vm.wrong_arguments(args.count, 1, 2) }
+            }
+            let selected: Option<ruby.text.Encoding> = if f is .Binmode { .Some(.Binary) } else if first is .Nil { .Some(.Utf8) } else if vm.encoding_of(first) is .Some(e) { .Some(e) } else {
+                let bytes = vm.bytes_of(vm.to_str(first)?)
+                let end = find_bytes(bytes, b":", 0) ?? bytes.len()
+                ruby.text.Encoding.named(bytes.view_of()[0..end])
+            }
+            let encoding = selected ?? .Binary
+            let a = sio_check(mut vm, me, 0, true)?
+            if f is .SetEncoding && sio_access(mut vm, me, a) & 3 == 0 { fail vm.raise(Cls.IO_ERROR, "closed stream") }
+            vm.heap.arrays[a].set(4, if selected is .Some(_) { vm.encoding_val(encoding) } else { .Nil })
+            if sio_access(mut vm, me, a) & 2 != 0 && vm.heap.body(sio_string(vm, a)) is .String(s) && (f is .Binmode || !(sio_string(vm, a) is .Obj(id) && vm.heap.slots[id].flags & Flag.LITERAL != 0)) {
+                vm.check_frozen(sio_string(vm, a))?
+                vm.heap.strings[s].encoding = encoding
+            }
+            me
+        },
+        .Bom => sio_bom(mut vm, me, a)?,
+        .Nil => .Nil,
+        .False => .False,
+        .True => .True,
+        .Itself => me,
+        .Zero => .Int(0),
+        .First => first,
+        .Fcntl => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "fcntl() function is unimplemented on this machine"),
+        _ => .Nil,
+    }
+}
+
+priv fn sio_initialize(mut vm: Vm, me: Val, args: Args) -> Val needs { Host } fails { Unwind } {
+    if vm.ivar_get(me, vm.symbols.intern("stringio_state")) is .Undef {
+        vm.ivar_set(me, vm.symbols.intern("stringio_state"), vm.new_array([.Nil, .Int(0), .Int(0), .Int(0), .Nil]))
+        vm.ivar_set(me, vm.symbols.intern("stringio_access"), .Int(0))
+    }
+    if args.count > 2 { fail vm.wrong_arguments(args.count, 0, 2) }
+    let mode = if args.count > 1 { vm.arg(args, 1) } else { Val.Nil }
+    let parsed = sio_mode(mut vm, mut mode)?
+    let keyword = vm.named_or(args, "mode")
+    if !(keyword is .Undef | .Nil) {
+        if !(mode is .Nil | .Undef) { fail vm.raise(Cls.ARGUMENT_ERROR, "mode specified twice") }
+        mode = keyword
+        parsed = sio_mode(mut vm, mut mode)?
+    }
+    let flags = vm.named_or(args, "flags")
+    if !(flags is .Nil | .Undef) { parsed.flags |= vm.to_i32(vm.to_integer(flags)?)?.to_i32() }
+    let text_mode = false
+    if vm.heap.body(mode) is .String(_) {
+        let bytes = vm.bytes_of(mode)
+        let end = find_bytes(bytes, b":", 0) ?? bytes.len()
+        for b in bytes.view_of()[0..end] { if b == 't' { text_mode = true } }
+        if !(flags is .Nil | .Undef) {
+            if parsed.binary && parsed.text.encoding is .None { parsed.text.encoding = .Some(.Binary) }
+            text_mode = false
+            parsed.binary = false
+        }
+    }
+    let textual = vm.named_or(args, "textmode")
+    if !(textual is .Nil | .Undef) {
+        if text_mode { fail vm.raise(Cls.ARGUMENT_ERROR, "textmode specified twice") }
+        if parsed.binary { fail vm.raise(Cls.ARGUMENT_ERROR, "both textmode and binmode specified") }
+        text_mode = textual.truthy()
+    }
+    let binary = vm.named_or(args, "binmode")
+    if !(binary is .Nil | .Undef) {
+        if parsed.binary { fail vm.raise(Cls.ARGUMENT_ERROR, "binmode specified twice") }
+        if text_mode { fail vm.raise(Cls.ARGUMENT_ERROR, "both textmode and binmode specified") }
+        parsed.binary = binary.truthy()
+    }
+    let has_encoding = vm.heap.body(mode) is .String(_) && find_bytes(vm.bytes_of(mode), b":", 0) is .Some(_)
+    let bom = vm.heap.body(mode) is .String(_) && std.text.ascii_lower_str(std.text.from_utf8_lossy(vm.bytes_of(mode))).contains("bom|utf-8")
+    let external = vm.named_or(args, "external_encoding")
+    let internal = vm.named_or(args, "internal_encoding")
+    let encoding_option = vm.named_or(args, "encoding")
+    let has_external = !(external is .Nil | .Undef)
+    let has_internal = !(internal is .Undef)
+    let has_option = !(encoding_option is .Nil | .Undef)
+    if has_encoding && (has_option || has_external || has_internal) { fail vm.raise(Cls.ARGUMENT_ERROR, "encoding specified twice") }
+    let selected: Option<ruby.text.Encoding> = if parsed.text.encoding is .Some(e) { .Some(e) } else if parsed.binary && !has_encoding { .Some(.Binary) } else { .None }
+    if has_external || has_internal {
+        selected = if has_external { .Some(vm.to_encoding(external)?) } else { .None }
+        if has_internal && !(internal is .Nil) {
+            let text = if vm.encoding_of(internal) is .Some(_) { Val.Nil } else { vm.string_or_undef(internal)? }
+            if !(vm.heap.body(text) is .String(_) && vm.bytes_of(text) == b"-") {
+                let encoding = vm.to_encoding(internal)?
+                if !(selected is .Some(.Binary)) { selected = .Some(encoding) }
+            }
+        }
+    } else if has_option {
+        let text = vm.string_or_undef(encoding_option)?
+        selected = if text is .Undef { .Some(vm.to_encoding(encoding_option)?) } else { sio_mode_encoding(vm.bytes_of(text)) }
+        if !(text is .Undef) && std.text.ascii_lower_str(std.text.from_utf8_lossy(vm.bytes_of(text))).contains("bom|utf-8") { bom = true }
+    }
+    let string = if args.count == 0 { vm.new_str("") } else if vm.arg(args, 0) is .Nil { Val.Nil } else { vm.to_str(vm.arg(args, 0))? }
+    vm.root(string)
+    vm.check_frozen(me)?
+    let bits: i64 = match parsed.flags & 3 { 0 => 1, 1 => 2, 2 => 3, _ => 0 }
+    if mode is .Nil | .Undef && flags is .Nil | .Undef && (string is .Nil || !vm.heap.is_frozen(string)) { bits = 3 }
+    if parsed.flags & FILE_APPEND != 0 { bits |= 4 }
+    if !(string is .Nil) && vm.heap.is_frozen(string) && bits & 2 != 0 {
+        if vm.heap.body(vm.ivar_get(me, vm.symbols.intern("stringio_state"))) is .Array(a) { vm.heap.arrays[a].set(3, .Int(bits)) }
+        fail vm.system_error("EACCES", "")
+    }
+    if parsed.flags & FILE_TRUNCATE != 0 && vm.heap.body(string) is .String(s) { vm.check_frozen(string)?; vm.heap.strings[s].bytes = [] }
+    let encoding: Val = if args.count == 1 && vm.heap.body(string) is .String(s) { vm.encoding_val(vm.heap.strings[s].encoding) } else if selected is .Some(e) { vm.encoding_val(e) } else { .Nil }
+    let fields: Vec<Val> = [string, .Int(0), .Int(0), .Int(bits), encoding]
+    let old = vm.ivar_get(me, vm.symbols.intern("stringio_state"))
+    if vm.heap.body(old) is .Array(a) { vm.heap.arrays[a] = RArray.from_vec(fields) } else { vm.ivar_set(me, vm.symbols.intern("stringio_state"), vm.new_array(fields)) }
+    vm.ivar_set(me, vm.symbols.intern("stringio_access"), .Int(bits & 3))
+    if bom { let _ = sio_bom(mut vm, me, sio_state(mut vm, me)?)? }
+    me
+}
+
+priv fn sio_write(mut vm: Vm, me: Val, value: Val) -> i64 needs { Host } fails { Unwind } {
+    let text = vm.to_s(value)?
+    vm.root(text)
+    let a = sio_check(mut vm, me, 2, true)?
+    let string = sio_string(vm, a)
+    let .String(s) = vm.heap.body(string) else { return 0 }
+    let bytes = vm.bytes_of(text)
+    if bytes.is_empty() { return 0 }
+    sio_modifiable(mut vm, a)?
+    let out = vm.heap.strings[s].bytes.clone()
+    let pos = if sio_num(vm, a, 3) & 4 != 0 { out.len() } else { sio_num(vm, a, 1).to_u64() }
+    if sio_num(vm, a, 3) & 4 != 0 { vm.heap.arrays[a].set(1, .Int(pos.to_i64())) }
+    if pos > RString.MAX_LEN || bytes.len() > RString.MAX_LEN - pos { fail vm.raise(Cls.ARGUMENT_ERROR, "string size too big") }
+    let end = pos + bytes.len()
+    if pos == out.len() && vm.heap.body(text) is .String(t) {
+        let external = sio_encoding(mut vm, a)
+        let incoming = vm.heap.strings[t].encoding
+        let encoding = ruby.text.join_encoding(out, vm.heap.strings[s].encoding, bytes, if external is .Binary || incoming is .Binary { external } else { incoming }) catch { e => fail vm.ruby_error(e) }
+        vm.heap.strings[s].encoding = encoding
+    }
+    if out.len() < end { out.resize_u8(end, 0) }
+    for i in 0..bytes.len() { out[pos + i] = bytes[i] }
+    vm.heap.strings[s].bytes = out
+    vm.heap.arrays[a].set(1, .Int(end.to_i64()))
+    bytes.len().to_i64()
+}
+
+priv fn sio_read(mut vm: Vm, me: Val, args: Args, pread: bool) -> Val needs { Host } fails { Unwind } {
+    let first = vm.arg(args, 0)
+    let binary = pread || !(first is .Nil)
+    let len: i64 = 0
+    if binary {
+        len = vm.to_i64(first)?
+        if len < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, if pread { "negative string size (or size too big): $len" } else { "negative length $len given" }) }
+    } else { let _ = sio_check(mut vm, me, 1, true)? }
+    let offset = if pread { vm.to_i64(vm.arg(args, 1))? } else { 0 }
+    let buffer = sio_buffer(mut vm, me, vm.arg(args, if pread { 2 } else { 1 }))?
+    let a = sio_check(mut vm, me, 1, !pread)?
+    if pread && offset < 0 { fail vm.system_error("EINVAL", "pread: Invalid offset argument: $offset") }
+    let string = sio_string(vm, a)
+    let bytes = vm.bytes_of(string)
+    let pos = if pread { offset.to_u64() } else { sio_num(vm, a, 1).to_u64() }
+    let available = if pos < bytes.len() { bytes.len() - pos } else { 0 }
+    let count = if binary { std.num.min(available, len.to_u64()) } else { available }
+    if binary && len > 0 && available == 0 {
+        if !pread { let _ = sio_output(mut vm, [], .Binary, buffer, false) }
+        if pread { fail vm.raise(Cls.EOF_ERROR, "end of file reached") }
+        return .Nil
+    }
+    if !binary && string is .Nil { return .Nil }
+    let encoding = if binary { ruby.text.Encoding.Binary } else if count > 0 && !(buffer is .Nil) && vm.heap.body(string) is .String(s) { vm.heap.strings[s].encoding } else { sio_encoding(mut vm, a) }
+    let result = sio_output(mut vm, if count == 0 { [] } else { bytes.view_of()[pos..pos + count].to_vec() }, encoding, buffer, pread && count > 0 || !binary)
+    if !pread { vm.heap.arrays[a].set(1, .Int((pos + count).to_i64())) }
+    result
+}
+
+priv fn sio_line_args(mut vm: Vm, me: Val, given: [Val], options: Val) -> Val needs { Host } fails { Unwind } {
+    if given.len() > 2 { fail vm.wrong_arguments(given.len().to_u32(), 0, 2) }
+    let separator = vm.get_global(vm.symbols.intern("$$/"))
+    vm.root(separator)
+    let limit: i64 = -1
+    let respect = given.is_empty() || !(given[0] is .Nil)
+    if given.len() == 1 {
+        let value = given[0]
+        if value is .Nil { separator = .Nil } else {
+            let text = vm.string_or_undef(value)?
+            if text is .Undef {
+                limit = vm.to_i64(value)?
+                separator = vm.get_global(vm.symbols.intern("$$/"))
+            } else { separator = text }
+        }
+    } else if given.len() == 2 {
+        separator = if given[0] is .Nil { Val.Nil } else { vm.to_str(given[0])? }
+        if !(given[1] is .Nil) { limit = vm.to_i64(given[1])? }
+    }
+    vm.root(separator)
+    let a = sio_check(mut vm, me, 1, true)?
+    if vm.heap.body(separator) is .String(s) && !(sio_string(vm, a) is .Nil) {
+        let encoding = sio_encoding(mut vm, a)
+        let other = vm.heap.strings[s].encoding
+        if encoding != other && !ruby.text.is_ascii(vm.heap.strings[s].bytes) {
+            if separator.same(vm.get_global(vm.symbols.intern("$$/"))) {
+                separator = vm.heap.new_string(Cls.STRING, RString { bytes: b"\n", encoding })
+                vm.root(separator)
+            } else { fail vm.raise(Cls.ARGUMENT_ERROR, "encoding mismatch: ${encoding.name()} IO with ${other.name()} RS") }
+        }
+    }
+    let chomp = vm.symbol_key(options, vm.symbols.intern("chomp"))
+    if vm.heap.body(options) is .Hash(h) {
+        let keys = vm.heap.hashes[h].keys.clone()
+        for key in keys { vm.root(key) }
+        let unknown: Vec<str> = []
+        for key in keys {
+            if !(key is .Undef) && !key.same(vm.sym("chomp")) { unknown.push(std.text.from_utf8_lossy(vm.inspect(key)?)) }
+        }
+        if !unknown.is_empty() { fail vm.raise(Cls.ARGUMENT_ERROR, "unknown keyword${if unknown.len() > 1 { "s" } else { "" }}: ${std.text.join(unknown, ", ")}") }
+    }
+    vm.new_array([separator, .Int(limit), Val.bool(respect && chomp.truthy_or(false))])
+}
+
+priv fn sio_char_len(bytes: [u8], pos: u64) -> u64 {
+    let valid = utf8_len(bytes, pos)
+    if valid > 0 { return valid }
+    let first = bytes[pos]
+    let expected: u64 = if first >= 0xc2 && first < 0xe0 { 2 } else if first >= 0xe0 && first < 0xf0 { 3 } else if first >= 0xf0 && first < 0xf5 { 4 } else { 1 }
+    if bytes.len() - pos < expected {
+        let tail = true
+        for i in pos + 1..bytes.len() { if bytes[i] & 0xc0 != 0x80 { tail = false } }
+        if bytes.len() - pos > 1 {
+            let second = bytes[pos + 1]
+            if (first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) || (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90) { tail = false }
+        }
+        if tail { return bytes.len() - pos }
+    }
+    1
+}
+
+priv fn sio_line(mut vm: Vm, me: Val, config: Val) -> Val fails { Unwind } {
+    let a = sio_check(mut vm, me, 1, true)?
+    let .Array(c) = vm.heap.body(config) else { return .Nil }
+    let separator = vm.heap.arrays[c].get(0)
+    let limit = sio_num(vm, c, 1)
+    let chomp = vm.heap.arrays[c].get(2).truthy()
+    let string = sio_string(vm, a)
+    if string is .Nil { return .Nil }
+    let encoding = sio_encoding(mut vm, a)
+    if limit == 0 { return sio_output(mut vm, [], encoding, .Nil, true) }
+    let bytes = vm.bytes_of(string)
+    let start = sio_num(vm, a, 1).to_u64()
+    if start >= bytes.len() { return .Nil }
+    let sep = vm.bytes_of(separator)
+    let paragraph = !(separator is .Nil) && sep.is_empty()
+    if paragraph {
+        while start < bytes.len() && bytes[start] == '\n' { start += 1 }
+        if start == bytes.len() { vm.heap.arrays[a].set(1, .Int(start.to_i64())); return .Nil }
+    }
+    let end = bytes.len()
+    if limit > 0 && limit.to_u64() < end - start {
+        end = start + limit.to_u64()
+        if encoding is .Utf8 { end = sio_right_head(bytes, start, end) }
+    }
+    let width: u64 = 0
+    if !(separator is .Nil) {
+        let needle: Vec<u8> = if paragraph { b"\n\n" } else { sep.clone() }
+        let from = start
+        let found: Option<u64> = .None
+        while from < end {
+            let .Some(at) = find_bytes(bytes.view_of()[0..end], needle, from) else { break }
+            let boundary = at
+            if encoding is .Utf8 {
+                if needle.len() == 1 { boundary = sio_right_head(bytes, start, at) } else { while boundary > start && bytes[boundary] & 0xc0 == 0x80 { boundary -= 1 } }
+            }
+            if boundary == at { found = .Some(at); break }
+            from = std.num.max(at + 1, boundary)
+        }
+        if found is .Some(found) {
+            end = found + needle.len()
+            if chomp {
+                width = needle.len()
+                if needle.len() == 1 && found > start && bytes[found - 1] == '\r' { width += 1 }
+            }
+        }
+    } else if chomp && end > start && bytes[end - 1] == '\n' { width = if end > start + 1 && bytes[end - 2] == '\r' { 2 } else { 1 } }
+    let out = sio_output(mut vm, bytes.view_of()[start..end - width].to_vec(), encoding, .Nil, true)
+    if paragraph { while end < bytes.len() && bytes[end] == '\n' { end += 1 } }
+    vm.heap.arrays[a].set(1, .Int(end.to_i64()))
+    vm.heap.arrays[a].set(2, .Int(sio_num(vm, a, 2).wrapping_add(1)))
+    out
+}
+
+priv fn sio_unget(mut vm: Vm, me: Val, value: Val, byte: bool) -> Val needs { Host } fails { Unwind } {
+    let a = sio_check(mut vm, me, 1, true)?
+    sio_modifiable(mut vm, a)?
+    if sio_string(vm, a) is .Nil || value is .Nil { return .Nil }
+    let text: Vec<u8> = []
+    if vm.is_integer(value) {
+        if byte {
+            let masked = vm.int_of(value).bit_and(.Small(255))
+            let v = vm.int_val(masked)
+            if v is .Int(n) { text.push(n.to_u8()) }
+        } else {
+            let n = vm.to_i32(value)?
+            let encoding = if vm.heap.body(sio_string(vm, a)) is .String(s) { vm.heap.strings[s].encoding } else { ruby.text.Encoding.Utf8 }
+            let code = n.to_u32()
+            if encoding is .Utf8 {
+                if n == -1 || n == -2 { text.push(n.to_u8()) } else if code > 0x10ffff { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") } else if code >= 0xd800 && code <= 0xdfff {
+                    text.push((0xe0u32 | (code >> 12)).to_u8())
+                    text.push((0x80u32 | ((code >> 6) & 63)).to_u8())
+                    text.push((0x80u32 | (code & 63)).to_u8())
+                } else { let _ = text.push_scalar(code) }
+            } else {
+                if code > 255 {
+                    let hex: Vec<u8> = []
+                    hex.push_hex(code.to_u64(), 0, .Upper)
+                    fail vm.raise(Cls.RANGE_ERROR, "invalid codepoint 0x${std.text.from_utf8_lossy(hex)} in ${encoding.name()}")
+                }
+                text.push(code.to_u8())
+            }
+        }
+    } else { text = vm.bytes_of(vm.to_str(value)?) }
+    let a = sio_check(mut vm, me, 1, true)?
+    sio_modifiable(mut vm, a)?
+    let .String(s) = vm.heap.body(sio_string(vm, a)) else { return .Nil }
+    if text.is_empty() { return .Nil }
+    let pos = sio_num(vm, a, 1).to_u64()
+    let bytes = vm.heap.strings[s].bytes.clone()
+    let start = if text.len() > pos { 0 } else { pos - text.len() }
+    let tail = if pos < bytes.len() { bytes.view_of()[pos..].to_vec() } else { [] }
+    let size = start + text.len() + tail.len()
+    sio_capacity(mut vm, size)?
+    let out = bytes.view_of()[0..std.num.min(start, bytes.len())].to_vec()
+    if out.len() < start { out.resize_u8(start, 0) }
+    out.push_bytes(text)
+    out.push_bytes(tail)
+    vm.heap.strings[s].bytes = out
+    vm.heap.arrays[a].set(1, .Int(start.to_i64()))
+    .Nil
+}
+
+priv fn sio_bom(mut vm: Vm, me: Val, a: u32) -> Val fails { Unwind } {
+    let bytes = vm.bytes_of(sio_string(vm, a))
+    vm.heap.arrays[a].set(4, .Nil)
+    if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") {
+        let encoding = vm.encoding_val(.Utf8)
+        vm.heap.arrays[a].set(4, encoding)
+        vm.heap.arrays[a].set(1, .Int(3))
+        if sio_num(vm, a, 3) & 2 != 0 && vm.heap.body(sio_string(vm, a)) is .String(s) { vm.check_frozen(sio_string(vm, a))?; vm.heap.strings[s].encoding = .Utf8 }
+        return encoding
+    }
+    .Nil
+}
+
+// Use IO's existing mode parser, with StringIO's numeric coercion and text/binary check.
+priv fn sio_mode(mut vm: Vm, mut value: Val) -> OpenMode needs { Host } fails { Unwind } {
+    if value is .Nil | .Undef { return OpenMode {} }
+    if vm.is_integer(value) || value is .Flo(_) {
+        // IO converts modes through Integer first, including FloatDomainError for nonfinite floats.
+        if value is .Flo(_) { value = vm.to_integer(value)? }
+        value = .Int(vm.to_i32(value)?)
+        return vm.open_mode(value)?
+    }
+    if vm.check_call(value, Id.TO_INT)? is .Some(integer) && vm.is_integer(integer) {
+        vm.root(integer)
+        value = .Int(vm.to_i32(integer)?)
+        return vm.open_mode(value)?
+    }
+    let text = vm.to_str(value)?
+    value = text
+    let bytes = vm.bytes_of(text)
+    for b in bytes { if b == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "string contains null byte") } }
+    let end = find_bytes(bytes, b":", 0) ?? bytes.len()
+    let binary = false
+    let textual = false
+    for b in bytes.view_of()[0..end] { if b == 'b' { binary = true }; if b == 't' { textual = true } }
+    if binary && textual { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid access mode ${std.text.from_utf8_lossy(bytes)}") }
+    let mode = vm.open_mode(text)?
+    if end < bytes.len() { mode.text.encoding = sio_mode_encoding(bytes.view_of()[end + 1..]) }
+    mode
+}
+
+// Ruby's line limits adjust from the byte at the boundary, including malformed UTF-8.
+priv fn sio_right_head(bytes: [u8], start: u64, pos: u64) -> u64 {
+    if pos >= bytes.len() || pos <= start { return pos }
+    let head = pos
+    while head > start && bytes[head] & 0xc0 == 0x80 { head -= 1 }
+    if head < pos { head + sio_char_len(bytes, head) } else { pos }
+}
+
+// StringIO exposes IO's selected encoding, which is the internal name when present.
+priv fn sio_mode_encoding(name: [u8]) -> Option<ruby.text.Encoding> {
+    let colon: Option<u64> = .None
+    for i in 0..name.len() { if name[i] == ':' { colon = .Some(i) } }
+    let end = colon ?? name.len()
+    let from: u64 = if end >= 4 && ruby.text.same_ignoring_case(name[0..4], b"bom|") { 4 } else { 0 }
+    let external = ruby.text.Encoding.named(name[from..end])
+    if external is .Some(.Binary) { return external }
+    if colon is .Some(at) && ruby.text.Encoding.named(name[at + 1..]) is .Some(e) { return .Some(e) }
+    external
+}
