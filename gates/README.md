@@ -77,7 +77,7 @@ A run with `--method` or `--calls` prints `SUBSET`, never `PASS`. The sandbox an
 
 A class passes when all of this holds:
 
-- **Presence**: every method that CRuby defines directly on the class is defined there with the same visibility, and every constant exists.
+- **Presence**: every method that CRuby defines directly on the class is defined there with the same visibility, and every constant exists. For StringIO this includes the methods it gets from `IO::generic_readable` and `IO::generic_writable`. Those may be defined anywhere, as long as the class has them.
 - **Ordinary calls**: all of them are right, message included. These are the hand-picked calls (tier `hand`), every method's commonest uses among them, and generated calls with small integers, short ASCII strings, simple arrays and hashes (tier `plain`). Constants count here too.
 - **Edge calls**: at least 99% of them, and at least 95% for each method, do the same (tier `edge`, and `across` for hand-picked calls that need another class).
 - What is compared is the class and `inspect` of the result (for strings also the encoding and frozen state), whether the result is the receiver, or the class of the exception. It also covers the receiver afterwards, its frozen state, and what the block was given.
@@ -96,3 +96,13 @@ Both sides run the same generated program, 40 calls each, with `TZ=America/New_Y
 | `spec.rb` | the notation for signatures |
 
 A failure prints as Ruby that can be pasted and run. `y` collects what a block was given and `r` is the receiver.
+
+StringIO is the one class here that has to be required. Its programs start with `require 'stringio'` on both sides, and when that raises on BIN every method is missing and every call fails, which is a FAIL and not a crash. Its `inspect` is an address, so a stream is shown by its string with encoding, `pos`, `lineno`, `eof?`, the closed flags and the external encoding, before and after each call and as a result. Some of the strings are shared with `y[0]`, which shows whether BIN writes to the string it was given.
+
+What a spec can say for such a class, all in `spec.rb`:
+
+| | |
+|---|---|
+| `preamble 'CODE'` | run first in every program, before the methods are listed too |
+| `look 'EXPR'` | how an object `r` of the class is shown, instead of `r.inspect`. It must not change `r` |
+| `inherited_beyond 'Object', ...` | public methods inherited from anywhere but these are asked for as well |
