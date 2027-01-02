@@ -14,20 +14,23 @@ SRC = File.realpath(ENV['GATE_REF'] || '/Users/jawrsh/Work/OSS/blood-ruby/.ref/r
 
 RUNGS = { # rung => share of cases that must pass
   'expr' => 1r, 'syntax' => 1r, 'ast' => 1r, 'lang' => 1r, 'basic' => 1r,
-  'btest' => 95/100r, 'mspec-easy' => 1r, 'mspec-lang' => 95/100r
+  'btest' => 95/100r, 'mspec-easy' => 1r, 'mspec-lang' => 95/100r,
+  'mspec-core' => 90/100r, 'mspec-lib' => 90/100r # provisional, set for good once a baseline is read
 }.freeze
+TREES = %w[mspec-core mspec-lib].freeze # the rungs that take --dir
 
 # Names --bin-env may not set: the gate sets these itself, and DYLD_* could load a library into BIN.
-RESERVED_ENV = /\A(?:DYLD_.*|PATH|HOME|TMPDIR|LANG|SHELL|USER|RUBY_EXE|SPEC_TEMP_DIR)\z/
+RESERVED_ENV = /\A(?:DYLD_.*|PATH|HOME|TMPDIR|LANG|SHELL|USER|RUBY_EXE|RUBY_FLAGS|SPEC_TEMP_DIR)\z/
 
-Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :timeout, :verbose, :mode, :bin_env) do
+Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :timeout, :verbose, :mode, :bin_env, :dirs) do
   def self.parse(argv)
-    o = new(seed: Random.new_seed % 10_000, only: [], jobs: [Etc.nprocessors - 2, 2].max, timeout: 30.0, mode: :sandbox, bin_env: {})
+    o = new(seed: Random.new_seed % 10_000, only: [], jobs: [Etc.nprocessors - 2, 2].max, timeout: 30.0, mode: :sandbox, bin_env: {}, dirs: [])
     op = OptionParser.new do |p|
       p.banner = "usage: gate.rb RUNG BIN [options]\n       gate.rb RUNG --list\nRUNG: #{RUNGS.keys.join(' | ')}"
       p.on('--list', 'print every case id with its source location') { o.list = true }
       p.on('--only ID', 'run one case, repeatable') { o.only << it }
       p.on('--filter REGEX', 'run cases whose id matches') { o.filter = Regexp.new(it) }
+      p.on('--dir NAME', 'mspec-core and mspec-lib: run one top-level directory, repeatable') { o.dirs << it.chomp('/') }
       p.on('--verbose', 'show every failure in full') { o.verbose = true }
       p.on('--jobs N', Integer) { o.jobs = [it, 1].max }
       p.on('--seed N', Integer, 'replay the variants and canaries of an earlier run') { o.seed = it }
@@ -45,6 +48,7 @@ Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :ti
     rest = op.parse(argv)
     abort op.help unless RUNGS.key?(rest[0]) && (rest.size == 2 || (o.list && rest.size == 1))
     o.rung, bin = rest
+    raise OptionParser::InvalidArgument, "--dir is for #{TREES.join(' and ')}" unless o.dirs.empty? || TREES.include?(o.rung)
     if bin
       abort "not an executable file: #{bin}" unless File.file?(bin) && File.executable?(bin)
       o.bin = File.realpath(bin)
@@ -55,5 +59,5 @@ Options = Struct.new(:rung, :bin, :seed, :out, :list, :only, :filter, :jobs, :ti
     exit 2
   end
 
-  def subset? = !only.empty? || !filter.nil?
+  def subset? = !only.empty? || !filter.nil? || !dirs.empty?
 end

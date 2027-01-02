@@ -23,6 +23,8 @@ Black-box checks for a Ruby 4.1 implementation. `BIN` is driven through argv, st
 | `btest` | bootstraptest without Ractor and YJIT | 1293 | 95% |
 | `mspec-easy` | 22 language spec files | 299 | 100% |
 | `mspec-lang` | all language spec files | 2955 | 95% |
+| `mspec-core` | all core spec files, 2159 | 24076 | 90%, provisional |
+| `mspec-lib` | library spec files of what ships, 123 | 964 | 90%, provisional |
 
 Any crash fails the rung: exit status 101, or a signal such as SEGV, BUS, ABRT or ILL, where the reference did not do the same.
 
@@ -46,9 +48,35 @@ A case counts only if BIN also matches the reference on a second, seeded version
 - `expr`, `lang`, and the `btest` cases of the same shape: other numbers, short strings, symbols and booleans. About one case in six has no literal to change and runs once.
 - `syntax`, `ast`: random statements appended, sometimes with a syntax error. Files get neutral names.
 - `basic`: one check in seven negated.
-- mspec: one `.should ==` in seven flipped.
+- mspec: one `.should ==` in seven flipped. In `mspec-core` and `mspec-lib` one in three, in the shared files too, since a BIN that ignores the seed could reach 90% with one in seven. It gets about 75% now.
 
 "on its seeded variant" in a failure means the original passed and this version did not.
+
+## The core and library rungs
+
+`mspec-core` is `spec/ruby/core`, `mspec-lib` the directories of `spec/ruby/library` listed in `LIBRARIES` in `lib/mspec_tree.rb`. To hold BIN to one more library, add a line there. The 90% is provisional and will be set after the baseline is read.
+
+    $R gates/gate.rb mspec-core BIN --dir array              # one directory, repeatable
+    $R gates/gate.rb mspec-core BIN --filter '^array/first'  # by id, but runs all of core on the reference first
+
+Both print `SUBSET` or `FAIL`, never `PASS`. Above the summary stands a table, the directory with the most failures first. `--out` has it too, as `directories`.
+
+| Column | |
+|---|---|
+| `examples`, `passed`, `%` | as in the summary line |
+| `files` | spec files with at least one example |
+| `no load` | files that run on the reference and report nothing on BIN. Each costs all of its examples |
+| `not run` | examples that BIN did not finish, because the file did not load or BIN hung or died on the way |
+| `crashes`, `timeouts` | runs, and each file has two: the real one and the seeded one |
+| `ref fails`, `ref skips` | examples that CRuby itself fails or skips here. BIN has to do the same, so there is nothing to fix |
+
+Under the table are the reasons for `not run`, the most examples first. Start there, one missing `require` can hold back a whole file. `unfinished` in the JSON has all of them.
+
+Here the reference runs in the same sandbox as BIN. What it cannot do there is mostly running a file it just wrote, sockets, setuid bits and asking `id` who it is. `process/daemon_spec.rb` does not load at all without `sw_vers`.
+
+Flaky on CRuby itself: now and then one example of `process/wait_spec.rb` or `process/status/wait_spec.rb`, where a flipped check leaves a child behind for the next example to find.
+
+A file gets 20 seconds of processor time and 30 on the clock. A process that outlives its file is stopped and the file is named. If the reference runs out of time the gate exits 2, since half an answer would lower the total.
 
 ## Sandbox
 

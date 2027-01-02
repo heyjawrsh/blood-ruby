@@ -5,29 +5,33 @@ class MspecRung
   # the files that need the fewest built-ins beyond mspec itself, measured by tracing 4.1.0
   EASY = %w[and safe comment encoding not regexp/empty_checks regexp/subexpression_call retry unless order regexp/interpolation
             range until heredoc regexp/anchors match private regexp/character_classes loop redo regexp/grouping regexp/repetition].freeze
-  LANG = "#{SRC}/spec/ruby/language"
   Report = Struct.new(:examples, :details, :ran)
 
   def initialize(gate) = @g = gate
 
   def cases
-    files = @g.opt.rung == 'mspec-easy' ? EASY.map { "#{it}_spec.rb" } : Dir["#{LANG}/**/*_spec.rb"].map { it.delete_prefix("#{LANG}/") }.sort
+    files = self.files
     # `--only "if_spec.rb: ..."` needs that one file only
     files = files.select { |f| @g.opt.only.any? { it.start_with?("#{f}: ") } } unless @g.opt.only.empty? || @g.opt.filter
     @roots = %i[real canary].to_h { [it, copy] }
     flip(@roots[:canary])
     @want = both(:ref, files)
     @want.flat_map do |f, w|
-      w[:real].examples.select { |_, v| v == :pass }.map { |k, _| { id: "#{f}: #{k}", file: f, key: k, at: locate(f, k) } }
+      w[:real].examples.select { |_, v| counts?(v) }.map { |k, _| { id: "#{f}: #{k}", file: f, key: k, at: locate(f, k) } }
     end
   end
+
+  def corpus = 'language'
+  def base = "#{SRC}/spec/ruby/#{corpus}"
+  def files = @g.opt.rung == 'mspec-easy' ? EASY.map { "#{it}_spec.rb" } : Dir["#{base}/**/*_spec.rb"].map { it.delete_prefix("#{base}/") }.sort
+  def counts?(result) = result == :pass
 
   def run(cases)
     got = both(:bin, cases.map { it[:file] }.uniq)
     got.each { |f, g| g.each { |k, r| @g.crashed! if Runner.crash?(r.ran, @want[f][k].ran) } }
     cases.map do |c|
       w, g = @want[c[:file]], got[c[:file]]
-      real = g[:real].examples[c[:key]] == :pass
+      real = g[:real].examples[c[:key]] == w[:real].examples[c[:key]]
       ok = real && g[:canary].examples[c[:key]] == w[:canary].examples[c[:key]]
       k = real ? :canary : :real
       Result.new(id: c[:id], at: c[:at], ok:, run: k == :canary ? 'variant' : nil, program: source(c[:at], k),
@@ -69,7 +73,7 @@ class MspecRung
 
   # => { "context | example #n" => :pass or :fail }, { failure number => that key }
   def parse(out)
-    found, names, seen, ctx = {}, {}, Hash.new(0), nil
+    found, names, seen, ctx, before = {}, {}, Hash.new(0), nil, ''
     out.dup.force_encoding('UTF-8').scrub.each_line(chomp: true) do |l|
       break if l.match?(/\A\d+\)\z|\AFinished in /)
       if l.start_with?('- ')
@@ -83,11 +87,14 @@ class MspecRung
           found[id] = number ? :fail : :pass
           names[number] = id if number
         end
-      elsif !l.empty? then ctx = l
+      elsif !l.empty? && context?(l, before) then ctx = l
       end
+      before = l
     end
     [found, names]
   end
+
+  def context?(_line, _before) = true
 
   def details(out, names)
     out.dup.force_encoding('UTF-8').scrub.split(/^(\d+)\)$\n/).drop(1).each_slice(2).to_h do |n, body|
@@ -99,11 +106,11 @@ class MspecRung
   def locate(file, key)
     name = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
     @index ||= Hash.new { |h, f| h[f] = File.binread(f).force_encoding('UTF-8').scrub.lines }
-    [file, *(@shared ||= Dir["#{LANG}/{shared,*/shared}/**/*.rb"].map { it.delete_prefix("#{LANG}/") })].each do |f|
-      i = @index["#{LANG}/#{f}"].index { |l| l.match?(/^\s*it\b/) && l.include?(name) }
-      return "spec/ruby/language/#{f}:#{i + 1}" if i
+    [file, *(@shared ||= Dir["#{base}/{shared,*/shared}/**/*.rb"].map { it.delete_prefix("#{base}/") })].each do |f|
+      i = @index["#{base}/#{f}"].index { |l| l.match?(/^\s*it\b/) && l.include?(name) }
+      return "spec/ruby/#{corpus}/#{f}:#{i + 1}" if i
     end
-    "spec/ruby/language/#{file}:1"
+    "spec/ruby/#{corpus}/#{file}:1"
   end
 
   def source(at, kind)
