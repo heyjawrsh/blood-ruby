@@ -6,9 +6,9 @@ namespace ruby.vm
 pub enum StringFn {
     Encode, Unpack, Unpack1, Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
-    Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, ToC, ToR, Hex, Oct, Encoding, Tr
+    Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, Hex, Oct, Encoding, Tr
     IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
-    ForceEncoding, B, UpcaseSelf, DowncaseSelf, CapitalizeSelf, SwapcaseSelf, SuccSelf, Casecmp, CasecmpP, Dump, Rindex, Byteindex, Byterindex, Partition, Rpartition, MatchObject, MatchP, ScanMatches, ByteSlice, Setbyte, Codepoints, SliceSelf, DeleteSuffix, DeleteSuffixSelf, ReverseSelf, Chr, ChompSelf, ChopSelf, Freeze, TryConvert, TrSelf, TrS, TrSSelf, DeleteSelf, SqueezeSelf, StripSelf, LstripSelf, RstripSelf, BitNot, BitNotSelf, BitAnd, BitAndSelf, BitOr, BitOrSelf, BitXor, BitXorSelf, Sum, AppendBytes, Replacement, ScrubParts, ScrubReplacement, BitInteger, ByteSplice
+    ForceEncoding, B, UpcaseSelf, DowncaseSelf, CapitalizeSelf, SwapcaseSelf, SuccSelf, Casecmp, CasecmpP, Dump, Rindex, Byteindex, Byterindex, Partition, Rpartition, MatchObject, MatchP, ScanMatches, ByteSlice, Setbyte, Codepoints, SliceSelf, DeleteSuffix, DeleteSuffixSelf, ReverseSelf, Chr, ChompSelf, ChopSelf, Freeze, TryConvert, TrSelf, TrS, TrSSelf, DeleteSelf, SqueezeSelf, StripSelf, LstripSelf, RstripSelf, BitNot, BitNotSelf, BitAnd, BitAndSelf, BitOr, BitOrSelf, BitXor, BitXorSelf, Sum, AppendBytes, Replacement, ScrubParts, ScrubReplacement, BitInteger, ByteSplice, ReadRational, ReadComplex, Undump, Normalize, NormalizeSelf, IsNormalized, Graphemes
 }
 
 pub fn StringFn.define(mut vm: Vm) {
@@ -119,6 +119,13 @@ pub fn StringFn.define(mut vm: Vm) {
     vm.def(c, "reverse!", .String(.ReverseSelf), 0, 0)
     vm.def(c, "chr", .String(.Chr), 0, 0)
     vm.def(c, "dup", .String(.Dup), 0, 0)
+    vm.def(c, "to_r", .String(.ReadRational), 0, 0)
+    vm.def(c, "to_c", .String(.ReadComplex), 0, 0)
+    vm.def(c, "undump", .String(.Undump), 0, 0)
+    vm.def(c, "unicode_normalize", .String(.Normalize), 0, 1)
+    vm.def(c, "unicode_normalize!", .String(.NormalizeSelf), 0, 1)
+    vm.def(c, "unicode_normalized?", .String(.IsNormalized), 0, 1)
+    vm.def_primitive("string_graphemes", .String(.Graphemes))
     vm.def_primitive("string_match", .String(.MatchObject))
     vm.def_primitive("string_scan", .String(.ScanMatches))
     vm.def_primitive("string_sub_matches", .String(.Sub))
@@ -519,7 +526,34 @@ class String
 
   def each_codepoint
     return to_enum(:each_codepoint) { size } unless block_given?
-    each_char { |c| yield c.ord }
+    at = 0
+    while at < bytesize
+      # No character is longer.
+      char = byteslice(at, 4)[0]
+      yield char.ord
+      at += char.bytesize
+    end
+    self
+  end
+
+  def each_byte
+    return to_enum(:each_byte) { bytesize } unless block_given?
+    at = 0
+    while at < bytesize
+      yield getbyte(at)
+      at += 1
+    end
+    self
+  end
+
+  def grapheme_clusters(&block)
+    return Primitive.string_graphemes(self) unless block
+    each_grapheme_cluster(&block)
+  end
+
+  def each_grapheme_cluster
+    return to_enum(:each_grapheme_cluster) { Primitive.string_graphemes(self).size } unless block_given?
+    Primitive.string_graphemes(self).each { |cluster| yield cluster }
     self
   end
 
@@ -749,11 +783,49 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: vm.heap.strings[s].encoding })
         },
-        .Dup => vm.copy_literal(me),
+        .Dup => if me is .Obj(id) && vm.heap.slots[id].class == Cls.STRING && vm.heap.slots[id].flags & Flag.SIDE_IVARS == 0 { vm.copy_literal(me) } else { object_copy(mut vm, me, false)? },
+        .ReadRational => {
+            let value = ruby.text.string_to_r(vm.heap.strings[s].bytes) catch { e => fail vm.ruby_error(e) }
+            vm.num_val(value)
+        },
+        .ReadComplex => {
+            let parts = ruby.text.string_to_c(vm.heap.strings[s].bytes) catch { e => fail vm.ruby_error(e) }
+            let re = vm.num_val(parts.re)
+            vm.root(re)
+            vm.heap.new_complex(re, vm.num_val(parts.im))
+        },
+        .Undump => {
+            let (bytes, encoding) = ruby.text.undump(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.raise(Cls.RUNTIME_ERROR, e.message) }
+            vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+        },
+        .Normalize | .NormalizeSelf | .IsNormalized => {
+            let form: ruby.text.NormalForm = if args.count == 0 { .Nfc } else if other is .Sym(name) { ruby.text.NormalForm.named(vm.symbols.name(name)) } else { .Unknown(vm.bytes_of(vm.to_s(other)?)) }
+            let encoding = vm.heap.strings[s].encoding
+            if f is .IsNormalized {
+                return Val.bool(ruby.text.is_unicode_normalized(vm.heap.strings[s].bytes, encoding, form) catch { e => fail normalize_error(mut vm, e) })
+            }
+            let bytes = ruby.text.unicode_normalize(vm.heap.strings[s].bytes, encoding, form) catch { e => fail normalize_error(mut vm, e) }
+            if f is .Normalize { return vm.heap.new_string(Cls.STRING, RString { bytes, encoding }) }
+            vm.check_frozen(me)?
+            vm.heap.strings[s].bytes = bytes
+            me
+        },
+        .Graphemes => {
+            let encoding = vm.heap.strings[s].encoding
+            let graphemes = ruby.regex.Graphemes.new()
+            let ends = graphemes.ends(vm.heap.strings[s].bytes, pattern_encoding(encoding)) catch { _ => fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory") }
+            let list: Vec<Val> = []
+            let from: u64 = 0
+            for end in ends {
+                list.push(vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.view_of()[from..end].to_vec(), encoding }))
+                from = end
+            }
+            vm.new_array(list)
+        },
         .UPlus => if vm.heap.is_frozen(me) || (me is .Obj(id) && vm.heap.slots[id].flags & Flag.LITERAL != 0) { vm.heap.new_string(vm.class_of(me), RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }) } else { me },
         .UMinus => {
             if vm.heap.is_frozen(me) { return me }
-            let copy = vm.copy_literal(me)
+            let copy = vm.heap.new_string(vm.class_of(me), RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding })
             vm.heap.freeze(copy)
             copy
         },
@@ -1125,14 +1197,20 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.new_array(out)
         },
         .Replacement => string_replacement(mut vm, s, other)?,
-        .ToC | .ToR => {
-            fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "this String method is not supported yet")
-        },
     }
 }
 
 
 pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// CRuby checks the form and the encoding in Ruby code, so those messages are in UTF-8.
+priv fn normalize_error(mut vm: Vm, e: ruby.num.RubyError) -> Unwind {
+    let text = vm.new_bytes(e.message.clone())
+    let own = e.class is .Compatibility || std.bytes.starts_with(e.message, b"Invalid normalization form ")
+    let u = vm.ruby_error(e)
+    if own && u is .Raise(x) && vm.heap.body(x) is .Exception(at) { vm.heap.exceptions[at].message = text }
+    u
+}
 
 /// Length of the character at byte `at`: 1 for a byte that starts none.
 priv fn RString.char_len(s: RString, at: u64) -> u64 {

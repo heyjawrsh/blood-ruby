@@ -57,7 +57,8 @@ pub const Flag.HAS_ID: u32 = 0x10
 pub const Flag.FINALIZED: u32 = 0x40
 /// A hash of keywords that a method with `ruby2_keywords` collected.
 pub const Flag.RUBY2_KEYWORDS: u32 = 0x80
-/// A string literal's value without a magic comment.
+/// A string literal's value without a magic comment, until it is changed. `+` copies it as if it were
+/// frozen.
 pub const Flag.LITERAL: u32 = 0x20
 
 /// Instance variables: `vals[i]` belongs to the name that `shape` has at `i`. A removed or unset

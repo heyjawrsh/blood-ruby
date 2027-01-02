@@ -160,6 +160,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let freeze = vm.named(args, ["freeze"])?[0]
             let copy = object_copy(mut vm, me, true)?
             if freeze is .True || (!(freeze is .False) && vm.heap.is_frozen(me)) { vm.heap.freeze(copy) }
+            if freeze is .Undef | .Nil && me is .Obj(from) && copy is .Obj(to) { vm.heap.slots[to].flags |= vm.heap.slots[from].flags & Flag.LITERAL }
             copy
         },
         .InitializeDup => vm.call(me, Id.INITIALIZE_COPY, [first])?,

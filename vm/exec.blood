@@ -173,7 +173,9 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                 .Literal(l) => vm.push(vm.literals[l]),
                 .Sym(s) => vm.push(.Sym(s)),
                 .Str(l) => {
-                    let s = vm.copy_literal(vm.literals[l])
+                    let literal = vm.literals[l]
+                    let s = vm.copy_literal(literal)
+                    if literal is .Obj(from) && s is .Obj(id) { vm.heap.slots[id].flags |= vm.heap.slots[from].flags & Flag.LITERAL }
                     vm.push(s)
                 },
                 .Pop => { let _ = vm.pop() },

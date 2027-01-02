@@ -459,6 +459,7 @@ priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     let flags = t.tree.flags(id)
     let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: string_encoding(t, flags) })
     vm.heap.freeze(s)
+    if !flags.has(ruby.syntax.StringFlags.MUTABLE) && s is .Obj(made) { vm.heap.slots[made].flags |= Flag.LITERAL }
     vm.literals.push(s)
     let at = vm.literals.len().to_u32() - 1
     g.push(if flags.has(ruby.syntax.StringFlags.FROZEN) { .Literal(at) } else { .Str(at) })

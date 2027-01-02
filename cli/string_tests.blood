@@ -72,3 +72,52 @@ test "string conversion order transliteration and mutation regressions" {
         ])?
     }
 }
+
+test "text is normalized, undumped and cut into clusters" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print((\"abc\".each_grapheme_cluster).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "#<Enumerator: \"abc\":each_grapheme_cluster>"),
+            ("begin; print(([\"abc\".each_grapheme_cluster.size, \"e\\u0301x\".grapheme_clusters.size, \"a\".grapheme_clusters { |x| p x }]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"a\"\n[3, 2, \"a\"]"),
+            ("begin; print((\"e\\u0301\".each_grapheme_cluster { |x| p x.size }).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "2\n\"é\""),
+            ("begin; print((\"e\\u0301\".unicode_normalize).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"é\""),
+            ("begin; print((\"é\".unicode_normalize(:nfd).size).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "2"),
+            ("begin; print((\"a\".unicode_normalize(:x)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Invalid normalization form x."),
+            ("begin; print((\"a\".unicode_normalize(\"nfc\")).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Invalid normalization form nfc."),
+            ("begin; print((\"a\".unicode_normalize(1)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Invalid normalization form 1."),
+            ("begin; print((\"a\".unicode_normalize(nil)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Invalid normalization form ."),
+            ("begin; print((\"a\".unicode_normalized?(nil)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: Invalid normalization form ."),
+            ("begin; print((\"a\".b.unicode_normalize).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Encoding::CompatibilityError: Unicode Normalization not appropriate for ASCII-8BIT"),
+            ("begin; print((\"a\".b.unicode_normalized?).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Encoding::CompatibilityError: Unicode Normalization not appropriate for ASCII-8BIT"),
+            ("begin; print((\"a\".dup.force_encoding(\"US-ASCII\").unicode_normalize).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"a\""),
+            ("begin; print((\"é\".freeze.unicode_normalize!).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "FrozenError: can't modify frozen String: \"é\""),
+            ("begin; print((x = +\"e\\u0301\"; [x.unicode_normalize!.equal?(x), x.size]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[true, 1]"),
+            ("begin; print((\"abc\".undump).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: invalid dumped string; not wrapped with '\"' nor '\"...\".force_encoding(\"...\")' form"),
+            ("begin; print((\"\\\"a\\\\u00e9\\\\n\\\"\".undump).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"aé\\n\""),
+            ("begin; print((\"\\\"\\\\xE9\\\"\".undump).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "\"\\xE9\""),
+            ("begin; print((\"\\\"abc\".undump).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "RuntimeError: unterminated dumped string"),
+        ])?
+    }
+}
+
+test "numbers are read, and copies keep their class" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("begin; print(([\"1/2\".to_r, \"0.75\".to_r, \"x\".to_r, \" 1_0/3 \".to_r, \"1e-400\".to_r, \"1/-2\".to_r]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[(1/2), (3/4), (0/1), (10/3), (1/10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000), (1/1)]"),
+            ("begin; print((\"1/0\".to_r).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ZeroDivisionError: divided by 0"),
+            ("begin; print(([\"1+2i\".to_c, \"i\".to_c, \"2@1\".to_c, \"z\".to_c, \"1.5e2i\".to_c, \"3/4-1/2i\".to_c]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[(1+2i), (0+1i), (1.0806046117362795+1.682941969615793i), (0+0i), (0+150.0i), ((3/4)-(1/2)*i)]"),
+            ("begin; print((\"1/0\".to_c).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ZeroDivisionError: divided by 0"),
+            ("begin; print((a = \"x\"; [(+a).equal?(a), a.dup.then { |b| (+b).equal?(b) }, \"#{a}\".then { |b| (+b).equal?(b) }, String.new(\"a\").then { |b| (+b).equal?(b) }, \"a\".freeze.then { |b| (+b).equal?(b) }]).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[false, true, true, true, false]"),
+            ("begin; print((r = \"zz\"; k = 0; y = []; r.each_byte { |x| y << x; r.replace(\"new\") if (k += 1) < 3 }; y).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[122, 101, 119]"),
+            ("begin; print((r = \"one two\"; k = 0; y = []; r.each_codepoint { |x| y << x; r.clear }; y).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[111]"),
+            ("begin; print((\"\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}ab\\r\\n\".grapheme_clusters.map(&:size)).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[5, 1, 1, 2]"),
+            ("begin; print((\"a\\xffb\".grapheme_clusters).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "[\"a\", \"\\xFF\", \"b\"]"),
+            ("begin; print((\"abc\".to_c.class).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "Complex"),
+            ("begin; print((\"\\xff\".unicode_normalize).inspect); rescue Exception => e; print e.class, \": \", e.message; end", "ArgumentError: invalid byte sequence in UTF-8"),
+            ("class S < String; end; p S.new(\"a\").unicode_normalize.class, S.new(\"\\\"a\\\"\").undump.class, S.new(\"ab\").grapheme_clusters[0].class, S.new(\"a\").dup.class, (+S.new(\"a\")).class, (-S.new(\"a\")).class, S.new(\"a\").dedup.class", "String\nString\nString\nS\nS\nS\nS\n"),
+            ("class S < String; end; s = S.new(\"q\"); s.instance_variable_set(:@a, 1); d = s.dup; p d.instance_variable_get(:@a), d.frozen?, (-s).instance_variable_get(:@a)", "1\nfalse\nnil\n"),
+            ("p [->(a) { a }, ->(a) { a << \"y\" }, ->(a) { a.replace(\"b\") }, ->(a) { a.force_encoding(\"BINARY\") }, ->(a) { a.freeze }, ->(a) { a.dup }, ->(a) { a.clone }, ->(a) { a.instance_variable_set(:@q, 1); a }].map { |f| a = f.call(\"x\"); (+a).equal?(a) }", "[false, true, true, true, false, true, false, true]\n"),
+            ("# frozen_string_literal: false\na = \"x\"; p (+a).equal?(a)", "true\n"),
+            ("p %i[x nfc].map { |form| \"a\".unicode_normalize(form).encoding rescue $$!.message.encoding }", "[#<Encoding:UTF-8>, #<Encoding:UTF-8>]\n"),
+        ])?
+    }
+}

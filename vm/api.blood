@@ -215,13 +215,19 @@ pub fn Vm.responds_to_missing(mut vm: Vm, v: Val, name: u32, private: bool) -> b
 
 /// Raises `FrozenError` when `v` cannot change. Call it before changing any object.
 pub fn Vm.check_frozen(mut vm: Vm, v: Val) fails { Unwind } {
-    if v is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
+    if v is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 {
+        vm.heap.slots[id].flags &= ~Flag.LITERAL
+        return
+    }
     fail vm.frozen_error(v, std.text.from_utf8_lossy(vm.quick_inspect(v)))
 }
 
 /// The same with the object's own `inspect` in the message, for objects of the program's classes.
 pub fn Vm.check_open(mut vm: Vm, v: Val) needs { Host } fails { Unwind } {
-    if v is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 { return }
+    if v is .Obj(id) && vm.heap.slots[id].flags & Flag.FROZEN == 0 {
+        vm.heap.slots[id].flags &= ~Flag.LITERAL
+        return
+    }
     // Its own `inspect` can come here again.
     let mark: Val = .Obj(Cls.FROZEN_ERROR)
     let text = " ..."
