@@ -1,6 +1,7 @@
 # Rungs mspec-easy and mspec-lang: spec/ruby/language under the unmodified mspec-run. BIN reports its own
 # results here, so each file also runs from a canary copy where a random one in seven `.should ==` is
 # flipped. An example counts only if BIN passes the real one and agrees with the reference on the flipped one.
+# One that BIN skips, or hangs or dies in, has not passed.
 class MspecRung
   # the files that need the fewest built-ins beyond mspec itself, measured by tracing 4.1.0
   EASY = %w[and safe comment encoding not regexp/empty_checks regexp/subexpression_call retry unless order regexp/interpolation
@@ -64,11 +65,26 @@ class MspecRung
 
   def one(who, root, file)
     exe = who == :bin ? @g.opt.bin : REF_RUBY
-    ran = @g.side(who, ["#{SRC}/spec/mspec/bin/mspec-run", '-B', "#{root}/default.mspec", '-f', 's', "#{root}/language/#{file}"], timeout: 120.0) do |dir|
+    ran = @g.side(who, ["#{SRC}/spec/mspec/bin/mspec-run", '--print-skips', '-B', "#{root}/default.mspec", '-f', 's', "#{root}/language/#{file}"], timeout: 120.0) do |dir|
       { 'RUBY_EXE' => exe, 'SPEC_TEMP_DIR' => "#{dir}/t" }
     end
+    read(ran, root, file)
+  end
+
+  def read(ran, root, file)
     examples, names = parse(ran.out)
+    # the name is printed before the example runs, so without a line end it hung or died in there
+    last = examples.keys.last
+    examples[last] = :unfinished if examples[last] == :pass && ran.out.b.match?(/^- [^\n]*\z/n)
+    skip(examples, ran.out, root, file)
     Report.new(examples, details(ran.out, names), ran)
+  end
+
+  # mspec reports a skipped example like one that passed, and names it in a list at the end
+  def skip(examples, out, root, file)
+    list = out.dup.force_encoding('UTF-8').scrub[/^Skips:\n(.*?)\n\n/m, 1] or return
+    names = list.lines(chomp: true).filter_map { |l| l =~ / in #{Regexp.escape(root)}\/(.+):(\d+)\z/ && its($1)[$2.to_i] }
+    examples.each { |k, v| examples[k] = :skip if v == :pass && names.any? { it.include?(%("#{name(k)}")) || it.include?("'#{name(k)}'") } }
   end
 
   # => { "context | example #n" => :pass or :fail }, { failure number => that key }
@@ -102,9 +118,19 @@ class MspecRung
     end
   end
 
+  def name(key) = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
+
+  # the `it` lines of a file under spec/ruby, by line number
+  def its(path)
+    (@its ||= {})[path] ||= File.binread("#{SRC}/spec/ruby/#{path}").force_encoding('UTF-8').scrub.lines
+                                .each_with_index.filter_map { |l, i| [i + 1, l] if l.match?(/^\s*it\b/) }.to_h
+  rescue Errno::ENOENT
+    {}
+  end
+
   # mspec's output has no line numbers, so find the `it "name"` text in the file or in the shared files
   def locate(file, key)
-    name = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
+    name = name(key)
     @index ||= Hash.new { |h, f| h[f] = File.binread(f).force_encoding('UTF-8').scrub.lines }
     [file, *(@shared ||= Dir["#{base}/{shared,*/shared}/**/*.rb"].map { it.delete_prefix("#{base}/") })].each do |f|
       i = @index["#{base}/#{f}"].index { |l| l.match?(/^\s*it\b/) && l.include?(name) }

@@ -50,6 +50,8 @@ A case counts only if BIN also matches the reference on a second, seeded version
 - `basic`: one check in seven negated.
 - mspec: one `.should ==` in seven flipped. In `mspec-core` and `mspec-lib` one in three, in the shared files too, since a BIN that ignores the seed could reach 90% with one in seven. It gets about 75% now.
 
+An mspec example that BIN skips, or hangs or dies in, has failed. mspec itself prints such an example like one that passed.
+
 "on its seeded variant" in a failure means the original passed and this version did not.
 
 ## The core and library rungs
