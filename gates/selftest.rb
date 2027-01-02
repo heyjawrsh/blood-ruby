@@ -124,15 +124,21 @@ def script(name, text)
   "#{@tmp}/#{name}"
 end
 
+# the reference with CODE run before anything else
+def sabotage(name, code)
+  File.write("#{@tmp}/#{name}.rb", code)
+  script(name, "#!/bin/sh\nexec '#{RUBY}' '-r#{@tmp}/#{name}.rb' \"$@\"\n")
+end
+
+# Ruby that runs CODE when mspec loads the spec file PATH
+def on_load(hooks)
+  "module Kernel\n  real = method(:load)\n  define_singleton_method(:load) do |f, *a|\n    case f\n#{hooks.map { |path, code| "    when %r{/#{path}\\z} then #{code}\n" }.join}    end\n    real.call(f, *a)\n  end\nend\n"
+end
+
 # mspec-core and mspec-lib on a few directories, with a reference that is broken in one known way at a time
 def trees
   puts '-- mspec-core and mspec-lib'
-  broken = lambda do |name, code|
-    File.write("#{@tmp}/#{name}.rb", code)
-    script(name, "#!/bin/sh\nexec '#{RUBY}' '-r#{@tmp}/#{name}.rb' \"$@\"\n")
-  end
-  # runs CODE when mspec loads the spec file PATH
-  on_load = ->(hooks) { "module Kernel\n  real = method(:load)\n  define_singleton_method(:load) do |f, *a|\n    case f\n#{hooks.map { |path, code| "    when %r{/#{path}\\z} then #{code}\n" }.join}    end\n    real.call(f, *a)\n  end\nend\n" }
+  broken, on_load = method(:sabotage), method(:on_load)
   row = ->(r, dir) { r.json['directories'].to_a.find { it['dir'] == dir }.to_h }
   files = ->(r) { r.json['failures'].to_a.map { it['id'][/\A[^:]+/] }.uniq.sort }
   size = ->(r, file) { r.json['failures'].to_a.count { it['id'].start_with?("#{file}: ") } }
@@ -325,6 +331,15 @@ Dir.mktmpdir('selftest') do |dir|
   SH
   r = gate('mspec-easy', parrot, '--no-sandbox')
   expect 'a BIN that repeats the upstream spec results fails mspec-easy', r.failed? && r.json['pass'].positive?, r.summary
+
+  # Neither is a crash or a failure that mspec reports. The seed leaves both examples as they are in the flipped copy.
+  { 'dies in' => ['treats empty expressions as nil', 'exit!(1)'],
+    'skips' => ['when used in assignment, evaluates and assigns expressions individually', '(MSpec.skips << [SkippedSpecError.new("no"), b]; false)'] }.each do |what, (example, code)|
+    bin = sabotage(what.tr(' ', '-'), on_load('language/and_spec.rb' => "MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? && MSpec.current.state.description == #{"The 'and' statement #{example}".inspect} ? #{code} : super })"))
+    r = gate('mspec-easy', bin, '--no-sandbox', '--seed', 1)
+    lost = r.json['failures'].to_a.map { it['id'] }
+    expect "an example that BIN #{what} is lost, and no other", r.failed? && r.crashes.zero? && lost == ["and_spec.rb: The 'and' statement | #{example} #1"], "#{r.summary}, lost #{lost.inspect}"
+  end
 
   trees unless QUICK
 
