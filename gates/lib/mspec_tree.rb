@@ -121,20 +121,7 @@ class MspecTreeRung < MspecRung
   def read(ran, root, file)
     @contexts = (@known ||= {})[file]
     @fresh = []
-    examples, names = parse(ran.out)
-    @known[file] ||= @fresh
-    # the name is printed before the example runs, so without a line end it hung or died in there
-    last = examples.keys.last
-    examples[last] = :unfinished if examples[last] == :pass && ran.out.b.match?(/^- [^\n]*\z/n)
-    skip(examples, ran.out, root, file)
-    Report.new(examples, details(ran.out, names), ran)
-  end
-
-  # mspec reports a skipped example like one that passed, and names it in a list at the end
-  def skip(examples, out, root, file)
-    list = out.dup.force_encoding('UTF-8').scrub[/^Skips:\n(.*?)\n\n/m, 1] or return
-    names = list.lines(chomp: true).filter_map { |l| l =~ / in #{Regexp.escape(root)}\/(.+):(\d+)\z/ && its($1)[$2.to_i] }
-    examples.each { |k, v| examples[k] = :skip if v == :pass && names.any? { it.include?(%("#{name(k)}")) || it.include?("'#{name(k)}'") } }
+    super.tap { @known[file] ||= @fresh }
   end
 
   # mspec puts an empty line before the name of a context, which tells the first run, that of the reference, what the
@@ -142,16 +129,6 @@ class MspecTreeRung < MspecRung
   def context?(line, before)
     return @contexts.include?(line) if @contexts
     before.empty? && @fresh << line
-  end
-
-  def name(key) = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
-
-  # the `it` lines of a file under spec/ruby, by line number
-  def its(path)
-    (@its ||= {})[path] ||= File.binread("#{SRC}/spec/ruby/#{path}").force_encoding('UTF-8').scrub.lines
-                                .each_with_index.filter_map { |l, i| [i + 1, l] if l.match?(/^\s*it\b/) }.to_h
-  rescue Errno::ENOENT
-    {}
   end
 
   # in the file itself, then the shared files of its directory, then those of the others
