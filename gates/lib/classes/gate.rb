@@ -77,12 +77,15 @@ class ClassGate < Gate
 
   # Lines like "public String center" and "const Math PI", from a program that asks for them.
   def ask(who, wanted_constants)
-    text = +''
+    text = +Program.preamble(spec)
     spec.owners.each do |o|
       { public: 'public_instance_methods', private: 'private_instance_methods', singleton: 'singleton_methods' }.each do |type, ask|
         text << "begin; #{o}.#{ask}(false).each { |m| print \"#{type} #{o} \", m, \"\\n\" }; rescue Exception => e; print \"failed #{o} #{ask} \", e.class, \"\\n\"; end\n"
       end
       text << "#{o}.protected_instance_methods(false).each { |m| print \"public #{o} \", m, \"\\n\" }\n" if who == :ref
+      next unless spec.inherited_beyond
+      others = ["#{o}.public_instance_methods(false)", *spec.inherited_beyond.map { "#{it}.public_instance_methods" }]
+      text << "begin; (#{o}.public_instance_methods - #{others.join(' - ')}).each { |m| print \"public #{o} \", m, \"\\n\" }; rescue Exception => e; end\n"
     end
     wanted_constants.each do |o, c|
       text << (c ? "begin; print \"const #{o} #{c}\\n\" if #{o}.const_defined?(:#{c}, false); rescue Exception => e; end\n" : "#{o}.constants(false).sort.each { |c| print \"const #{o} \", c, \"\\n\" }\n")
@@ -125,6 +128,7 @@ class ClassGate < Gate
   def presence(methods)
     have, got = ask(:bin, @constants)
     @presence_note = "the presence program ended with status #{got.status}" unless got.status == 0
+    have.each_key { |l| @presence_note = "#{spec.preamble}: #{l.delete_prefix('failed preamble ')}" if l.start_with?('failed preamble ') }
     missing = methods.reject { have["#{it.type} #{it.owner} #{it.name}"] }.map do |m|
       other = (%w[public private singleton] - [m.type.to_s]).find { have["#{it} #{m.owner} #{m.name}"] } unless m.type == :singleton
       other = nil if other == 'singleton'
@@ -193,7 +197,7 @@ class ClassGate < Gate
       part = part.reject { |c| stuck[c.method] > 2 && out[c.id] = 'timeout, not tried after three others' }
       next if part.empty?
       token = SecureRandom.hex(4)
-      ran = execute(who, Program.build(part, @generator.sources, token, timed:), limit, env)
+      ran = execute(who, Program.build(part, @generator.sources, token, spec, timed:), limit, env)
       got = Program.parse(ran.out, token)
       got.each { |id, r| out[id] = r if r.done? }
       left = part.reject { got[it.id]&.done? }
@@ -321,7 +325,7 @@ class ClassGate < Gate
     shown.each do |o|
       kind = o.crash? ? 'CRASH' : !o.ok? ? 'FAIL' : !o.steady? ? 'STRESS' : 'MESSAGE'
       puts "#{kind} #{@names[o.call.id]} [#{o.call.tier}]#{' (compared by shape)' if o.shape?}"
-      o.call.snippet(@generator.sources).lines(chomp: true).each { puts "    #{it}" }
+      o.call.snippet(@generator.sources, spec.preamble).lines(chomp: true).each { puts "    #{it}" }
       puts "  CRuby: #{line(o.want, o.got)}"
       puts "  BIN:   #{line(o.got, o.want)}"
       puts "  under stress: #{line(o.stress, o.got)}" unless o.steady?
@@ -363,7 +367,7 @@ class ClassGate < Gate
       elsewhere: elsewhere(outcomes).to_h, dropped: @dropped.to_h.map { |(id, reason), l| { method: id, reason:, count: l.size, calls: l } },
       methods: table.map { |r| { id: r.id, calls: r.calls, ok: r.ok, raised: r.raised, messages: r.messages, crashes: r.crashes, by_shape: r.shaped, stress_differs: r.unsteady, strict: r.strict, right: r.right, edge: r.edge, edge_ok: r.edge_ok, hand: r.hand, good: r.ok? } },
       failures: failures(outcomes).map do |o|
-        { method: @names[o.call.id], kind: o.call.kind, tier: o.call.tier, call: clean(o.call.snippet(@generator.sources)), cruby: line(o.want, o.got), bin: line(o.got, o.want),
+        { method: @names[o.call.id], kind: o.call.kind, tier: o.call.tier, call: clean(o.call.snippet(@generator.sources, spec.preamble)), cruby: line(o.want, o.got), bin: line(o.got, o.want),
           stress: o.steady? ? 'same' : line(o.stress, o.got), behaviour: o.ok?, message: o.want.raised? ? o.message? : nil, crash: o.crash? }
       end
     ))

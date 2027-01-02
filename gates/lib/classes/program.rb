@@ -60,16 +60,25 @@ module Program
 
   module_function
 
-  def build(calls, sources, token, timed: false)
+  # A preamble that fails on BIN fails the calls that need it, not the whole program.
+  def preamble(spec) = spec.preamble ? "begin\n  #{spec.preamble}\nrescue Exception => e\n  print \"failed preamble \", e.class, \": \", e.message, \"\\n\"\nend\n" : ''
+
+  # With a `look` of its own, the class is shown by that wherever the prelude would use inspect.
+  def prelude(spec)
+    return PRELUDE unless spec.look
+    "def gate_look(r)\n  case r\n  when #{spec.owners.join(', ')} then #{spec.look}\n  else r.inspect end\nend\n\n" + PRELUDE.sub('print v.inspect', 'print gate_look(v)').sub('a = r.inspect', 'a = gate_look(r)')
+  end
+
+  def build(calls, sources, token, spec, timed: false)
     helpers = calls.flat_map { Generator.needs(it, sources) }.uniq
-    text = +PRELUDE
+    text = preamble(spec) + prelude(spec)
     # a helper that BIN cannot define fails the calls that use it, not the whole program
     (sources.keys & helpers).each { text << "begin\n  #{sources[it]}\nrescue Exception\nend\n" }
-    calls.each { text << one(it, token, timed) }
+    calls.each { text << one(it, token, timed, spec.look ? 'gate_look(r)' : 'r.inspect') }
     text
   end
 
-  def one(call, token, timed)
+  def one(call, token, timed, look)
     <<~RUBY
       def call_#{call.id}
         y = []
@@ -80,7 +89,7 @@ module Program
         $stdout.flush
         #{'t = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)' if timed}
         begin
-          #{"r = #{call.recv}\n    b = r.inspect" if call.recv}
+          #{"r = #{call.recv}\n    b = #{look}" if call.recv}
           #{'print "s"' if timed}
           v = begin
             #{call.expr}

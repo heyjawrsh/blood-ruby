@@ -30,6 +30,12 @@ class ClassSpec
     @shapes, @no_identity, @hand_only, @few, @kept = [], [], [], [], []
   end
 
+  # a line run first in every program on both sides, for a class that has to be required
+  def preamble(text = nil) = text ? @preamble = text : @preamble
+  # how an object `r` of this class is shown, as a receiver and as a result, where inspect says too little
+  def look(text = nil) = text ? @look = text : @look
+  # public methods inherited from anywhere but these modules are asked for as well
+  def inherited_beyond(*names) = names.empty? ? @inherited_beyond : @inherited_beyond = names
   def nick(name = nil) = name ? @nick = name : @nick
   def owners(*names) = names.empty? ? @owners : @owners = names
   # only these methods of the owners belong to the group

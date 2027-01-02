@@ -9,8 +9,8 @@ Call = Struct.new(:id, :method, :recv, :expr, :shape, :kind, :no_identity) do
 
 
   # the call as a program of its own
-  def snippet(sources)
-    [*Generator.needs(self, sources).map { sources[it] }, 'y = []; k = 0', *(recv && "r = #{recv}"), expr].join("\n")
+  def snippet(sources, preamble = nil)
+    [*preamble, *Generator.needs(self, sources).map { sources[it] }, 'y = []; k = 0', *(recv && "r = #{recv}"), expr].join("\n")
   end
 end
 
@@ -153,6 +153,7 @@ class Generator
 
   # what C methods do not tell: the arity is all there is, so any kind of argument
   def generic(m)
+    eval(spec.preamble, TOPLEVEL_BINDING) if spec.preamble
     mod = Object.const_get(m.owner)
     meth = m.type == :singleton ? mod.method(m.name) : mod.instance_method(m.name)
     n = meth.arity
