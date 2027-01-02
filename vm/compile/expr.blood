@@ -156,7 +156,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.hash(mut vm, t, n.elements)?
             g.drop_unless(want)
         },
-        .RangeNode(n) if is_plain_range(t, n) => if want {
+        .RangeNode(n) if g.is_plain_range(t, n) => if want {
             // One object, however often it runs.
             let first = vm.plain_value(t, n.left)
             let last = vm.plain_value(t, n.right)
@@ -434,9 +434,12 @@ priv fn Gen.each_void(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: 
 
 // Literals.
 
-/// Whether a range literal is the same each time: between integers, or between strings.
-priv fn is_plain_range(t: ruby.syntax.ParseResult, n: ruby.syntax.RangeNode) -> bool {
-    if n.left is .Some(a) && n.right is .Some(b) && t.tree.node(a) is .StringNode(_) && t.tree.node(b) is .StringNode(_) { return true }
+/// Whether a range literal is the same each time: between integers, or between strings. CRuby makes a new one
+/// with strings when it is the first thing that a block does.
+priv fn Gen.is_plain_range(g: Gen, t: ruby.syntax.ParseResult, n: ruby.syntax.RangeNode) -> bool {
+    if n.left is .Some(a) && n.right is .Some(b) && t.tree.node(a) is .StringNode(_) && t.tree.node(b) is .StringNode(_) {
+        return !(g.unit.kind is .Block && g.unit.ops.is_empty())
+    }
     for end in [n.left, n.right] { if end is .Some(e) && !(t.tree.node(e) is .IntegerNode(_) | .NilNode) { return false } }
     true
 }
