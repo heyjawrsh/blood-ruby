@@ -55,7 +55,7 @@ class Gate
   end
 
   # Stops every process that left its group and is still running, and returns the directories they came from.
-  # A program in /bin hides its environment and a daemon leaves its directory, so look for both.
+  # A program in /bin hides its environment and a daemon leaves its directory, so look for both. One that does both is missed.
   def sweep
     found = []
     3.times do

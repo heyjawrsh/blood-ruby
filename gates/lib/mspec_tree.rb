@@ -38,6 +38,11 @@ class MspecTreeRung < MspecRung
   def cases
     @g.sandbox_reference!
     timed('reference') { super }.tap do
+      late = @want.select { |_, w| w[:real].ran.status == 'timeout' }.keys
+      unless late.empty?
+        warn "the reference ran out of time in #{late.join(', ')}, so what to expect is not known: try again when the machine is less busy"
+        exit 2
+      end
       none = @want.select { |_, w| w[:real].examples.empty? }.keys
       notes << "#{none.size} files without an example on the reference, not counted: #{none.join(' ')}" unless none.empty?
     end
