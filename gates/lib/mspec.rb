@@ -73,7 +73,7 @@ class MspecRung
 
   # => { "context | example #n" => :pass or :fail }, { failure number => that key }
   def parse(out)
-    found, names, seen, ctx = {}, {}, Hash.new(0), nil
+    found, names, seen, ctx, before = {}, {}, Hash.new(0), nil, ''
     out.dup.force_encoding('UTF-8').scrub.each_line(chomp: true) do |l|
       break if l.match?(/\A\d+\)\z|\AFinished in /)
       if l.start_with?('- ')
@@ -87,11 +87,14 @@ class MspecRung
           found[id] = number ? :fail : :pass
           names[number] = id if number
         end
-      elsif !l.empty? then ctx = l
+      elsif !l.empty? && context?(before) then ctx = l
       end
+      before = l
     end
     [found, names]
   end
+
+  def context?(_line_before) = true
 
   def details(out, names)
     out.dup.force_encoding('UTF-8').scrub.split(/^(\d+)\)$\n/).drop(1).each_slice(2).to_h do |n, body|

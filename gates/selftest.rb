@@ -170,6 +170,11 @@ def trees
   RB
   expect 'skipping an example that the reference runs is a failure', r.failed? && files[r] == ['array/clear_spec.rb'], r.summary
 
+  r = gate('mspec-core', broken['noise', on_load['array/clear_spec.rb' => <<~'RB'.lines(chomp: true).join('; ')]], *array)
+    MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = (at.nil? && !$noise && (STDOUT.puts("stray", "line"); STDOUT.flush; $noise = true); super) })
+  RB
+  expect 'stray output in one example leaves the others alone', size[r, 'array/clear_spec.rb'] == 1 && files[r].size == 1, r.summary
+
   parrot = script('parrot-tree', <<~SH)
     #!/bin/sh
     for last; do :; done

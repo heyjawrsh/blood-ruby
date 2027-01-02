@@ -126,6 +126,10 @@ class MspecTreeRung < MspecRung
     examples.each { |k, v| examples[k] = :skip if v == :pass && names.any? { it.include?(%("#{name(k)}")) || it.include?("'#{name(k)}'") } }
   end
 
+  # mspec puts an empty line before the name of a context. Anything else was printed by the spec or its children,
+  # and must not rename the examples that follow.
+  def context?(line_before) = line_before.empty?
+
   def name(key) = key.split(' | ', 2).last.sub(/ #\d+\z/, '')
 
   # the `it` lines of a file under spec/ruby, by line number
