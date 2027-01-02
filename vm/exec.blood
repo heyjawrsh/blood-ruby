@@ -580,8 +580,8 @@ priv fn Vm.interpret(mut vm: Vm, held: u64) -> Val needs { Host } fails { Unwind
                     break
                 },
 
-                .Def { .. } | .DefSingleton { .. } | .Alias | .AliasGlobal { .. } | .UndefMethod | .AtExit(_) | .Unsupported(_) => vm.definition(op)?,
-                .ClassBody { .. } | .ModuleBody { .. } | .SingletonBody(_) => {
+                .Def | .DefSingleton | .Alias | .AliasGlobal | .UndefMethod | .AtExit(_) | .Unsupported(_) => vm.definition(op)?,
+                .ClassBody | .ModuleBody | .SingletonBody(_) => {
                     vm.open_class(op)?
                     break
                 },

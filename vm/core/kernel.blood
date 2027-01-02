@@ -86,7 +86,7 @@ pub fn KernelFn.run(f: KernelFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .BlockGiven => Val.bool(!(vm.given_block() is .None)),
         .Proc | .Lambda => {
             if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
-            let literal = args.block is .Lit { .. }
+            let literal = args.block is .Lit
             let p = vm.block_val(args.block)
             if f is .Lambda && literal && vm.heap.body(p) is .Proc(at) { vm.heap.procs[at].lambda = true }
             if f is .Lambda && !literal && vm.heap.body(p) is .Proc(at) && !vm.heap.procs[at].lambda {

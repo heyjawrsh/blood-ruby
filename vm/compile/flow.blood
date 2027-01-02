@@ -37,7 +37,7 @@ priv fn Gen.loop_control(g: Gen) -> Option<u64> {
     let i = g.unit.controls.len()
     while i > 0 {
         i -= 1
-        if g.unit.controls[i] is .Loop { .. } { return .Some(i) }
+        if g.unit.controls[i] is .Loop { return .Some(i) }
     }
     .None
 }

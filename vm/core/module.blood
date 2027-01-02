@@ -236,7 +236,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 let .Some(m) = vm.heap.classes[at].methods.get_cloned(name) else { fail vm.undefined_method(class, name) }
-                if vm.methods[m].body is .Code { .. } { vm.methods[m].keywords = true }
+                if vm.methods[m].body is .Code { vm.methods[m].keywords = true }
             }
             .Nil
         },
@@ -509,7 +509,7 @@ pub fn define_method(mut vm: Vm, class: u32, args: Args, visibility: Visibility)
     let given = if args.count > 1 { vm.arg(args, 1) } else { vm.block_val(args.block) }
     if given is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
     let body: MethodBody = match vm.heap.body(given) {
-        .Proc(p) => if vm.heap.procs[p].kind is .Block { .. } {
+        .Proc(p) => if vm.heap.procs[p].kind is .Block {
             // The method has its own `Proc`, a lambda. The one that was passed stays as it is.
             let own = vm.heap.new_proc(Cls.PROC, RProc { lambda: true, ..vm.heap.procs[p] })
             .Proc(if own is .Obj(id) { id } else { NONE })

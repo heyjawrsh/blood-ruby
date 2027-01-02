@@ -668,7 +668,7 @@ priv enum Argument {
 
 priv fn in_contract(arg: Argument) -> bool {
     match arg {
-        .Rational { .. } => false,
+        .Rational => false,
         .Str { encoding, .. } => encoding is .Utf8,
         _ => true,
     }
@@ -746,7 +746,7 @@ priv fn put_argument(mut state: ruby.text.Format, arg: Argument, want: ruby.text
     match want {
         .Count => match arg {
             .Nil => fail type_error("no implicit conversion of nil into Integer"),
-            .Str { .. } => fail type_error("no implicit conversion of String into Integer"),
+            .Str => fail type_error("no implicit conversion of String into Integer"),
             .Int(n) => state.put_count(n.to_c_int()?)?,
             .Float(x) => state.put_count(ruby.num.Int.to_c_int(.Small(ruby.text.float_to_c_long(x)?))?)?,
             .Rational { num, den } => state.put_count(truncated(num, den)?.to_c_int()?)?,

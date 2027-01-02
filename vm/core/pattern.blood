@@ -45,7 +45,7 @@ priv fn mismatch_text(mut vm: Vm, m: Mismatch) -> Vec<u8> needs { Host } fails {
         .NoDeconstruct(_) => "$first does not respond to #deconstruct",
         .NoDeconstructKeys(_) => "$first does not respond to #deconstruct_keys",
         .Find(_) => "$first does not match to find pattern",
-        .Key { .. } => {
+        .Key => {
             let second = std.text.from_utf8_lossy(vm.inspect(b)?)
             "key not found: $second"
         },

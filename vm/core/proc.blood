@@ -71,7 +71,7 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
         },
         .New => {
             if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
-            let literal = args.block is .Lit { .. }
+            let literal = args.block is .Lit
             let p = vm.block_val(args.block)
             if id == Cls.PROC { return p }
             let made = p

@@ -188,7 +188,7 @@ priv fn Gen.outer_error(g: Gen) -> u32 {
         i -= 1
         match g.unit.controls[i] {
             .Rescue { depth, .. } | .EnsureBody { depth } => return depth,
-            .Loop { .. } | .Ensure { .. } => {},
+            .Loop | .Ensure => {},
         }
     }
     NONE
@@ -217,7 +217,7 @@ pub fn Gen.leave(mut g: Gen, to: u64) {
     while i > to {
         i -= 1
         match g.unit.controls[i] {
-            .Loop { .. } => {},
+            .Loop => {},
             .Rescue { depth, .. } | .EnsureBody { depth } => g.emit(.RestoreError(depth)),
             .Ensure { depth, body } => {
                 g.trim(depth)

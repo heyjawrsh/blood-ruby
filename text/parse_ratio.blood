@@ -74,7 +74,7 @@ pub fn complex_inspect(x: ComplexParts) -> Vec<u8> {
         .Int(n) => n.is_negative(),
         .Float(f) => !f.is_nan() && (f.to_bits() >> 63) != 0,
         .Rational { num, .. } => num.is_negative(),
-        .Complex { .. } => false,
+        .Complex => false,
     }
     out.push_byte(if negative { '-' } else { '+' })
     push_part(mut out, if negative { negated(x.im) } else { x.im.clone() })
