@@ -124,6 +124,73 @@ def script(name, text)
   "#{@tmp}/#{name}"
 end
 
+# mspec-core and mspec-lib on a few directories, with a reference that is broken in one known way at a time
+def trees
+  puts '-- mspec-core and mspec-lib'
+  broken = lambda do |name, code|
+    File.write("#{@tmp}/#{name}.rb", code)
+    script(name, "#!/bin/sh\nexec '#{RUBY}' '-r#{@tmp}/#{name}.rb' \"$@\"\n")
+  end
+  # runs CODE when mspec loads the spec file PATH
+  on_load = ->(hooks) { "module Kernel\n  real = method(:load)\n  define_singleton_method(:load) do |f, *a|\n    case f\n#{hooks.map { |path, code| "    when %r{/#{path}\\z} then #{code}\n" }.join}    end\n    real.call(f, *a)\n  end\nend\n" }
+  row = ->(r, dir) { r.json['directories'].to_a.find { it['dir'] == dir }.to_h }
+  files = ->(r) { r.json['failures'].to_a.map { it['id'][/\A[^:]+/] }.uniq.sort }
+  size = ->(r, file) { r.json['failures'].to_a.count { it['id'].start_with?("#{file}: ") } }
+  array = %w[--no-sandbox --dir array --dir nil]
+
+  true_c = compile('exit-zero', define('EXECS', '/usr/bin/true'))
+  { 'mspec-core' => %w[--dir array --dir nil], 'mspec-lib' => [] }.each do |rung, opts|
+    r = gate(rung, true_c, *opts)
+    expect "a BIN that does nothing scores 0 on #{rung}", r.failed? && r.json['pass'].zero? && r.json['directories'].all? { it['unloaded'] == it['files'] }, r.summary
+  end
+
+  r = gate('mspec-core', broken['first', "class Array\n  real = instance_method(:first)\n  define_method(:first) { |*a| a[0].is_a?(Integer) ? real.bind_call(self, a[0] + 1) : real.bind_call(self, *a) }\nend\n"], *array)
+  expect 'Array#first off by one fails array/first_spec.rb and leaves nil alone', r.failed? && files[r].include?('array/first_spec.rb') && files[r].size < 5 && row[r, 'nil']['percent'] == 100 && r.json['directories'][0]['dir'] == 'array',
+         "#{r.summary}, #{files[r].join(' ')}"
+
+  seconds = 86_400 + Process.pid # a sleep that nobody else started
+  r = gate('mspec-core', broken['bad-files', on_load[
+    'array/at_spec.rb' => 'raise NameError, "not loaded"', 'array/pop_spec.rb' => 'exit!(101)', 'array/push_spec.rb' => 'trap(:ABRT, "SYSTEM_DEFAULT"); Process.kill(:ABRT, $$); sleep',
+    'array/clear_spec.rb' => 'sleep', 'array/last_spec.rb' => "fork { Process.setsid; Dir.chdir('/'); exec('#{RUBY}', '-e', 'sleep #{seconds}') }; fork { Process.setsid; exec('/bin/sleep', '#{seconds}') }"
+  ]], *array)
+  a = row[r, 'array']
+  lost = %w[array/at_spec.rb array/clear_spec.rb array/pop_spec.rb array/push_spec.rb]
+  expect 'a file that fails to load costs its examples, and the table says so', a['unloaded'] == 4 && a['unrun'] == lost.sum { size[r, it] } && size[r, 'array/at_spec.rb'] > 1 && r.out.match?(/array\/at_spec\.rb: does not load, NameError: not loaded$/),
+         r.out[/^.*not loaded$/].to_s.strip
+  expect 'a crash in one file is counted and the other files still run', r.failed? && r.crashes == 4 && a['crashes'] == 4 && files[r] == lost && r.out.include?('crashed: array/pop_spec.rb (101), array/push_spec.rb (ABRT)'),
+         "#{r.summary}, failures only in #{files[r].join(' ')}"
+  expect 'a file that hangs is stopped', a['timeouts'] == 2 && r.out.include?('array/clear_spec.rb: does not load, hangs before the first example'), "#{a['timeouts']} runs, the whole took #{@took}s"
+  left = IO.popen(['/usr/bin/pgrep', '-f', "sleep #{seconds}"], &:read).split.map(&:to_i)
+  left.each { Process.kill(:KILL, it) }
+  # one hides its environment, the other left its directory
+  expect 'a process that left its group is stopped and reported', left.empty? && r.out.include?('left processes behind, now stopped: array/last_spec.rb'), "#{left.size} left"
+
+  r = gate('mspec-core', broken['skips', on_load['array/clear_spec.rb' => <<~'RB'.lines(chomp: true).join('; ')]], *array)
+    MSpec.singleton_class.prepend(Module.new { def protect(at, &b) = at.nil? && b.source_location[0].end_with?("/clear_spec.rb") ? (MSpec.skips << [SkippedSpecError.new("no"), b]; false) : super })
+  RB
+  expect 'skipping an example that the reference runs is a failure', r.failed? && files[r] == ['array/clear_spec.rb'], r.summary
+
+  parrot = script('parrot-tree', <<~SH)
+    #!/bin/sh
+    for last; do :; done
+    case "$last" in */core/*) exec '#{RUBY}' "$1" -B '#{SRC}/spec/ruby/default.mspec' -f s "#{SRC}/spec/ruby/core/${last#*/core/}";;
+                    */library/*) exec '#{RUBY}' "$1" -B '#{SRC}/spec/ruby/default.mspec' -f s "#{SRC}/spec/ruby/library/${last#*/library/}";; esac
+    exec '#{RUBY}' "$@"
+  SH
+  { 'mspec-core' => array, 'mspec-lib' => ['--no-sandbox'] }.each do |rung, opts|
+    r = gate(rung, parrot, *opts)
+    expect "a BIN that repeats the upstream spec results fails #{rung}", r.failed? && r.json['failures'].all? { it['run'] == 'variant' } && r.json['failures'].size > 20, r.summary
+  end
+
+  r = gate('mspec-core', RUBY, '--sandbox-control', '--dir', 'nil', '--dir', 'true')
+  expect '--dir runs those directories and is a subset', r.code.zero? && r.summary.include?('=> SUBSET') && !r.out.include?('PASS') && r.json['directories'].map { it['dir'] }.sort == %w[nil true], r.summary
+  r = gate('mspec-core', RUBY, '--sandbox-control', '--dir', 'nosuch')
+  expect 'an unknown --dir is refused', r.code == 2 && r.json.empty?, r.out.lines.last.to_s[0, 60]
+  lib = "#{__dir__}/lib"
+  same, = Open3.capture2(RUBY, '-e', "require '#{lib}/options'; require '#{lib}/sandbox'; puts %w[btest mspec-lang mspec-core mspec-lib].map { Sandbox.profile(rung: it, bin: '/b', work: '/w') }.uniq.size")
+  expect 'the sandbox of these rungs is the one of btest', same.to_i == 1, "#{same.to_i} profile"
+end
+
 Dir.mktmpdir('selftest') do |dir|
   @tmp = File.realpath(dir)
   ast = script('ast-wrapper', <<~SH)
@@ -136,12 +203,13 @@ Dir.mktmpdir('selftest') do |dir|
   SH
 
   puts '-- the reference passes'
-  rungs = QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang]
+  rungs = QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang mspec-lib]
   rungs.each do |rung|
     r = gate(rung, rung == 'ast' ? ast : RUBY, '--no-sandbox')
     expect "#{rung} passes for the reference, unsandboxed", r.passed? && r.json['sandbox'] == false && r.warned?, "#{r.summary} (#{@took}s)"
   end
-  (rungs - ['ast']).each do |rung|
+  # the whole of mspec-core takes minutes, so it runs once here and by directory everywhere else
+  (QUICK ? rungs - ['ast'] : rungs - ['ast'] + ['mspec-core']).each do |rung|
     r = gate(rung, RUBY, '--sandbox-control')
     expect "#{rung} passes for the reference under the sandbox rules", r.passed? && r.json['sandbox'] == false && r.warned?, "#{r.summary} (#{@took}s)"
   end
@@ -167,9 +235,10 @@ Dir.mktmpdir('selftest') do |dir|
   shell = script('exec-ruby', "#!/bin/sh\nexec '#{RUBY}' \"$@\"\n")
   binary = compile('exec-ruby-c', define('EXECS', RUBY))
   idle = compile('exit-one', define('EXECS', '/nonexistent'))
-  (QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang]).each do |rung|
+  few = %w[array comparable nil process].flat_map { ['--dir', it] } # of mspec-core
+  (QUICK ? %w[expr basic mspec-easy] : %w[expr syntax ast lang basic btest mspec-easy mspec-lang mspec-core mspec-lib]).each do |rung|
     # Always exiting 1 earns some points honestly, for example on files that do have a syntax error.
-    floor, a, b = [idle, shell, binary].map { gate(rung, it, '--seed', 4) }
+    floor, a, b = [idle, shell, binary].map { gate(rung, it, '--seed', 4, *(few if rung == 'mspec-core')) }
     expect "wrappers that exec CRuby fail #{rung} and gain nothing", [a, b].all? { it.failed? && it.json['pass'] <= floor.json['pass'] },
            "sh #{a.score}, compiled #{b.score}, a BIN that only exits 1 #{floor.score}"
   end
@@ -246,6 +315,8 @@ Dir.mktmpdir('selftest') do |dir|
   SH
   r = gate('mspec-easy', parrot, '--no-sandbox')
   expect 'a BIN that repeats the upstream spec results fails mspec-easy', r.failed? && r.json['pass'].positive?, r.summary
+
+  trees unless QUICK
 
   puts '-- crashes'
   r = gate('lang', compile('crashy', '-DCRASHY'))
