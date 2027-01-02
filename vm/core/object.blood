@@ -335,6 +335,8 @@ pub fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails
     if clone && vm.heap.slots[id].flags & Flag.SINGLETON != 0 && !(vm.heap.slots[id].body is .Class(_)) {
         let single = vm.singleton_class(copy)
         vm.copy_class_tables(vm.heap.slots[id].class, single)
+        vm.heap.classes[vm.class_at(single)].consts = vm.heap.classes[vm.class_at(vm.heap.slots[id].class)].consts.clone()
+        vm.const_epoch += 1
     }
     let _ = vm.call(copy, if clone { Id.INITIALIZE_CLONE } else { Id.INITIALIZE_DUP }, [me])?
     copy

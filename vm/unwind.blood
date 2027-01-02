@@ -92,10 +92,17 @@ pub fn Vm.return_target(mut vm: Vm, val: Val) -> Unwind {
     let scope: Outer = .Frame(vm.ex.frames.len() - 1)
     while true {
         let (serial, flags) = vm.scope_mark(scope)
+        if flags & FrameFlag.CLASS != 0 {
+            // The code around a class body is the frame below it.
+            let .Some(i) = vm.running_frame(serial) else { break }
+            if i == 0 { break }
+            scope = .Frame(i - 1)
+            continue
+        }
         if flags & (FrameFlag.LAMBDA | FrameFlag.METHOD) != 0 {
             // At the top level this ends the program, but not from within a class body.
             if flags & FrameFlag.TOP != 0 && vm.in_class_above(serial) { break }
-            if vm.is_running(serial) { return .Return { serial, val } }
+            if vm.running_frame(serial) is .Some(_) { return .Return { serial, val } }
             break
         }
         let .Some(next) = vm.around(scope) else { break }
@@ -142,15 +149,16 @@ pub fn Vm.scope_mark(vm: Vm, scope: Outer) -> (u64, u32) {
     }
 }
 
-priv fn Vm.is_running(vm: Vm, serial: u64) -> bool {
+/// The index of the frame with this serial number, if it is still there.
+priv fn Vm.running_frame(vm: Vm, serial: u64) -> Option<u64> {
     let i = vm.ex.frames.len()
     while i > 0 {
         i -= 1
-        if vm.ex.frames[i].serial == serial { return true }
+        if vm.ex.frames[i].serial == serial { return .Some(i) }
         // Serial numbers go up with the frames.
-        if vm.ex.frames[i].serial < serial { return false }
+        if vm.ex.frames[i].serial < serial { return .None }
     }
-    false
+    .None
 }
 
 pub fn Vm.jump_error(mut vm: Vm, message: str, reason: str, val: Val) -> Unwind {

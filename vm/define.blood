@@ -12,7 +12,6 @@ pub fn Vm.definition(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             let here = vm.scopes[scope]
             let in_method = vm.in_method()
             let visibility: Visibility = if in_method { .Public } else { here.visibility }
-            if name == Id.INITIALIZE || name == Id.INITIALIZE_COPY || name == Id.RESPOND_TO_MISSING_P { visibility = .Private }
             vm.check_frozen(.Obj(class))?
             let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body: .Code { code, scope } })
             if here.module_function && !in_method {
@@ -26,6 +25,8 @@ pub fn Vm.definition(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             if vm.can_have_singleton(v) {
                 if v is .Obj(_) { vm.check_open(v)? }
                 let class = vm.singleton_class(v)
+                // That of a class can be frozen by itself.
+                if vm.heap.is_frozen(.Obj(class)) { fail vm.frozen_error(v, std.text.from_utf8_lossy(vm.inspect(v)?)) }
                 let _ = vm.add_method(class, name, Method { name, owner: class, visibility: .Public, body: .Code { code, scope } })
                 vm.method_added(class, name)?
             } else {

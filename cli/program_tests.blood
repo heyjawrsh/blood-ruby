@@ -193,3 +193,13 @@ test "long chains and deep nesting compile" {
         assert run_once(sum, false)? == "20000"
     }
 }
+
+test "return in a class body leaves the method around it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def a; class << self; return :inner; end; :outer; end; def b; class << self; [1].each { return 2 }; end; 3; end; p a, b", ":inner\n2\n"),
+            ("begin; eval \"class C; 1.times { return }; end\"; rescue LocalJumpError => e; p e.message, e.reason; end; def m; eval \"class C; [1].each { return 5 }; end\"; end; p m", "\"unexpected return\"\n:return\n5\n"),
+            ("def m; class << self; begin; return 7; ensure; print \"a\"; end; end; ensure; print \"b\"; end; p m; def l = lambda { class << self; return 8; end }.(); p l", "ab7\n8\n"),
+        ])?
+    }
+}

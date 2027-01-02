@@ -246,7 +246,7 @@ pub fn Vm.check_open(mut vm: Vm, v: Val) needs { Host } fails { Unwind } {
     fail vm.frozen_error(v, text)
 }
 
-priv fn Vm.frozen_error(mut vm: Vm, v: Val, text: str) -> Unwind {
+pub fn Vm.frozen_error(mut vm: Vm, v: Val, text: str) -> Unwind {
     let class = vm.class_text(vm.class_of(v))
     let u = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen $class: $text")
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].receiver = v }

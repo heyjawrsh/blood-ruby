@@ -261,7 +261,15 @@ pub fn Heap.is_frozen(h: Heap, v: Val) -> bool {
     if v is .Obj(id) { h.slots[id].flags & Flag.FROZEN != 0 } else { true }
 }
 
-pub fn Heap.freeze(mut h: Heap, v: Val) { if v is .Obj(id) { h.slots[id].flags |= Flag.FROZEN } }
+pub fn Heap.freeze(mut h: Heap, v: Val) {
+    let .Obj(id) = v else { return }
+    h.slots[id].flags |= Flag.FROZEN
+    // Its singleton class goes along, and that one's own.
+    while h.slots[id].flags & Flag.SINGLETON != 0 {
+        id = h.slots[id].class
+        h.slots[id].flags |= Flag.FROZEN
+    }
+}
 
 /// The number `object_id` gives for an object. Never reused.
 pub fn Heap.object_id(mut h: Heap, id: u32) -> i64 {

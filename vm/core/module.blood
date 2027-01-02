@@ -755,6 +755,7 @@ pub fn Vm.copy_class(mut vm: Vm, class: u32) -> Val {
     if vm.heap.slots[class].flags & Flag.SINGLETON != 0 {
         let single = vm.singleton_class(.Obj(copy))
         vm.copy_class_tables(vm.heap.slots[class].class, single)
+        vm.heap.classes[vm.class_at(single)].consts = vm.heap.classes[vm.class_at(vm.heap.slots[class].class)].consts.clone()
     }
     .Obj(copy)
 }

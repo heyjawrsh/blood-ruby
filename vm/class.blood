@@ -215,7 +215,7 @@ pub fn Vm.new_class(mut vm: Vm, superclass: u32) -> u32 {
     let alloc = vm.heap.classes[parent].alloc
     let id = vm.class_slot(Cls.CLASS, ClassData { superclass, alloc })
     let meta = vm.singleton_class(.Obj(superclass))
-    vm.attach_singleton(id, meta)
+    vm.attach_singleton(id, meta, vm.heap.slots[Cls.CLASS].class)
     id
 }
 
@@ -232,9 +232,9 @@ priv fn Vm.class_slot(mut vm: Vm, class: u32, move data: ClassData) -> u32 {
     id
 }
 
-/// Gives `id` a singleton class below `superclass`.
-priv fn Vm.attach_singleton(mut vm: Vm, id: u32, superclass: u32) -> u32 {
-    let singleton = vm.class_slot(Cls.CLASS, ClassData { kind: .Singleton, superclass, attached: .Obj(id), alloc: .None })
+/// Gives `id` a singleton class below `superclass`. `class` is what that singleton class is an instance of.
+priv fn Vm.attach_singleton(mut vm: Vm, id: u32, superclass: u32, class: u32) -> u32 {
+    let singleton = vm.class_slot(class, ClassData { kind: .Singleton, superclass, attached: .Obj(id), alloc: .None })
     vm.heap.slots[id].class = singleton
     vm.heap.slots[id].flags |= Flag.SINGLETON
     if vm.heap.slots[id].flags & Flag.FROZEN != 0 { vm.heap.freeze(.Obj(singleton)) }
@@ -262,15 +262,24 @@ pub fn Vm.singleton_class(mut vm: Vm, v: Val) -> u32 {
             c = vm.heap.classes[vm.class_at(c)].superclass
         }
         if !(vm.heap.classes[at].kind is .Module) {
+            let class = vm.heap.slots[id].class
+            let made: Vec<u32> = []
             while missing.len() > 0 {
                 let next = missing[missing.len() - 1]
                 missing.truncate(missing.len() - 1)
-                above = vm.attach_singleton(next, above)
+                above = vm.attach_singleton(next, above, Cls.CLASS)
+                made.push(above)
             }
+            // They are instances of the metaclass of what these classes were instances of. For those above
+            // `Class` itself that is one of the new ones.
+            let meta = vm.singleton_class(.Obj(class))
+            for m in made { vm.heap.slots[m].class = meta }
             return above
         }
     }
-    vm.attach_singleton(id, vm.heap.slots[id].class)
+    // The methods of the class itself can be called on the singleton class too.
+    let class = vm.heap.slots[id].class
+    vm.attach_singleton(id, class, vm.heap.slots[vm.real_class(class)].class)
 }
 
 /// Works out `mro` again for `class` and everything below it.
@@ -386,9 +395,11 @@ pub fn Vm.forget_dead_classes(mut vm: Vm) {
 /// The class or module that has the method, as far as programs can tell.
 pub fn Method.holder(m: Method) -> u32 { if m.home != NONE { m.home } else { m.owner } }
 
-/// Adds a method to `class`, replacing one of the same name.
-pub fn Vm.add_method(mut vm: Vm, class: u32, name: u32, method: Method) -> u32 {
+/// Adds a method to `class`, replacing one of the same name. `initialize` and its like are always private.
+pub fn Vm.add_method(mut vm: Vm, class: u32, name: u32, move method: Method) -> u32 {
     let number = vm.methods.len().to_u32()
+    let private = match name { Id.INITIALIZE | Id.INITIALIZE_COPY | Id.INITIALIZE_CLONE | Id.INITIALIZE_DUP | Id.RESPOND_TO_MISSING_P => true, _ => false }
+    if private && !(method.body is .Undefined | .Inherited) && !(vm.heap.classes[vm.class_at(class)].kind is .Singleton) { method.visibility = .Private }
     vm.methods.push(method)
     vm.epoch += 1
     let at = vm.class_at(class)
