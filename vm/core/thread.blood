@@ -222,7 +222,7 @@ class Thread
     return locals[key] if locals.key?(key)
     return yield(name) if block_given?
     return default[0] unless default.empty?
-    Kernel.raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key)
+    Kernel.raise KeyError.new(Primitive.shown("key not found: #{key.inspect}"), receiver: self, key: key)
   end
 
   def thread_variable_get(name) = @variables && @variables[Primitive.to_symbol(name)]
@@ -283,7 +283,7 @@ class Thread
     state = @over ? "dead" : Primitive.thread_state(self).to_s
     name = @name ? "@#{@name}" : ""
     place = @place ? " #{@place}" : ""
-    "#{Primitive.default_inspect(self).chop}#{name}#{place} #{state}>"
+    Primitive.shown("#{Primitive.default_inspect(self).chop}#{name}#{place} #{state}>")
   end
   alias to_s inspect
 

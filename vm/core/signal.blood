@@ -29,14 +29,15 @@ pub fn SignalFn.run(f: SignalFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Names => {
             let out = vm.new_hash()
             vm.root(out)
-            for i in 0..SIGNAL_NAMES.len() { vm.hash_set(out, vm.new_str(SIGNAL_NAMES[i]), .Int(i.to_i64()))? }
-            vm.hash_set(out, vm.new_str("IOT"), .Int(6))?
-            vm.hash_set(out, vm.new_str("CLD"), .Int(20))?
+            for i in 0..SIGNAL_NAMES.len() { vm.hash_set(out, vm.new_ascii(std.bytes.of_str(SIGNAL_NAMES[i])), .Int(i.to_i64()))? }
+            vm.hash_set(out, vm.new_ascii(b"IOT"), .Int(6))?
+            vm.hash_set(out, vm.new_ascii(b"CLD"), .Int(20))?
+            for k in vm.list_items(vm.call(out, vm.symbols.intern("keys"), [])?) { vm.heap.freeze(k) }
             out
         },
         .NameOf => {
             let n = vm.to_i32(first)?
-            if n < 0 || n > 31 { .Nil } else { vm.new_str(SIGNAL_NAMES[n.to_u64()]) }
+            if n < 0 || n > 31 { .Nil } else { vm.new_shown(std.bytes.of_str(SIGNAL_NAMES[n.to_u64()])) }
         },
         .Initialize => {
             let .Exception(x) = vm.heap.body(me) else { return .Nil }

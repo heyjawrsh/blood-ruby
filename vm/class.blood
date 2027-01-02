@@ -194,6 +194,14 @@ pub fn Vm.class_name(mut vm: Vm, class: u32) -> Vec<u8> {
     out
 }
 
+/// `Module#to_s`
+pub fn Vm.class_string(mut vm: Vm, class: u32) -> Val {
+    let at = vm.class_at(class)
+    let made = vm.heap.classes[at].name.is_empty() && !(vm.heap.classes[at].kind is .Singleton)
+    let name = vm.class_name(class)
+    if made { vm.new_shown(name) } else { vm.new_ascii(name) }
+}
+
 pub fn Vm.class_text(mut vm: Vm, class: u32) -> str { std.text.from_utf8_lossy(vm.class_name(class)) }
 
 // Making classes.

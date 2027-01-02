@@ -73,6 +73,13 @@ pub fn Vm.new_ascii(mut vm: Vm, move bytes: Vec<u8>) -> Val {
     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
 }
 
+/// A new string for something that CRuby puts together with its own formatting, like an error message or
+/// `#<Object:0x...>`: BINARY if it is all ASCII, and UTF-8 otherwise.
+pub fn Vm.new_shown(mut vm: Vm, move bytes: Vec<u8>) -> Val {
+    let encoding: ruby.text.Encoding = if ruby.text.is_ascii(bytes) { .Binary } else { .Utf8 }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+
 /// Adds the string `v` to `out`, whose encoding can change with it. Raises
 /// `Encoding::CompatibilityError` when the two do not go together.
 pub fn Vm.append(mut vm: Vm, mut out: RString, v: Val) fails { Unwind } {
@@ -451,7 +458,7 @@ pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_ascii(text) }
     let s = vm.call(v, Id.TO_S, [])?
     if vm.heap.body(s) is .String(_) { return s }
-    vm.new_bytes(vm.any_to_s(v))
+    vm.new_shown(vm.any_to_s(v))
 }
 
 /// The bytes that `inspect` gives.
@@ -556,6 +563,7 @@ pub fn Vm.quick_inspect(mut vm: Vm, v: Val) -> Vec<u8> {
 pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
     let u = vm.raise(class, message)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
+        vm.heap.exceptions[x].message = vm.new_ascii(std.bytes.of_str(message))
         vm.heap.exceptions[x].detail = .Sym(name)
         vm.heap.exceptions[x].receiver = receiver
     }

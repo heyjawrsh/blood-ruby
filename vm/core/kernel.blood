@@ -193,6 +193,12 @@ pub fn Vm.exception_from(mut vm: Vm, args: [Val], options: Val) -> Val needs { H
         e = vm.call(.Obj(Cls.RUNTIME_ERROR), Id.NEW, [first])?
     } else if vm.responds(first, Id.EXCEPTION)? {
         let with: Vec<Val> = if args.len() > 1 { [args[1]] } else { [] }
+        // The core library's own messages are like those that natives make.
+        let top = vm.ex.frames.len()
+        if with.len() > 0 && top > 0 && vm.codes[vm.ex.frames[top - 1].code].internal && vm.heap.body(with[0]) is .String(s) && vm.heap.strings[s].encoding is .Utf8 && first is .Obj(class) && vm.is_class(first) {
+            with[0] = vm.error_message(class, vm.heap.strings[s].bytes.clone())
+            vm.root(with[0])
+        }
         if !(rest is .Undef) { with.push(rest) }
         e = vm.call(first, Id.EXCEPTION, with)?
         if !(vm.heap.body(e) is .Exception(_)) { fail vm.raise(Cls.TYPE_ERROR, "exception object expected") }

@@ -136,7 +136,7 @@ class Hash
   def fetch(key, default = (missing = true; nil))
     return Primitive.hash_get(self, key, nil) if key?(key)
     return yield(key) if block_given?
-    raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key) if missing
+    raise KeyError.new(Primitive.shown("key not found: #{key.inspect}"), receiver: self, key: key) if missing
     default
   end
 

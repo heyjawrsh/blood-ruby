@@ -190,7 +190,7 @@ class Ractor
     @values[name.to_sym] = value
   end
 
-  def inspect = "#<Ractor:##{@id}#{" #{@name}" if @name}#{" #{@place}" if @place} #{@over ? "terminated" : "running"}>"
+  def inspect = Primitive.shown("#<Ractor:##{@id}#{" #{@name}" if @name}#{" #{@place}" if @place} #{@over ? "terminated" : "running"}>")
   alias to_s inspect
 end
 

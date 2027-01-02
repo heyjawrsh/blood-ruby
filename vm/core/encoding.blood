@@ -27,7 +27,11 @@ pub const ENCODING_RUBY: str = ""
 pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let encoding = vm.encoding_of(vm.recv(args)) ?? .Binary
     match f {
-        .Name => vm.new_ascii(std.bytes.of_str(encoding_name(encoding))),
+        .Name => {
+            let name = vm.new_ascii(std.bytes.of_str(encoding_name(encoding)))
+            vm.heap.freeze(name)
+            name
+        },
         .Inspect => vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}>")),
         .Find => vm.encoding_val(vm.to_encoding(vm.arg(args, 0))?),
         .External => vm.encoding_val(.Utf8),

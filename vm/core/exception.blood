@@ -58,7 +58,8 @@ class Exception
 
   def detailed_message(highlight: false, **options)
     raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}" unless highlight.nil? || highlight == true || highlight == false
-    Library__.decorate(message.to_s, self.class, highlight)
+    text = Library__.decorate(message.to_s, self.class, highlight)
+    text.ascii_only? ? text.force_encoding("US-ASCII") : text
   end
 
   def full_message(highlight: Exception.to_tty?, order: :top, **options)
@@ -96,7 +97,7 @@ module Kernel
 end
 
 class Thread
-  module Backtrace
+  class Backtrace
     # A line of a backtrace, taken apart again.
     class Location
       def initialize(line)
@@ -104,8 +105,13 @@ class Thread
         cut = line.index(":in '")
         place = cut ? line[0, cut] : line
         @label = cut ? line[cut + 5, line.size - cut - 6] : nil
+        # Put together from more than one name or not, as CRuby's encodings show.
+        if @label
+          joined = @label.include?(" ") || @label.include?("#")
+          @label = joined ? Primitive.shown(@label) : @label.ascii_only? ? @label.force_encoding("US-ASCII").freeze : @label.freeze
+        end
         colon = place.rindex(":")
-        @path = colon ? place[0, colon] : place
+        @path = (colon ? place[0, colon] : place).freeze
         @lineno = colon ? place[colon + 1, place.size].to_i : 0
       end
 
@@ -120,12 +126,14 @@ class Thread
         name = name[at + 4, name.size] if at
         return name if name.start_with?("<")
         at = name.index("#") || name.rindex(".")
-        at ? name[at + 1, name.size] : name
+        return name if at.nil? && name.equal?(@label)
+        name = name[at + 1, name.size] if at
+        (name.ascii_only? ? name.force_encoding("US-ASCII") : name).freeze
       end
 
       def absolute_path
         return nil if @path.start_with?("(eval at ") || @path == "-e"
-        File.exist?(@path) ? File.realpath(@path) : nil
+        File.exist?(@path) ? File.realpath(@path).freeze : nil
       end
 
       def to_s = @line
@@ -178,7 +186,7 @@ module Library__
 
   # The message with the backtrace, and the same for the causes.
   def self.error_text(error, highlight = false, bottom = false, options = {}, place = nil)
-    out = +""
+    out = String.new
     out << (highlight ? "\e[1mTraceback\e[m (most recent call last):\n" : "Traceback (most recent call last):\n") if bottom
     all = []
     while error && !all.any? { |known| known.equal?(error) }
@@ -268,7 +276,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
         },
         .ToS => {
             let m = vm.heap.exceptions[x].message
-            if m is .Undef | .Nil { return vm.new_bytes(vm.class_name(vm.class_of(me))) }
+            if m is .Undef | .Nil { return vm.class_string(vm.class_of(me)) }
             if vm.heap.body(m) is .String(_) { m } else { vm.to_s(m)? }
         },
         .Message => vm.to_s(vm.call(me, Id.TO_S, [])?)?,
@@ -276,14 +284,14 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
         .Inspect => {
             let class = vm.class_name(vm.class_of(me))
             let text = vm.bytes_of(vm.to_s(me)?)
-            if text.is_empty() { return vm.new_bytes(class) }
+            if text.is_empty() { return vm.new_ascii(class) }
             let out: Vec<u8> = b"#<"
             out.push_bytes(class)
             out.push_str(": ")
             // A message with line breaks is shown as a string literal.
             if text.contains('\n') { out.push_bytes(inspect_string(RString.new(text))) } else { out.push_bytes(text) }
             out.push('>')
-            vm.new_bytes(out)
+            vm.new_shown(out)
         },
         .Backtrace => vm.backtrace_of(me),
         .SetTrace => {

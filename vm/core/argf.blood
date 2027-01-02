@@ -12,7 +12,7 @@ class << (ARGF = Object.new)
   include Enumerable
 
   def argv = ARGV
-  def to_s = "ARGF"
+  def to_s = Primitive.shown("ARGF")
   alias inspect to_s
 
   # Goes on to the next file when there is none open. False when there are no more.

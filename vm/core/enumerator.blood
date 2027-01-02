@@ -128,7 +128,7 @@ class Enumerator
           @feed = nil
           fed ? fed[0] : nil
         end
-        @stop = StopIteration.new("iteration reached an end")
+        @stop = StopIteration.new(Primitive.shown("iteration reached an end"))
         Primitive.stop_result(@stop, result)
         nil
       end

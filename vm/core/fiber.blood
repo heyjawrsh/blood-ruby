@@ -82,7 +82,7 @@ class Fiber
 
   def inspect
     place = @place ? " #{@place}" : ""
-    "#{Primitive.default_inspect(self).chop}#{place} (#{Primitive.fiber_state(self)})>"
+    Primitive.shown("#{Primitive.default_inspect(self).chop}#{place} (#{Primitive.fiber_state(self)})>")
   end
   alias to_s inspect
 

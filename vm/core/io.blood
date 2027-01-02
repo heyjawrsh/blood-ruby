@@ -666,19 +666,19 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             me
         },
         .Inspect => {
-            let .File(at) = vm.heap.body(me) else { return vm.new_bytes(vm.any_to_s(me)) }
+            let .File(at) = vm.heap.body(me) else { return vm.new_shown(vm.any_to_s(me)) }
             let out: Vec<u8> = b"#<"
             out.push_bytes(vm.class_name(vm.class_of(me)))
             out.push(':')
             let open = vm.heap.files[at].fd >= 0 || vm.heap.files[at].write_fd >= 0
-            if !vm.heap.files[at].made { return vm.new_bytes(vm.any_to_s(me)) }
+            if !vm.heap.files[at].made { return vm.new_shown(vm.any_to_s(me)) }
             if !vm.heap.files[at].path.is_empty() { out.push_bytes(vm.heap.files[at].path) } else if open {
                 out.push_str("fd ")
                 out.push_i64(vm.heap.files[at].fd.to_i64())
             }
             if !open { out.push_str(if vm.heap.files[at].path.is_empty() { "(closed)" } else { " (closed)" }) }
             out.push('>')
-            vm.new_bytes(out)
+            vm.new_shown(out)
         },
         .ToIo => me,
         .Path => {

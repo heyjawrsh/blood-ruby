@@ -100,7 +100,7 @@ class LoadError
   attr_reader :path
 
   def self.__missing(path)
-    error = new("cannot load such file -- #{path}")
+    error = new(Primitive.shown("cannot load such file -- #{path}"))
     error.__path = path
     error
   end

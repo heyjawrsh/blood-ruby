@@ -151,7 +151,7 @@ class Dir
     @names = nil
   end
 
-  def inspect = "#<#{self.class}:#{@path}>"
+  def inspect = Primitive.shown("#<#{self.class}:#{@path}>")
 end
 "##
 

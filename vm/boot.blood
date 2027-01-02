@@ -122,7 +122,7 @@ priv fn Vm.load_prelude(mut vm: Vm, name: str, code: str) needs { Host } {
 }
 
 priv fn Vm.set_text_const(mut vm: Vm, name: str, text: str) {
-    let v = vm.new_str(text)
+    let v = vm.new_ascii(std.bytes.of_str(text))
     vm.heap.freeze(v)
     vm.set_const(Cls.OBJECT, vm.symbols.intern(name), v)
 }

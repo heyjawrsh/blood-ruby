@@ -197,7 +197,8 @@ class or encoding of your own choice: `vm.heap.new_string(class, RString { bytes
 `vm.heap.new_array(class, RArray.from_vec(items))`, `vm.heap.new_object(class)`.
 
 `vm.new_str` and `vm.new_bytes` make UTF-8 strings. `vm.new_ascii(bytes)` makes a US-ASCII one when the
-bytes allow it, as CRuby does for `to_s` of numbers and for much of `inspect`.
+bytes allow it, as CRuby does for `to_s` of numbers and for much of `inspect`. `vm.new_shown(bytes)` makes a
+BINARY one when it can, as CRuby does for error messages and `#<Object:0x...>`. `vm.raise` does that itself.
 
 Before making something whose size comes from the program, check it against `RString.MAX_LEN` or
 `RArray.MAX_LEN` and raise `ArgumentError`. Running out of memory cannot be rescued.
@@ -326,6 +327,7 @@ For all classes (`vm/core/primitive.blood`):
 | `Primitive.order(a <=> b, a, b)` | -1, 0 or 1, or raises because they do not compare |
 | `Primitive.type_name(v)` | `nil`, `true`, `false` or the class, for messages |
 | `Primitive.default_inspect(v)` | `#<Class:0x...>` |
+| `Primitive.shown(text)` | the text with the encoding of `vm.new_shown` |
 | `Primitive.start_visit(a, b)`, `end_visit(nil)` | for methods that go into nested values, see below |
 
 `Library__` is a module of helpers for the prelude that programs cannot see. Add yours with `module

@@ -133,7 +133,7 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             }
             if p.lambda { out.push_str(" (lambda)") }
             out.push('>')
-            vm.new_bytes(out)
+            vm.new_shown(out)
         },
         .Parameters => {
             let p = proc_of(vm, me)

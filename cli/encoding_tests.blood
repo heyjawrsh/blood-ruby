@@ -10,3 +10,14 @@ test "strings have an encoding object" {
         ])?
     }
 }
+
+test "texts made from names have the encodings of CRuby" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class Foo; def bar; end; end; p Foo.name.encoding, Foo.name.frozen?, Foo.to_s.encoding, Foo.inspect.encoding, :a.to_s.encoding, :\"é\".to_s.encoding, :a.inspect.encoding, proc { }.inspect.encoding, Foo.new.inspect.encoding, Foo.new.to_s.encoding, Foo.new.method(:bar).inspect.encoding, Encoding::UTF_8.name.encoding, nil.to_s.encoding, 1.to_s.encoding", "#<Encoding:US-ASCII>\ntrue\n#<Encoding:US-ASCII>\n#<Encoding:US-ASCII>\n#<Encoding:US-ASCII>\n#<Encoding:UTF-8>\n#<Encoding:US-ASCII>\n#<Encoding:BINARY (ASCII-8BIT)>\n#<Encoding:BINARY (ASCII-8BIT)>\n#<Encoding:BINARY (ASCII-8BIT)>\n#<Encoding:BINARY (ASCII-8BIT)>\n#<Encoding:US-ASCII>\n#<Encoding:US-ASCII>\n#<Encoding:US-ASCII>\n"),
+            ("[-> { zork }, -> { nil.zork }, -> { Integer(\"x\") }, -> { raise \"a\" }, -> { [].fetch(3) }, -> { Zork }, -> { 1.upto }, -> { Object.new.foo(1) }, -> { [1].first(-1) }, -> { {a: 1}.fetch(:b) }, -> { def m(a) = a; m }, -> { 1 / 0 }, -> { \"a\".frozen_thing }, -> { \"a\".freeze << \"b\" }].each { |f| begin; f.call; rescue Exception => e; p [e.class, e.message.encoding]; end }", "[NameError, #<Encoding:US-ASCII>]\n[NoMethodError, #<Encoding:US-ASCII>]\n[ArgumentError, #<Encoding:BINARY (ASCII-8BIT)>]\n[RuntimeError, #<Encoding:UTF-8>]\n[IndexError, #<Encoding:BINARY (ASCII-8BIT)>]\n[NameError, #<Encoding:US-ASCII>]\n[ArgumentError, #<Encoding:BINARY (ASCII-8BIT)>]\n[NoMethodError, #<Encoding:US-ASCII>]\n[ArgumentError, #<Encoding:BINARY (ASCII-8BIT)>]\n[KeyError, #<Encoding:BINARY (ASCII-8BIT)>]\n[ArgumentError, #<Encoding:BINARY (ASCII-8BIT)>]\n[ZeroDivisionError, #<Encoding:BINARY (ASCII-8BIT)>]\n[NoMethodError, #<Encoding:US-ASCII>]\n[FrozenError, #<Encoding:BINARY (ASCII-8BIT)>]\n"),
+            ("class Foo; def bar = caller_locations(0)[0]; def in_block = [1].map { caller_locations(0)[0] }[0]; end; [Foo.new.bar, Foo.new.in_block].each { |l| p [l.label, l.label.encoding, l.label.frozen?, l.base_label, l.base_label.encoding, l.base_label.frozen?] }; p Signal.list.keys.all?(&:frozen?), File.stat(\"/\").ftype.encoding", "[\"Foo#bar\", #<Encoding:BINARY (ASCII-8BIT)>, false, \"bar\", #<Encoding:US-ASCII>, true]\n[\"block in Foo#in_block\", #<Encoding:BINARY (ASCII-8BIT)>, false, \"in_block\", #<Encoding:US-ASCII>, true]\ntrue\n#<Encoding:US-ASCII>\n"),
+            ("def deep = deep; [-> { case {a: 1}; in {b:}; end }, -> { deep }, -> { Regexp.new(\"(\") }].each { |f| begin; f.call; rescue Exception => e; p [e.class, e.message.encoding]; end }", "[NoMatchingPatternKeyError, #<Encoding:US-ASCII>]\n[SystemStackError, #<Encoding:US-ASCII>]\n[RegexpError, #<Encoding:UTF-8>]\n"),
+        ])?
+    }
+}

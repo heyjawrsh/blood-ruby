@@ -104,11 +104,11 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     match f {
         .Name => {
             if vm.heap.classes[at].name.is_empty() { return .Nil }
-            let s = vm.new_bytes(vm.heap.classes[at].name.clone())
+            let s = vm.new_ascii(vm.heap.classes[at].name.clone())
             vm.heap.freeze(s)
             s
         },
-        .ToS => vm.new_bytes(vm.class_name(class)),
+        .ToS => vm.class_string(class),
         .CaseEqual => Val.bool(vm.is_a(first, class)),
         .Equal => Val.bool(me.same(first)),
         .Below | .BelowOrSame | .Above | .AboveOrSame => {

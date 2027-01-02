@@ -115,15 +115,15 @@ class File
 
     def ftype
       case mode & 0170000
-      when 0100000 then "file"
-      when 0040000 then "directory"
-      when 0020000 then "characterSpecial"
-      when 0060000 then "blockSpecial"
-      when 0010000 then "fifo"
-      when 0120000 then "link"
-      when 0140000 then "socket"
-      else "unknown"
-      end
+      when 0100000 then :file
+      when 0040000 then :directory
+      when 0020000 then :characterSpecial
+      when 0060000 then :blockSpecial
+      when 0010000 then :fifo
+      when 0120000 then :link
+      when 0140000 then :socket
+      else :unknown
+      end.name
     end
 
     def file? = mode & 0170000 == 0100000
@@ -163,7 +163,7 @@ class File
         "#{name}=#{name == "mode" ? "0" + value.to_s(8) : name.end_with?("dev") ? "0x" + value.to_s(16) : value}"
       end
       parts.concat(%w[atime mtime ctime birthtime].map { |name| "#{name}=#{__send__(name).inspect}" })
-      "#<#{self.class} #{parts.join(", ")}>"
+      Primitive.shown("#<#{self.class} #{parts.join(", ")}>")
     end
   end
 

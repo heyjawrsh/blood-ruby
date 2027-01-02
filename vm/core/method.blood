@@ -117,7 +117,7 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let on: u64 = if m.receiver is .Obj(id) { id.to_u64() } else { vm.hash_code(m.receiver)? }
             .Int((mix_code(mix_code(5, on), m.entry.method.to_u64()) >> 2).to_i64())
         },
-        .Inspect => vm.new_bytes(method_inspect(mut vm, me)?),
+        .Inspect => vm.new_shown(method_inspect(mut vm, me)?),
         .OriginalName => {
             let m = method_of(vm, me)
             .Sym(if m.entry.found() { vm.methods[m.entry.method].name } else { m.name })

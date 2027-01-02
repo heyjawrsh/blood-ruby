@@ -99,10 +99,10 @@ module Process
         text += name ? " SIG#{name} (signal #{termsig})" : " signal #{termsig}"
       end
       text += " (core dumped)" if coredump? && signaled?
-      text
+      Primitive.shown(text)
     end
 
-    def inspect = "#<#{self.class}: #{self}>"
+    def inspect = Primitive.shown("#<#{self.class}: #{self}>")
 
     def self.wait(pid = -1, flags = 0)
       Process.wait(pid, flags)

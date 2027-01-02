@@ -206,15 +206,23 @@ priv fn Vm.class_rescues(mut vm: Vm, class: Val, e: Val) -> bool needs { Host } 
 
 /// A new exception with this message, ready to be thrown: `fail vm.raise(Cls.TYPE_ERROR, "...")`.
 pub fn Vm.raise(mut vm: Vm, class: u32, message: str) -> Unwind {
-    let text = vm.new_str(message)
+    let text = vm.error_message(class, std.bytes.of_str(message))
     let e = vm.heap.new_exception(class, RException.new(text))
     vm.set_trace(e)
     .Raise(e)
 }
 
+/// The string for an error message, in the encoding that CRuby gives it. What the system and the parsers
+/// say is in UTF-8, and so is what implicit conversions say.
+pub fn Vm.error_message(mut vm: Vm, class: u32, move text: Vec<u8>) -> Val {
+    let plain = vm.inherits(class, Cls.SYSTEM_CALL_ERROR) || vm.inherits(class, Cls.SYNTAX_ERROR) || class == Cls.REGEXP_ERROR
+        || (class == Cls.TYPE_ERROR && (std.bytes.starts_with(text, b"no implicit conversion of ") || std.bytes.starts_with(text, b"can't convert ")))
+    if class == Cls.NO_MATCHING_PATTERN_ERROR || class == Cls.NO_MATCHING_PATTERN_KEY_ERROR || class == Cls.SYSTEM_STACK_ERROR { vm.new_ascii(text) } else if plain { vm.new_bytes(text) } else { vm.new_shown(text) }
+}
+
 /// The same with a message that need not be UTF-8.
 pub fn Vm.raise_bytes(mut vm: Vm, class: u32, message: [u8]) -> Unwind {
-    let text = vm.heap.new_string(Cls.STRING, RString.new(message.to_vec()))
+    let text = vm.error_message(class, message.to_vec())
     let e = vm.heap.new_exception(class, RException.new(text))
     vm.set_trace(e)
     .Raise(e)

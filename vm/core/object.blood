@@ -139,8 +139,8 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Inspect => object_inspect(mut vm, me)?,
         .ToS => {
-            if me.same(vm.main) { return vm.new_str("main") }
-            vm.new_bytes(vm.any_to_s(me))
+            if me.same(vm.main) { return vm.new_shown(b"main") }
+            vm.new_shown(vm.any_to_s(me))
         },
         .IsA | .InstanceOf => {
             let .Class(_) = vm.heap.body(first) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required") }
@@ -270,14 +270,14 @@ priv fn ivar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
 
 /// `Kernel#inspect`: the instance variables, when there are any.
 priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind } {
-    if me.same(vm.main) { return vm.new_str("main") }
+    if me.same(vm.main) { return vm.new_shown(b"main") }
     let names = vm.ivar_names(me)
     let out = vm.any_to_s(me)
-    if names.is_empty() { return vm.new_bytes(out) }
+    if names.is_empty() { return vm.new_shown(out) }
     out.truncate(out.len() - 1)
     if !vm.start_visit(me, me)? {
         out.push_str(" ...>")
-        return vm.new_bytes(out)
+        return vm.new_shown(out)
     }
     let result: Result<(), Unwind> = try {
         for i in 0..names.len() {
@@ -290,7 +290,7 @@ priv fn object_inspect(mut vm: Vm, me: Val) -> Val needs { Host } fails { Unwind
     vm.end_visit()
     result?
     out.push('>')
-    vm.new_bytes(out)
+    vm.new_shown(out)
 }
 
 /// `dup` and `clone`: a new object with the same contents, then `initialize_copy`.
