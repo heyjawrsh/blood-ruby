@@ -172,7 +172,9 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let str = regexp_operand(mut vm, other)?
             if str is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
             if vm.heap.body(str) is .String(s) && ruby.regex.code_range(vm.heap.strings[s].encoding, vm.heap.strings[s].bytes) is .Broken {
-                fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+                let u = vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+        vm.message_in(u, .Binary)
+        fail u
             }
             vm.quote_regexp(str)
         },
@@ -531,7 +533,9 @@ priv fn regexp_quote_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { U
     let text = regexp_operand(mut vm, v)?
     if text is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
     if vm.heap.body(text) is .String(s) && ruby.regex.code_range(vm.heap.strings[s].encoding, vm.heap.strings[s].bytes) is .Broken {
-        fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+        let u = vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
+        vm.message_in(u, .Binary)
+        fail u
     }
     text
 }

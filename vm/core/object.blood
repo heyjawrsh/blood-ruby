@@ -262,7 +262,7 @@ pub fn Vm.default_hash(mut vm: Vm, v: Val) -> u64 needs { Host } fails { Unwind 
 priv fn ivar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     let name = vm.to_name(v)?
     let text = vm.symbols.text(name)
-    if text.len() < 2 || !text.starts_with("@") || text.starts_with("@@") || (text.byte(1) >= '0' && text.byte(1) <= '9') {
+    if !ruby.text.is_ivar_name(vm.symbols.name(name), vm.symbols.encoding(name)) {
         fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as an instance variable name", name, v)
     }
     name

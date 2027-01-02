@@ -38,6 +38,7 @@ pub fn utf8_len(bytes: [u8], at: u64) -> u64 {
 /// `format(format, *args)`. The library reads the format string and says what it needs next.
 pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(format) else { return .Nil }
+    ruby.text.check_ascii_compatible(vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) }
     let f = ruby.text.Format.new(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown, args.len())
     let named: Val = .Nil
     loop {

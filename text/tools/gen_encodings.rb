@@ -23,6 +23,8 @@ Dir["#{ENC}/*.{c,h}"].sort.each do |path|
   text.scan(/ENC_REPLICATE\("([^"]+)",\s*"([^"]+)"\)/) { parents[$1] = $2 }
   text.scan(/ENC_DUMMY(?:_UNICODE)?\("([^"]+)"\)/) { dummies << $1 }
 end
+# These have tables of their own, which CRuby never gets to: it copies the encoding that it finds loaded.
+parents.update("Big5-HKSCS" => "Big5", "Big5-UAO" => "Big5")
 base = lambda do |name|
   name = parents[name] while parents.key?(name)
   dummies.include?(name) ? "ASCII-8BIT" : name
@@ -34,8 +36,6 @@ MULTIBYTE = {
   "EucJp" => ["euc_jp.c", "EncLen_EUCJP", 0, nil, "EUC-JP"],
   "Sjis" => ["shift_jis.h", "EncLen_SJIS", 0, "SJIS_CAN_BE_TRAIL_TABLE", "Shift_JIS"],
   "Big5" => ["big5.c", "EncLen_BIG5", 0, "BIG5_CAN_BE_TRAIL_TABLE", "Big5"],
-  "Big5Hkscs" => ["big5.c", "EncLen_BIG5_HKSCS", 2, "BIG5_CAN_BE_TRAIL_TABLE", "Big5-HKSCS"],
-  "Big5Uao" => ["big5.c", "EncLen_BIG5_UAO", 2, "BIG5_CAN_BE_TRAIL_TABLE", "Big5-UAO"],
   "Cp949" => ["cp949.c", "EncLen_CP949", 0, "CP949_CAN_BE_TRAIL_TABLE", "CP949"],
   "EucKr" => ["euc_kr.c", "EncLen_EUCKR", 0, nil, "EUC-KR"],
   "EucTw" => ["euc_tw.c", "EncLen_EUCTW", 0, nil, "EUC-TW"],
@@ -83,7 +83,16 @@ automata = MULTIBYTE.map do |kind, (file, lengths, start, trails, _)|
   end
   raise "#{kind}: too many classes" if kinds.size > CLASSES
   nexts = (0...STATES).flat_map { |s| (0...CLASSES).map { |c| s < reached.size && c < kinds.size ? kinds[c][s] : FAIL } }
-  { bytes:, nexts:, lengths: kinds.map(&:last) + [1] * (CLASSES - kinds.size) }
+  valid = lambda do |text|
+    state = 0
+    text.each_byte do |b|
+      state = nexts[state * CLASSES + (bytes[b] & 15)]
+      return false if state == FAIL
+      state = 0 if state == ACCEPT
+    end
+    state == 0
+  end
+  { valid:, bytes:, nexts:, lengths: kinds.map(&:last) + [1] * (CLASSES - kinds.size) }
 end
 
 # GB18030 is read backwards with a state machine of its own: for every state the next one by the kind
@@ -172,6 +181,18 @@ JIS = { "EucJp" => ["euc_jp.c", []], "ShiftJis" => ["shift_jis.h", []], "Windows
 PROPERTIES = %w[Hiragana Katakana Han Latin Greek Cyrillic].freeze
 jis_pairs = JIS.map { |_, (file, _)| pairs[source[file]] }
 raise "JIS pairs" unless jis_pairs.map(&:size).uniq.size == 1 && jis_pairs[1] == jis_pairs[2]
+# What `get_lower_case` and `get_upper_case` add, as `first, last, difference`. They know more letters than the
+# pairs, and one does not undo the other.
+jis_steps = %w[get_lower_case get_upper_case].map do |function|
+  JIS.values.first(2).map do |file, _|
+    body = source[file][/^#{function}\(OnigCodePoint code\)\n\{\n(.*?)^\}/m, 1].gsub(%r{/\*.*?\*/}, "")
+    ruby = body.gsub(/ONIGENC_IS_IN_RANGE\(code, (\w+), (\w+)\)/, 'code.between?(\1, \2)').gsub("(OnigCodePoint )", "").gsub("int d", "d")
+    change = eval("lambda do |code|\n#{ruby.gsub(/\}\s*else if/, "elsif").gsub("{", "").gsub("}", "end")}\nend", binding, file)
+    steps = (0x80..0xffff).chunk_while { |a, b| change[a] - a == change[b] - b }.filter_map { |run| [run[0], run[-1], change[run[0]] - run[0]] unless change[run[0]] == run[0] }
+    raise "#{file}: #{function}" if steps.empty?
+    steps
+  end
+end
 jis_ranges = []
 jis_spans = JIS.flat_map do |_, (file, names)|
   text = chosen[source[file], names]
@@ -200,6 +221,12 @@ kinds = LIST.map do |e|
   UNICODE_KINDS[root] || (root == "US-ASCII" ? "UsAscii" : nil) || (root == "Windows-31J" ? "Sjis" : nil) ||
     MULTIBYTE.find { |_, m| m[4] == root }&.first || (singles.include?(root) || root == "ASCII-8BIT" ? "Single" : raise(e.name))
 end
+LIST.zip(kinds) do |e, kind|
+  (i = MULTIBYTE.keys.index(kind)) && 65_536.times do |pair|
+    s = [pair].pack("n").force_encoding(e)
+    raise "#{e.name}: %04x" % pair unless s.valid_encoding? == automata[i][:valid][s.b]
+  end
+end
 tables = LIST.map { |e| (i = singles.index(base[e.name])) ? i : 0xff }
 lengths = LIST.map do |e|
   text = declared[base[e.name]].then { source[_1] }
@@ -211,6 +238,23 @@ end
 names = Encoding.name_list - AMBIENT
 bases = LIST.map { |e| LIST.index(Encoding.find(base[e.name])) }
 constants = Encoding.constants.filter_map { |c| (e = Encoding.const_get(c)).is_a?(Encoding) ? [c.to_s, LIST.index(e)] : nil }.sort_by { |c, i| [i, c] }
+
+# CRuby loads most encodings when they are first used, each with the one it is made from. This one has used
+# many already, so another looks.
+autoloads = IO.popen([RbConfig.ruby, "-e", <<~'RUBY'], &:read).split.map(&:to_i)
+  waiting = ->(i) { Encoding.list[i].inspect.end_with?("(autoload)>") }
+  with = Encoding.list.each_index.map do |i|
+    next [] unless waiting[i]
+    IO.popen("-") do |io|
+      next io.read.split.map(&:to_i) if io
+      before = Encoding.list.each_index.select(&waiting)
+      Encoding.list[i].dummy?
+      puts before.reject(&waiting)
+    end
+  end
+  puts(with.each_with_index.map { |all, i| all.empty? ? 255 : (all - [i]).max_by { |other| with[other].size } || i })
+RUBY
+raise "encodings that load" unless autoloads.size == LIST.size && autoloads.count { _1 != 255 } > 40
 
 # --- Output ----------------------------------------------------------------------------------------
 wrap = lambda do |items|
@@ -258,6 +302,7 @@ out << array["How each encoding reads.", "ENCODING_KINDS", "CharKind", kinds.map
 out << array["The longest and shortest character: `max * 16 + min`.", "ENCODING_LENGTHS", "u8", hex[lengths.map { |a, b| a * 16 + b }]] << "\n"
 out << array["`Encoding#dummy?`.", "ENCODING_DUMMIES", "bool", LIST.map(&:dummy?)] << "\n"
 out << array["The encoding in `list` that CRuby made each one from: the characters are the same.", "ENCODING_BASES", "u8", bases] << "\n"
+out << array["What CRuby loads before it uses an encoding for the first time: 0xff for nothing, because it is\n/// there from the start, or the encoding it is made from, or itself.", "ENCODING_AUTOLOADS", "u8", autoloads] << "\n"
 out << array["Row of the single-byte tables, or 0xff for ASCII only.", "ENCODING_ROWS", "u8", tables] << "\n"
 out << "/// Every name that stands for an encoding, in the order of `Encoding.name_list`.\n"
 out << "pub const ENCODING_NAME_LIST: [(str, u8); #{names.size}] = [\n#{wrap[names.map { |n| "(#{quote[n]}, #{LIST.index(Encoding.find(n))})" }]}\n]\n\n"
@@ -284,6 +329,12 @@ out << array["The upper half in lower case, as searches compare it.", "SINGLE_SE
 out << array["Whether a search that ignores case takes 0xdf and `ss` for the same.", "SINGLE_PAIRS_SHARP_S", "bool", single_ess] << "\n"
 out << "/// Capital and small letters above ASCII: EUC-JP, then Shift_JIS.\n"
 out << "priv const JIS_PAIRS: [[(u16, u16); #{jis_pairs[0].size}]; 2] = [\n" + jis_pairs.first(2).map { |l| "    [\n#{wrap[l.map { |a, b| format("(0x%x, 0x%x)", a, b) }]}\n    ],\n" }.join + "]\n\n"
+out << "/// What to add to a letter of EUC-JP or Shift_JIS for its small or its big form: first, last, difference.\n"
+at = 0
+spans = jis_steps.map { |files| files.map { |steps| "(#{at}, #{at += steps.size})" } }
+out << "priv const JIS_STEP_SPANS: [[(u8, u8); 2]; 2] = [#{spans.map { "[#{_1.join(", ")}]" }.join(", ")}]\n\n"
+out << "/// Small forms, then big ones. `JIS_STEP_SPANS` says where those of an encoding are.\n"
+out << "priv const JIS_STEPS: [(u16, u16, i8); #{at}] = [\n#{wrap[jis_steps.flatten(2).map { |a, b, d| format("(0x%x, 0x%x, %d)", a, b, d) }]}\n]\n\n"
 out << "/// The properties #{PROPERTIES.join(", ")} of EUC-JP, Shift_JIS and Windows-31J: from and to in `JIS_RANGES`.\n"
 out << "priv const JIS_SPANS: [(u16, u16); #{jis_spans.size}] = [\n#{wrap[jis_spans]}\n]\n\n"
 out << array["Their `first, last` pairs.", "JIS_RANGES", "u32", hex[jis_ranges]]

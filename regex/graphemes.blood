@@ -33,6 +33,14 @@ pub fn Graphemes.ends(mut g: Graphemes, text: [u8], enc: ruby.text.Encoding) -> 
     let n: u64 = text.len()
     let at: u64 = 0
     let steps: u64 = g.scratch.budget
+    if enc.min_length() > 1 {
+        // Broken. Half a unit at the end is no cluster, not even one of its own.
+        while n - at >= enc.min_length() {
+            at += ruby.text.char_width(text, at, enc)
+            out.push(at)
+        }
+        return out
+    }
     while at < n && (is_translated(enc) || !(engine is .Utf8 | .UsAscii | .Binary)) {
         at += ruby.text.char_width(text, at, enc)
         out.push(at)

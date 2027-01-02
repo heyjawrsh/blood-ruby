@@ -1,0 +1,352 @@
+/// Finding and cutting text in strings of any encoding, by the rules of CRuby's `string.c`. Where CRuby
+/// looks at the NUL behind a string, the end of the bytes counts as the start of a character.
+namespace ruby.text
+
+/// Where the character before byte `at` begins, or `.None` at `start`.
+pub fn previous_char(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> Option<u64> {
+    if at <= start { .None } else { .Some(char_head(bytes, start, at - 1, encoding)) }
+}
+
+/// `at` if a character begins there, and otherwise where the one around it ends.
+pub fn char_head_after(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> u64 {
+    let head = char_head(bytes, start, at, encoding)
+    if head < at { head + char_width(bytes, head, encoding) } else { head }
+}
+
+/// Whether a character begins at byte `at`, or the text ends there.
+pub fn is_char_start(bytes: [u8], at: u64, encoding: Encoding) -> bool { encoding.is_single_byte() || char_head(bytes, 0, at, encoding) == at }
+
+/// The ASCII character at `at`, if there is one.
+pub fn ascii_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<u8> {
+    if at >= bytes.len() { return .None }
+    if encoding.is_ascii_compatible() { return if bytes[at] < 128 { .Some(bytes[at]) } else { .None } }
+    if char_at(bytes, at, encoding) is .Some((c, _)) && c < 128 { .Some(c.to_u8()) } else { .None }
+}
+
+/// Whether there is a line feed at `at`.
+pub fn is_newline(bytes: [u8], at: u64, encoding: Encoding) -> bool {
+    if encoding.min_length() == 1 { return at < bytes.len() && bytes[at] == '\n' }
+    char_at(bytes, at, encoding) is .Some((c, _)) && c == '\n'
+}
+
+priv fn find_part(bytes: [u8], part: [u8], from: u64) -> Option<u64> {
+    if from > bytes.len() || part.len() > bytes.len() - from { return .None }
+    if part.is_empty() { return .Some(from) }
+    let last = bytes.len() - part.len()
+    let at = from
+    while at <= last {
+        at = bytes.find_byte(at, last + 1, part[0])
+        if at > last { return .None }
+        if std.bytes.eq(bytes[at..at + part.len()], part) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The first place from byte `from` on where `part` begins as whole characters.
+pub fn find_text(bytes: [u8], part: [u8], from: u64, encoding: Encoding) -> Option<u64> {
+    let at = find_part(bytes, part, from)?
+    if part.is_empty() || encoding.is_single_byte() { return .Some(at) }
+    let start = from
+    loop {
+        let head = char_head_after(bytes, start, at, encoding)
+        if head == at { return .Some(at) }
+        start = head
+        at = find_part(bytes, part, start)?
+    }
+}
+
+/// The last place up to byte `from` where `part` begins as whole characters.
+pub fn find_text_back(bytes: [u8], part: [u8], from: u64, encoding: Encoding) -> Option<u64> {
+    if part.is_empty() { return .Some(std.num.min(from, bytes.len())) }
+    if part.len() > bytes.len() { return .None }
+    // One past where it can still begin.
+    let left = std.num.min(from, bytes.len() - part.len()) + 1
+    while left > 0 {
+        let at = left - 1
+        if bytes[at] != part[0] {
+            left -= 1
+            continue
+        }
+        let head = char_head(bytes, 0, at, encoding)
+        if head != at { left = head + 1 } else {
+            if std.bytes.eq(bytes[at..at + part.len()], part) { return .Some(at) }
+            left = at
+        }
+    }
+    .None
+}
+
+/// The length without one line end of any kind.
+priv fn without_newline(bytes: [u8], encoding: Encoding) -> u64 {
+    let end = bytes.len()
+    let min = encoding.min_length()
+    if min == 1 {
+        if end > 0 && bytes[end - 1] == '\n' { return if end > 1 && bytes[end - 2] == '\r' { end - 2 } else { end - 1 } }
+        return if end > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }
+    }
+    if end < min { return end }
+    let head = char_head(bytes, 0, end - min, encoding)
+    if is_newline(bytes, head, encoding) { end = head }
+    if end >= min {
+        head = char_head(bytes, 0, end - min, encoding)
+        if ascii_at(bytes, head, encoding) is .Some('\r') { end = head }
+    }
+    end
+}
+
+/// `String#chomp`: the length without the separator. `plain` says that it is the default one, which goes
+/// with every encoding.
+pub fn chomped_length(bytes: [u8], encoding: Encoding, by: [u8], by_encoding: Encoding, plain: bool) -> u64 fails { ruby.num.RubyError } {
+    let end = bytes.len()
+    if end == 0 { return 0 }
+    if plain { return without_newline(bytes, encoding) }
+    if by.is_empty() {
+        let min = encoding.min_length()
+        if min == 1 {
+            while end > 0 && bytes[end - 1] == '\n' { end -= if end > 1 && bytes[end - 2] == '\r' { 2 } else { 1 } }
+            return end
+        }
+        while end >= min {
+            let head = char_head(bytes, 0, end - min, encoding)
+            if !is_newline(bytes, head, encoding) { break }
+            end = head
+            if end >= min {
+                head = char_head(bytes, 0, end - min, encoding)
+                if ascii_at(bytes, head, encoding) is .Some('\r') { end = head }
+            }
+        }
+        return end
+    }
+    if by.len() > end { return end }
+    if by.len() == by_encoding.min_length() && is_newline(by, 0, by_encoding) { return without_newline(bytes, encoding) }
+    let both = join_encoding(bytes, encoding, by, by_encoding)?
+    let at = end - by.len()
+    if is_valid(by, by_encoding) && std.bytes.ends_with(bytes, by) && is_char_start(bytes, at, both) { at } else { end }
+}
+
+/// `String#chop`: the length without the last character, or a whole line end.
+pub fn chopped_length(bytes: [u8], encoding: Encoding) -> u64 {
+    let end = bytes.len()
+    let .Some(at) = previous_char(bytes, 0, end, encoding) else { return 0 }
+    if at > 0 && ascii_at(bytes, at, encoding) is .Some('\n') && previous_char(bytes, 0, at, encoding) is .Some(before) && ascii_at(bytes, before, encoding) is .Some('\r') { return before }
+    at
+}
+
+priv fn is_blank(c: u32) -> bool { c == 0 || c == ' ' || (c >= 9 && c <= 13) }
+
+/// Whether CRuby goes through such a string byte by byte.
+pub fn reads_bytes(bytes: [u8], encoding: Encoding) -> bool { encoding is .Binary | .UsAscii || encoding.is_single_byte() || is_ascii_text(bytes, encoding) }
+
+/// The error for bytes that are no character.
+pub fn invalid_bytes(encoding: Encoding) -> ruby.num.RubyError { ruby.num.RubyError.new(.Argument, "invalid byte sequence in ${encoding.name()}") }
+
+/// The character at `at` and its length. Fails where there is none.
+pub fn code_at(bytes: [u8], at: u64, encoding: Encoding) -> (u32, u64) fails { ruby.num.RubyError } {
+    char_at(bytes, at, encoding) ?? fail invalid_bytes(encoding)
+}
+
+/// `String#lstrip`: how much goes at the front, blanks or the characters of `set`.
+pub fn blank_start(bytes: [u8], encoding: Encoding, set: Option<CharSet>) -> u64 fails { ruby.num.RubyError } {
+    let at: u64 = 0
+    if set is .None && reads_bytes(bytes, encoding) {
+        while at < bytes.len() && is_blank(bytes[at].to_u32()) { at += 1 }
+        return at
+    }
+    while at < bytes.len() {
+        let (c, n) = code_at(bytes, at, encoding)?
+        if !(if set is .Some(s) { s.contains(c) } else { is_blank(c) }) { break }
+        at += n
+    }
+    at
+}
+
+/// `String#rstrip`: where the rest begins that goes, looking back no further than `start`. Broken text
+/// fails.
+pub fn blank_end(bytes: [u8], start: u64, encoding: Encoding, set: Option<CharSet>) -> u64 fails { ruby.num.RubyError } {
+    check_real(encoding)?
+    if !is_valid(bytes, encoding) { fail ruby.num.RubyError.new(.Compatibility, "invalid byte sequence in ${encoding.name()}") }
+    let end = bytes.len()
+    while previous_char(bytes, start, end, encoding) is .Some(at) {
+        let (c, _) = code_at(bytes, at, encoding)?
+        if !(if set is .Some(s) { s.contains(c) } else { is_blank(c) }) { break }
+        end = at
+    }
+    std.num.max(end, start)
+}
+
+/// Fails for an encoding that Ruby knows only by name.
+pub fn check_real(encoding: Encoding) fails { ruby.num.RubyError } {
+    if encoding.is_dummy() { fail ruby.num.RubyError.new(.Compatibility, "incompatible encoding with this operation: ${encoding.name()}") }
+}
+
+/// How `String#lines` takes its separator.
+@derive(Copy)
+pub struct LineRules {
+    /// The separator is the default one, converted to the encoding of the text.
+    plain: bool
+    chomp: bool
+}
+
+/// `String#lines`: where each line begins and ends. Without text in the separator, paragraphs are the lines.
+pub fn line_spans(bytes: [u8], encoding: Encoding, by: [u8], by_encoding: Encoding, rules: LineRules) -> Vec<(u64, u64)> fails { ruby.num.RubyError } {
+    let spans: Vec<(u64, u64)> = []
+    let end = bytes.len()
+    if end == 0 { return spans }
+    let LineRules { plain, chomp } = rules
+    let both = if plain { encoding } else { join_encoding(bytes, encoding, by, by_encoding)? }
+    if by.is_empty() {
+        paragraph_spans(mut spans, bytes, both, chomp)
+        return spans
+    }
+    let newline = by.len() == both.min_length() && is_newline(by, 0, both)
+    if plain && !encoding.is_ascii_compatible() { newline = encoding.min_length() == 1 }
+    let separator = by
+    let line: u64 = 0
+    let from: u64 = 0
+    while from < end {
+        let .Some(at) = find_part(bytes, separator, from) else { break }
+        let head = char_head_after(bytes, from, at, both)
+        if head != at {
+            from = head
+            continue
+        }
+        let after = at + separator.len()
+        spans.push((line, if !chomp { after } else if newline { line_end(bytes, line, after, both) } else { at }))
+        line = after
+        from = after
+    }
+    if line < end {
+        let last = end
+        if chomp && newline { last = line_end(bytes, line, end, both) } else if chomp && end - line >= separator.len() && std.bytes.ends_with(bytes[line..], separator)
+            && char_head(bytes, line, end - separator.len(), both) == end - separator.len() { last = end - separator.len() }
+        spans.push((line, last))
+    }
+    spans
+}
+
+/// The end of a line without what ends it.
+priv fn line_end(bytes: [u8], start: u64, end: u64, encoding: Encoding) -> u64 {
+    let .Some(at) = previous_char(bytes, start, end, encoding) else { return end }
+    if !is_newline(bytes, at, encoding) { return end }
+    if previous_char(bytes, start, at, encoding) is .Some(before) && ascii_at(bytes, before, encoding) is .Some('\r') { before } else { at }
+}
+
+priv fn paragraph_spans(mut spans: Vec<(u64, u64)>, bytes: [u8], encoding: Encoding, chomp: bool) {
+    let end = bytes.len()
+    let first: Option<u64> = .Some(0)
+    let at: u64 = 0
+    // Where the line before ended.
+    let ended: Option<u64> = .None
+    while at < end {
+        // What the empty line takes, and the line end before it.
+        let rest: u64 = 0
+        let before: u64 = 0
+        loop {
+            let n = if ascii_at(bytes, at, encoding) is .Some('\r') { encoding.min_length() } else { 0 }
+            let size = n + if at + n < end { char_width(bytes, at + n, encoding) } else { 1 }
+            if is_newline(bytes, at + n, encoding) {
+                if ended == .Some(at) {
+                    rest = size
+                    break
+                }
+                at += size
+                if first is .Some(_) {
+                    ended = .Some(at)
+                    before = size
+                }
+            } else {
+                if first is .None { first = .Some(at) }
+                at += size
+            }
+            if at >= end { break }
+        }
+        let .Some(start) = first else { break }
+        at = std.num.min(at, end)
+        spans.push((start, if rest == 0 { at } else if chomp { at - before } else { at + rest }))
+        first = .None
+        ended = .None
+    }
+}
+
+/// `String#split`: the parts as from and to. Without `by` it splits at white space. `both` is the encoding
+/// of the string and the separator together. Both have to be valid.
+pub fn split_spans(bytes: [u8], encoding: Encoding, by: Option<Vec<u8>>, both: Encoding, limit: i64) -> Vec<(u64, u64)> fails { ruby.num.RubyError } {
+    let spans: Vec<(u64, u64)> = []
+    let end = bytes.len()
+    // Where the part that is being read begins.
+    let start: u64 = 0
+    let at: u64 = 0
+    if by is .None {
+        let plain = reads_bytes(bytes, encoding)
+        let last: u64 = 0
+        let skip = true
+        while at < end {
+            let (c, n) = if plain { (bytes[at].to_u32(), 1u64) } else { code_at(bytes, at, encoding)? }
+            at += n
+            let space = c != 0 && is_blank(c)
+            if skip {
+                if space { start = at } else {
+                    last = at
+                    skip = false
+                    if limit > 0 && limit.to_u64() <= spans.len() + 1 { break }
+                }
+            } else if space {
+                spans.push((start, last))
+                skip = true
+                start = at
+            } else { last = at }
+        }
+    } else if by is .Some(separator) {
+        if separator.is_empty() {
+            while at < end && !(limit > 0 && limit.to_u64() <= spans.len() + 1) {
+                let n = char_width(bytes, at, encoding)
+                spans.push((at, at + n))
+                at += n
+            }
+            start = at
+        } else {
+            while !(limit > 0 && limit.to_u64() <= spans.len() + 1) && find_text(bytes, separator, at, both) is .Some(found) {
+                spans.push((start, found))
+                at = found + separator.len()
+                start = at
+            }
+        }
+    }
+    if end > 0 && (limit != 0 || end > start) { spans.push((start, end)) }
+    if limit == 0 { while spans.len() > 0 && spans[spans.len() - 1].0 == spans[spans.len() - 1].1 { spans.truncate(spans.len() - 1) } }
+    spans
+}
+
+/// Whether a separator means white space: one space, in any encoding.
+pub fn is_one_space(by: [u8], encoding: Encoding) -> bool { by.len() == encoding.min_length() && ascii_at(by, 0, encoding) is .Some(' ') }
+
+/// `String#delete_prefix`: how much goes.
+pub fn prefix_length(bytes: [u8], encoding: Encoding, prefix: [u8], prefix_encoding: Encoding) -> u64 fails { ruby.num.RubyError } {
+    let valid = is_valid(prefix, prefix_encoding)
+    let both = encoding
+    if valid || !encoding.is_ascii_compatible() || !prefix_encoding.is_ascii_compatible() { both = join_encoding(bytes, encoding, prefix, prefix_encoding)? }
+    if prefix.is_empty() || !std.bytes.starts_with(bytes, prefix) { return 0 }
+    if !valid && (is_valid(bytes, encoding) || char_head_after(bytes, 0, prefix.len(), both) != prefix.len()) { return 0 }
+    prefix.len()
+}
+
+/// `String#delete_suffix`: how much goes.
+pub fn suffix_length(bytes: [u8], encoding: Encoding, suffix: [u8], suffix_encoding: Encoding) -> u64 fails { ruby.num.RubyError } {
+    if !is_valid(suffix, suffix_encoding) { return 0 }
+    let both = join_encoding(bytes, encoding, suffix, suffix_encoding)?
+    if suffix.is_empty() || !std.bytes.ends_with(bytes, suffix) || !is_char_start(bytes, bytes.len() - suffix.len(), both) { return 0 }
+    suffix.len()
+}
+
+/// `String#start_with?` for one string.
+pub fn starts_with(bytes: [u8], encoding: Encoding, part: [u8], part_encoding: Encoding) -> bool fails { ruby.num.RubyError } {
+    let both = join_encoding(bytes, encoding, part, part_encoding)?
+    part.is_empty() || (std.bytes.starts_with(bytes, part) && (both is .Utf8 | .UsAscii | .Binary && is_valid(part, part_encoding) || char_head_after(bytes, 0, part.len(), both) == part.len()))
+}
+
+/// `String#end_with?` for one string.
+pub fn ends_with(bytes: [u8], encoding: Encoding, part: [u8], part_encoding: Encoding) -> bool fails { ruby.num.RubyError } {
+    let both = join_encoding(bytes, encoding, part, part_encoding)?
+    part.is_empty() || (std.bytes.ends_with(bytes, part) && is_char_start(bytes, bytes.len() - part.len(), both))
+}

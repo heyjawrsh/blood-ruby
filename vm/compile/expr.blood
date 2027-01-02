@@ -5,6 +5,7 @@ namespace ruby.vm
 /// Compiles a whole program. Returns its code.
 pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, internal: bool) -> u32 fails { TooDeep } {
     let encoding = source_encoding(source)
+    vm.use_encoding(encoding)
     let names: Vec<u32> = []
     for i in 0..source.tree.constant_count() {
         if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern_in(source.tree.constant(id), encoding)) }
@@ -24,6 +25,7 @@ pub fn Vm.compile(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, intern
 /// first.
 pub fn Vm.compile_eval(mut vm: Vm, source: ruby.syntax.ParseResult, file: u32, chain: [u32]) -> u32 fails { TooDeep, BadYield } {
     let encoding = source_encoding(source)
+    vm.use_encoding(encoding)
     let names: Vec<u32> = []
     for i in 0..source.tree.constant_count() {
         if source.tree.constant_at(i) is .Some(id) { names.push(vm.symbols.intern_in(source.tree.constant(id), encoding)) }
@@ -354,7 +356,10 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.constant(.Nil, want)
         },
 
-        .SourceEncodingNode => if want { g.literal(mut vm, vm.encoding_val(g.encoding)) },
+        .SourceEncodingNode => if want {
+            let encoding = vm.encoding_val(g.encoding)
+            g.literal(mut vm, encoding)
+        },
         .RegularExpressionNode(n) => if want { g.regexp(mut vm, t, id, n.unescaped) },
         .InterpolatedRegularExpressionNode(n) => {
             g.interpolated_regexp(mut vm, t, id, n.parts)?

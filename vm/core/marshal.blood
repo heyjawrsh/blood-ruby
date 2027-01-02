@@ -291,7 +291,16 @@ module Marshal
       end
     end
 
+    # The instance variable that says what encoding text is in. Names come up once in a dump, and then again
+    # as links.
+    def __encoding(encoding, names)
+      return [] if encoding == Encoding::ASCII_8BIT
+      return [:E, encoding == Encoding::UTF_8] if encoding == Encoding::UTF_8 || encoding == Encoding::US_ASCII
+      [:encoding, names[encoding] ||= encoding.name.b]
+    end
+
     def __encode(object, limit)
+      names = {}
       out = "\x04\x08".b
       symbols = {}
       objects = {}.compare_by_identity
@@ -332,7 +341,7 @@ module Marshal
             name = value.to_s
             if !name.ascii_only? && name.encoding != Encoding::ASCII_8BIT
               out << 'I'
-              work << [:ivars, [:E, true], depth]
+              work << [:ivars, __encoding(name.encoding, names), depth]
             end
             out << ':' << __bytes(name)
           end
@@ -384,9 +393,7 @@ module Marshal
             ivars += [:offset, value.utc_offset] unless value.utc?
             ivars += [:zone, value.zone]
           end
-          if data.encoding != Encoding::ASCII_8BIT
-            ivars = [:E, data.encoding == Encoding::UTF_8] + ivars
-          end
+          ivars = __encoding(data.encoding, names) + ivars
           out << 'I' unless ivars.empty?
           work << [:ivars, ivars, depth] unless ivars.empty?
           out << 'u'
@@ -409,10 +416,10 @@ module Marshal
           out << tag << __bytes(__name(value))
         else
           if tag == '/'
-            ivars = [:E, value.source.encoding == Encoding::UTF_8] + ivars unless value.source.encoding == Encoding::ASCII_8BIT
+            ivars = __encoding(value.source.encoding, names) + ivars
           end
           if tag == '"'
-            ivars = [:E, value.encoding == Encoding::UTF_8] + ivars unless value.encoding == Encoding::ASCII_8BIT
+            ivars = __encoding(value.encoding, names) + ivars
           end
           if tag != 'o' && tag != 'r' && !ivars.empty?
             out << 'I'
@@ -635,18 +642,18 @@ module Marshal
           item = values.pop
           name = values.pop
           value, n, raw = task[1], task[2], task[3]
-          if name == :E && (item.equal?(true) || item.equal?(false))
+          encoding = name == :E && (item.equal?(true) || item.equal?(false)) ? (item ? Encoding::UTF_8 : Encoding::US_ASCII) : nil
+          encoding = Encoding.find(item) rescue nil if name == :encoding && String === item
+          if encoding
             pending = s[7][value]
             pending[2] = true if Array === pending
             if String === value
-              value.force_encoding(item ? Encoding::UTF_8 : Encoding::US_ASCII)
+              value.force_encoding(encoding)
             elsif Symbol === value
               old = value
-              value = value.to_s.dup.force_encoding(item ? Encoding::UTF_8 : Encoding::US_ASCII).to_sym
+              value = value.to_s.dup.force_encoding(encoding).to_sym
               s[2][s[2].index(old)] = value
             end
-          elsif name == :encoding
-            value.force_encoding(item) if String === value
           else
             pending = s[7][value]
             pending[3] = true if Array === pending

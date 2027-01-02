@@ -41,12 +41,17 @@ pub enum Search {
 /// Compiles a pattern. Raises `RegexpError` for one that Ruby refuses.
 pub fn Vm.compile_regexp(mut vm: Vm, source: [u8], options: ruby.regex.Options, encoding: ruby.text.Encoding) -> ruby.regex.Regex fails { Unwind } {
     ruby.regex.Regex.compile(source, options, encoding) catch {
-        e => fail vm.raise_bytes(Cls.REGEXP_ERROR, e.message(source, options, encoding, vm.shown)),
+        e => {
+            let u = vm.raise_bytes(Cls.REGEXP_ERROR, e.message(source, options, encoding, vm.shown))
+            vm.message_in(u, encoding)
+            fail u
+        },
     }
 }
 
 /// A new frozen `Regexp`, as a literal gives.
 pub fn Vm.new_regexp(mut vm: Vm, source: [u8], options: ruby.regex.Options, encoding: ruby.text.Encoding) -> Val fails { Unwind } {
+    vm.use_encoding(encoding)
     let re = vm.compile_regexp(source, options, encoding)?
     let v = vm.heap.new_object(Cls.REGEXP)
     vm.set_data(v, .Regexp(re))

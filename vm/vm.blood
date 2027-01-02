@@ -61,6 +61,8 @@ pub struct Vm {
     pub given_paths: Vec<(Vec<u8>, RString)>
     /// The `Encoding` objects. See `vm.encoding_val`.
     pub encodings: Vec<Val>
+    /// By number: the encoding was not used yet, which `inspect` says.
+    pub unused_encodings: Vec<bool>
     /// The encoding of the locale, `Encoding.default_external` and `Encoding.default_internal`.
     pub locale: ruby.text.Encoding
     /// `Encoding.locale_charmap`
@@ -167,7 +169,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
-        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], locale, locale_name: options.locale.clone(), external, internal: options.internal,
+        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], unused_encodings: [], locale, locale_name: options.locale.clone(), external, internal: options.internal,
         shown: ruby.text.Encoding.for_inspect(external, options.internal), countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,

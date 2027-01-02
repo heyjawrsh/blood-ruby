@@ -195,8 +195,16 @@ pub fn symbol_inspect(name: [u8], encoding: Encoding, shown: Encoding) -> Vec<u8
 
 /// Whether `:name` can be written without quotes.
 pub fn is_plain_symbol(name: [u8], encoding: Encoding, shown: Encoding) -> bool {
+    name.find_byte(0, name.len(), 0) == name.len() && is_symbol_name(name, encoding) && is_printable(name, encoding, shown)
+}
+
+/// Text as it stands in a message, with escapes when not all of it can be shown: `rb_str_quote_unprintable`.
+pub fn quote_unprintable(bytes: [u8], encoding: Encoding, shown: Encoding) -> (Vec<u8>, Encoding) {
+    if is_printable(bytes, encoding, shown) { (bytes.to_vec(), encoding) } else { (escape(bytes, encoding), .UsAscii) }
+}
+
+priv fn is_printable(name: [u8], encoding: Encoding, shown: Encoding) -> bool {
     if encoding != shown && !is_ascii_text(name, encoding) { return false }
-    if name.find_byte(0, name.len(), 0) < name.len() || !is_symbol_name(name, encoding) { return false }
     let at: u64 = 0
     while at < name.len() {
         let .Some((c, len)) = char_at(name, at, encoding) else { return false }
@@ -215,10 +223,11 @@ priv fn is_name_start(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
 }
 
+/// The last byte of `a=`, `a?` and `a!`, which no character of two bytes ends with.
+priv fn is_method_end(b: u8) -> bool { b == '=' || b == '?' || b == '!' }
+
 priv fn is_name_byte(b: u8) -> bool { is_name_start(b) || (b >= '0' && b <= '9') }
 
-/// Whether the bytes spell an operator method, a variable, a constant or a method name.
-/// CRuby's `rb_enc_symname_type`.
 /// Whether a name starts like that of a constant: with a capital letter, or with one that has a small form.
 pub fn starts_constant(name: [u8], encoding: Encoding) -> bool {
     if name.is_empty() { return false }
@@ -226,6 +235,7 @@ pub fn starts_constant(name: [u8], encoding: Encoding) -> bool {
     let .Some((c, _)) = char_at(name, 0, encoding) else { return false }
     if is_class(c, .Upper, encoding) { return true }
     if is_class(c, .Lower, encoding) { return false }
+    if !encoding.is_unicode() { return search_lower(c, encoding) != c }
     let first = name[0..char_width(name, 0, encoding)]
     let small: Result<Option<Vec<u8>>, ruby.num.RubyError> = try { map_case(first, encoding, .Downcase, CaseOptions.parse([], .Downcase)?)? }
     small is .Ok(.Some(bytes)) && !std.bytes.eq(bytes, first)
@@ -233,15 +243,28 @@ pub fn starts_constant(name: [u8], encoding: Encoding) -> bool {
 
 /// Whether the name could be that of a constant.
 pub fn is_constant_name(name: [u8], encoding: Encoding) -> bool {
-    starts_constant(name, encoding) && is_symbol_name(name, encoding) && is_name_byte(name[name.len() - 1])
+    starts_constant(name, encoding) && is_symbol_name(name, encoding) && !is_method_end(name[name.len() - 1])
 }
 
 /// Whether the name could be that of a local variable or a constant.
 pub fn is_variable_name(name: [u8], encoding: Encoding) -> bool {
-    !name.is_empty() && is_name_start(name[0]) && is_symbol_name(name, encoding) && is_name_byte(name[name.len() - 1])
+    !name.is_empty() && is_name_start(name[0]) && is_symbol_name(name, encoding) && !is_method_end(name[name.len() - 1])
 }
 
+/// Whether the name could be that of an instance variable.
+pub fn is_ivar_name(name: [u8], encoding: Encoding) -> bool {
+    name.len() > 1 && name[0] == '@' && is_variable_name(name[1..], encoding)
+}
+
+/// Whether the name could be that of a class variable.
+pub fn is_cvar_name(name: [u8], encoding: Encoding) -> bool {
+    name.len() > 2 && name[0] == '@' && is_ivar_name(name[1..], encoding)
+}
+
+/// Whether the bytes spell an operator method, a variable, a constant or a method name.
+/// CRuby's `rb_enc_symname_type`.
 priv fn is_symbol_name(name: [u8], encoding: Encoding) -> bool {
+    if !encoding.is_ascii_compatible() { return false }
     let first = byte_or_nul(name, 0)
     let second = byte_or_nul(name, 1)
     let third = byte_or_nul(name, 2)

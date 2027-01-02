@@ -1,0 +1,216 @@
+/// The sets of characters that `String#delete`, `#count`, `#squeeze`, `#strip` and `#tr` take, and those
+/// methods. They follow `tr_setup_table` and `tr_trans` in CRuby's `string.c`.
+namespace ruby.text
+
+/// The characters of a selector such as `a-z`, one by one.
+priv struct Selector { text: Vec<u8>, encoding: Encoding, at: u64 = 0, now: u32 = 0, last: Option<u32> = .None }
+
+/// The next character, or `.None` at the end, where `now` stays the one before.
+priv fn Selector.next(mut s: Selector) -> Option<u32> fails { ruby.num.RubyError } {
+    if s.last is .Some(last) {
+        // Numbers in between that are no characters do not count.
+        while s.now < last {
+            s.now += 1
+            if s.now == last { s.last = .None }
+            if code_length(s.now, s.encoding) is .Bytes(_) { return .Some(s.now) }
+        }
+        s.last = .None
+    }
+    if s.at >= s.text.len() { return .None }
+    let size = s.encoding.min_length()
+    if ascii_at(s.text, s.at, s.encoding) is .Some('\\') && s.at + size < s.text.len() { s.at += size }
+    let (c, n) = code_at(s.text, s.at, s.encoding)?
+    s.now = c
+    s.at += n
+    if ascii_at(s.text, s.at, s.encoding) is .Some('-') && s.at + size < s.text.len() {
+        s.at += size
+        let (last, n) = code_at(s.text, s.at, s.encoding)?
+        s.at += n
+        if c > last {
+            fail ruby.num.RubyError.new(.Argument, if c < 128 {
+                "invalid range \"${std.text.from_utf8_lossy([c.to_u8(), '-', last.to_u8()])}\" in string transliteration"
+            } else { "invalid range in string transliteration" })
+        }
+        if c < last { s.last = .Some(last) }
+    }
+    .Some(c)
+}
+
+/// Skips the `^` of a selector for all other characters.
+priv fn Selector.negated(mut s: Selector) -> bool {
+    let size = s.encoding.min_length()
+    if s.text.len() < 2 || !(ascii_at(s.text, 0, s.encoding) is .Some('^')) || size >= s.text.len() { return false }
+    s.at = size
+    true
+}
+
+/// What several selectors have in common.
+pub struct CharSet {
+    /// For the characters below 256, and whether the others are in it unless something says otherwise.
+    priv low: Vec<bool>
+    priv others: bool
+    priv with: Option<Set<u32>>
+    priv without: Option<Set<u32>>
+}
+
+pub fn CharSet.new() -> CharSet { CharSet { low: [], others: false, with: .None, without: .None } }
+
+/// Takes in another selector. `encoding` is what it and the string are in together.
+pub fn CharSet.add(mut set: CharSet, text: [u8], encoding: Encoding) fails { ruby.num.RubyError } {
+    let s = Selector { text: text.to_vec(), encoding }
+    let negated = s.negated()
+    let first = set.low.is_empty()
+    if first {
+        set.low = Vec.filled(256, true)
+        set.others = negated
+    } else if !negated { set.others = false }
+    let low = Vec.filled(256, negated)
+    let made: Set<u32> = Set.new()
+    let used = false
+    // What the set had before, when this one narrows it.
+    let old: Option<Set<u32>> = .None
+    while s.next()? is .Some(c) {
+        if c < 256 {
+            low[c] = !negated
+            continue
+        }
+        if !used && (first || !(set.with is .None) || set.others) {
+            if negated {
+                old = set.without.clone()
+                made = set.without.clone() ?? Set.new()
+            } else {
+                old = set.with.clone()
+                made = Set.new()
+            }
+            used = true
+        }
+        if used && (old is .None || negated != (old is .Some(o) && o.contains(c))) { made.insert(c) }
+    }
+    for i in 0..256 { if !low[i] { set.low[i] = false } }
+    if !negated { set.with = if used { .Some(made) } else { .None } } else if used { set.without = .Some(made) }
+}
+
+pub fn CharSet.contains(set: CharSet, c: u32) -> bool {
+    if c < 256 { return set.low[c] }
+    if set.with is .Some(with) {
+        if with.contains(c) && !(set.without is .Some(without) && without.contains(c)) { return true }
+    } else if set.without is .Some(without) && without.contains(c) { return false }
+    set.others
+}
+
+/// `String#delete`, or `.None` when nothing goes.
+pub fn delete_chars(bytes: [u8], encoding: Encoding, set: CharSet) -> Option<Vec<u8>> fails { ruby.num.RubyError } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let plain = encoding.is_ascii_compatible()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (c, n) = if plain && bytes[at] < 128 { (bytes[at].to_u32(), 1u64) } else { code_at(bytes, at, encoding)? }
+        if !set.contains(c) { if n == 1 { out.push(bytes[at]) } else { out.push_bytes(bytes[at..at + n]) } }
+        at += n
+    }
+    if out.len() == bytes.len() { .None } else { .Some(out) }
+}
+
+/// `String#count`
+pub fn count_chars(bytes: [u8], encoding: Encoding, set: CharSet) -> i64 fails { ruby.num.RubyError } {
+    let count: i64 = 0
+    let plain = encoding.is_ascii_compatible()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (c, n) = if plain && bytes[at] < 128 { (bytes[at].to_u32(), 1u64) } else { code_at(bytes, at, encoding)? }
+        if set.contains(c) { count += 1 }
+        at += n
+    }
+    count
+}
+
+/// `String#squeeze`, or `.None` when nothing goes. `bytewise` as in [[reads_bytes]], for the string and all
+/// selectors.
+pub fn squeeze_chars(bytes: [u8], encoding: Encoding, set: Option<CharSet>, bytewise: bool) -> Option<Vec<u8>> fails { ruby.num.RubyError } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let plain = bytewise || encoding.is_ascii_compatible()
+    let before: Option<u32> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (c, n) = if bytewise || (plain && bytes[at] < 128) { (bytes[at].to_u32(), 1u64) } else { code_at(bytes, at, encoding)? }
+        if before != .Some(c) || (set is .Some(s) && !s.contains(c)) {
+            out.push_bytes(bytes[at..at + n])
+            before = .Some(c)
+        }
+        at += n
+    }
+    if out.len() == bytes.len() { .None } else { .Some(out) }
+}
+
+/// `String#tr` and `#tr_s`: the new text and its encoding, or `.None` when nothing changes. `to` is not empty.
+pub fn translate(bytes: [u8], encoding: Encoding, from: [u8], from_encoding: Encoding, to: [u8], to_encoding: Encoding, squeeze: bool) -> Option<(Vec<u8>, Encoding)>
+    fails { ruby.num.RubyError }
+{
+    let bytewise = reads_bytes(bytes, encoding)
+    let own = join_encoding(bytes, encoding, from, from_encoding)?
+    let result = join_encoding(bytes, encoding, to, to_encoding)?
+    if own != result { result = join_encoding(from, from_encoding, to, to_encoding)? }
+    let source = Selector { text: from.to_vec(), encoding: result }
+    let target = Selector { text: to.to_vec(), encoding: result }
+    let negated = source.negated()
+    // By number, what takes the place of the character; `KEEP` for itself.
+    let low: Vec<u32> = Vec.filled(256, KEEP)
+    let high: Map<u32, u32> = Map.new()
+    let last: u32 = 0
+    if negated {
+        while source.next()? is .Some(c) { if c < 256 { low[c] = 0 } else { high.insert(c, 0) } }
+        while target.next()? is .Some(_) {}
+        last = target.now
+        if !(code_length(last, result) is .Bytes(1)) { bytewise = false }
+        for i in 0..256 { low[i] = if low[i] == KEEP { last } else { KEEP } }
+    } else {
+        while source.next()? is .Some(c) {
+            let r = target.next()? ?? target.now
+            if c < 256 {
+                low[c] = r
+                if !(code_length(r, result) is .Bytes(1)) { bytewise = false }
+            } else { high.insert(c, r) }
+        }
+    }
+    let changed = false
+    if !squeeze && (result.max_length() == 1 || (bytewise && high.is_empty())) {
+        let out = bytes.to_vec()
+        for i in 0..out.len() {
+            let r = low[out[i]]
+            if r != KEEP {
+                out[i] = (r & 0xff).to_u8()
+                changed = true
+            }
+        }
+        return if changed { .Some((out, result)) } else { .None }
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let before: Option<u32> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (c, n) = code_at(bytes, at, own)?
+        let r = if c < 256 { low[c] } else if high.is_empty() { if negated && !squeeze { last } else { KEEP } } else if high.get_cloned(c) is .Some(r) { if negated { KEEP } else { r } } else if negated { last } else { KEEP }
+        // CRuby keeps these in a hash and reads them back as an `int`.
+        if c >= 256 && !negated && r != KEEP && r > 0x7fff_ffff { fail ruby.num.RubyError.new(.Range, "integer $r too big to convert to 'int'") }
+        let start = at
+        at += n
+        if r != KEEP {
+            if squeeze && before == .Some(r) { continue }
+            before = .Some(r)
+            changed = true
+            if !(push_code(mut out, r, result) is .Bytes(_)) { fail ruby.num.RubyError.new(.Argument, "invalid character in ${result.name()}") }
+            continue
+        }
+        before = .None
+        if own == result { out.push_bytes(bytes[start..at]) } else {
+            let old = out.len()
+            if !(push_code(mut out, c, result) is .Bytes(_)) { fail ruby.num.RubyError.new(.Argument, "invalid character in ${result.name()}") }
+            // CRuby's `tr_s` compares with what comes next, and so says that most text has changed.
+            let other = if squeeze { at } else { start }
+            for i in old..out.len() { if out[i] != (if other + i - old < bytes.len() { bytes[other + i - old] } else { 0 }) { changed = true } }
+        }
+    }
+    if changed { .Some((out, result)) } else { .None }
+}
+
+priv const KEEP: u32 = 0xffff_ffff

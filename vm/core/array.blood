@@ -1658,6 +1658,8 @@ priv fn array_sort(mut vm: Vm, a: u32) -> Val {
 /// Pack writes into the supplied buffer as it proceeds, including before an error.
 priv fn array_pack(mut vm: Vm, a: u32, args: Args) -> Val needs { Host } fails { Unwind } {
     let format = vm.to_str(vm.arg(args, 0))?
+    vm.root(format)
+    ruby.text.check_ascii_compatible(vm.text_of(format).encoding) catch { e => fail vm.ruby_error(e) }
     let fmt = vm.bytes_of(format)
     let buffer = vm.named(args, ["buffer"])?[0]
     let out = if buffer is .Nil | .Undef {
@@ -1732,7 +1734,7 @@ priv fn array_pack(mut vm: Vm, a: u32, args: Args) -> Val needs { Host } fails {
                 }
                 fail array_pack_raise(mut vm, Cls.ARGUMENT_ERROR, "endian modifier is not allowed for alignment")
             }
-            if count == 0 { fail array_pack_unknown(mut vm, "alignment", k, fmt) }
+            if count == 0 { fail vm.unknown_directive("alignment", k, vm.text_of(format)) }
         }
         if alignment {
             if count == 0 { fail array_pack_raise(mut vm, Cls.RANGE_ERROR, "invalid alignment") }
@@ -1842,7 +1844,7 @@ priv fn array_pack(mut vm: Vm, a: u32, args: Args) -> Val needs { Host } fails {
         let width = array_pack_width(t, native)
         if width == 0 && !"UwrR".contains(std.text.from_utf8_lossy([t])) {
             if t == '%' { fail array_pack_raise(mut vm, Cls.ARGUMENT_ERROR, "% is not supported") }
-            fail array_pack_unknown(mut vm, "pack", t, fmt)
+            fail vm.unknown_directive("pack", t, vm.text_of(format))
         }
         for _ in 0..(if t == 'P' { 1 } else { count }) {
             let v = array_pack_next(mut vm, a, mut idx)?
@@ -1929,20 +1931,6 @@ priv fn array_pack_width(t: u8, native: bool) -> u64 {
 }
 
 priv fn array_pack_uu(c: u8) -> u8 { if c == 0 { 96 } else { c + 32 } }
-
-priv fn array_pack_unknown(mut vm: Vm, mode: str, t: u8, fmt: [u8]) -> Unwind {
-    let name = if t >= 32 && t <= 126 { std.text.from_utf8_lossy([t]) } else { let s = "\\x"; s.push(std.enc.hex_str([t])); s }
-    let escaped: Vec<u8> = []
-    for c in fmt {
-        if c == 0 { escaped.push_bytes(b"\\0") } else if c == '\n' { escaped.push_bytes(b"\\n") } else if c == '\r' { escaped.push_bytes(b"\\r") } else if c == '\t' { escaped.push_bytes(b"\\t") } else if c < 32 || c >= 127 {
-            escaped.push_bytes(b"\\x")
-            escaped.push(b"0123456789ABCDEF"[c >> 4])
-            escaped.push(b"0123456789ABCDEF"[c & 15])
-        } else { escaped.push(c) }
-    }
-    let format = std.text.from_utf8_lossy(escaped)
-    array_pack_raise(mut vm, Cls.ARGUMENT_ERROR, "unknown $mode directive '$name' in '$format'")
-}
 
 /// Arithmetic sequences reverse the bounds before normalizing negative indexes.
 priv fn array_sequence_slice(mut vm: Vm, a: u32, seq: Val) -> Val needs { Host } fails { Unwind } {

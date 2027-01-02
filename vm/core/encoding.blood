@@ -33,10 +33,16 @@ pub fn EncodingFn.define(mut vm: Vm) {
     let number = vm.symbols.intern("number")
     for i in 0..ruby.text.Encoding.COUNT {
         let e = vm.heap.new_object(c)
-        vm.ivar_set(e, number, .Int(i.to_i64()))
-        vm.heap.freeze(e)
         vm.encodings.push(e)
+        vm.ivar_set(e, number, .Int(i.to_i64()))
+        let name = vm.encoding_name(std.bytes.of_str(ruby.text.Encoding.from_index(i).name()))
+        vm.ivar_set(e, vm.symbols.intern("@name"), name)
+        vm.heap.freeze(e)
+        vm.unused_encodings.push(ruby.text.Encoding.from_index(i).loads() is .Some(_))
     }
+    vm.use_encoding(vm.locale)
+    vm.use_encoding(vm.external)
+    if vm.internal is .Some(e) { vm.use_encoding(e) }
     for (name, i) in ruby.text.ENCODING_CONSTANTS { vm.set_const(c, vm.symbols.intern(name), vm.encodings[i.to_u64()]) }
     let version = vm.encoding_name(std.bytes.of_str("18.0.0"))
     vm.set_const(c, vm.symbols.intern("UNICODE_VERSION"), version)
@@ -45,8 +51,11 @@ pub fn EncodingFn.define(mut vm: Vm) {
 pub const ENCODING_RUBY: str = r##"
 class Encoding
   class << self
-    undef_method :new, :allocate
+    undef_method :new
   end
+
+  def dup = raise(TypeError, "allocator undefined for #{self.class}")
+  def clone(freeze: nil) = raise(TypeError, "allocator undefined for #{self.class}")
 end
 "##
 
@@ -54,9 +63,13 @@ pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host
     let me = vm.recv(args)
     let encoding = vm.encoding_of(me) ?? .Binary
     let other = vm.arg(args, 0)
+    if f is .Names | .IsDummy | .IsAsciiCompatible { vm.use_encoding(encoding) }
     match f {
         .Name | .Dump => vm.encoding_name(std.bytes.of_str(encoding.name())),
-        .Inspect => vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}${if encoding.is_dummy() { " (dummy)" } else { "" }}>")),
+        .Inspect => {
+            let note = if encoding.is_dummy() { " (dummy)" } else if vm.unused_encodings[encoding.index()] { " (autoload)" } else { "" }
+            vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}$note>"))
+        },
         .Names => {
             let names: Vec<Val> = []
             // Its own name comes first, whatever its place in the list.
@@ -92,7 +105,18 @@ pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host
         .Find => {
             if vm.encoding_of(other) is .Some(_) { return other }
             let name = vm.to_str(other)?
-            let found = vm.find_encoding(name)?
+            let found = vm.find_encoding(name) catch {
+                u => {
+                    // The error shows what was given, and not the string it gave.
+                    if !name.same(other) && u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.class_of(e) == Cls.ARGUMENT_ERROR {
+                        vm.root(e)
+                        let text = std.bytes.of_str("unknown encoding name - ")
+                        text.push_bytes(vm.bytes_of(vm.to_s(other)?))
+                        vm.heap.exceptions[x].message = vm.new_shown(text)
+                    }
+                    fail u
+                },
+            }
             if found is .Some(e) { vm.encoding_val(e) } else { .Nil }
         },
         .Compatible => if compatible(mut vm, other, vm.arg(args, 1)) is .Some(e) { vm.encoding_val(e) } else { .Nil },
@@ -141,8 +165,20 @@ priv fn Vm.ambient_encoding(vm: Vm, name: str) -> Option<ruby.text.Encoding> {
     }
 }
 
-/// The `Encoding` object of an encoding.
-pub fn Vm.encoding_val(vm: Vm, encoding: ruby.text.Encoding) -> Val { vm.encodings[encoding.index()] }
+/// The `Encoding` object of an encoding that the program uses.
+pub fn Vm.encoding_val(mut vm: Vm, encoding: ruby.text.Encoding) -> Val {
+    vm.use_encoding(encoding)
+    vm.encodings[encoding.index()]
+}
+
+/// Notes that an encoding is used, and those it is made from.
+pub fn Vm.use_encoding(mut vm: Vm, encoding: ruby.text.Encoding) {
+    let at = encoding
+    while vm.unused_encodings[at.index()] {
+        vm.unused_encodings[at.index()] = false
+        at = at.loads() ?? at
+    }
+}
 
 /// The encoding that an `Encoding` object stands for.
 pub fn Vm.encoding_of(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
@@ -155,7 +191,10 @@ pub fn Vm.encoding_of(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
 
 /// An encoding argument: an `Encoding` or the name of one, in any case.
 pub fn Vm.to_encoding(mut vm: Vm, v: Val) -> ruby.text.Encoding needs { Host } fails { Unwind } {
-    if vm.encoding_of(v) is .Some(e) { return e }
+    if vm.encoding_of(v) is .Some(e) {
+        vm.use_encoding(e)
+        return e
+    }
     let name = vm.to_str(v)?
     vm.find_encoding(name)? ?? .Binary
 }
@@ -174,8 +213,11 @@ pub fn Vm.find_encoding(mut vm: Vm, name: Val) -> Option<ruby.text.Encoding> fai
 
 /// The encoding that a name means, the names that depend on the program included: `.Some(.None)` for
 /// `internal` when that is not set. `.None` for an unknown name.
-pub fn Vm.encoding_named(vm: Vm, name: [u8]) -> Option<Option<ruby.text.Encoding>> {
-    if ruby.text.Encoding.named(name) is .Some(e) { return .Some(.Some(e)) }
+pub fn Vm.encoding_named(mut vm: Vm, name: [u8]) -> Option<Option<ruby.text.Encoding>> {
+    if ruby.text.Encoding.named(name) is .Some(e) {
+        vm.use_encoding(e)
+        return .Some(.Some(e))
+    }
     for known in AMBIENT_NAMES { if ruby.text.same_ignoring_case(name, std.bytes.of_str(known)) { return .Some(vm.ambient_encoding(known)) } }
     .None
 }
@@ -201,6 +243,8 @@ priv fn encoding_in(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
 priv fn compatible(mut vm: Vm, a: Val, b: Val) -> Option<ruby.text.Encoding> {
     let .Some(x) = encoding_in(mut vm, a) else { return .None }
     let .Some(y) = encoding_in(mut vm, b) else { return .None }
+    vm.use_encoding(x)
+    vm.use_encoding(y)
     if x == y { return .Some(x) }
     match vm.heap.body(a) {
         .String(s) => if vm.heap.body(b) is .String(t) {

@@ -20,8 +20,14 @@ priv fn jis_row(encoding: Encoding) -> Option<u64> { match kind_of(encoding) { .
 pub fn search_lower(code: u32, encoding: Encoding) -> u32 {
     if code < 0x80 { return if code >= 'A' && code <= 'Z' { code + 32 } else { code } }
     if single_row(encoding) is .Some(row) { return if code < 0x100 { SINGLE_SEARCH_LOWER[row * 128 + (code - 0x80).to_u64()].to_u32() } else { code } }
-    if jis_row(encoding) is .Some(row) {
-        for (upper, lower) in JIS_PAIRS[row] { if upper.to_u32() == code { return lower.to_u32() } }
+    if jis_row(encoding) is .Some(row) { return jis_step(code, JIS_STEP_SPANS[0][row]) }
+    code
+}
+
+priv fn jis_step(code: u32, span: (u8, u8)) -> u32 {
+    for i in span.0.to_u64()..span.1.to_u64() {
+        let (first, last, by) = JIS_STEPS[i]
+        if code >= first.to_u32() && code <= last.to_u32() { return (code.to_i32() + by.to_i32()).to_u32() }
     }
     code
 }
@@ -29,6 +35,13 @@ pub fn search_lower(code: u32, encoding: Encoding) -> u32 {
 /// The other letter of a pair, for a code above ASCII: the small one of a capital and the other way
 /// round. Not for Unicode.
 pub fn case_partner(code: u32, encoding: Encoding) -> Option<u32> {
+    if jis_row(encoding) is .Some(row) {
+        for spans in JIS_STEP_SPANS {
+            let other = jis_step(code, spans[row])
+            if other != code { return .Some(other) }
+        }
+        return .None
+    }
     for (upper, lower) in case_pairs(encoding) {
         if upper == code { return .Some(lower) }
         if lower == code { return .Some(upper) }

@@ -221,7 +221,7 @@ priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: Co
 }
 
 /// The same for text that is not a string. `watched` is the place of the string that must not change meanwhile.
-priv fn Vm.transcode_text(mut vm: Vm, move given: Vec<u8>, own: ruby.text.Encoding, to: Option<Val>, from: Val, options: ConvertOptions, watched: Option<u32>) -> Transcoded needs { Host } fails { Unwind } {
+pub fn Vm.transcode_text(mut vm: Vm, move given: Vec<u8>, own: ruby.text.Encoding, to: Option<Val>, from: Val, options: ConvertOptions, watched: Option<u32>) -> Transcoded needs { Host } fails { Unwind } {
     let text = given
     let flags = options.flags
     let scrubs = flags & ruby.text.ECONV_INVALID_MASK != 0

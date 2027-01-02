@@ -174,7 +174,7 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 let text = vm.symbols.text(name)
-                if !is_attribute_name(text) { fail vm.name_error(Cls.NAME_ERROR, "invalid attribute name '$text'", name, me) }
+                if !ruby.text.is_variable_name(vm.symbols.name(name), vm.symbols.encoding(name)) { fail vm.name_error(Cls.NAME_ERROR, "invalid attribute name '$text'", name, me) }
                 let ivar = vm.longer_name(b"@", name, [])
                 if f is .AttrReader | .AttrAccessor { made.push(attribute(mut vm, class, name, .Reader(ivar))?) }
                 if f is .AttrWriter | .AttrAccessor { made.push(attribute(mut vm, class, vm.longer_name([], name, b"="), .Writer(ivar))?) }
@@ -499,14 +499,6 @@ priv fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
     fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
 }
 
-priv fn is_attribute_name(name: str) -> bool {
-    if name.is_empty() || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
-    for c in std.bytes.of_str(name) {
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false }
-    }
-    true
-}
-
 priv fn attribute(mut vm: Vm, class: u32, name: u32, body: MethodBody) -> Val needs { Host } fails { Unwind } {
     vm.check_frozen(.Obj(class))?
     let scope = vm.scopes[vm.ex.frames[vm.ex.frames.len() - 1].scope]
@@ -590,7 +582,7 @@ priv fn const_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
 priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     let name = vm.to_name(v)?
     let text = vm.symbols.text(name)
-    if text.len() < 3 || !text.starts_with("@@") { fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as a class variable name", name, v) }
+    if !ruby.text.is_cvar_name(vm.symbols.name(name), vm.symbols.encoding(name)) { fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as a class variable name", name, v) }
     name
 }
 

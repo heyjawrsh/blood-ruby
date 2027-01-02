@@ -53,6 +53,13 @@ priv fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b }
 /// `Encoding#dummy?`: CRuby knows its name but not how to read it.
 pub fn Encoding.is_dummy(encoding: Encoding) -> bool { ENCODING_DUMMIES[encoding.index()] }
 
+/// What CRuby loads before the first use of an encoding: the one it is made from, or itself. `.None` for an
+/// encoding that is there from the start.
+pub fn Encoding.loads(encoding: Encoding) -> Option<Encoding> {
+    let i = ENCODING_AUTOLOADS[encoding.index()]
+    if i == 0xff { .None } else { .Some(Encoding.from_index(i.to_u64())) }
+}
+
 /// `Encoding#ascii_compatible?`: a byte below 0x80 is that ASCII character.
 @inline
 pub fn Encoding.is_ascii_compatible(encoding: Encoding) -> bool {
