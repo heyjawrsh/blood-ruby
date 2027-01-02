@@ -488,7 +488,11 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
                 return .Nil
             }
             let size: u64 = 1
-            if vm.heap.files[at].encoding is .Utf8 {
+            let encoding = vm.heap.files[at].encoding
+            if !(encoding is .Utf8 | .UsAscii | .Binary) {
+                while vm.input_ready(at) < encoding.max_length() && vm.fill_file(at)? {}
+                size = ruby.text.char_width(vm.heap.files[at].input, vm.heap.files[at].at, encoding)
+            } else if encoding is .Utf8 {
                 let c = vm.heap.files[at].input[vm.heap.files[at].at]
                 let want: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
                 while vm.input_ready(at) < want && vm.fill_file(at)? {}

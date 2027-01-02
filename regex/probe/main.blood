@@ -60,13 +60,13 @@ priv fn unhex(s: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn encoding(line: [u8], w: (u64, u64)) -> ruby.regex.Encoding {
+priv fn encoding(line: [u8], w: (u64, u64)) -> ruby.text.Encoding {
     if w.0 == w.1 || line[w.0] == 'u' { .Utf8 } else if line[w.0] == 'a' { .UsAscii } else { .Binary }
 }
 
 priv fn clusters(line: [u8], mut out: std.bytes.Bytes, mut splitter: ruby.regex.Graphemes) {
     let at: u64 = 0
-    let enc: ruby.regex.Encoding = encoding(line, word(line, mut at))
+    let enc: ruby.text.Encoding = encoding(line, word(line, mut at))
     let s: (u64, u64) = word(line, mut at)
     let text: Vec<u8> = unhex(line[s.0..s.1])
     let ends: Vec<u64> = splitter.ends(text, enc) catch {
@@ -90,8 +90,8 @@ priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes
     let p: (u64, u64) = word(line, mut at)
     let f: (u64, u64) = word(line, mut at)
     let s: (u64, u64) = word(line, mut at)
-    let from: ruby.regex.Encoding = .Utf8
-    let to: ruby.regex.Encoding = .Utf8
+    let from: ruby.text.Encoding = .Utf8
+    let to: ruby.text.Encoding = .Utf8
     let mode: u8 = 's'
     let place: u64 = 0
     if modes {
@@ -117,13 +117,13 @@ priv fn answer(line: [u8], messages: bool, modes: bool, mut out: std.bytes.Bytes
             out.push_byte('E')
             if messages {
                 out.push_byte(' ')
-                for b in e.message(pattern, options, .Utf8) { out.push_hex(b.to_u64(), 2, .Lower) }
+                for b in e.message(pattern, options, .Utf8, .Utf8) { out.push_hex(b.to_u64(), 2, .Lower) }
             }
             out.push_byte('\n')
             return
         },
     }
-    let range: ruby.regex.CodeRange = ruby.regex.Encoding.code_range(to, subject)
+    let range: ruby.regex.CodeRange = ruby.regex.code_range(to, subject)
     let found: bool = try {
         match mode {
             'm' => re.match_at(subject, to, range, place, mut sc)?,

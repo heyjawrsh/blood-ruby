@@ -195,13 +195,13 @@ priv fn set_target(mut t: Tree, q: u32, target: u32, group: bool) -> bool fails 
 }
 
 /// Refuse code points no Unicode text can hold.
-priv fn check_code(enc: Encoding, v: u32) fails { Fault } {
+priv fn check_code(enc: ruby.text.Encoding, v: u32) fails { Fault } {
     if enc is .Utf8 && (v > 0x10_ffff || (v >= 0xd800 && v <= 0xdfff)) { fail fault(.InvalidCodePointValue) }
 }
 
 /// Everything but groups. Leaves `tok` on the token after the item.
 priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
-    let enc: Encoding = s.t.enc
+    let enc: ruby.text.Encoding = s.t.enc
     let opt: u32 = s.opt
     let id: u32 = NIL
     match tok.kind {
@@ -216,7 +216,7 @@ priv fn parse_atom(mut s: Scan, mut tok: Tok) -> u32 fails { Fault } {
                 if tok.kind != .RawByte { fail fault(.TooShortMultiByteString) }
                 raw.push(tok.code.to_u8())
             }
-            if enc is .Utf8 && precise_len(enc, raw, 0, raw.len()) == 0 { fail fault(.InvalidCodePointValue) }
+            if is_wide(enc) && precise_len(enc, raw, 0, raw.len()) == 0 { fail fault(.InvalidCodePointValue) }
             id = str_node(mut s.t, raw, opt)?
         },
         .Linebreak => { id = linebreak(mut s.t, opt)? },
@@ -335,7 +335,7 @@ priv fn backref_node(mut t: Tree, tok: Tok, opt: u32) -> u32 fails { Fault } {
     } else {
         t.refs.push(tok.num)
     }
-    if (opt & OPT_ICASE) != 0 && t.enc is .Utf8 { state = state | ST_FOLD_VARLEN }
+    if (opt & OPT_ICASE) != 0 && is_wide(t.enc) { state = state | ST_FOLD_VARLEN }
     if tok.level is .Some(_) { state = state | ST_LEVEL }
     for k in off..t.refs.len() {
         // A reference from inside its own group.

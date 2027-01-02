@@ -260,17 +260,12 @@ pub fn IntegerFn.run(f: IntegerFn, mut vm: Vm, args: Args) -> Val needs { Host }
                 fail vm.raise(Cls.RANGE_ERROR, "$shown out of char range")
             }
             if args.count > 1 { fail vm.wrong_arguments(args.count, 0, 1) }
-            let encoding: ruby.text.Encoding = if args.count > 0 { vm.to_encoding(other)? } else if code < 128 { .UsAscii } else { .Binary }
-            let max: i64 = match encoding { .Utf8 => 0x10ffff, .UsAscii => 127, .Binary => 255 }
-            if (encoding is .Utf8 && code > max) || (args.count == 0 && code > 255) { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
-            if code > max || (encoding is .Utf8 && code >= 0xd800 && code <= 0xdfff) {
-                let hex: Vec<u8> = []
-                hex.push_hex(code.to_u64(), 0, .Upper)
-                let text = std.text.from_utf8_lossy(hex)
-                fail vm.raise(Cls.RANGE_ERROR, "invalid codepoint 0x$text in ${encoding_name(encoding)}")
+            let encoding: ruby.text.Encoding = if args.count > 0 { vm.to_encoding(other)? } else if code < 128 { .UsAscii } else if code < 256 { .Binary } else {
+                let .Some(internal) = vm.internal else { fail vm.raise(Cls.RANGE_ERROR, "$code out of char range") }
+                internal
             }
             let bytes: Vec<u8> = []
-            if encoding is .Utf8 { let _ = bytes.push_scalar(code.to_u32()) } else { bytes.push(code.to_u8()) }
+            vm.push_char(mut bytes, code.to_u32(), encoding)?
             vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
         },
         .Coerce => {

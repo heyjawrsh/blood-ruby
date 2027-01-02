@@ -15,13 +15,15 @@ pub fn string_to_f(bytes: [u8]) -> f64 {
 }
 
 /// `Kernel#Float(string)`: the whole text must be a number, spaces around it aside.
-pub fn string_to_float(bytes: [u8], encoding: Encoding) -> f64 fails { ruby.num.RubyError } {
+/// `shown` is the encoding of messages, see [[push_inspect]].
+pub fn string_to_float(bytes: [u8], encoding: Encoding, shown: Encoding) -> f64 fails { ruby.num.RubyError } {
+    check_ascii_compatible(encoding)?
     if bytes.find_byte(0, bytes.len(), 0) < bytes.len() {
         fail ruby.num.RubyError.new(.Argument, "string for Float contains null byte")
     }
     let .Some(value) = read_float(bytes, true) else {
         let message: Vec<u8> = std.bytes.of_str("invalid value for Float(): ")
-        push_inspect(mut message, bytes, encoding)
+        push_inspect(mut message, bytes, encoding, shown)
         fail ruby.num.RubyError { class: .Argument, message }
     }
     value

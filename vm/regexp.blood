@@ -23,7 +23,7 @@ pub struct Subject {
     pub val: Val
     /// Index in `heap.strings`.
     pub at: u32
-    pub encoding: ruby.regex.Encoding
+    pub encoding: ruby.text.Encoding
     pub range: ruby.regex.CodeRange
 }
 
@@ -38,19 +38,10 @@ pub enum Search {
     Here
 }
 
-pub fn pattern_encoding(e: ruby.text.Encoding) -> ruby.regex.Encoding {
-    match e { .Utf8 => .Utf8, .UsAscii => .UsAscii, .Binary => .Binary }
-}
-
-pub fn text_encoding(e: ruby.regex.Encoding) -> ruby.text.Encoding {
-    match e { .Utf8 => .Utf8, .UsAscii => .UsAscii, .Binary => .Binary }
-}
-
 /// Compiles a pattern. Raises `RegexpError` for one that Ruby refuses.
 pub fn Vm.compile_regexp(mut vm: Vm, source: [u8], options: ruby.regex.Options, encoding: ruby.text.Encoding) -> ruby.regex.Regex fails { Unwind } {
-    let written = pattern_encoding(encoding)
-    ruby.regex.Regex.compile(source, options, written) catch {
-        e => fail vm.raise_bytes(Cls.REGEXP_ERROR, e.message(source, options, written)),
+    ruby.regex.Regex.compile(source, options, encoding) catch {
+        e => fail vm.raise_bytes(Cls.REGEXP_ERROR, e.message(source, options, encoding, vm.shown)),
     }
 }
 
@@ -80,8 +71,8 @@ pub fn Vm.check_regexp(mut vm: Vm, v: Val) fails { Unwind } {
 /// A string, ready to be searched. `str` has to be a string.
 pub fn Vm.subject(vm: Vm, str: Val) -> Subject {
     let .String(at) = vm.heap.body(str) else { return Subject { val: str, at: 0, encoding: .Binary, range: .Broken } }
-    let encoding = pattern_encoding(vm.heap.strings[at].encoding)
-    Subject { val: str, at, encoding, range: encoding.code_range(vm.heap.strings[at].bytes) }
+    let encoding = vm.heap.strings[at].encoding
+    Subject { val: str, at, encoding, range: ruby.regex.code_range(encoding, vm.heap.strings[at].bytes) }
 }
 
 /// Searches from byte `from`, which has to be the start of a character or the end. After `true`,
@@ -105,22 +96,22 @@ pub fn Vm.search(mut vm: Vm, re: Val, subject: Subject, from: u64, how: Search) 
     result is .Ok(true)
 }
 
-priv fn Vm.match_error(mut vm: Vm, re: ruby.regex.Regex, e: ruby.regex.MatchError, encoding: ruby.regex.Encoding) -> Unwind {
-    let subject = text_encoding(encoding).label()
+priv fn Vm.match_error(mut vm: Vm, re: ruby.regex.Regex, e: ruby.regex.MatchError, encoding: ruby.text.Encoding) -> Unwind {
+    let subject = encoding.label()
     let problem = match e {
-        .BrokenSubject => return vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in $subject"),
+        .BrokenSubject => return vm.raise(Cls.ARGUMENT_ERROR, "invalid byte sequence in ${encoding.name()}"),
         .IncompatibleEncoding => {
-            let own = text_encoding(re.encoding).label()
+            let own = re.encoding.label()
             return vm.raise(Cls.COMPATIBILITY_ERROR, "incompatible encoding regexp match ($own regexp with $subject string)")
         },
         .OutOfSteps => return vm.raise(Cls.REGEXP_TIMEOUT_ERROR, "regexp match timeout"),
-        .BadPattern(why) => return vm.raise_bytes(Cls.REGEXP_ERROR, ruby.regex.CompileError { why, quoted: [] }.message(re.source, re.options, encoding)),
+        .BadPattern(why) => return vm.raise_bytes(Cls.REGEXP_ERROR, ruby.regex.CompileError { why, quoted: [] }.message(re.source, re.options, encoding, vm.shown)),
         .StackFull => "match-stack limit over",
         .SubjectTooLong => "too long string to match",
         .Internal => "undefined error code",
     }
     let text = std.bytes.of_str("$problem: /")
-    text.push_bytes(ruby.regex.Regex.escape_source(re.source, re.encoding))
+    text.push_bytes(ruby.regex.Regex.escape_source(re.source, re.encoding, .Some(vm.shown)))
     text.push('/')
     text.push_bytes(option_letters(re.options))
     vm.raise_bytes(Cls.REGEXP_ERROR, text)

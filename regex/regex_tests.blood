@@ -14,7 +14,7 @@ priv fn run_bytes(pat: [u8], options: Options, sub: [u8], budget: u64) -> str {
     let re: Regex = Regex.compile(pat, options, .Utf8) catch { e => return if e.why == .InternalBug { "bug" } else { "E" } }
     let sc: Scratch = Scratch.new()
     sc.budget = budget
-    let hit: bool = re.search(sub, .Utf8, Encoding.code_range(.Utf8, sub), 0, mut sc) catch {
+    let hit: bool = re.search(sub, .Utf8, code_range(.Utf8, sub), 0, mut sc) catch {
         MatchError.OutOfSteps | MatchError.StackFull => return "B",
         MatchError.Internal => return "bug",
         MatchError.BrokenSubject | MatchError.IncompatibleEncoding | MatchError.SubjectTooLong => return "X",
@@ -165,9 +165,9 @@ test "encodings" {
     let plain: Regex = Regex.compile(std.bytes.of_str("."), Options {}, .Utf8)?
     assert plain.encoding == .UsAscii && !plain.fixed
     let e: Vec<u8> = [0xc3, 0xa9]
-    assert plain.search(e, .Utf8, Encoding.code_range(.Utf8, e), 0, mut sc)?
+    assert plain.search(e, .Utf8, code_range(.Utf8, e), 0, mut sc)?
     assert sc.span(0) == .Some((0, 2))
-    assert plain.search(e, .Binary, Encoding.code_range(.Binary, e), 0, mut sc)?
+    assert plain.search(e, .Binary, code_range(.Binary, e), 0, mut sc)?
     assert sc.span(0) == .Some((0, 1))
     let fixed: Regex = Regex.compile(e, Options {}, .Utf8)?
     assert fixed.encoding == .Utf8 && fixed.fixed
@@ -183,7 +183,7 @@ test "messages" {
     let text: Vec<u8> = try {
         let _ = Regex.compile(src, Options { ignore_case: true }, .Utf8)?
         []
-    } catch { e => e.message(src, Options { ignore_case: true }, .Utf8) }
+    } catch { e => e.message(src, Options { ignore_case: true }, .Utf8, .Utf8) }
     assert text == std.bytes.of_str(r"undefined name <y> reference: /a\/(?<x>)\k<y>/i")
 }
 
@@ -260,7 +260,7 @@ test "broken bytes" {
 }
 
 /// Cluster ends as text, or the name of the failure.
-priv fn ends_of(mut g: Graphemes, text: [u8], enc: Encoding) -> str {
+priv fn ends_of(mut g: Graphemes, text: [u8], enc: ruby.text.Encoding) -> str {
     let ends: Vec<u64> = g.ends(text, enc) catch {
         MatchError.OutOfSteps => return "steps",
         MatchError.StackFull => return "stack",

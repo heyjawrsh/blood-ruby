@@ -1,35 +1,79 @@
-/// The encodings a Ruby string can carry here, and how bytes split into characters.
+/// How the bytes of a string split into characters, in every encoding of `Encoding`. The rules are
+/// CRuby's `enc/*.c`, read from the tables of `encodings.blood`. Bytes can be broken in any way, and
+/// nothing here reads past them.
 namespace ruby.text
 
-/// The encoding tag of a string. The bytes need not be valid in it.
+/// What the bytes at a place are: CRuby's `rb_enc_precise_mbclen`.
 @derive(Copy, Eq)
-pub enum Encoding {
-    Utf8
-    UsAscii
-    Binary
+pub enum CharLength {
+    /// A character of so many bytes.
+    Whole(u64)
+    /// The beginning of one. So many bytes are missing at least.
+    Missing(u64)
+    /// Nothing that a character begins with.
+    Invalid
 }
+
+@inline
+pub fn Encoding.index(encoding: Encoding) -> u64 { std.arena.Ordinal.index(encoding) }
+
+/// The encoding with this place in `Encoding.list`. `index` has to be below `Encoding.COUNT`.
+pub fn Encoding.from_index(index: u64) -> Encoding { std.arena.Ordinal.of(index) }
+
+@inline
+priv fn kind_of(encoding: Encoding) -> CharKind { ENCODING_KINDS[encoding.index()] }
+
+/// `Encoding#name`
+pub fn Encoding.name(encoding: Encoding) -> str { ENCODING_NAMES[encoding.index()] }
 
 /// The name in error messages, such as `BINARY (ASCII-8BIT)`.
 pub fn Encoding.label(encoding: Encoding) -> str {
-    match encoding {
-        .Utf8 => "UTF-8",
-        .UsAscii => "US-ASCII",
-        .Binary => "BINARY (ASCII-8BIT)",
-    }
+    if encoding is .Binary { "BINARY (ASCII-8BIT)" } else { encoding.name() }
 }
 
-/// The encoding a name stands for in Ruby, aliases included and in any case. `locale`, `external` and
-/// `filesystem` are UTF-8, as they are in a UTF-8 environment. `.None` for encodings not supported here.
+/// The encoding a name stands for, aliases included and in any case. The names that depend on the
+/// program, such as `locale`, are not among them.
 pub fn Encoding.named(name: [u8]) -> Option<Encoding> {
-    let lower: Vec<u8> = []
-    for b in name { lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
-    let text = std.bytes.to_str(lower) catch { std.Malformed { .. } => return .None }
-    match text {
-        "utf-8" | "cp65001" | "locale" | "external" | "filesystem" => .Some(.Utf8),
-        "us-ascii" | "ascii" | "ansi_x3.4-1968" | "646" => .Some(.UsAscii),
-        "ascii-8bit" | "binary" => .Some(.Binary),
-        _ => .None,
+    for (known, index) in ENCODING_NAME_LIST {
+        if same_ignoring_case(name, std.bytes.of_str(known)) { return .Some(Encoding.from_index(index.to_u64())) }
     }
+    .None
+}
+
+/// Whether two names are the same but for the case of ASCII letters.
+pub fn same_ignoring_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if ascii_lower(a[i]) != ascii_lower(b[i]) { return false } }
+    true
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// `Encoding#dummy?`: CRuby knows its name but not how to read it.
+pub fn Encoding.is_dummy(encoding: Encoding) -> bool { ENCODING_DUMMIES[encoding.index()] }
+
+/// `Encoding#ascii_compatible?`: a byte below 0x80 is that ASCII character.
+@inline
+pub fn Encoding.is_ascii_compatible(encoding: Encoding) -> bool {
+    encoding is .Utf8 | .UsAscii | .Binary || (encoding.min_length() == 1 && !encoding.is_dummy())
+}
+
+/// Length in bytes of the shortest character.
+pub fn Encoding.min_length(encoding: Encoding) -> u64 { (ENCODING_LENGTHS[encoding.index()] & 15).to_u64() }
+
+/// Length in bytes of the longest character.
+pub fn Encoding.max_length(encoding: Encoding) -> u64 { (ENCODING_LENGTHS[encoding.index()] >> 4).to_u64() }
+
+/// Whether its characters are numbered as in Unicode: CRuby's `rb_enc_unicode_p`.
+pub fn Encoding.is_unicode(encoding: Encoding) -> bool {
+    encoding is .Utf8 || kind_of(encoding) is .Utf8 | .Cesu8 | .Utf16be | .Utf16le | .Utf32be | .Utf32le
+}
+
+/// Whether every byte is a character of its own, valid or not.
+@inline
+pub fn Encoding.is_single_byte(encoding: Encoding) -> bool {
+    encoding is .Binary | .UsAscii || (!(encoding is .Utf8) && encoding.max_length() == 1)
 }
 
 /// Whether every byte is ASCII.
@@ -38,35 +82,314 @@ pub fn is_ascii(bytes: [u8]) -> bool {
     true
 }
 
+/// Whether the bytes are nothing but ASCII characters in `encoding`: `String#ascii_only?`.
+@inline
+pub fn is_ascii_text(bytes: [u8], encoding: Encoding) -> bool { encoding.is_ascii_compatible() && is_ascii(bytes) }
+
+/// What is at `at`. At the end that is a character with a byte missing.
+pub fn char_length(bytes: [u8], at: u64, encoding: Encoding) -> CharLength {
+    if at >= bytes.len() { return .Missing(1) }
+    kind_length(bytes, at, bytes.len(), kind_of(encoding))
+}
+
+/// The same with the text ending at `end`, which is after `at` and not past the bytes.
+priv fn kind_length(bytes: [u8], at: u64, end: u64, kind: CharKind) -> CharLength {
+    let first = bytes[at]
+    let size = end - at
+    match kind {
+        .Single => .Whole(1),
+        .UsAscii => if first < 0x80 { .Whole(1) } else { .Invalid },
+        .Utf8 => utf8_length(bytes, at, end),
+        .Utf16be => utf16_length(bytes, at, size, 0),
+        .Utf16le => if size < 2 { .Missing(1) } else { utf16_length(bytes, at, size, 1) },
+        .Utf32be | .Utf32le => {
+            if size < 4 { return .Missing(4 - size) }
+            let c = utf32_code(bytes, at, kind is .Utf32be)
+            if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { .Invalid } else { .Whole(4) }
+        },
+        _ => {
+            if first < 0x80 { return .Whole(1) }
+            let row = std.arena.Ordinal.index(kind)
+            let state: u64 = 0
+            let n: u64 = 0
+            let length: u64 = 0
+            loop {
+                let class = (MULTIBYTE_BYTES[row * 256 + bytes[at + n].to_u64()] & 15).to_u64()
+                if n == 0 { length = MULTIBYTE_LENGTHS[row * 16 + class].to_u64() }
+                let next = MULTIBYTE_NEXT[row * 128 + state * 16 + class]
+                n += 1
+                if next == 0xff { return .Whole(n) }
+                if next == 0x80 { return .Invalid }
+                state = next.to_u64()
+                if n == size { break }
+            }
+            .Missing(match kind {
+                .Gb18030 => if n == 1 { 1 } else { 4 - n },
+                .EucTw => if n == 1 { length - 1 } else { 4 - n },
+                .Cesu8 => if n == 1 { length - 1 } else if n > 2 || (first == 0xed && bytes[at + 1] >= 0xa0) { 6 - n } else { length - n },
+                _ => if length > n { length - n } else { 1 },
+            })
+        },
+    }
+}
+
+priv fn utf8_length(bytes: [u8], at: u64, end: u64) -> CharLength {
+    let first = bytes[at]
+    if first < 0x80 { return .Whole(1) }
+    if first < 0xc2 || first > 0xf4 { return .Invalid }
+    let length: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    for n in 1..length {
+        if at + n == end { return .Missing(length - n) }
+        let b = bytes[at + n]
+        let low: u8 = if n > 1 { 0x80 } else if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if n > 1 { 0xbf } else if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+        if b < low || b > high { return .Invalid }
+    }
+    .Whole(length)
+}
+
+/// `high` is where in a pair of bytes the one is that tells surrogates.
+priv fn utf16_length(bytes: [u8], at: u64, size: u64, high: u64) -> CharLength {
+    let first = bytes[at + high] & 0xfc
+    if first != 0xd8 && first != 0xdc { return if size < 2 { .Missing(1) } else { .Whole(2) } }
+    if first == 0xdc { return .Invalid }
+    if size <= 2 + high { return .Missing(4 - size) }
+    if bytes[at + 2 + high] & 0xfc != 0xdc { .Invalid } else if size < 4 { .Missing(1) } else { .Whole(4) }
+}
+
+priv fn utf32_code(bytes: [u8], at: u64, big: bool) -> u32 {
+    let a = bytes[at].to_u32()
+    let b = bytes[at + 1].to_u32()
+    let c = bytes[at + 2].to_u32()
+    let d = bytes[at + 3].to_u32()
+    if big { (a << 24) | (b << 16) | (c << 8) | d } else { (d << 24) | (c << 16) | (b << 8) | a }
+}
+
+/// How far to go for the next character: `rb_enc_mbclen`. What is not a character counts as the
+/// shortest one. `at` has to be before the end.
+pub fn char_width(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
+    match char_length(bytes, at, encoding) {
+        .Whole(n) => n,
+        _ => std.num.min(encoding.min_length(), bytes.len() - at),
+    }
+}
+
 /// The character at `at` and its length in bytes, or `.None` past the end and when the bytes there are
-/// not a character of `encoding`.
+/// not a character of `encoding`. Encodings of two bytes and more that are not Unicode number their
+/// characters by those bytes.
 pub fn char_at(bytes: [u8], at: u64, encoding: Encoding) -> Option<(u32, u64)> {
     if at >= bytes.len() { return .None }
     let first = bytes[at]
-    if first < 0x80 || encoding is .Binary { return .Some((first.to_u32(), 1)) }
-    if encoding is .UsAscii { return .None }
-    try {
-        let found = std.bytes.decode_utf8_at(bytes, at)?
-        let c: u32 = found.c
-        .Some((c, found.len))
-    } catch { std.Malformed { .. } => .None }
+    if encoding is .Binary { return .Some((first.to_u32(), 1)) }
+    if encoding is .Utf8 | .UsAscii && first < 0x80 { return .Some((first.to_u32(), 1)) }
+    let .Whole(n) = char_length(bytes, at, encoding) else { return .None }
+    .Some((char_code(bytes[at..at + n], encoding), n))
+}
+
+/// The code of a whole character.
+pub fn char_code(char: [u8], encoding: Encoding) -> u32 {
+    let n = char.len()
+    if n == 0 { return 0 }
+    let first = char[0].to_u32()
+    match kind_of(encoding) {
+        .Utf8 | .Cesu8 => match n {
+            2 => ((first & 31) << 6) | (char[1].to_u32() & 63),
+            3 => utf8_triple(char, 0),
+            4 => ((first & 7) << 18) | ((char[1].to_u32() & 63) << 12) | ((char[2].to_u32() & 63) << 6) | (char[3].to_u32() & 63),
+            6 => ((utf8_triple(char, 0) & 0x3ff) << 10) + (utf8_triple(char, 3) & 0x3ff) + 0x10000,
+            _ => first,
+        },
+        .Utf16be | .Utf16le => {
+            let big = encoding is .Utf16be
+            if n < 2 { return first }
+            let unit = if big { (first << 8) | char[1].to_u32() } else { (char[1].to_u32() << 8) | first }
+            if n < 4 { return unit }
+            let low = if big { (char[2].to_u32() << 8) | char[3].to_u32() } else { (char[3].to_u32() << 8) | char[2].to_u32() }
+            ((unit & 0x3ff) << 10) + (low & 0x3ff) + 0x10000
+        },
+        .Utf32be | .Utf32le => if n < 4 { first } else { utf32_code(char, 0, encoding is .Utf32be) },
+        _ => {
+            let code: u32 = 0
+            for b in char[0..std.num.min(n, 4)] { code = (code << 8) | b.to_u32() }
+            code
+        },
+    }
+}
+
+priv fn utf8_triple(char: [u8], at: u64) -> u32 {
+    ((char[at].to_u32() & 15) << 12) | ((char[at + 1].to_u32() & 63) << 6) | (char[at + 2].to_u32() & 63)
+}
+
+/// What can be said about a code before it is written: `rb_enc_codelen`.
+@derive(Copy, Eq)
+pub enum CodeLength {
+    Bytes(u64)
+    /// "invalid codepoint 0x80 in US-ASCII"
+    Invalid
+    /// "1114112 out of char range"
+    TooBig
+}
+
+pub fn code_length(code: u32, encoding: Encoding) -> CodeLength {
+    match kind_of(encoding) {
+        .Single | .UsAscii => if code > 0xff { .Invalid } else { .Bytes(1) },
+        .Utf8 | .Cesu8 => {
+            if code < 0x80 { return .Bytes(1) }
+            if code < 0x800 { return .Bytes(2) }
+            if code < 0x10000 { return .Bytes(3) }
+            if code <= 0x10ffff { return .Bytes(if kind_of(encoding) is .Utf8 { 4 } else { 6 }) }
+            if code >= 0xffff_fffe { .Bytes(1) } else { .TooBig }
+        },
+        .Utf16be | .Utf16le => .Bytes(if code > 0xffff { 4 } else { 2 }),
+        .Utf32be | .Utf32le => .Bytes(4),
+        .EucJp => if code < 0x80 { .Bytes(1) } else if code > 0xff_ffff { .TooBig } else if code & 0xff80_8080 == 0x80_8080 { .Bytes(3) } else if code & 0xffff_8080 == 0x8080 { .Bytes(2) } else { .Invalid },
+        .EmacsMule => if code < 0x80 { .Bytes(1) } else if code & 0x8080_8080 == 0x8080_8080 { .Bytes(4) } else if code & 0xff80_8080 == 0x80_8080 { .Bytes(3) } else if code & 0xffff_8080 == 0x8080 { .Bytes(2) } else { .Invalid },
+        .Sjis => {
+            if code > 0xffff { return .TooBig }
+            let info = MULTIBYTE_BYTES[256 + (code & 0xff).to_u64()]
+            if code < 0x100 { if info & 0x10 == 0 { .Bytes(1) } else { .Invalid } } else if info & 0x20 != 0 { .Bytes(2) } else { .Invalid }
+        },
+        .EucTw | .Gb18030 => .Bytes(if code > 0xff_ffff { 4 } else if code > 0xffff { 3 } else if code > 0xff { 2 } else { 1 }),
+        _ => if code > 0xffff { .TooBig } else if code > 0xff { .Bytes(2) } else { .Bytes(1) },
+    }
+}
+
+/// Adds the character with this code. Gives what is wrong with the code otherwise, and adds nothing.
+pub fn push_code(mut out: Vec<u8>, code: u32, encoding: Encoding) -> CodeLength {
+    if encoding is .Utf8 | .UsAscii | .Binary && code < 0x80 {
+        out.push(code.to_u8())
+        return .Bytes(1)
+    }
+    let length = code_length(code, encoding)
+    let .Bytes(n) = length else { return length }
+    let start = out.len()
+    push_raw_code(mut out, code, n, encoding)
+    if char_length(out, start, encoding) == .Whole(out.len() - start) && out.len() - start == n { return length }
+    out.truncate(start)
+    .Invalid
+}
+
+/// Writes the `n` bytes that `code_length` gave for a code, whether or not they are a character.
+pub fn push_raw_code(mut out: Vec<u8>, code: u32, n: u64, encoding: Encoding) {
+    let kind = kind_of(encoding)
+    if n == 1 {
+        out.push((code & 0xff).to_u8())
+        return
+    }
+    match kind {
+        .Utf8 => push_utf8(mut out, code, n),
+        .Cesu8 => {
+            if n < 6 { push_utf8(mut out, code, n) } else {
+                push_utf8(mut out, 0xd7c0 + (code >> 10), 3)
+                push_utf8(mut out, 0xdc00 + (code & 0x3ff), 3)
+            }
+        },
+        .Utf16be | .Utf16le => {
+            let units: [u32; 2] = if n == 4 { [0xd7c0 + (code >> 10), 0xdc00 + (code & 0x3ff)] } else { [code, 0] }
+            for i in 0..n / 2 {
+                let high = ((units[i] >> 8) & 0xff).to_u8()
+                let low = (units[i] & 0xff).to_u8()
+                out.push(if kind is .Utf16be { high } else { low })
+                out.push(if kind is .Utf16be { low } else { high })
+            }
+        },
+        _ => for i in 0..n {
+            let shift = (if kind is .Utf32le { i } else { n - 1 - i }) * 8
+            out.push(((code >> shift.to_u32()) & 0xff).to_u8())
+        },
+    }
+}
+
+priv fn push_utf8(mut out: Vec<u8>, code: u32, n: u64) {
+    let lead: u32 = if n == 2 { 0xc0 } else if n == 3 { 0xe0 } else { 0xf0 }
+    let shift: u32 = (n.to_u32() - 1) * 6
+    out.push((lead | ((code >> shift) & 0x1f)).to_u8())
+    while shift > 0 {
+        shift -= 6
+        out.push((0x80 | ((code >> shift) & 0x3f)).to_u8())
+    }
+}
+
+/// Where the character begins that byte `at` belongs to, looking back no further than `start`:
+/// Onigmo's `left_adjust_char_head`. In broken bytes it is a guess, the same as CRuby's.
+pub fn char_head(bytes: [u8], start: u64, at: u64, encoding: Encoding) -> u64 {
+    let end = bytes.len()
+    if at <= start { return at }
+    let kind = kind_of(encoding)
+    if kind is .Single | .UsAscii { return at }
+    if kind is .Utf32be | .Utf32le { return at - (at - start) % 4 }
+    if kind is .Utf16le {
+        let p = at - (at - start) % 2
+        return if p + 1 < end && bytes[p + 1] & 0xfc == 0xdc && p > start + 1 { p - 2 } else { p }
+    }
+    if at >= end { return at }
+    let p = at
+    match kind {
+        .Utf8 => {
+            while bytes[p] & 0xc0 == 0x80 && p > start { p -= 1 }
+            p
+        },
+        .Utf16be => {
+            p -= (at - start) % 2
+            if bytes[p] & 0xfc == 0xdc && p > start + 1 { p - 2 } else { p }
+        },
+        .Cesu8 => {
+            while bytes[p] & 0xc0 == 0x80 && p > start { p -= 1 }
+            if p > start && end - p >= 3 && utf8_triple(bytes, p) >> 10 == 0x37 {
+                let q = p - 1
+                while bytes[q] & 0xc0 == 0x80 && q > start { q -= 1 }
+                if p - q == 3 && utf8_triple(bytes, q) >> 10 == 0x36 { return q }
+            }
+            p
+        },
+        .Gb18030 => {
+            let row = std.arena.Ordinal.index(kind) * 256
+            let state: u64 = 0
+            let step: u8 = loop {
+                let next = GB18030_BACK[state * 4 + (MULTIBYTE_BYTES[row + bytes[p].to_u64()] >> 6).to_u64()]
+                if next >= 0x40 { break next }
+                state = next.to_u64()
+                if p == start { break GB18030_BACK_ENDS[state] }
+                p -= 1
+            }
+            at - std.num.min((step - 0x40).to_u64(), at)
+        },
+        _ => {
+            let row = std.arena.Ordinal.index(kind) * 256
+            if kind is .EucJp | .EucKr | .EucTw | .EmacsMule {
+                while MULTIBYTE_BYTES[row + bytes[p].to_u64()] & 0x20 == 0 && p > start { p -= 1 }
+                if kind is .EmacsMule { return p }
+            } else if MULTIBYTE_BYTES[row + bytes[p].to_u64()] & 0x20 != 0 {
+                while p > start {
+                    p -= 1
+                    if MULTIBYTE_BYTES[row + bytes[p].to_u64()] & 0x10 == 0 {
+                        p += 1
+                        break
+                    }
+                }
+            }
+            let n: u64 = match kind_length(bytes, p, end, kind) { .Whole(n) => n, .Missing(_) => end - p, .Invalid => 1 }
+            if p + n > at { return p }
+            p += n
+            p + ((at - p) & ~1u64)
+        },
+    }
 }
 
 /// Where the character at `at` ends. A byte that is not part of a character counts as one.
 pub fn char_end(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
-    match char_at(bytes, at, encoding) {
-        .Some((_, len)) => at + len,
-        .None => at + 1,
-    }
+    if at >= bytes.len() { at + 1 } else { at + char_width(bytes, at, encoding) }
 }
 
 /// `String#length` for possibly broken bytes.
 pub fn char_count(bytes: [u8], encoding: Encoding) -> u64 {
-    if !(encoding is .Utf8) { return bytes.len() }
+    if encoding.is_single_byte() { return bytes.len() }
+    let min = encoding.min_length()
+    if min == encoding.max_length() { return (bytes.len() + min - 1) / min }
     let count: u64 = 0
     let at: u64 = 0
     while at < bytes.len() {
-        at = char_end(bytes, at, encoding)
+        at += char_width(bytes, at, encoding)
         count += 1
     }
     count
@@ -78,20 +401,60 @@ pub fn is_valid(bytes: [u8], encoding: Encoding) -> bool {
         .Utf8 => bytes.is_valid_utf8(),
         .UsAscii => is_ascii(bytes),
         .Binary => true,
+        _ => {
+            let kind = kind_of(encoding)
+            if kind is .Single { return true }
+            if kind is .Utf8 { return bytes.is_valid_utf8() }
+            let at: u64 = 0
+            while at < bytes.len() {
+                let .Whole(n) = kind_length(bytes, at, bytes.len(), kind) else { return false }
+                at += n
+            }
+            true
+        },
     }
 }
 
-/// The encoding of `a` joined with `b`, as `rb_enc_check` picks it.
-/// Fails with `Encoding::CompatibilityError` when they cannot be joined.
+/// The encoding of `a` joined with `b`, as `rb_enc_check` picks it, or `.None` when they do not go
+/// together.
+pub fn compatible_encoding(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encoding) -> Option<Encoding> {
+    if a_encoding == b_encoding || b.len() == 0 { return .Some(a_encoding) }
+    if a.len() == 0 { return .Some(if a_encoding.is_ascii_compatible() && is_ascii_text(b, b_encoding) { a_encoding } else { b_encoding }) }
+    if !a_encoding.is_ascii_compatible() || !b_encoding.is_ascii_compatible() { return .None }
+    if is_ascii(b) { return .Some(a_encoding) }
+    if is_ascii(a) { .Some(b_encoding) } else { .None }
+}
+
+/// The same, failing with `Encoding::CompatibilityError` when they cannot be joined.
 pub fn join_encoding(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: Encoding) -> Encoding
     fails { ruby.num.RubyError }
 {
-    if a_encoding == b_encoding || b.len() == 0 { return a_encoding }
-    if a.len() == 0 { return if is_ascii(b) { a_encoding } else { b_encoding } }
-    if is_ascii(b) { return a_encoding }
-    if is_ascii(a) { return b_encoding }
+    if compatible_encoding(a, a_encoding, b, b_encoding) is .Some(encoding) { return encoding }
     fail ruby.num.RubyError.new(
         .Compatibility,
         "incompatible character encodings: ${a_encoding.label()} and ${b_encoding.label()}",
     )
+}
+
+/// Fails with `Encoding::CompatibilityError` where CRuby reads text byte by byte: `rb_must_asciicompat`.
+pub fn check_ascii_compatible(encoding: Encoding) fails { ruby.num.RubyError } {
+    if encoding.is_ascii_compatible() { return }
+    fail ruby.num.RubyError.new(.Compatibility, "ASCII incompatible encoding: ${encoding.name()}")
+}
+
+/// How many bytes at `at`, where no character is, go together as one broken piece: `String#scrub` gives
+/// one replacement for them.
+pub fn broken_length(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
+    let left = bytes.len() - at
+    if char_length(bytes, at, encoding) is .Missing(_) { return left }
+    let min = encoding.min_length()
+    let n = std.num.min(encoding.max_length(), left)
+    if n <= min * 2 { return std.num.min(min, left) }
+    // As many as could still begin a character.
+    n -= min
+    while n > min {
+        if char_length(bytes[..at + n], at, encoding) is .Missing(_) { break }
+        n -= min
+    }
+    n
 }

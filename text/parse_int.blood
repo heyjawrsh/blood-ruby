@@ -32,10 +32,12 @@ pub fn string_oct(bytes: [u8]) -> ruby.num.Int {
 
 /// `Kernel#Integer(string, base)`: the whole text must be a number, spaces around it aside. Base `0`
 /// (the default in Ruby) follows the prefix; a negative base is the radix to use without one.
-pub fn string_to_integer(bytes: [u8], encoding: Encoding, base: i32) -> ruby.num.Int fails { ruby.num.RubyError } {
+/// `shown` is the encoding of messages, see [[push_inspect]].
+pub fn string_to_integer(bytes: [u8], encoding: Encoding, shown: Encoding, base: i32) -> ruby.num.Int fails { ruby.num.RubyError } {
+    check_ascii_compatible(encoding)?
     let .Some(value) = scan_int(bytes, base, true)? else {
         let message: Vec<u8> = std.bytes.of_str("invalid value for Integer(): ")
-        push_inspect(mut message, bytes, encoding)
+        push_inspect(mut message, bytes, encoding, shown)
         fail ruby.num.RubyError { class: .Argument, message }
     }
     value

@@ -1,16 +1,8 @@
-/// Character access for the three encodings the engine reads: UTF-8, US-ASCII and binary.
-/// Every function takes the text and an exclusive `end`, and never reads past it. A position
+/// Character access for the encodings the engine reads: UTF-8, US-ASCII, binary and, more slowly, the
+/// others whose ASCII characters are single bytes. Text in another form of Unicode is turned into UTF-8
+/// before, see `Regex.search`. Every function takes the text and an exclusive `end`, and never reads past it. A position
 /// at or past `end` reads as a NUL, which is what CRuby's string terminator gives Onigmo.
 namespace ruby.regex
-
-/// The encoding of a pattern or a subject.
-@derive(Copy, Eq)
-pub enum Encoding {
-    Utf8
-    UsAscii
-    /// `ASCII-8BIT`: every byte is one character.
-    Binary
-}
 
 /// What a byte string holds, seen through its encoding. Ruby calls this the code range.
 @derive(Copy, Eq)
@@ -25,14 +17,23 @@ pub enum CodeRange {
 
 /// Read the code range of `text`. The caller should keep the answer with the string, because
 /// this walks every byte.
-pub fn Encoding.code_range(enc: Encoding, text: [u8]) -> CodeRange {
-    if std.bytes.is_ascii(text) { return .Ascii }
-    match enc {
-        .Utf8 => if std.bytes.is_valid_utf8(text) { .Valid } else { .Broken },
-        .UsAscii => .Broken,
-        .Binary => .Valid,
-    }
+pub fn code_range(enc: ruby.text.Encoding, text: [u8]) -> CodeRange {
+    if std.bytes.is_ascii(text) && enc.is_ascii_compatible() { return .Ascii }
+    if ruby.text.is_valid(text, enc) { .Valid } else { .Broken }
 }
+
+/// The encoding that the engine works in for text in `enc`: the one whose characters are the same, and
+/// UTF-8 for all forms of Unicode.
+priv fn engine_encoding(enc: ruby.text.Encoding) -> ruby.text.Encoding {
+    if enc is .Utf8 | .UsAscii | .Binary { enc } else if enc.is_unicode() { .Utf8 } else { enc.base() }
+}
+
+/// Whether the engine needs the text as UTF-8 although it is not.
+priv fn is_translated(enc: ruby.text.Encoding) -> bool { enc.is_unicode() && !(enc.base() is .Utf8) }
+
+/// Whether an encoding of the engine has characters of more than one byte.
+@inline
+priv fn is_wide(enc: ruby.text.Encoding) -> bool { enc is .Utf8 || !enc.is_single_byte() }
 
 /// Onigmo's `ONIG_LAST_CODE_POINT`.
 priv const LAST_CODE: u32 = 0xffff_ffff
@@ -44,13 +45,18 @@ priv fn byte_at(t: [u8], p: u64, end: u64) -> u8 {
 
 /// Precise length of the character at `p`: positive when whole, 0 when invalid, and `-k` when
 /// `k` more bytes would be needed.
-priv fn precise_len(enc: Encoding, t: [u8], p: u64, end: u64) -> i32 {
+priv fn precise_len(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> i32 {
     let b0: u8 = byte_at(t, p, end)
-    if b0 < 0x80 { return 1 }
+    if b0 < 0x80 && (enc is .Utf8 | .UsAscii | .Binary || enc.is_ascii_compatible()) { return 1 }
     match enc {
         .Binary => return 1,
         .UsAscii => return 0,
         .Utf8 => (),
+        _ => return match ruby.text.char_length(t[..std.num.min(end, t.len())], p, enc) {
+            .Whole(n) => n.to_i32(),
+            .Missing(n) => 0 - n.to_i32(),
+            .Invalid => 0,
+        },
     }
     if b0 < 0xc2 || b0 > 0xf4 { return 0 }
     let need: i32 = if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
@@ -70,15 +76,15 @@ priv fn precise_len(enc: Encoding, t: [u8], p: u64, end: u64) -> i32 {
 
 /// Onigmo's `enclen`: the length to step over, clamped to `end`.
 @inline
-priv fn char_len(enc: Encoding, t: [u8], p: u64, end: u64) -> u64 {
+priv fn char_len(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> u64 {
     if p < end && t[p] < 0x80 { return 1 }
-    if !(enc is .Utf8) { return 1 }
-    char_len_wide(t, p, end)
+    if !is_wide(enc) { return 1 }
+    char_len_wide(enc, t, p, end)
 }
 
-priv fn char_len_wide(t: [u8], p: u64, end: u64) -> u64 {
+priv fn char_len_wide(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> u64 {
     if p >= end { return 0 }
-    let n: i32 = precise_len(.Utf8, t, p, end)
+    let n: i32 = precise_len(enc, t, p, end)
     if n == 0 { return 1 }
     if n < 0 { return end - p }
     n.to_u64()
@@ -87,11 +93,11 @@ priv fn char_len_wide(t: [u8], p: u64, end: u64) -> u64 {
 /// Onigmo's `onigenc_mbclen_approximate`: like `char_len`, but a cut character keeps the length
 /// it should have had, so a bounds check fails on it.
 @inline
-priv fn char_len_approx(enc: Encoding, t: [u8], p: u64, end: u64) -> u64 {
+priv fn char_len_approx(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> u64 {
     if p < end && t[p] < 0x80 { return 1 }
-    if !(enc is .Utf8) { return if p < end { 1 } else { 0 } }
+    if !is_wide(enc) { return if p < end { 1 } else { 0 } }
     if p >= end { return 1 }
-    let n: i32 = precise_len(.Utf8, t, p, end)
+    let n: i32 = precise_len(enc, t, p, end)
     if n == 0 { return 1 }
     if n < 0 { return end - p + (0 - n).to_u64() }
     n.to_u64()
@@ -99,9 +105,10 @@ priv fn char_len_approx(enc: Encoding, t: [u8], p: u64, end: u64) -> u64 {
 
 /// The code point at `p`, or the raw byte when the character is not whole.
 @inline
-priv fn code_at(enc: Encoding, t: [u8], p: u64, end: u64) -> u32 {
+priv fn code_at(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> u32 {
     let b0: u8 = byte_at(t, p, end)
-    if b0 < 0x80 || !(enc is .Utf8) { return b0.to_u32() }
+    if b0 < 0x80 || !is_wide(enc) { return b0.to_u32() }
+    if !(enc is .Utf8) { return if ruby.text.char_at(t[..std.num.min(end, t.len())], p, enc) is .Some((c, _)) { c } else { b0.to_u32() } }
     let n: i32 = precise_len(.Utf8, t, p, end)
     if n < 2 { return b0.to_u32() }
     let c: u32 = b0.to_u32()
@@ -114,8 +121,9 @@ priv fn code_at(enc: Encoding, t: [u8], p: u64, end: u64) -> u32 {
 
 /// Step back to the head of the character that covers `p`.
 @inline
-priv fn char_head(enc: Encoding, t: [u8], start: u64, p: u64, end: u64) -> u64 {
-    if !(enc is .Utf8) || p >= end || p <= start { return p }
+priv fn char_head(enc: ruby.text.Encoding, t: [u8], start: u64, p: u64, end: u64) -> u64 {
+    if !(enc is .Utf8) { return if is_wide(enc) { ruby.text.char_head(t[..std.num.min(end, t.len())], start, p, enc) } else { p } }
+    if p >= end || p <= start { return p }
     let q: u64 = p
     while q > start && (t[q] & 0xc0) == 0x80 { q -= 1 }
     q
@@ -123,14 +131,14 @@ priv fn char_head(enc: Encoding, t: [u8], start: u64, p: u64, end: u64) -> u64 {
 
 /// Head of the character before `p`, or `.None` at `start`.
 @inline
-priv fn prev_head(enc: Encoding, t: [u8], start: u64, p: u64, end: u64) -> Option<u64> {
+priv fn prev_head(enc: ruby.text.Encoding, t: [u8], start: u64, p: u64, end: u64) -> Option<u64> {
     if p <= start { return .None }
     .Some(char_head(enc, t, start, p - 1, end))
 }
 
 /// Step `n` characters back from `p`, or `.None` when the text starts first.
-priv fn step_back(enc: Encoding, t: [u8], p: u64, end: u64, n: u64) -> Option<u64> {
-    if !(enc is .Utf8) { return if p >= n { .Some(p - n) } else { .None } }
+priv fn step_back(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64, n: u64) -> Option<u64> {
+    if !is_wide(enc) { return if p >= n { .Some(p - n) } else { .None } }
     let q: u64 = p
     for _ in 0..n {
         let .Some(h) = prev_head(enc, t, 0, q, end) else { return .None }
@@ -140,7 +148,7 @@ priv fn step_back(enc: Encoding, t: [u8], p: u64, end: u64, n: u64) -> Option<u6
 }
 
 /// How many characters `t[from..to]` holds, stepping as Onigmo does.
-priv fn char_count(enc: Encoding, t: [u8], from: u64, to: u64) -> u64 {
+priv fn char_count(enc: ruby.text.Encoding, t: [u8], from: u64, to: u64) -> u64 {
     let n: u64 = 0
     let p: u64 = from
     while p < to {
@@ -152,9 +160,9 @@ priv fn char_count(enc: Encoding, t: [u8], from: u64, to: u64) -> u64 {
 
 /// Encoded length of `code`, or 0 when the encoding cannot hold it.
 @inline
-priv fn code_len(enc: Encoding, code: u32) -> u64 {
+priv fn code_len(enc: ruby.text.Encoding, code: u32) -> u64 {
     if code < 0x80 { return 1 }
-    if !(enc is .Utf8) { return if code <= 0xff { 1 } else { 0 } }
+    if !(enc is .Utf8) { return if ruby.text.code_length(code, enc) is .Bytes(n) { n } else { 0 } }
     if code < 0x800 { return 2 }
     if code < 0x1_0000 { return 3 }
     if code <= 0x10_ffff { return 4 }
@@ -162,9 +170,13 @@ priv fn code_len(enc: Encoding, code: u32) -> u64 {
 }
 
 /// Append `code` in `enc`. The caller has checked `code_len`.
-priv fn push_code(enc: Encoding, mut out: Vec<u8>, code: u32) {
-    if code < 0x80 || !(enc is .Utf8) {
+priv fn push_code(enc: ruby.text.Encoding, mut out: Vec<u8>, code: u32) {
+    if code < 0x80 {
         out.push(code.to_u8())
+        return
+    }
+    if !(enc is .Utf8) {
+        ruby.text.push_raw_code(mut out, code, code_len(enc, code), enc)
         return
     }
     if code < 0x800 {

@@ -1,28 +1,24 @@
 /// Text between the interpreter and `ruby.text`, which knows how Ruby writes and reads it.
 namespace ruby.vm
 
-/// `String#inspect`
-pub fn inspect_string(s: RString) -> Vec<u8> { ruby.text.inspect(s.bytes, s.encoding) }
+/// `String#inspect`, as text in `vm.shown`.
+pub fn Vm.inspect_string(vm: Vm, s: RString) -> Vec<u8> { ruby.text.inspect(s.bytes, s.encoding, vm.shown) }
 
-/// The encoding of a symbol. Its name is all that is kept, so this goes by the bytes.
-pub fn symbol_encoding(name: [u8]) -> ruby.text.Encoding {
-    if ruby.text.is_ascii(name) { .UsAscii } else if std.bytes.is_valid_utf8(name) { .Utf8 } else { .Binary }
-}
-
-/// `Symbol#inspect`
-pub fn inspect_symbol(name: [u8]) -> Vec<u8> { ruby.text.symbol_inspect(name, symbol_encoding(name)) }
+/// `Symbol#inspect`, the same.
+pub fn Vm.inspect_symbol(vm: Vm, id: u32) -> Vec<u8> { ruby.text.symbol_inspect(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown) }
 
 /// A symbol key as `Hash#inspect` writes it: `name: `, in quotes unless it can be written so.
-pub fn inspect_key(name: [u8]) -> Vec<u8> {
-    let encoding = symbol_encoding(name)
-    let simple = !name.is_empty() && ruby.text.is_plain_symbol(name, encoding) && !(name[0] == '@' || name[0] == '$' || name[0] == '!')
+pub fn Vm.inspect_key(vm: Vm, id: u32) -> Vec<u8> { inspect_key(vm.symbols.name(id), vm.symbols.encoding(id), vm.shown) }
+
+priv fn inspect_key(name: [u8], encoding: ruby.text.Encoding, shown: ruby.text.Encoding) -> Vec<u8> {
+    let simple = !name.is_empty() && ruby.text.is_plain_symbol(name, encoding, shown) && !(name[0] == '@' || name[0] == '$' || name[0] == '!')
     if simple {
         simple = match name[name.len() - 1] {
             '+' | '-' | '*' | '/' | '`' | '%' | '^' | '&' | '|' | ']' | '<' | '=' | '>' | '~' | '@' => false,
             _ => true,
         }
     }
-    let out: Vec<u8> = if simple { name.to_vec() } else { ruby.text.inspect(name, encoding) }
+    let out: Vec<u8> = if simple { name.to_vec() } else { ruby.text.inspect(name, encoding, shown) }
     out.push_str(": ")
     out
 }
@@ -38,7 +34,7 @@ pub fn utf8_len(bytes: [u8], at: u64) -> u64 {
 /// `format(format, *args)`. The library reads the format string and says what it needs next.
 pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(format) else { return .Nil }
-    let f = ruby.text.Format.new(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, args.len())
+    let f = ruby.text.Format.new(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown, args.len())
     let named: Val = .Nil
     loop {
         let step = f.next() catch { e => fail vm.ruby_error(e) }
@@ -48,7 +44,7 @@ pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fai
                 let table = if args.len() == 1 && !(args[0] is .Nil) { vm.hash_or_undef(args[0])? } else { Val.Undef }
                 if table is .Undef { fail vm.ruby_error(ruby.text.Format.hash_required()) }
                 let name = f.lookup_name() catch { e => fail vm.ruby_error(e) }
-                let key: Val = .Sym(vm.symbols.intern(name))
+                let key: Val = .Sym(vm.symbols.intern_in(name, vm.heap.strings[s].encoding))
                 named = vm.hash_get(table, key)?
                 if named is .Undef {
                     named = vm.call(table, vm.symbols.intern("default"), [key])?
@@ -87,7 +83,7 @@ priv fn Vm.format_value(mut vm: Vm, mut f: ruby.text.Format, v: Val, want: ruby.
             try f.put_count(n.to_i32())
         },
         .Str | .Inspect => {
-            let s = if want is .Str { vm.to_s(v)? } else { vm.new_bytes(vm.inspect(v)?) }
+            let s = if want is .Str { vm.to_s(v)? } else { vm.new_inspected(vm.inspect(v)?) }
             let .String(at) = vm.heap.body(s) else { return }
             try f.put_str(vm.heap.strings[at].bytes, vm.heap.strings[at].encoding)
         },

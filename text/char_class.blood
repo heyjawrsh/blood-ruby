@@ -15,9 +15,10 @@ pub enum CharClass {
     Print
 }
 
-/// Whether `c` belongs to `class` in `encoding`. Only UTF-8 has members above ASCII.
+/// Whether the character with code `c` belongs to `class` in `encoding`. Above ASCII that is known for
+/// Unicode and for the single-byte encodings. All others only tell what can be printed.
 pub fn is_class(c: u32, class: CharClass, encoding: Encoding) -> bool {
-    if c >= 0x80 && !(encoding is .Utf8) { return false }
+    if !encoding.is_unicode() { return has_type(c, class, encoding) }
     match class {
         .Alnum => in_ranges(ALPHA_RANGES, c) || in_ranges(DIGIT_RANGES, c),
         .Alpha => in_ranges(ALPHA_RANGES, c),
@@ -26,6 +27,31 @@ pub fn is_class(c: u32, class: CharClass, encoding: Encoding) -> bool {
         .Lower => in_ranges(LOWER_RANGES, c),
         .Space => in_ranges(SPACE_RANGES, c),
         .Print => in_ranges(PRINT_RANGES, c),
+    }
+}
+
+/// The bit of a class in Onigmo's tables: `ONIGENC_CTYPE_PRINT` and the like.
+priv fn CharClass.bit(class: CharClass) -> u32 {
+    match class { .Alpha => 1, .Digit => 4, .Lower => 6, .Print => 7, .Space => 9, .Upper => 10, .Alnum => 13 }
+}
+
+priv fn has_type(c: u32, class: CharClass, encoding: Encoding) -> bool {
+    let types = code_types(c, encoding)
+    (types >> class.bit()) & 1 != 0
+}
+
+/// Onigmo's character types of a code in an encoding that is not Unicode, one bit for each type: the
+/// numbers of `ONIGENC_CTYPE_ALPHA` and the like.
+pub fn code_types(c: u32, encoding: Encoding) -> u32 {
+    let row = ENCODING_ROWS[encoding.index()]
+    if row != 0xff { return if c < 0x100 { SINGLE_TYPES[row.to_u64() * 256 + c.to_u64()].to_u32() } else { 0 } }
+    if c < 0x80 { return ASCII_TYPES[c.to_u64()].to_u32() }
+    // Words, and what shows and prints.
+    let wide: u32 = (1 << 12) | (1 << 5) | (1 << 7)
+    match kind_of(encoding) {
+        .Single | .UsAscii => 0,
+        .Sjis => wide,
+        _ => if code_length(c, encoding) is .Bytes(n) && n > 1 { wide } else { 0 },
     }
 }
 
@@ -40,6 +66,3 @@ priv fn in_ranges(pairs: [u32], c: u32) -> bool {
     }
     low > 0 && c <= pairs[low * 2 - 1]
 }
-
-/// Whether CRuby prints the code point as it is. Unlike in `inspect`, U+0085 counts as printable.
-priv fn is_printable(c: u32) -> bool { is_class(c, .Print, .Utf8) }

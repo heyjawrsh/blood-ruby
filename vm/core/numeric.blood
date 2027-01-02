@@ -330,7 +330,7 @@ pub fn NumericFn.run(f: NumericFn, mut vm: Vm, args: Args) -> Val needs { Host }
 priv fn numeric_float(mut vm: Vm, value: Val) -> Val needs { Host } fails { Unwind } {
     if vm.is_real(value) { return .Flo(vm.real_to_float(value)) }
     if vm.heap.body(value) is .String(s) {
-        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
+        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown) catch { e => fail vm.ruby_error(e) })
     }
     if vm.check_call(value, Id.TO_F)? is .Some(result) {
         if result is .Flo(_) { return result }

@@ -56,7 +56,7 @@ priv fn closes_later(s: Scan) -> bool {
     false
 }
 
-priv fn put_value(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
+priv fn put_value(enc: ruby.text.Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
     match lv.kind {
         .Byte => {
             set_bit(mut lv.now.bits, lv.value)
@@ -71,7 +71,7 @@ priv fn put_value(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Fault 
 }
 
 /// A class such as `\d` or `[:alpha:]` was just added.
-priv fn after_class(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
+priv fn after_class(enc: ruby.text.Encoding, mut lv: ClassLevel, icase: bool) fails { Fault } {
     if lv.state == .Range { fail fault(.CharClassValueAtEndOfRange) }
     if lv.state == .Value { put_value(enc, mut lv, icase)? }
     lv.state = .Value
@@ -79,7 +79,7 @@ priv fn after_class(enc: Encoding, mut lv: ClassLevel, icase: bool) fails { Faul
 }
 
 /// A single character was read: finish the pending value or range and hold this one.
-priv fn after_value(enc: Encoding, mut lv: ClassLevel, v: u32, kind: ValueKind, icase: bool) fails { Fault } {
+priv fn after_value(enc: ruby.text.Encoding, mut lv: ClassLevel, v: u32, kind: ValueKind, icase: bool) fails { Fault } {
     match lv.state {
         .Value => put_value(enc, mut lv, icase)?,
         .Range => {
@@ -102,14 +102,14 @@ priv fn after_value(enc: Encoding, mut lv: ClassLevel, v: u32, kind: ValueKind, 
 }
 
 /// Hold the literal `v`, after checking that the encoding has it.
-priv fn after_code(enc: Encoding, mut lv: ClassLevel, v: u32, icase: bool) fails { Fault } {
+priv fn after_code(enc: ruby.text.Encoding, mut lv: ClassLevel, v: u32, icase: bool) fails { Fault } {
     let n: u64 = code_len(enc, v)
-    if n == 0 { fail fault(bad_code(enc)) }
+    if n == 0 { fail fault(bad_code(enc, v)) }
     after_value(enc, mut lv, v, if n == 1 { .Byte } else { .Code }, icase)?
 }
 
 /// `left AND now`, with `left` standing for everything before the `&&`.
-priv fn close_and(enc: Encoding, mut now: Class, mut left: Option<Class>) fails { Fault } {
+priv fn close_and(enc: ruby.text.Encoding, mut now: Class, mut left: Option<Class>) fails { Fault } {
     let old: Option<Class> = std.mem.replace(mut left, .None)
     if move old is .Some(l) {
         let c: Class = move l
@@ -120,7 +120,7 @@ priv fn close_and(enc: Encoding, mut now: Class, mut left: Option<Class>) fails 
 
 /// Parse from just past `[` to its `]`.
 priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
-    let enc: Encoding = s.t.enc
+    let enc: ruby.text.Encoding = s.t.enc
     let icase: bool = (s.opt & OPT_ICASE) != 0
     let ascii: bool = (s.opt & OPT_ASCII_RANGE) != 0
     let tok: Tok = Tok {}
@@ -137,7 +137,7 @@ priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
                 let first: Tok = tok
                 let raw: Vec<u8> = [first.code.to_u8()]
                 let len: u64 = 1
-                if enc is .Utf8 {
+                if is_wide(enc) {
                     // Escapes in the same notation join into one character.
                     let from: u64 = s.at
                     while raw.len() < 4 && !fetched {
@@ -237,7 +237,7 @@ priv fn parse_class(mut s: Scan) -> ClassPair fails { Fault } {
 
 /// Read `[:name:]` from just past `[:`. Answers false when it is no POSIX bracket after all.
 priv fn posix_bracket(mut s: Scan, mut lv: ClassLevel, icase: bool) -> bool fails { Fault } {
-    let enc: Encoding = s.t.enc
+    let enc: ruby.text.Encoding = s.t.enc
     let end: u64 = s.pat.len()
     let negate: bool = peek(s) == '^'
     if negate { s.at += 1 }
@@ -290,13 +290,18 @@ priv fn scan_property(mut s: Scan) -> u32 fails { Fault } {
 
 /// Add the case variants of a class (Onigmo's `cclass_case_fold`). Characters that fold to more
 /// than one come back as folded strings for the caller to add as alternatives.
-priv fn fold_class(enc: Encoding, mut c: Class, asc: Option<view Class>) -> Vec<Vec<u8>> fails { Fault } {
+priv fn fold_class(enc: ruby.text.Encoding, mut c: Class, asc: Option<view Class>) -> Vec<Vec<u8>> fails { Fault } {
     let out: Vec<Vec<u8>> = []
     if !(enc is .Utf8) {
         for i in 0..26u32 {
             fold_pair(enc, mut c, asc, 'A' + i, 'a' + i)?
             fold_pair(enc, mut c, asc, 'a' + i, 'A' + i)?
         }
+        for (upper, lower) in ruby.text.case_pairs(enc) {
+            fold_pair(enc, mut c, asc, upper, lower)?
+            fold_pair(enc, mut c, asc, lower, upper)?
+        }
+        if enc.folds_sharp_s() && !c.negated && class_has(enc, c, 0xdf) { out.push(b"ss") }
         return out
     }
     for row in 0..UCD_UNFOLD1_FROM.len() {
@@ -341,12 +346,12 @@ priv fn fold_class(enc: Encoding, mut c: Class, asc: Option<view Class>) -> Vec<
 
 /// If the class lists `from`, list `to` as well. A fold between ASCII and the rest also needs
 /// `from` in the `asc` twin; without one the class is its own twin.
-priv fn fold_pair(enc: Encoding, mut c: Class, asc: Option<view Class>, from: u32, to: u32) fails { Fault } {
+priv fn fold_pair(enc: ruby.text.Encoding, mut c: Class, asc: Option<view Class>, from: u32, to: u32) fails { Fault } {
     if class_has(enc, c, from) == c.negated { return }
     if (from < 0x80) != (to < 0x80) {
         if asc is .Some(a) {
             if class_has(enc, a, from) == a.negated { return }
         }
     }
-    if to < 0x80 || !(enc is .Utf8) { set_bit(mut c.bits, to) } else { add_pair(mut c.pairs, to, to)? }
+    if to < 0x80 || code_len(enc, to) <= 1 { set_bit(mut c.bits, to) } else { add_pair(mut c.pairs, to, to)? }
 }

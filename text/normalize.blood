@@ -45,10 +45,10 @@ pub fn is_unicode_normalized(bytes: [u8], encoding: Encoding, form: NormalForm) 
 priv fn is_settled(bytes: [u8], encoding: Encoding, form: NormalForm) -> bool fails { ruby.num.RubyError } {
     match encoding {
         .UsAscii => return true,
-        .Binary => fail ruby.num.RubyError.new(
+        .Utf8 => {},
+        _ => fail ruby.num.RubyError.new(
             .Compatibility, "Unicode Normalization not appropriate for ${encoding.name()}",
         ),
-        .Utf8 => {},
     }
     if form is .Unknown(name) {
         let message: Vec<u8> = std.bytes.of_str("Invalid normalization form ")

@@ -293,9 +293,9 @@ pub fn DataFn.run(f: DataFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
                     out.push_str(if i == 0 { " " } else { ", " })
                     if names[i] is .Sym(id) {
                         let text = vm.symbols.text(id)
-                        let key = inspect_key(std.bytes.of_str(text))
+                        let key = vm.inspect_key(id)
                         let simple = !text.ends_with("?") && !text.ends_with("!") && key.len() == text.len() + 2 && key.view_of()[0..text.len()] == std.bytes.of_str(text).view_of()
-                        out.push_bytes(if simple { std.bytes.of_str(text) } else { inspect_symbol(std.bytes.of_str(text)) })
+                        out.push_bytes(if simple { std.bytes.of_str(text) } else { vm.inspect_symbol(id) })
                     }
                     out.push('=')
                     let value = data_slot(mut vm, me, i)

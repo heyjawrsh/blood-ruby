@@ -129,7 +129,7 @@ priv struct Name {
 
 /// Everything the parser builds and the later passes rewrite.
 priv struct Tree {
-    pub enc: Encoding
+    pub enc: ruby.text.Encoding
     pub nodes: Vec<Node>
     pub pool: Vec<u8>
     pub classes: Vec<Class>
@@ -159,7 +159,7 @@ priv const MAX_NODES: u64 = 8_000_000
 /// Pattern bytes accepted. Offsets are 32-bit throughout.
 priv const MAX_PATTERN: u64 = 0x1000_0000
 
-priv fn new_tree(enc: Encoding) -> Tree {
+priv fn new_tree(enc: ruby.text.Encoding) -> Tree {
     Tree {
         enc, nodes: [], pool: [], classes: [], shared: Map.new(), refs: [], names: [], name_at: Map.new(), mems: [NIL],
         num_mem: 0, num_named: 0, num_call: 0, root: NIL, bt_start: 0, bt_end: 0, backrefed: 0, work: MAX_WORK,
@@ -246,15 +246,15 @@ priv fn str_push(mut t: Tree, id: u32, bytes: [u8]) fails { Fault } {
 }
 
 priv fn str_push_code(mut t: Tree, id: u32, code: u32) fails { Fault } {
-    if code_len(t.enc, code) == 0 { fail fault(bad_code(t.enc)) }
+    if code_len(t.enc, code) == 0 { fail fault(bad_code(t.enc, code)) }
     let b: Vec<u8> = []
     push_code(t.enc, mut b, code)
     str_push(mut t, id, b)?
 }
 
 /// The refusal for a code point the encoding cannot hold.
-priv fn bad_code(enc: Encoding) -> Refusal {
-    if enc is .Utf8 { .TooBigWideCharValue } else { .InvalidCodePointValue }
+priv fn bad_code(enc: ruby.text.Encoding, code: u32) -> Refusal {
+    if ruby.text.code_length(code, enc) is .TooBig { .TooBigWideCharValue } else { .InvalidCodePointValue }
 }
 
 /// The bytes of a string node.

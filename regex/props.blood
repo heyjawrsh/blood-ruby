@@ -41,8 +41,13 @@ priv fn in_pairs(pairs: [u32], at: u64, n: u64, code: u32) -> bool {
     lo < n && code >= pairs[(at + lo) * 2]
 }
 
-/// Whether `code` has a property in `enc`. Outside UTF-8 only ASCII code points have any.
-priv fn code_is(enc: Encoding, code: u32, ctype: u32) -> bool {
+/// Whether `code` has a property in `enc`.
+priv fn code_is(enc: ruby.text.Encoding, code: u32, ctype: u32) -> bool {
+    if !(enc is .Utf8 | .UsAscii | .Binary) {
+        if ctype <= CT_ASCII { return (ruby.text.code_types(code, enc) >> ctype) & 1 != 0 }
+        let own: Vec<u32> = ruby.text.jis_property((ctype - CT_ASCII - 1).to_u64(), enc)
+        return in_pairs(own, 0, own.len() / 2, code)
+    }
     if code < 0x80 && ctype <= CT_ASCII { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> ctype) & 1) != 0 }
     if !(enc is .Utf8) { return false }
     if code < 0x100 && ctype <= CT_ASCII { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> ctype) & 1) != 0 }
@@ -51,7 +56,7 @@ priv fn code_is(enc: Encoding, code: u32, ctype: u32) -> bool {
 }
 
 @inline
-priv fn is_word_code(enc: Encoding, code: u32) -> bool {
+priv fn is_word_code(enc: ruby.text.Encoding, code: u32) -> bool {
     if code < 0x80 { return ((UCD_LATIN1_CTYPE[code.to_u64()] >> CT_WORD) & 1) != 0 }
     code_is(enc, code, CT_WORD)
 }
@@ -68,15 +73,21 @@ priv fn name_order(at: u64, end: u64, name: [u8]) -> Ordering {
 }
 
 /// The property that `\p{raw}` names, or `.None`. Case, spaces, `-` and `_` do not matter in
-/// UTF-8. The other encodings know only the POSIX names, and there only case is ignored.
-priv fn property_ctype(enc: Encoding, raw: [u8]) -> Option<u32> {
+/// UTF-8. In the other encodings only case is ignored. They know the POSIX names, and the Japanese ones
+/// a few more.
+priv fn property_ctype(enc: ruby.text.Encoding, raw: [u8]) -> Option<u32> {
     let name: Vec<u8> = []
     for b in raw {
         if enc is .Utf8 && (b == ' ' || b == '-' || b == '_') { continue }
         if b >= 0x80 || name.len() > 64 { return .None }
         name.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
     }
-    if !(enc is .Utf8) { return posix_ctype(name) }
+    if !(enc is .Utf8) {
+        for i in 0..ruby.text.JIS_PROPERTIES.len() {
+            if std.bytes.eq(ruby.text.JIS_PROPERTIES[i], name) && ruby.text.jis_property(i, enc).len() > 0 { return .Some(CT_ASCII + 1 + i.to_u32()) }
+        }
+        return posix_ctype(name)
+    }
     let lo: u64 = 0
     let hi: u64 = UCD_NAME_CTYPE.len()
     while lo < hi {
@@ -182,14 +193,28 @@ priv const NO_BYTES: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 priv fn lower_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
 /// Fold the character at `p` to bytes (Onigmo's `mbc_case_fold`).
-priv fn fold_at(enc: Encoding, t: [u8], p: u64, end: u64) -> FoldBytes {
+priv fn fold_at(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> FoldBytes {
     let r: FoldBytes = FoldBytes { n: 1, b: NO_BYTES, took: 1 }
     let b0: u8 = byte_at(t, p, end)
-    if b0 < 0x80 || !(enc is .Utf8) {
+    if b0 < 0x80 || enc is .UsAscii | .Binary {
         r.b[0] = lower_ascii(b0)
         return r
     }
     r.took = char_len(enc, t, p, end)
+    if !(enc is .Utf8) {
+        if b0 == 0xdf && r.took == 1 && enc.folds_sharp_s() {
+            r.n = 2
+            r.b[0] = 's'
+            r.b[1] = 's'
+            return r
+        }
+        let lower: Vec<u8> = []
+        push_code(enc, mut lower, ruby.text.search_lower(code_at(enc, t, p, end), enc))
+        if lower.len() != r.took { lower = t[p..p + r.took].to_vec() }
+        r.n = std.num.min(lower.len(), 12)
+        for i in 0..r.n { r.b[i] = lower[i] }
+        return r
+    }
     let f: Fold = fold_code(code_at(enc, t, p, end))
     if f.n == 0 {
         r.n = r.took
@@ -232,12 +257,23 @@ priv struct FoldItem {
 }
 
 /// Every other spelling of the characters at `p` (Onigmo's `get_case_fold_codes_by_str`).
-priv fn fold_items(enc: Encoding, t: [u8], p: u64, end: u64) -> Vec<FoldItem> {
+priv fn fold_items(enc: ruby.text.Encoding, t: [u8], p: u64, end: u64) -> Vec<FoldItem> {
     let out: Vec<FoldItem> = []
     if !(enc is .Utf8) {
         let b: u8 = byte_at(t, p, end)
+        let sharp: bool = enc.folds_sharp_s()
+        if b == 0xdf && sharp {
+            let pairs: [(u32, u32); 4] = [('s', 's'), ('S', 'S'), ('s', 'S'), ('S', 's')]
+            for (x, y) in pairs { out.push(FoldItem { took: 1, n: 2, c: [x, y, 0] }) }
+            return out
+        }
+        if b >= 0x80 {
+            if ruby.text.case_partner(code_at(enc, t, p, end), enc) is .Some(other) { out.push(FoldItem { took: char_len(enc, t, p, end), n: 1, c: [other, 0, 0] }) }
+            return out
+        }
         if b >= 'A' && b <= 'Z' { out.push(FoldItem { took: 1, n: 1, c: [(b + 32).to_u32(), 0, 0] }) }
         if b >= 'a' && b <= 'z' { out.push(FoldItem { took: 1, n: 1, c: [(b - 32).to_u32(), 0, 0] }) }
+        if sharp && lower_ascii(b) == 's' && p + 1 < end && lower_ascii(byte_at(t, p + 1, end)) == 's' { out.push(FoldItem { took: 2, n: 1, c: [0xdf, 0, 0] }) }
         return out
     }
     let code: u32 = code_at(enc, t, p, end)

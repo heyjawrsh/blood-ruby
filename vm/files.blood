@@ -15,7 +15,9 @@ pub struct RFile {
     /// `initialize` has run.
     pub made: bool = false
     pub path: Vec<u8> = []
+    /// `external_encoding`, and `internal_encoding` when text is converted on its way.
     pub encoding: ruby.text.Encoding = .Utf8
+    pub internal: Option<ruby.text.Encoding> = .None
     pub binary: bool = false
     /// What was read and not given out yet starts at `at`.
     pub input: Vec<u8> = []

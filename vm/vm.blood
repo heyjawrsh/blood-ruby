@@ -56,6 +56,14 @@ pub struct Vm {
     pub visiting: Vec<(u32, u32)>
     /// The `Encoding` objects. See `vm.encoding_val`.
     pub encodings: Vec<Val>
+    /// The encoding of the locale, `Encoding.default_external` and `Encoding.default_internal`.
+    pub locale: ruby.text.Encoding
+    /// `Encoding.locale_charmap`
+    pub locale_name: str
+    pub external: ruby.text.Encoding
+    pub internal: Option<ruby.text.Encoding>
+    /// The encoding that `inspect` answers in, which follows from those.
+    pub shown: ruby.text.Encoding
     /// Safepoints left until the next look at signals.
     pub countdown: u32
     /// Handlers of signals by number: a `Proc`, a string for `exit`, or `nil` for nothing at all.
@@ -136,18 +144,26 @@ pub struct Options {
     pub field_end: Option<Vec<u8>> = .None
     /// To `require` before the program: `-r`.
     pub libraries: Vec<Vec<u8>> = []
+    /// The name of the character set of the locale, as the C library gives it.
+    pub locale: str = "UTF-8"
+    /// `-E` and `-K`
+    pub external: Option<ruby.text.Encoding> = .None
+    pub internal: Option<ruby.text.Encoding> = .None
 }
 
 /// An interpreter with the core classes and no program yet.
 pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
+    let locale: ruby.text.Encoding = ruby.text.Encoding.named(std.bytes.of_str(options.locale)) ?? .UsAscii
+    let external = options.external ?? locale
     let vm = Vm {
         heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
         codes: [], files: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
         ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
-        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], countdown: PATIENCE,
+        scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], locale, locale_name: options.locale.clone(), external, internal: options.internal,
+        shown: ruby.text.Encoding.for_inspect(external, options.internal), countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
         library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), frozen_strings: options.frozen_strings,

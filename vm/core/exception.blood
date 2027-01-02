@@ -289,7 +289,7 @@ pub fn ExceptionFn.run(f: ExceptionFn, mut vm: Vm, args: Args) -> Val needs { Ho
             out.push_bytes(class)
             out.push_str(": ")
             // A message with line breaks is shown as a string literal.
-            if text.contains('\n') { out.push_bytes(inspect_string(RString.new(text))) } else { out.push_bytes(text) }
+            if text.contains('\n') { out.push_bytes(vm.inspect_string(RString.new(text))) } else { out.push_bytes(text) }
             out.push('>')
             vm.new_shown(out)
         },

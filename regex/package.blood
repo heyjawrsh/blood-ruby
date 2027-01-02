@@ -2,4 +2,5 @@
 Package {
     name: "ruby.regex"
     caps: []
+    deps: [Dep { name: "ruby.text" }]
 }

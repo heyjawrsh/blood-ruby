@@ -59,22 +59,49 @@ pub fn Val.same(a: Val, b: Val) -> bool {
 pub struct Symbols {
     priv names: Vec<Vec<u8>>
     priv numbers: Map<Vec<u8>, u32>
+    priv encodings: Vec<ruby.text.Encoding>
+    /// Those in another encoding than `symbol_encoding` gives for the name, which are other symbols. The
+    /// keys begin with the number of the encoding.
+    priv others: Map<Vec<u8>, u32>
 }
 
 pub fn Symbols.new() -> Symbols {
-    let table = Symbols { names: [], numbers: Map.new() }
+    let table = Symbols { names: [], numbers: Map.new(), encodings: [], others: Map.new() }
     for name in KNOWN_NAMES { let _ = table.intern(name) }
     table
 }
 
-/// The number of the symbol with this name.
+/// The encoding of a symbol when nothing else is known about it than its name.
+pub fn symbol_encoding(name: [u8]) -> ruby.text.Encoding {
+    if ruby.text.is_ascii(name) { .UsAscii } else if std.bytes.is_valid_utf8(name) { .Utf8 } else { .Binary }
+}
+
+/// The number of the symbol with this name, in the encoding that `symbol_encoding` gives.
 pub fn Symbols.intern(mut s: Symbols, name: [u8]) -> u32 {
     if s.numbers.index_of_slice_opt(name) is .Some(at) { return s.numbers.values_view()[at] }
     let id = s.names.len().to_u32()
     s.names.push(name.to_vec())
     s.numbers.insert(name.to_vec(), id)
+    s.encodings.push(symbol_encoding(name))
     id
 }
+
+/// The number of the symbol that a string in `encoding` names. ASCII text always names the same one.
+pub fn Symbols.intern_in(mut s: Symbols, name: [u8], encoding: ruby.text.Encoding) -> u32 {
+    if encoding is .Utf8 | .UsAscii && std.bytes.is_valid_utf8(name) && (encoding is .Utf8 || ruby.text.is_ascii(name)) { return s.intern(name) }
+    if ruby.text.is_ascii_text(name, encoding) || encoding == symbol_encoding(name) { return s.intern(name) }
+    let key: Vec<u8> = [encoding.index().to_u8()]
+    key.push_bytes(name)
+    if s.others.index_of_slice_opt(key) is .Some(at) { return s.others.values_view()[at] }
+    let id = s.names.len().to_u32()
+    s.names.push(name.to_vec())
+    s.encodings.push(encoding)
+    s.others.insert(key, id)
+    id
+}
+
+/// `Symbol#encoding`
+pub fn Symbols.encoding(s: Symbols, id: u32) -> ruby.text.Encoding { s.encodings[id] }
 
 /// The number of the symbol with this name, if the program has made it.
 pub fn Symbols.find(s: Symbols, name: [u8]) -> Option<u32> {

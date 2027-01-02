@@ -21,7 +21,7 @@ pub fn string_to_r(bytes: [u8]) -> ruby.num.Num fails { ruby.num.RubyError } {
 /// `Kernel#Rational(string)`: the whole text must be a number, spaces around it aside. The answer is a
 /// numerator and a denominator. Pass `exception: false` as `raises`: then text that is not a number
 /// gives `.None`, but CRuby still raises for an exponent that is too large.
-pub fn string_to_rational(bytes: [u8], encoding: Encoding, raises: bool)
+pub fn string_to_rational(bytes: [u8], encoding: Encoding, shown: Encoding, raises: bool)
     -> Option<(ruby.num.Int, ruby.num.Int)> fails { ruby.num.RubyError }
 {
     match scan_ratio(bytes, true, raises)? {
@@ -32,7 +32,7 @@ pub fn string_to_rational(bytes: [u8], encoding: Encoding, raises: bool)
             .None
         },
         .None => {
-            if raises { fail not_convertible(bytes, encoding) }
+            if raises { fail not_convertible(bytes, encoding, shown) }
             .None
         },
     }
@@ -49,7 +49,7 @@ pub fn string_to_c(bytes: [u8]) -> ComplexParts fails { ruby.num.RubyError } {
 /// `Kernel#Complex(string)`: the whole text must be a number, spaces around it aside. Pass
 /// `exception: false` as `raises`: then text that is not a number gives `.None`, but CRuby still raises
 /// for a zero denominator and an exponent that is too large.
-pub fn string_to_complex(bytes: [u8], encoding: Encoding, raises: bool)
+pub fn string_to_complex(bytes: [u8], encoding: Encoding, shown: Encoding, raises: bool)
     -> Option<ComplexParts> fails { ruby.num.RubyError }
 {
     if bytes.find_byte(0, bytes.len(), 0) < bytes.len() {
@@ -62,7 +62,7 @@ pub fn string_to_complex(bytes: [u8], encoding: Encoding, raises: bool)
         if value.im is .Rational { num, .. } && num.is_zero() { value.im = .Int(.Small(0)) }
         return .Some(value)
     }
-    if raises { fail not_convertible(bytes, encoding) }
+    if raises { fail not_convertible(bytes, encoding, shown) }
     .None
 }
 
@@ -115,9 +115,9 @@ priv fn negated(x: ruby.num.Num) -> ruby.num.Num {
     }
 }
 
-priv fn not_convertible(bytes: [u8], encoding: Encoding) -> ruby.num.RubyError {
+priv fn not_convertible(bytes: [u8], encoding: Encoding, shown: Encoding) -> ruby.num.RubyError {
     let message: Vec<u8> = std.bytes.of_str("invalid value for convert(): ")
-    push_inspect(mut message, bytes, encoding)
+    push_inspect(mut message, bytes, encoding, shown)
     ruby.num.RubyError { class: .Argument, message }
 }
 

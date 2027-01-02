@@ -700,7 +700,7 @@ priv fn hash_inspect(mut vm: Vm, me: Val, h: u32) -> Val needs { Host } fails { 
             if out.len() == 1 {
                 if vm.heap.body(key) is .String(_) || (key is .Obj(_) && !vm.is_native(vm.dispatch_class(key), Id.INSPECT)) { encoding = .Utf8 }
             } else { out.push_str(", ") }
-            if key is .Sym(name) { out.push_bytes(inspect_key(vm.symbols.name(name))) } else {
+            if key is .Sym(name) { out.push_bytes(vm.inspect_key(name)) } else {
                 out.push_bytes(vm.inspect(key)?)
                 out.push_str(" => ")
             }

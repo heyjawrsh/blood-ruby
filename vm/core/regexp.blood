@@ -104,7 +104,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if from != NONE && vm.heap.data[from] is .Regexp(r) {
                 source = r.source.clone()
                 options = r.options
-                encoding = text_encoding(r.encoding)
+                encoding = r.encoding
                 if args.count > 1 { vm.warn("flags ignored") }
             } else {
                 if args.count > 1 { options = regexp_options(mut vm, vm.arg(args, 1))? }
@@ -171,7 +171,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Escape => {
             let str = regexp_operand(mut vm, other)?
             if str is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
-            if vm.heap.body(str) is .String(s) && pattern_encoding(vm.heap.strings[s].encoding).code_range(vm.heap.strings[s].bytes) is .Broken {
+            if vm.heap.body(str) is .String(s) && ruby.regex.code_range(vm.heap.strings[s].encoding, vm.heap.strings[s].bytes) is .Broken {
                 fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
             }
             vm.quote_regexp(str)
@@ -181,7 +181,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.check_regexp(me)?
             let at = vm.data_at(me)
             let .Regexp(r) = vm.heap.data[at] else { return .Nil }
-            let encoding = text_encoding(r.encoding)
+            let encoding = r.encoding
             match f {
                 .Source => {
                     let v = vm.heap.new_string(Cls.STRING, RString { bytes: r.source.clone(), encoding })
@@ -198,7 +198,8 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     .Int((code >> 2).to_i64())
                 },
                 _ => {
-                    let bytes = regexp_description(r)
+                    let bytes = regexp_description(r, vm.shown)
+                    if !encoding.is_ascii_compatible() { encoding = .UsAscii }
                     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
                 },
             }
@@ -227,9 +228,9 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let .Regexp(r) = vm.heap.data[vm.data_at(me)] else { return .Nil }
             if f is .Casefold { return Val.bool(r.options.ignore_case) }
             if f is .Fixed { return Val.bool(r.fixed) }
-            if f is .Encoding { return vm.encoding_val(text_encoding(r.encoding)) }
+            if f is .Encoding { return vm.encoding_val(r.encoding) }
             let names = r.names.clone()
-            let encoding = text_encoding(r.encoding)
+            let encoding = r.encoding
             if f is .Names {
                 let out: Vec<Val> = []
                 for name in names { out.push(vm.heap.new_string(Cls.STRING, RString { bytes: name.name.clone(), encoding })) }
@@ -382,7 +383,7 @@ priv fn regexp_to_s(r: ruby.regex.Regex) -> Vec<u8> {
         out.push_bytes(letters)
     }
     out.push(':')
-    out.push_bytes(ruby.regex.Regex.escape_source(source[from..to], r.encoding))
+    out.push_bytes(ruby.regex.Regex.escape_source(source[from..to], r.encoding, .None))
     if options.extended {
         let comment = false
         let escaped = false
@@ -405,7 +406,22 @@ priv fn regexp_to_s(r: ruby.regex.Regex) -> Vec<u8> {
 pub fn Vm.quote_regexp(mut vm: Vm, str: Val) -> Val {
     let .String(s) = vm.heap.body(str) else { return str }
     let bytes: Vec<u8> = []
-    for c in vm.heap.strings[s].bytes {
+    let own = vm.heap.strings[s].encoding
+    let at: u64 = 0
+    while at < vm.heap.strings[s].bytes.len() {
+        let size = vm.heap.strings[s].char_len(at)
+        let .Some((code, _)) = ruby.text.char_at(vm.heap.strings[s].bytes, at, own) else {
+            bytes.push_bytes(vm.heap.strings[s].bytes.view_of()[at..at + size])
+            at += size
+            continue
+        }
+        if code >= 0x80 {
+            bytes.push_bytes(vm.heap.strings[s].bytes.view_of()[at..at + size])
+            at += size
+            continue
+        }
+        at += size
+        let c = code.to_u8()
         let letter: u8 = match c {
             '\t' => 't',
             '\n' => 'n',
@@ -415,10 +431,10 @@ pub fn Vm.quote_regexp(mut vm: Vm, str: Val) -> Val {
             '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' | ' ' => c,
             _ => 0,
         }
-        if letter != 0 { bytes.push('\\') }
-        bytes.push(if letter == 0 { c } else { letter })
+        if letter != 0 { let _ = ruby.text.push_code(mut bytes, '\\', own) }
+        let _ = ruby.text.push_code(mut bytes, (if letter == 0 { c } else { letter }).to_u32(), own)
     }
-    let encoding = if ruby.text.is_ascii(bytes) { ruby.text.Encoding.UsAscii } else { vm.heap.strings[s].encoding }
+    let encoding = if ruby.text.is_ascii_text(bytes, own) { ruby.text.Encoding.UsAscii } else { own }
     let class = if bytes.len() == vm.heap.strings[s].bytes.len() { vm.class_of(str) } else { Cls.STRING }
     vm.heap.new_string(class, RString { bytes, encoding })
 }
@@ -484,7 +500,7 @@ priv fn regexp_union(mut vm: Vm, move items: Vec<Val>) -> Val needs { Host } fai
             vm.check_regexp(re)?
             let .Regexp(r) = vm.heap.data[vm.data_at(re)] else { return .Nil }
             bytes = regexp_to_s(r)
-            enc = text_encoding(r.encoding)
+            enc = r.encoding
             is_fixed = r.fixed
         } else {
             let text = vm.to_str(v)?
@@ -514,7 +530,7 @@ priv fn regexp_encoding_name(e: ruby.text.Encoding) -> str {
 priv fn regexp_quote_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     let text = regexp_operand(mut vm, v)?
     if text is .Nil { fail vm.raise(Cls.TYPE_ERROR, "no implicit conversion of nil into String") }
-    if vm.heap.body(text) is .String(s) && pattern_encoding(vm.heap.strings[s].encoding).code_range(vm.heap.strings[s].bytes) is .Broken {
+    if vm.heap.body(text) is .String(s) && ruby.regex.code_range(vm.heap.strings[s].encoding, vm.heap.strings[s].bytes) is .Broken {
         fail vm.raise(Cls.REGEXP_ERROR, "invalid multibyte character")
     }
     text
@@ -523,7 +539,7 @@ priv fn regexp_quote_operand(mut vm: Vm, v: Val) -> Val needs { Host } fails { U
 priv fn regexp_check_frozen(mut vm: Vm, me: Val) fails { Unwind } {
     if !vm.heap.is_frozen(me) { return }
     if vm.is_regexp(me) && vm.heap.data[vm.data_at(me)] is .Regexp(r) {
-        let text = std.text.from_utf8_lossy(regexp_description(r))
+        let text = std.text.from_utf8_lossy(regexp_description(r, vm.shown))
         let error = vm.raise(Cls.FROZEN_ERROR, "can't modify frozen ${vm.class_text(vm.class_of(me))}: $text")
         if error is .Raise(e) && vm.heap.body(e) is .Exception(at) { vm.heap.exceptions[at].receiver = me }
         fail error
@@ -531,9 +547,9 @@ priv fn regexp_check_frozen(mut vm: Vm, me: Val) fails { Unwind } {
     vm.check_frozen(me)?
 }
 
-priv fn regexp_description(r: ruby.regex.Regex) -> Vec<u8> {
+priv fn regexp_description(r: ruby.regex.Regex, shown: ruby.text.Encoding) -> Vec<u8> {
     let bytes: Vec<u8> = ['/']
-    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding))
+    bytes.push_bytes(ruby.regex.Regex.escape_source(r.source, r.encoding, .Some(shown)))
     bytes.push('/')
     bytes.push_bytes(option_letters(r.options))
     if r.options.no_encoding { bytes.push('n') }

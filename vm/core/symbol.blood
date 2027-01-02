@@ -62,11 +62,11 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .ToS | .Name => symbol_string(mut vm, id)?,
         .ToProc => symbol_proc(mut vm, id)?,
         .Inspect => {
-            let name = vm.symbols.name(id).to_vec()
-            let encoding = if ruby.text.is_plain_symbol(name, symbol_encoding(name)) { symbol_encoding(name) } else { ruby.text.Encoding.Utf8 }
-            vm.heap.new_string(Cls.STRING, RString { bytes: inspect_symbol(name), encoding })
+            let encoding = vm.symbols.encoding(id)
+            if !ruby.text.is_plain_symbol(vm.symbols.name(id), encoding, vm.shown) { encoding = vm.shown }
+            vm.heap.new_string(Cls.STRING, RString { bytes: vm.inspect_symbol(id), encoding })
         },
-        .Encoding => vm.encoding_val(symbol_encoding(vm.symbols.name(id))),
+        .Encoding => vm.encoding_val(vm.symbols.encoding(id)),
         .All => {
             let out: Vec<Val> = []
             for i in 0..vm.symbols.len() { out.push(.Sym(i.to_u32())) }
@@ -76,8 +76,8 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let .Sym(o) = other else { return .Nil }
             let left = vm.symbols.name(id).to_vec()
             let right = vm.symbols.name(o).to_vec()
-            let enc = symbol_encoding(left)
-            let enc2 = symbol_encoding(right)
+            let enc = vm.symbols.encoding(id)
+            let enc2 = vm.symbols.encoding(o)
             if f is .CaseEqual {
                 let equal = ruby.text.equal_ignoring_case(left, enc, right, enc2) catch { e => fail vm.ruby_error(e) }
                 return if equal is .Some(value) { Val.bool(value) } else { .Nil }
@@ -97,8 +97,8 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             let options = ruby.text.CaseOptions.parse(names, method) catch { e => fail vm.ruby_error(e) }
             let name = vm.symbols.name(id).to_vec()
-            let mapped = ruby.text.map_case(name, symbol_encoding(name), method, options) catch { e => fail vm.ruby_error(e) }
-            if mapped is .Some(bytes) { .Sym(vm.symbols.intern(bytes)) } else { me }
+            let mapped = ruby.text.map_case(name, vm.symbols.encoding(id), method, options) catch { e => fail vm.ruby_error(e) }
+            if mapped is .Some(bytes) { .Sym(vm.symbols.intern_in(bytes, vm.symbols.encoding(id))) } else { me }
         },
         .Match => {
             if vm.heap.body(other) is .String(_) { fail vm.raise(Cls.TYPE_ERROR, "type mismatch: String given") }
@@ -107,7 +107,7 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Succ => {
             let name = vm.symbols.name(id).to_vec()
-            .Sym(vm.symbols.intern(ruby.text.succ(name, symbol_encoding(name))))
+            .Sym(vm.symbols.intern_in(ruby.text.succ(name, vm.symbols.encoding(id)), vm.symbols.encoding(id)))
         },
         .MatchM | .IsMatch => symbol_match(f, mut vm, id, args)?,
         .Aref => {
@@ -131,13 +131,13 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 let part = vm.heap.strings[at].bytes.clone()
                 let encoding = vm.heap.strings[at].encoding
                 let name = vm.symbols.name(id).to_vec()
-                let _ = ruby.text.join_encoding(name, symbol_encoding(name), part, encoding) catch { e => fail vm.ruby_error(e) }
+                let _ = ruby.text.join_encoding(name, vm.symbols.encoding(id), part, encoding) catch { e => fail vm.ruby_error(e) }
             }
             vm.ex.stack[args.at] = s
             let r = StringFn.Aref.run(mut vm, args)?
             if vm.heap.body(r) is .String(at) {
                 if args.count == 1 && vm.heap.body(other) is .String(p) { vm.heap.strings[at].encoding = vm.heap.strings[p].encoding }
-                else { vm.heap.strings[at].encoding = symbol_encoding(vm.symbols.name(id)) }
+                else { vm.heap.strings[at].encoding = vm.symbols.encoding(id) }
             }
             r
         },
@@ -153,7 +153,7 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     let part = vm.heap.strings[at].bytes.clone()
                     let encoding = vm.heap.strings[at].encoding
                     let name = vm.symbols.name(id).to_vec()
-                    let _ = ruby.text.join_encoding(name, symbol_encoding(name), part, encoding) catch { e => fail vm.ruby_error(e) }
+                    let _ = ruby.text.join_encoding(name, vm.symbols.encoding(id), part, encoding) catch { e => fail vm.ruby_error(e) }
                     if f is .StartWith {
                         if std.bytes.starts_with(name, part) { return .True }
                     } else if std.bytes.ends_with(name, part) { return .True }
@@ -162,7 +162,12 @@ pub fn SymbolFn.run(f: SymbolFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             .False
         },
         .ToSym => me,
-        .Compare => if other is .Sym(o) { order_value(.Some(std.bytes.cmp(vm.symbols.name(id), vm.symbols.name(o)))) } else { .Nil },
+        .Compare => {
+            let .Sym(o) = other else { return .Nil }
+            let order = std.bytes.cmp(vm.symbols.name(id), vm.symbols.name(o))
+            if order is .Equal { order = vm.symbols.encoding(id).index().cmp(vm.symbols.encoding(o).index()) }
+            order_value(.Some(order))
+        },
         .Equal => Val.bool(me.same(other)),
         .Hash => .Int((symbol_code(id) >> 2).to_i64()),
         .Length | .IsEmpty => {
@@ -201,7 +206,7 @@ priv fn symbol_string(mut vm: Vm, id: u32) -> Val needs { Host } fails { Unwind 
     let old = vm.hash_get(table, .Sym(id))?
     if !(old is .Undef) { return old }
     let bytes = vm.symbols.name(id).to_vec()
-    let value = vm.heap.new_string(Cls.STRING, RString { encoding: symbol_encoding(bytes), bytes })
+    let value = vm.heap.new_string(Cls.STRING, RString { encoding: vm.symbols.encoding(id), bytes })
     vm.root(value)
     vm.heap.freeze(value)
     vm.hash_set(table, .Sym(id), value)?

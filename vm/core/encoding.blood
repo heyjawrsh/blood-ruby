@@ -1,60 +1,166 @@
-/// `Encoding`, for the encodings of `ruby.text`. The objects and the way to them are here, the rest of
-/// the class is still to be written.
+/// `Encoding`: the list of `ruby.text`, the defaults, and which encodings go together.
 namespace ruby.vm
 
 @derive(Copy)
-pub enum EncodingFn { Name, Inspect, Find, External }
+pub enum EncodingFn {
+    Name, Inspect, Names, IsDummy, IsAsciiCompatible, Dump, List, NameList, Aliases, Find, Compatible, External, SetExternal, Internal, SetInternal,
+    LocaleCharmap, Load
+}
+
+/// Names that stand for an encoding the program runs with.
+priv const AMBIENT_NAMES: [str; 4] = ["locale", "external", "filesystem", "internal"]
 
 pub fn EncodingFn.define(mut vm: Vm) {
     let c = Cls.ENCODING
     vm.def(c, "name", .Encoding(.Name), 0, 0)
     vm.def(c, "to_s", .Encoding(.Name), 0, 0)
     vm.def(c, "inspect", .Encoding(.Inspect), 0, 0)
+    vm.def(c, "names", .Encoding(.Names), 0, 0)
+    vm.def(c, "dummy?", .Encoding(.IsDummy), 0, 0)
+    vm.def(c, "ascii_compatible?", .Encoding(.IsAsciiCompatible), 0, 0)
+    vm.def(c, "_dump", .Encoding(.Dump), 0, 1)
+    vm.def_single(c, "list", .Encoding(.List), 0, 0)
+    vm.def_single(c, "name_list", .Encoding(.NameList), 0, 0)
+    vm.def_single(c, "aliases", .Encoding(.Aliases), 0, 0)
     vm.def_single(c, "find", .Encoding(.Find), 1, 1)
+    vm.def_single(c, "compatible?", .Encoding(.Compatible), 2, 2)
     vm.def_single(c, "default_external", .Encoding(.External), 0, 0)
-    // In the order of `encoding_number`.
-    for names in [["UTF_8", "CP65001", ""], ["US_ASCII", "ASCII", "ANSI_X3_4_1968"], ["ASCII_8BIT", "BINARY", ""]] {
+    vm.def_single(c, "default_external=", .Encoding(.SetExternal), 1, 1)
+    vm.def_single(c, "default_internal", .Encoding(.Internal), 0, 0)
+    vm.def_single(c, "default_internal=", .Encoding(.SetInternal), 1, 1)
+    vm.def_single(c, "locale_charmap", .Encoding(.LocaleCharmap), 0, 0)
+    vm.def_single(c, "_load", .Encoding(.Load), 1, 1)
+    let number = vm.symbols.intern("number")
+    for i in 0..ruby.text.Encoding.COUNT {
         let e = vm.heap.new_object(c)
-        vm.ivar_set(e, vm.symbols.intern("number"), .Int(vm.encodings.len().to_i64()))
+        vm.ivar_set(e, number, .Int(i.to_i64()))
         vm.heap.freeze(e)
         vm.encodings.push(e)
-        for name in names { if name != "" { vm.set_const(c, vm.symbols.intern(name), e) } }
     }
+    for (name, i) in ruby.text.ENCODING_CONSTANTS { vm.set_const(c, vm.symbols.intern(name), vm.encodings[i.to_u64()]) }
+    let version = vm.encoding_name(std.bytes.of_str("18.0.0"))
+    vm.set_const(c, vm.symbols.intern("UNICODE_VERSION"), version)
 }
 
-pub const ENCODING_RUBY: str = ""
+pub const ENCODING_RUBY: str = r##"
+class Encoding
+  class << self
+    undef_method :new, :allocate
+  end
+
+  class UndefinedConversionError
+    attr_reader :source_encoding_name, :destination_encoding_name, :source_encoding, :destination_encoding, :error_char
+  end
+
+  class InvalidByteSequenceError
+    attr_reader :source_encoding_name, :destination_encoding_name, :source_encoding, :destination_encoding, :error_bytes, :readagain_bytes
+
+    def incomplete_input?
+      @incomplete_input
+    end
+  end
+end
+"##
 
 pub fn EncodingFn.run(f: EncodingFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
-    let encoding = vm.encoding_of(vm.recv(args)) ?? .Binary
+    let me = vm.recv(args)
+    let encoding = vm.encoding_of(me) ?? .Binary
+    let other = vm.arg(args, 0)
     match f {
-        .Name => {
-            let name = vm.new_ascii(std.bytes.of_str(encoding_name(encoding)))
-            vm.heap.freeze(name)
-            name
+        .Name | .Dump => vm.encoding_name(std.bytes.of_str(encoding.name())),
+        .Inspect => vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}${if encoding.is_dummy() { " (dummy)" } else { "" }}>")),
+        .Names => {
+            let names: Vec<Val> = []
+            // Its own name comes first, whatever its place in the list.
+            names.push(vm.encoding_name(std.bytes.of_str(encoding.name())))
+            for (name, i) in ruby.text.ENCODING_NAME_LIST {
+                if i.to_u64() == encoding.index() && name != encoding.name() { names.push(vm.encoding_name(std.bytes.of_str(name))) }
+            }
+            for name in AMBIENT_NAMES { if vm.ambient_encoding(name) is .Some(e) && e == encoding { names.push(vm.encoding_name(std.bytes.of_str(name))) } }
+            vm.new_array(names)
         },
-        .Inspect => vm.new_ascii(std.bytes.of_str("#<Encoding:${encoding.label()}>")),
-        .Find => vm.encoding_val(vm.to_encoding(vm.arg(args, 0))?),
-        .External => vm.encoding_val(.Utf8),
+        .IsDummy => Val.bool(encoding.is_dummy()),
+        .IsAsciiCompatible => Val.bool(encoding.is_ascii_compatible()),
+        .List => {
+            let all = vm.encodings.clone()
+            vm.new_array(all)
+        },
+        .NameList => {
+            let names: Vec<Val> = []
+            for (name, _) in ruby.text.ENCODING_NAME_LIST { names.push(vm.encoding_name(std.bytes.of_str(name))) }
+            for name in AMBIENT_NAMES { names.push(vm.encoding_name(std.bytes.of_str(name))) }
+            vm.new_array(names)
+        },
+        .Aliases => {
+            let out = vm.new_hash()
+            vm.root(out)
+            for (name, i) in ruby.text.ENCODING_NAME_LIST {
+                let own = ruby.text.Encoding.from_index(i.to_u64()).name()
+                if name != own { add_alias(mut vm, out, name, own)? }
+            }
+            for name in AMBIENT_NAMES { if vm.ambient_encoding(name) is .Some(e) { add_alias(mut vm, out, name, e.name())? } }
+            out
+        },
+        .Find => {
+            if vm.encoding_of(other) is .Some(_) { return other }
+            let name = vm.to_str(other)?
+            let found = vm.find_encoding(name)?
+            if found is .Some(e) { vm.encoding_val(e) } else { .Nil }
+        },
+        .Compatible => if compatible(mut vm, other, vm.arg(args, 1)) is .Some(e) { vm.encoding_val(e) } else { .Nil },
+        .External => vm.encoding_val(vm.external),
+        .Internal => if vm.internal is .Some(e) { vm.encoding_val(e) } else { .Nil },
+        .SetExternal => {
+            if other is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "default external can not be nil") }
+            vm.external = vm.to_encoding(other)?
+            vm.shown = ruby.text.Encoding.for_inspect(vm.external, vm.internal)
+            other
+        },
+        .SetInternal => {
+            vm.internal = if other is .Nil { .None } else { .Some(vm.to_encoding(other)?) }
+            vm.shown = ruby.text.Encoding.for_inspect(vm.external, vm.internal)
+            other
+        },
+        .LocaleCharmap => {
+            let name = vm.locale_name.clone()
+            vm.new_ascii(std.bytes.of_str(name))
+        },
+        .Load => other,
     }
 }
 
-/// The name of an encoding. Messages have `encoding.label()` instead.
-pub fn encoding_name(encoding: ruby.text.Encoding) -> str {
-    match encoding { .Utf8 => "UTF-8", .UsAscii => "US-ASCII", .Binary => "ASCII-8BIT" }
+priv fn add_alias(mut vm: Vm, table: Val, name: str, own: str) needs { Host } fails { Unwind } {
+    let key = vm.encoding_name(std.bytes.of_str(name))
+    vm.root(key)
+    let value = vm.encoding_name(std.bytes.of_str(own))
+    vm.hash_set(table, key, value)?
+}
+
+/// A name as `Encoding` gives it: frozen, and ASCII.
+priv fn Vm.encoding_name(mut vm: Vm, move name: Vec<u8>) -> Val {
+    let v = vm.new_ascii(name)
+    vm.heap.freeze(v)
+    v
+}
+
+/// What one of `AMBIENT_NAMES` stands for now.
+priv fn Vm.ambient_encoding(vm: Vm, name: str) -> Option<ruby.text.Encoding> {
+    match name {
+        "locale" => .Some(vm.locale),
+        "external" | "filesystem" => .Some(vm.external),
+        "internal" => vm.internal,
+        _ => .None,
+    }
 }
 
 /// The `Encoding` object of an encoding.
-pub fn Vm.encoding_val(vm: Vm, encoding: ruby.text.Encoding) -> Val {
-    vm.encodings[match encoding { .Utf8 => 0u64, .UsAscii => 1, .Binary => 2 }]
-}
+pub fn Vm.encoding_val(vm: Vm, encoding: ruby.text.Encoding) -> Val { vm.encodings[encoding.index()] }
 
 /// The encoding that an `Encoding` object stands for.
 pub fn Vm.encoding_of(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
     if !vm.is_a(v, Cls.ENCODING) { return .None }
     match vm.ivar_get(v, vm.symbols.intern("number")) {
-        .Int(0) => .Some(.Utf8),
-        .Int(1) => .Some(.UsAscii),
-        .Int(2) => .Some(.Binary),
+        .Int(n) => .Some(ruby.text.Encoding.from_index(n.to_u64())),
         _ => .None,
     }
 }
@@ -62,13 +168,59 @@ pub fn Vm.encoding_of(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
 /// An encoding argument: an `Encoding` or the name of one, in any case.
 pub fn Vm.to_encoding(mut vm: Vm, v: Val) -> ruby.text.Encoding needs { Host } fails { Unwind } {
     if vm.encoding_of(v) is .Some(e) { return e }
-    let name = std.text.from_utf8_lossy(vm.bytes_of(vm.to_str(v)?))
-    let small: Vec<u8> = []
-    for b in std.bytes.of_str(name) { small.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
-    match std.text.from_utf8_lossy(small) {
-        "utf-8" | "cp65001" | "locale" | "external" | "filesystem" => .Utf8,
-        "us-ascii" | "ascii" | "ansi_x3.4-1968" | "646" => .UsAscii,
-        "ascii-8bit" | "binary" => .Binary,
-        _ => fail vm.raise(Cls.ARGUMENT_ERROR, "unknown encoding name - $name"),
+    let name = vm.to_str(v)?
+    vm.find_encoding(name)? ?? .Binary
+}
+
+/// The encoding with the name in a string, `.None` for `internal` when that is not set.
+pub fn Vm.find_encoding(mut vm: Vm, name: Val) -> Option<ruby.text.Encoding> fails { Unwind } {
+    let .String(s) = vm.heap.body(name) else { return .None }
+    if !vm.heap.strings[s].encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (non ASCII)") }
+    let bytes = vm.heap.strings[s].bytes.clone()
+    if bytes.view_of().find_byte(0, bytes.len(), 0) < bytes.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (NUL byte)") }
+    if vm.encoding_named(bytes) is .Some(found) { return found }
+    let message = std.bytes.of_str("unknown encoding name - ")
+    message.push_bytes(bytes)
+    fail vm.raise_bytes(Cls.ARGUMENT_ERROR, message)
+}
+
+/// The encoding that a name means, the names that depend on the program included: `.Some(.None)` for
+/// `internal` when that is not set. `.None` for an unknown name.
+pub fn Vm.encoding_named(vm: Vm, name: [u8]) -> Option<Option<ruby.text.Encoding>> {
+    if ruby.text.Encoding.named(name) is .Some(e) { return .Some(.Some(e)) }
+    for known in AMBIENT_NAMES { if ruby.text.same_ignoring_case(name, std.bytes.of_str(known)) { return .Some(vm.ambient_encoding(known)) } }
+    .None
+}
+
+/// The encoding of a value, for those that have one.
+priv fn encoding_in(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> {
+    if v is .Sym(s) { return .Some(vm.symbols.encoding(s)) }
+    match vm.heap.body(v) {
+        .String(s) => .Some(vm.heap.strings[s].encoding),
+        .File(f) => .Some(vm.heap.files[f].internal ?? vm.heap.files[f].encoding),
+        _ => {
+            let at = vm.data_at(v)
+            if at != NONE && vm.heap.data[at] is .Regexp(r) { .Some(r.encoding) } else { vm.encoding_of(v) }
+        },
     }
+}
+
+/// `Encoding.compatible?`: the encoding of both values put together. What is not a string counts as not
+/// being ASCII, unless its encoding says so.
+priv fn compatible(mut vm: Vm, a: Val, b: Val) -> Option<ruby.text.Encoding> {
+    let .Some(x) = encoding_in(mut vm, a) else { return .None }
+    let .Some(y) = encoding_in(mut vm, b) else { return .None }
+    if x == y { return .Some(x) }
+    match vm.heap.body(a) {
+        .String(s) => if vm.heap.body(b) is .String(t) {
+            return ruby.text.compatible_encoding(vm.heap.strings[s].bytes, x, vm.heap.strings[t].bytes, y)
+        },
+        _ => if vm.heap.body(b) is .String(t) && vm.heap.strings[t].bytes.is_empty() { return .Some(x) },
+    }
+    if !x.is_ascii_compatible() || !y.is_ascii_compatible() { return .None }
+    if y is .UsAscii && !(vm.heap.body(b) is .String(_)) { return .Some(x) }
+    if x is .UsAscii && !(vm.heap.body(a) is .String(_)) { return .Some(y) }
+    if vm.heap.body(a) is .String(s) && ruby.text.is_ascii(vm.heap.strings[s].bytes) { return .Some(y) }
+    if vm.heap.body(b) is .String(t) && ruby.text.is_ascii(vm.heap.strings[t].bytes) { return .Some(x) }
+    .None
 }

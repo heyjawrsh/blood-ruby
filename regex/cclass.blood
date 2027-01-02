@@ -107,9 +107,9 @@ priv fn not_pairs(pairs: Vec<u32>) -> Vec<u32> fails { Fault } {
 }
 
 /// `dest = dest AND other` (Onigmo's `and_cclass`). Neither is negated while a class is parsed.
-priv fn and_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
+priv fn and_class(enc: ruby.text.Encoding, mut dest: Class, other: Class) fails { Fault } {
     for i in 0..4u64 { dest.bits[i] = dest.bits[i] & other.bits[i] }
-    if !(enc is .Utf8) { return }
+    if !is_wide(enc) { return }
     let a: Vec<u32> = std.mem.take(mut dest.pairs)
     let i: u64 = 0
     let j: u64 = 0
@@ -122,9 +122,9 @@ priv fn and_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } 
 }
 
 /// `dest = dest OR other` (Onigmo's `or_cclass`). Only `other` may be negated.
-priv fn or_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
+priv fn or_class(enc: ruby.text.Encoding, mut dest: Class, other: Class) fails { Fault } {
     for i in 0..4u64 { dest.bits[i] = dest.bits[i] | (if other.negated { ~other.bits[i] } else { other.bits[i] }) }
-    if !(enc is .Utf8) { return }
+    if !is_wide(enc) { return }
     let a: Vec<u32> = std.mem.take(mut dest.pairs)
     dest.pairs = if other.negated { not_pairs(other.pairs)? } else { other.pairs.clone() }
     let i: u64 = 0
@@ -135,17 +135,17 @@ priv fn or_class(enc: Encoding, mut dest: Class, other: Class) fails { Fault } {
 }
 
 /// Add a property to `c`, or its complement (Onigmo's `add_ctype_to_cc`).
-priv fn add_ctype(enc: Encoding, mut c: Class, ctype: u32, negate: bool, ascii_range: bool) fails { Fault } {
-    if !(enc is .Utf8) {
-        add_byte_ctype(mut c, ctype, negate, ascii_range)
+priv fn add_ctype(enc: ruby.text.Encoding, mut c: Class, ctype: u32, negate: bool, ascii_range: bool) fails { Fault } {
+    if !(enc is .Utf8) && ctype <= CT_ASCII {
+        add_byte_ctype(enc, mut c, ctype, negate, ascii_range)?
         return
     }
     if !ascii_range {
-        add_ctype_pairs(mut c, ctype, negate)?
+        add_ctype_pairs(enc, mut c, ctype, negate)?
         return
     }
     let work: Class = new_class()
-    add_ctype_pairs(mut work, ctype, negate)?
+    add_ctype_pairs(enc, mut work, ctype, negate)?
     if negate {
         add_pair(mut work.pairs, 0x80, LAST_CODE)?
     } else {
@@ -159,12 +159,18 @@ priv fn add_ctype(enc: Encoding, mut c: Class, ctype: u32, negate: bool, ascii_r
 /// The largest code point Onigmo writes for the open end of a negated property.
 priv const NEGATED_TOP: u32 = 0x7fff_ffff
 
-priv fn add_ctype_pairs(mut c: Class, ctype: u32, negate: bool) fails { Fault } {
+priv fn add_ctype_pairs(enc: ruby.text.Encoding, mut c: Class, ctype: u32, negate: bool) fails { Fault } {
     let s: PairSpan = ctype_pairs(ctype)
+    let own: Vec<u32> = []
+    if !(enc is .Utf8) {
+        own = ruby.text.jis_property((ctype - CT_ASCII - 1).to_u64(), enc)
+        s = PairSpan { at: 0, n: own.len() / 2 }
+    }
+    let ranges: [u32] = if enc is .Utf8 { UCD_RANGES } else { own }
     if !negate {
         for i in s.at..s.at + s.n {
-            let from: u32 = UCD_RANGES[i * 2]
-            let to: u32 = UCD_RANGES[i * 2 + 1]
+            let from: u32 = ranges[i * 2]
+            let to: u32 = ranges[i * 2 + 1]
             if from < 0x80 { set_bits(mut c.bits, from, if to < 0x80 { to } else { 0x7f }) }
             if to >= 0x80 { add_pair(mut c.pairs, if from < 0x80 { 0x80 } else { from }, to)? }
         }
@@ -172,34 +178,36 @@ priv fn add_ctype_pairs(mut c: Class, ctype: u32, negate: bool) fails { Fault } 
     }
     let prev: u32 = 0
     for i in s.at..s.at + s.n {
-        let from: u32 = UCD_RANGES[i * 2]
+        let from: u32 = ranges[i * 2]
         if prev < 0x80 && prev < from { set_bits(mut c.bits, prev, if from <= 0x80 { from - 1 } else { 0x7f }) }
-        prev = UCD_RANGES[i * 2 + 1] + 1
+        prev = ranges[i * 2 + 1] + 1
     }
     if prev < 0x80 { set_bits(mut c.bits, prev, 0x7f) }
     // Onigmo starts over at 0x80 with all the ranges, so gaps between ASCII ranges end up here
     // too. They decide whether a negated class has any range left.
     prev = 0x80
     for i in s.at..s.at + s.n {
-        let from: u32 = UCD_RANGES[i * 2]
+        let from: u32 = ranges[i * 2]
         if prev < from { add_pair(mut c.pairs, prev, from - 1)? }
-        prev = UCD_RANGES[i * 2 + 1] + 1
+        prev = ranges[i * 2 + 1] + 1
     }
     if prev < NEGATED_TOP { add_pair(mut c.pairs, prev, NEGATED_TOP)? }
 }
 
-/// Properties in the single-byte encodings, where only ASCII has any.
-priv fn add_byte_ctype(mut c: Class, ctype: u32, negate: bool, ascii_range: bool) {
+/// Properties in the encodings that are not Unicode. There characters of several bytes are words and
+/// print, and have no other property.
+priv fn add_byte_ctype(enc: ruby.text.Encoding, mut c: Class, ctype: u32, negate: bool, ascii_range: bool) fails { Fault } {
     let top: u32 = if ascii_range { 0x80 } else { 0x100 }
     let limited: bool = ctype == CT_GRAPH || ctype == CT_PRINT || ctype == CT_WORD
     for i in 0..256u32 {
-        let on: bool = code_is(.Binary, i, ctype) && (!limited || i < top)
-        if on != negate { set_bit(mut c.bits, i) }
+        let on: bool = code_is(enc, i, ctype) && (!limited || i < top)
+        if on != negate && (!negate || ctype != CT_WORD || code_len(enc, i) > 0) { set_bit(mut c.bits, i) }
     }
+    if is_wide(enc) && (if limited { negate == ascii_range } else { negate }) { add_pair(mut c.pairs, 0x80, LAST_CODE)? }
 }
 
 /// Whether `code` is in `c`, `negated` included (Onigmo's `onig_is_code_in_cc`).
-priv fn class_has(enc: Encoding, c: Class, code: u32) -> bool {
+priv fn class_has(enc: ruby.text.Encoding, c: Class, code: u32) -> bool {
     let found: bool = if code >= 0x100 || code_len(enc, code) > 1 {
         in_pairs(c.pairs, 0, c.pairs.len() / 2, code)
     } else {

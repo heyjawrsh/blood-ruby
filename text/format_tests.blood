@@ -8,7 +8,7 @@ priv enum Sample {
 
 /// Formats with the same value for every directive, or shows the error.
 priv fn one(format: str, value: Sample) -> str {
-    let f = Format.new(format, .Utf8, 1)
+    let f = Format.new(format, .Utf8, .Utf8, 1)
     try {
         while !(f.next()? is .Done) {
             match value {
@@ -98,7 +98,7 @@ test "malformed and mixed directives" {
 }
 
 test "names, stars and positions" {
-    let f = Format.new("%<a>d-%{b}", .Utf8, 1)
+    let f = Format.new("%<a>d-%{b}", .Utf8, .Utf8, 1)
     assert f.next()? is .Lookup && shown(f.lookup_name()?) == "a"
     assert f.next()? == .Value { arg: .Named, want: .Integer }
     f.put_int(.Small(1))?
@@ -109,7 +109,7 @@ test "names, stars and positions" {
     let (named, _) = f.finish()
     assert shown(named) == "1-two"
 
-    let g = Format.new("%2$$*1$$d|", .Utf8, 2)
+    let g = Format.new("%2$$*1$$d|", .Utf8, .Utf8, 2)
     assert g.next()? == .Value { arg: .Index(0), want: .Count }
     g.put_count(-4)?
     assert g.next()? == .Value { arg: .Index(1), want: .Integer }
@@ -120,12 +120,12 @@ test "names, stars and positions" {
 }
 
 test "arguments can change the encoding" {
-    let f = Format.new("%s", .UsAscii, 1)
+    let f = Format.new("%s", .UsAscii, .Utf8, 1)
     let _ = f.next()?
     f.put_str("é", .Utf8)?
     let (_, encoding) = f.finish()
     assert encoding is .Utf8
-    let g = Format.new("é%s", .Utf8, 1)
+    let g = Format.new("é%s", .Utf8, .Utf8, 1)
     let _ = g.next()?
     assert (try g.put_str(b"\xff", .Binary)) is .Err(e)
         && error_text(e) == "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)"

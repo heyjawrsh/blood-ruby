@@ -73,7 +73,7 @@ priv struct Bounds {
 
 /// A compiled pattern.
 priv struct Program {
-    pub enc: Encoding
+    pub enc: ruby.text.Encoding
     pub ops: Vec<Op>
     pub text: Vec<u8>
     pub sets: Vec<Class>

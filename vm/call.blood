@@ -569,7 +569,7 @@ priv fn Vm.bind_keywords(mut vm: Vm, code: u32, method: u32, hash: Val) fails { 
         vm.push(v)
     }
     if missing.len() > 0 {
-        let names = join_symbols(vm.symbols, missing)
+        let names = join_symbols(vm, missing)
         let word = if missing.len() == 1 { "keyword" } else { "keywords" }
         fail vm.raise_arity(code, method, "missing $word: $names")
     }
@@ -598,7 +598,7 @@ priv fn Vm.bind_keywords(mut vm: Vm, code: u32, method: u32, hash: Val) fails { 
             if key is .Sym(name) {
                 let taken = false
                 for k in vm.codes[code].params.keywords { if k.name == name { taken = true } }
-                if !taken { unknown.push(std.text.from_utf8_lossy(inspect_symbol(vm.symbols.name(name)))) }
+                if !taken { unknown.push(std.text.from_utf8_lossy(vm.inspect_symbol(name))) }
             } else {
                 unknown.push(std.text.from_utf8_lossy(vm.quick_inspect(key)))
             }
@@ -609,9 +609,9 @@ priv fn Vm.bind_keywords(mut vm: Vm, code: u32, method: u32, hash: Val) fails { 
     }
 }
 
-priv fn join_symbols(symbols: Symbols, names: [u32]) -> str {
+priv fn join_symbols(vm: Vm, names: [u32]) -> str {
     let texts: Vec<str> = []
-    for n in names { texts.push(std.text.from_utf8_lossy(inspect_symbol(symbols.name(n)))) }
+    for n in names { texts.push(std.text.from_utf8_lossy(vm.inspect_symbol(n))) }
     std.text.join(texts, ", ")
 }
 

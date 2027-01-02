@@ -67,16 +67,22 @@ priv const FOLD: u64 = 7
 pub fn map_case(bytes: [u8], encoding: Encoding, method: CaseMethod, options: CaseOptions) -> Option<Vec<u8>>
     fails { ruby.num.RubyError }
 {
-    let unicode = encoding is .Utf8 && !options.ascii
-    // `swapcase(:ascii)` is the one ASCII mapping that looks at whole characters.
-    let checked = unicode || (options.ascii && method is .Swapcase)
-    if checked && !is_valid(bytes, encoding) { fail case_error("input string invalid") }
+    if encoding.is_dummy() {
+        fail ruby.num.RubyError.new(.Compatibility, "incompatible encoding with this operation: ${encoding.name()}")
+    }
     let column = match method {
         .Upcase => UPCASE,
         .Downcase => if options.fold { FOLD } else { DOWNCASE },
         .Capitalize => TITLECASE,
         .Swapcase => SWAPCASE,
     }
+    if !(encoding is .Utf8 | .UsAscii | .Binary) && (options.turkic || !is_ascii_text(bytes, encoding)) {
+        return map_case_in(bytes, encoding, column, options)?
+    }
+    let unicode = encoding is .Utf8 && !options.ascii
+    // `swapcase(:ascii)` is the one ASCII mapping that looks at whole characters.
+    let checked = unicode || (options.ascii && method is .Swapcase)
+    if checked && !is_valid(bytes, encoding) { fail case_error("input string invalid") }
     let out: Vec<u8> = []
     // Everything before this is in `out`, mapped.
     let copied: u64 = 0
@@ -104,7 +110,7 @@ pub fn map_case(bytes: [u8], encoding: Encoding, method: CaseMethod, options: Ca
                 if c == 0x130 && options.turkic {
                     out.push_byte('i')
                 } else {
-                    push_step(mut out, c, step)
+                    push_step(mut out, c, step, encoding)
                 }
                 copied = at
                 changed = true
@@ -115,6 +121,80 @@ pub fn map_case(bytes: [u8], encoding: Encoding, method: CaseMethod, options: Ca
     if !changed { return .None }
     out.push_bytes(bytes[copied..])
     .Some(out)
+}
+
+/// The same for the encodings that are not among the common ones.
+priv fn map_case_in(bytes: [u8], encoding: Encoding, start_column: u64, options: CaseOptions) -> Option<Vec<u8>>
+    fails { ruby.num.RubyError }
+{
+    let column = start_column
+    let row = ENCODING_ROWS[encoding.index()]
+    let single = encoding.is_single_byte()
+    let tables = row != 0xff && !options.ascii
+    let unicode = encoding.is_unicode() && !options.ascii
+    // Only the encodings of single bytes have `swapcase(:ascii)` look at characters, and those are valid.
+    if !single && !is_valid(bytes, encoding) { fail case_error("input string invalid") }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let changed = false
+    while at < bytes.len() {
+        let .Some((c, len)) = char_at(bytes, at, encoding) else { fail case_error("input string invalid") }
+        let mapped = true
+        if c < 0x80 {
+            let m = map_ascii(c.to_u8(), column).to_u32()
+            mapped = m != c
+            let other = if tables && options.turkic && mapped { single_turkic(row, c.to_u8()) } else { 0 }
+            if other != 0 { out.push_byte(other) } else if mapped {
+                let dotted = unicode && options.turkic && (c | 32) == 'i'
+                let _ = push_code(mut out, if !dotted { m } else if c == 'i' { 0x130 } else { 0x131 }, encoding)
+            }
+        } else if unicode {
+            let step = case_step(c, column)
+            mapped = step != 0
+            if mapped {
+                if c == 0x130 && options.turkic { let _ = push_code(mut out, 'i', encoding) } else { push_step(mut out, c, step, encoding) }
+            }
+        } else if tables {
+            mapped = push_single_case(mut out, c.to_u8(), row.to_u64(), column)
+        } else { mapped = false }
+        if mapped { changed = true } else { out.push_bytes(bytes[at..at + len]) }
+        at += len
+        if column == TITLECASE { column = DOWNCASE }
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+/// Maps a byte above ASCII in a single-byte encoding. Adds nothing and gives `false` when it stays.
+priv fn push_single_case(mut out: Vec<u8>, byte: u8, row: u64, column: u64) -> bool {
+    let at = row * 128 + (byte - 0x80).to_u64()
+    let lower = SINGLE_LOWER[at]
+    let upper = SINGLE_UPPER[at]
+    if byte == 0xdf && SINGLE_SHARP_S[row] {
+        if column == DOWNCASE { return false }
+        out.push_str(if column == FOLD { "ss" } else if column == TITLECASE { "Ss" } else { "SS" })
+        return true
+    }
+    let mapped = match column {
+        DOWNCASE => lower,
+        UPCASE | TITLECASE => upper,
+        FOLD => single_fold(row, byte, lower),
+        _ => if lower != byte { lower } else { upper },
+    }
+    if mapped == byte { return false }
+    out.push_byte(mapped)
+    true
+}
+
+/// What `i` or `I` becomes with `:turkic` where the encoding has the two other letters, or 0.
+priv fn single_turkic(row: u8, byte: u8) -> u8 {
+    if byte | 32 != 'i' { return 0 }
+    for (r, dotless, dotted) in SINGLE_TURKIC { if r == row { return if byte == 'I' { dotless } else { dotted } } }
+    0
+}
+
+priv fn single_fold(row: u64, byte: u8, lower: u8) -> u8 {
+    for (r, b, folded) in SINGLE_FOLDS { if r.to_u64() == row && b == byte { return folded } }
+    lower
 }
 
 priv fn map_ascii(byte: u8, column: u64) -> u8 {
@@ -146,14 +226,14 @@ priv fn case_step(c: u32, column: u64) -> i32 {
     CASE_GROUPS[row + column]
 }
 
-priv fn push_step(mut out: Vec<u8>, c: u32, step: i32) {
+priv fn push_step(mut out: Vec<u8>, c: u32, step: i32, encoding: Encoding) {
     if step < SEQUENCE_BASE {
-        push_code_point(mut out, (c.to_i32() + step).to_u32())
+        let _ = push_code(mut out, (c.to_i32() + step).to_u32(), encoding)
         return
     }
     let at = (step - SEQUENCE_BASE).to_u64()
     let count = CASE_SEQUENCES[at].to_u64()
-    for i in 1..=count { push_code_point(mut out, CASE_SEQUENCES[at + i]) }
+    for i in 1..=count { let _ = push_code(mut out, CASE_SEQUENCES[at + i], encoding) }
 }
 
 /// `casecmp`: compares with A to Z equal to a to z and nothing else folded. `.None` (`nil`) when the
@@ -162,13 +242,22 @@ pub fn compare_ignoring_ascii_case(a: [u8], a_encoding: Encoding, b: [u8], b_enc
     let joined = try { join_encoding(a, a_encoding, b, b_encoding)? } catch { ruby.num.RubyError { .. } => return .None }
     let i: u64 = 0
     let j: u64 = 0
+    let plain = joined.is_ascii_compatible()
     while i < a.len() && j < b.len() {
-        if a[i] < 0x80 && b[j] < 0x80 {
+        if plain && a[i] < 0x80 && b[j] < 0x80 {
             let x = map_ascii(a[i], DOWNCASE)
             let y = map_ascii(b[j], DOWNCASE)
             if x != y { return .Some(x.cmp(y)) }
             i += 1
             j += 1
+            continue
+        }
+        if !plain && char_at(a, i, joined) is .Some((c, n)) && char_at(b, j, joined) is .Some((d, m)) && c < 0x80 && d < 0x80 {
+            let x = map_ascii(c.to_u8(), DOWNCASE)
+            let y = map_ascii(d.to_u8(), DOWNCASE)
+            if x != y { return .Some(x.cmp(y)) }
+            i += n
+            j += m
             continue
         }
         // Whole characters, by their bytes.
@@ -189,7 +278,7 @@ pub fn equal_ignoring_case(a: [u8], a_encoding: Encoding, b: [u8], b_encoding: E
     fails { ruby.num.RubyError }
 {
     let _ = try { join_encoding(a, a_encoding, b, b_encoding)? } catch { ruby.num.RubyError { .. } => return .None }
-    if is_ascii(a) && is_ascii(b) {
+    if is_ascii_text(a, a_encoding) && is_ascii_text(b, b_encoding) {
         return .Some(a.len() == b.len() && compare_ignoring_ascii_case(a, .UsAscii, b, .UsAscii) is .Some(.Equal))
     }
     let options = CaseOptions { fold: true }

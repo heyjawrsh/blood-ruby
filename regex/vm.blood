@@ -315,7 +315,7 @@ priv fn mem_state(sc: Scratch, p: Program, from: u64, s: i32) -> Emptiness {
 
 /// Compare text at `a` up to `a_end` with text at `s`, both folded. Answers where the second
 /// ends, or -1.
-priv fn same_folded(enc: Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32) -> i32 {
+priv fn same_folded(enc: ruby.text.Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32) -> i32 {
     let x: i32 = a
     let y: i32 = s
     while x < a_end {
@@ -331,7 +331,7 @@ priv fn same_folded(enc: Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32
 }
 
 /// Match the text `a..a_end` again at `s`. Answers where it ends, or -1.
-priv fn same_text(enc: Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32, icase: bool) -> i32 {
+priv fn same_text(enc: ruby.text.Encoding, t: [u8], a: i32, a_end: i32, s: i32, end: i32, icase: bool) -> i32 {
     if icase { return same_folded(enc, t, a, a_end, s, end) }
     let n: i32 = a_end - a
     if n <= 0 { return if n <= end - s { s } else { -1 } }
@@ -383,7 +383,7 @@ priv fn level_backref(
 }
 
 /// Head of the last character of `t[from..to]`.
-priv fn last_head(enc: Encoding, t: [u8], from: i32, to: i32, end: i32) -> i32 {
+priv fn last_head(enc: ruby.text.Encoding, t: [u8], from: i32, to: i32, end: i32) -> i32 {
     let q: i32 = from
     while true {
         let n: i32 = char_len_approx(enc, t, q.to_u64(), end.to_u64()).to_i32()
@@ -395,7 +395,7 @@ priv fn last_head(enc: Encoding, t: [u8], from: i32, to: i32, end: i32) -> i32 {
 
 /// Whether the character at `s` is a word character; no character is none.
 @inline
-priv fn word_at(enc: Encoding, t: [u8], s: i32, end: i32, ascii: bool) -> bool {
+priv fn word_at(enc: ruby.text.Encoding, t: [u8], s: i32, end: i32, ascii: bool) -> bool {
     if s < 0 || s >= end { return false }
     let b: u8 = t[s.to_u64()]
     if b < 0x80 { return is_word_code(enc, b.to_u32()) }
@@ -408,14 +408,14 @@ priv fn newline_at(t: [u8], s: i32, end: i32) -> bool { s >= 0 && s < end && t[s
 
 /// One character against a class. Answers the position after it, or -1.
 @inline
-priv fn step_set(enc: Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
+priv fn step_set(enc: ruby.text.Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
     if s >= end { return -1 }
     let b: u8 = t[s.to_u64()]
     if b < 0x80 { return if bit_at(c.bits, b.to_u32()) != not { s + 1 } else { -1 } }
     step_set_wide(enc, c, t, s, end, not)
 }
 
-priv fn step_set_wide(enc: Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
+priv fn step_set_wide(enc: ruby.text.Encoding, c: Class, t: [u8], s: i32, end: i32, not: bool) -> i32 {
     let at: u64 = s.to_u64()
     let len: i32 = char_len(enc, t, at, end.to_u64()).to_i32()
     if c.pairs.len() == 0 || len == 1 {
@@ -430,7 +430,7 @@ priv fn step_set_wide(enc: Encoding, c: Class, t: [u8], s: i32, end: i32, not: b
 /// Try to match at `at` exactly; `before` is the head of the character before it, or -1. Fills
 /// in `sc.spans` on success.
 priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, origin: i32) -> bool fails { MatchError } {
-    let enc: Encoding = p.enc
+    let enc: ruby.text.Encoding = p.enc
     let end: i32 = t.len().to_i32()
     let s: i32 = at
     let sprev: i32 = before
@@ -965,7 +965,7 @@ priv fn match_here(mut sc: Scratch, p: Program, t: [u8], at: i32, before: i32, o
     false
 }
 
-priv fn head_before(enc: Encoding, t: [u8], s: i32, end: i32) -> i32 {
+priv fn head_before(enc: ruby.text.Encoding, t: [u8], s: i32, end: i32) -> i32 {
     if prev_head(enc, t, 0, s.to_u64(), end.to_u64()) is .Some(q) { q.to_i32() } else { -1 }
 }
 

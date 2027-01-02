@@ -3,5 +3,5 @@ Package {
     name: "ruby.regex.probe"
     entry: "ruby.regex.probe.main"
     caps: [.Env, .Stdio]
-    deps: [Dep { name: "ruby.regex", source: .Path { path: ".." }, caps: [] }]
+    deps: [Dep { name: "ruby.regex", source: .Path { path: ".." }, caps: [] }, Dep { name: "ruby.text" }]
 }

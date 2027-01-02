@@ -267,19 +267,19 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             let encoding = next_encoding(mut f)?
             let bytes = next_bytes(mut f)?
             finish(f)?
-            push_hex(mut output, ruby.text.inspect(bytes, encoding))
+            push_hex(mut output, ruby.text.inspect(bytes, encoding, .Utf8))
         },
         "sdump" => {
             let encoding = next_encoding(mut f)?
             let bytes = next_bytes(mut f)?
             finish(f)?
-            push_hex(mut output, ruby.text.dump(bytes, encoding))
+            push_hex(mut output, ruby.text.dump(bytes, encoding).0)
         },
         "syminspect" => {
             let bytes = next_bytes(mut f)?
             finish(f)?
-            ruby.text.check_symbol(bytes, .Utf8)?
-            push_hex(mut output, ruby.text.symbol_inspect(bytes, .Utf8))
+            ruby.text.check_symbol(bytes, .Utf8, .Utf8)?
+            push_hex(mut output, ruby.text.symbol_inspect(bytes, .Utf8, .Utf8))
         },
         "scase" => {
             let (method, encoding, options, bytes) = next_case(mut f, false)?
@@ -326,11 +326,7 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
             push_bool(mut output, ruby.text.is_unicode_normalized(bytes, encoding, form)?)
         },
         "sgraph" => {
-            let encoding: ruby.regex.Encoding = match next_encoding(mut f)? {
-                .Utf8 => .Utf8,
-                .UsAscii => .UsAscii,
-                .Binary => .Binary,
-            }
+            let encoding = next_encoding(mut f)?
             let bytes = next_bytes(mut f)?
             finish(f)?
             let splitter = ruby.regex.Graphemes.new()
@@ -363,7 +359,7 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
         "krat" | "kratf" if op == "krat" || extra => {
             let bytes = next_bytes(mut f)?
             finish(f)?
-            match ruby.text.string_to_rational(bytes, .Utf8, op == "krat")? {
+            match ruby.text.string_to_rational(bytes, .Utf8, .Utf8, op == "krat")? {
                 .Some((num, den)) => push_ratio(mut output, num, den),
                 .None => output.push_str("nil"),
             }
@@ -376,7 +372,7 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
         "kcomp" | "kcompf" if op == "kcomp" || extra => {
             let bytes = next_bytes(mut f)?
             finish(f)?
-            match ruby.text.string_to_complex(bytes, .Utf8, op == "kcomp")? {
+            match ruby.text.string_to_complex(bytes, .Utf8, .Utf8, op == "kcomp")? {
                 .Some(x) => push_hex(mut output, ruby.text.complex_inspect(x)),
                 .None => output.push_str("nil"),
             }
@@ -410,18 +406,18 @@ priv fn run_line(line: [u8], extra: bool, mut output: std.bytes.Bytes) fails { F
         "kint" => {
             let bytes = next_bytes(mut f)?
             finish(f)?
-            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, 0)?)
+            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, .Utf8, 0)?)
         },
         "kintb" => {
             let bytes = next_bytes(mut f)?
             let base = next_int(mut f)?
             finish(f)?
-            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, base.to_c_int()?)?)
+            push_int(mut output, ruby.text.string_to_integer(bytes, .Utf8, .Utf8, base.to_c_int()?)?)
         },
         "kfloat" => {
             let bytes = next_bytes(mut f)?
             finish(f)?
-            push_float(mut output, ruby.text.string_to_float(bytes, .Utf8)?)
+            push_float(mut output, ruby.text.string_to_float(bytes, .Utf8, .Utf8)?)
         },
         "iop" => {
             let name = next_word(mut f)?
@@ -708,7 +704,7 @@ priv fn run_format(
     format: [u8], encoding: ruby.text.Encoding, args: Vec<Argument>, keys: Vec<Vec<u8>>, named: bool,
 ) -> (Vec<u8>, ruby.text.Encoding) fails { Failure, ruby.num.RubyError } {
     let count: u64 = if named { 1 } else { args.len() }
-    let state = ruby.text.Format.new(format, encoding, count)
+    let state = ruby.text.Format.new(format, encoding, .Utf8, count)
     let found: u64 = 0
     loop {
         match state.next()? {
@@ -759,7 +755,7 @@ priv fn put_argument(mut state: ruby.text.Format, arg: Argument, want: ruby.text
                 .Float(x) => state.put_float(x)?,
                 .Str { bytes, encoding } => {
                     if inspect {
-                        state.put_str(ruby.text.inspect(bytes, encoding), .Utf8)?
+                        state.put_str(ruby.text.inspect(bytes, encoding, .Utf8), .Utf8)?
                     } else {
                         state.put_str(bytes, encoding)?
                     }

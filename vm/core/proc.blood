@@ -128,7 +128,7 @@ pub fn ProcFn.run(f: ProcFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             }
             if p.kind is .Symbol(s) {
                 out.push_str("(&")
-                out.push_bytes(inspect_symbol(vm.symbols.name(s)))
+                out.push_bytes(vm.inspect_symbol(s))
                 out.push(')')
             }
             if p.lambda { out.push_str(" (lambda)") }

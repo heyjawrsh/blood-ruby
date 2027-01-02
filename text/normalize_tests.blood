@@ -66,7 +66,7 @@ test "String#unicode_normalized?" {
 
 priv fn undumped(text: [u8]) -> str {
     match try undump(text, .UsAscii) {
-        .Ok((bytes, encoding)) => "${shown(inspect(bytes, encoding))} ${encoding.name()}",
+        .Ok((bytes, encoding)) => "${shown(inspect(bytes, encoding, .Utf8))} ${encoding.name()}",
         .Err(e) => e.message,
     }
 }

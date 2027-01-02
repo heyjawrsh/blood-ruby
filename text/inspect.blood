@@ -1,4 +1,5 @@
-/// `String#inspect`, `String#dump` and `Symbol#inspect`, for a UTF-8 default external encoding.
+/// `String#inspect`, `String#dump` and `Symbol#inspect`. What `inspect` shows as it is depends on the
+/// encoding of its result, `shown`: the default internal or else the default external encoding.
 namespace ruby.text
 
 /// The letter after the backslash for control characters that have one, or `0`.
@@ -33,13 +34,32 @@ priv fn push_unicode_escape(mut out: Vec<u8>, c: u32) {
         out.push_hex(c.to_u64(), 4, .Upper)
     } else {
         out.push_str("\\u{")
-        out.push_hex(c.to_u64(), if c <= 0xfffff { 5 } else { 6 }, .Upper)
+        out.push_hex(c.to_u64(), 5, .Upper)
         out.push_byte('}')
     }
 }
 
-/// Appends `String#inspect`. The result is UTF-8 text.
-pub fn push_inspect(mut out: Vec<u8>, bytes: [u8], encoding: Encoding) {
+/// A character of an encoding that is not Unicode: `\xXX`, or `\x{XXXX}` for a longer one.
+priv fn push_code_escape(mut out: Vec<u8>, c: u32) {
+    if c < 0x100 { push_byte_escape(mut out, c.to_u8()) } else {
+        out.push_str("\\x{")
+        out.push_hex(c.to_u64(), 3, .Upper)
+        out.push_byte('}')
+    }
+}
+
+/// The encoding that `inspect` answers in, for these defaults.
+pub fn Encoding.for_inspect(external: Encoding, internal: Option<Encoding>) -> Encoding {
+    let shown = internal ?? external
+    if shown.is_ascii_compatible() { shown } else { .UsAscii }
+}
+
+/// Appends `String#inspect`. The result is text in `shown`, which is ASCII compatible.
+pub fn push_inspect(mut out: Vec<u8>, bytes: [u8], encoding: Encoding, shown: Encoding) {
+    let plain = encoding.is_ascii_compatible()
+    let unicode = encoding.is_unicode()
+    let same = encoding == shown
+    let min = encoding.min_length()
     out.push_byte('"')
     let at: u64 = 0
     // Start of the run copied as it is.
@@ -48,45 +68,53 @@ pub fn push_inspect(mut out: Vec<u8>, bytes: [u8], encoding: Encoding) {
         let start = at
         let .Some((c, len)) = char_at(bytes, at, encoding) else {
             out.push_bytes(bytes[from..start])
-            push_byte_escape(mut out, bytes[start])
-            at += 1
+            at = std.num.min(at + min, bytes.len())
+            for b in bytes[start..at] { push_byte_escape(mut out, b) }
             from = at
             continue
         }
         at += len
-        if c == '"' || c == '\\' || (c == '#' && starts_interpolation(bytes, at)) {
+        if (plain || unicode) && (c == '"' || c == '\\' || (c == '#' && interpolates(bytes, at, encoding))) {
             out.push_bytes(bytes[from..start])
             out.push_byte('\\')
             from = start
-            continue
+            if plain { continue }
         }
-        if c < 0x7f && c >= 0x20 { continue }
-        if c >= 0x80 && encoding is .Utf8 && c != 0x85 && is_printable(c) { continue }
-        out.push_bytes(bytes[from..start])
+        if c < 0x7f && c >= 0x20 && plain { continue }
+        if same && c >= 0x80 && c != 0x85 && is_class(c, .Print, encoding) { continue }
+        if from < start { out.push_bytes(bytes[from..start]) }
         from = at
         let letter = escape_letter(c)
         if letter != 0 {
             out.push_byte('\\')
             out.push_byte(letter)
-        } else if encoding is .Utf8 {
-            push_unicode_escape(mut out, c)
+        } else if !unicode {
+            push_code_escape(mut out, c)
+        } else if c < 0x7f && c >= 0x20 {
+            out.push_byte(c.to_u8())
         } else {
-            push_byte_escape(mut out, bytes[start])
+            push_unicode_escape(mut out, c)
         }
     }
     out.push_bytes(bytes[from..])
     out.push_byte('"')
 }
 
+/// Whether the character at `at`, behind a `#`, would start an interpolation.
+priv fn interpolates(bytes: [u8], at: u64, encoding: Encoding) -> bool {
+    char_at(bytes, at, encoding) is .Some((c, _)) && (c == '$' || c == '@' || c == '{')
+}
+
 /// `String#inspect`.
-pub fn inspect(bytes: [u8], encoding: Encoding) -> Vec<u8> {
+pub fn inspect(bytes: [u8], encoding: Encoding, shown: Encoding) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(bytes.len() + 2)
-    push_inspect(mut out, bytes, encoding)
+    push_inspect(mut out, bytes, encoding, shown)
     out
 }
 
-/// `String#dump`: like `inspect` but ASCII only. The result keeps the encoding of the string.
-pub fn dump(bytes: [u8], encoding: Encoding) -> Vec<u8> {
+/// `String#dump`: like `inspect` but ASCII only, and byte by byte in all encodings but UTF-8. Gives the
+/// encoding of the result too.
+pub fn dump(bytes: [u8], encoding: Encoding) -> (Vec<u8>, Encoding) {
     let out: Vec<u8> = Vec.with_capacity(bytes.len() + 2)
     out.push_byte('"')
     let at: u64 = 0
@@ -103,7 +131,7 @@ pub fn dump(bytes: [u8], encoding: Encoding) -> Vec<u8> {
             out.push_byte(letter)
         } else if byte >= 0x20 && byte < 0x7f {
             out.push_byte(byte)
-        } else if byte >= 0x80 && encoding is .Utf8 && char_at(bytes, start, encoding) is .Some((c, len)) {
+        } else if encoding is .Utf8 && char_at(bytes, start, encoding) is .Some((c, len)) && c >= 0x80 {
             push_unicode_escape(mut out, c)
             at = start + len
         } else {
@@ -111,53 +139,46 @@ pub fn dump(bytes: [u8], encoding: Encoding) -> Vec<u8> {
         }
     }
     out.push_byte('"')
-    out
+    if encoding.is_ascii_compatible() { return (out, encoding) }
+    out.push_str(".dup.force_encoding(\"${encoding.name()}\")");
+    (out, .Binary)
 }
 
 /// Checks that the bytes can name a symbol, as `String#to_sym` does.
 /// Bytes that are not valid in `encoding` raise `EncodingError`.
-pub fn check_symbol(bytes: [u8], encoding: Encoding) fails { ruby.num.RubyError } {
-    if is_valid(bytes, encoding) { return }
+pub fn check_symbol(bytes: [u8], encoding: Encoding, shown: Encoding) fails { ruby.num.RubyError } {
+    if !encoding.is_ascii_compatible() || is_valid(bytes, encoding) { return }
     let message: Vec<u8> = std.bytes.of_str("invalid symbol in encoding ${encoding.name()} :")
-    push_inspect(mut message, bytes, encoding)
+    push_inspect(mut message, bytes, encoding, shown)
     fail ruby.num.RubyError { class: .Encoding, message }
-}
-
-/// The name Ruby gives the encoding: `Encoding#name`.
-pub fn Encoding.name(encoding: Encoding) -> str {
-    match encoding {
-        .Utf8 => "UTF-8",
-        .UsAscii => "US-ASCII",
-        .Binary => "ASCII-8BIT",
-    }
 }
 
 /// Appends `Symbol#inspect`, with quotes when the name needs them. A symbol whose name is all ASCII
 /// is US-ASCII in Ruby whatever `encoding` says, and this follows that.
-pub fn push_symbol_inspect(mut out: Vec<u8>, name: [u8], encoding: Encoding) {
+pub fn push_symbol_inspect(mut out: Vec<u8>, name: [u8], encoding: Encoding, shown: Encoding) {
     out.push_byte(':')
-    if is_plain_symbol(name, encoding) {
+    if is_plain_symbol(name, encoding, shown) {
         out.push_bytes(name)
     } else {
-        push_inspect(mut out, name, if is_ascii(name) { .UsAscii } else { encoding })
+        push_inspect(mut out, name, if is_ascii_text(name, encoding) { .UsAscii } else { encoding }, shown)
     }
 }
 
 /// `Symbol#inspect`.
-pub fn symbol_inspect(name: [u8], encoding: Encoding) -> Vec<u8> {
+pub fn symbol_inspect(name: [u8], encoding: Encoding, shown: Encoding) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(name.len() + 1)
-    push_symbol_inspect(mut out, name, encoding)
+    push_symbol_inspect(mut out, name, encoding, shown)
     out
 }
 
 /// Whether `:name` can be written without quotes.
-pub fn is_plain_symbol(name: [u8], encoding: Encoding) -> bool {
-    if !(encoding is .Utf8) && !is_ascii(name) { return false }
-    if !is_symbol_name(name) { return false }
+pub fn is_plain_symbol(name: [u8], encoding: Encoding, shown: Encoding) -> bool {
+    if encoding != shown && !is_ascii_text(name, encoding) { return false }
+    if name.find_byte(0, name.len(), 0) < name.len() || !is_symbol_name(name, encoding) { return false }
     let at: u64 = 0
     while at < name.len() {
-        let .Some((c, len)) = char_at(name, at, .Utf8) else { return false }
-        if !is_printable(c) { return false }
+        let .Some((c, len)) = char_at(name, at, encoding) else { return false }
+        if !is_class(c, .Print, encoding) { return false }
         at += len
     }
     true
@@ -176,7 +197,7 @@ priv fn is_name_byte(b: u8) -> bool { is_name_start(b) || (b >= '0' && b <= '9')
 
 /// Whether the bytes spell an operator method, a variable, a constant or a method name.
 /// CRuby's `rb_enc_symname_type`.
-priv fn is_symbol_name(name: [u8]) -> bool {
+priv fn is_symbol_name(name: [u8], encoding: Encoding) -> bool {
     let first = byte_or_nul(name, 0)
     let second = byte_or_nul(name, 1)
     let third = byte_or_nul(name, 2)
@@ -195,7 +216,7 @@ priv fn is_symbol_name(name: [u8]) -> bool {
     if operator != 0 { return name.len() == operator }
     let prefix: u64 = match first {
         '$' => {
-            if is_special_global(name[1..]) { return true }
+            if is_special_global(name[1..], encoding) { return true }
             1
         },
         '@' => if second == '@' { 2 } else { 1 },
@@ -203,8 +224,8 @@ priv fn is_symbol_name(name: [u8]) -> bool {
     }
     if !is_name_start(byte_or_nul(name, prefix)) { return false }
     let at = prefix
-    while at < name.len() && is_name_byte(name[at]) { at += 1 }
-    if at == name.len() { return true }
+    while at < name.len() && is_name_byte(name[at]) { at = char_end(name, at, encoding) }
+    if at >= name.len() { return true }
     if prefix != 0 { return false }
     let last = name[at]
     at += 1;
@@ -212,13 +233,13 @@ priv fn is_symbol_name(name: [u8]) -> bool {
 }
 
 /// The part after `$` of globals such as `$!`, `$-w` and `$10`.
-priv fn is_special_global(name: [u8]) -> bool {
+priv fn is_special_global(name: [u8], encoding: Encoding) -> bool {
     if name.len() == 0 { return false }
     let first = name[0]
     if first == '-' {
         if name.len() < 2 { return false }
         if !is_name_byte(name[1]) { return false }
-        return char_end(name, 1, .Utf8) == name.len()
+        return char_end(name, 1, encoding) == name.len()
     }
     if first >= '0' && first <= '9' {
         for b in name { if b < '0' || b > '9' { return false } }

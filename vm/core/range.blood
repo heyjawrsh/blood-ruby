@@ -693,7 +693,7 @@ priv fn range_check_frozen(mut vm: Vm, me: Val) needs { Host } fails { Unwind } 
 priv fn range_inspect_part(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.is_native(vm.dispatch_class(v), Id.INSPECT) {
         if vm.heap.body(v) is .String(at) {
-            return vm.heap.new_string(Cls.STRING, RString { bytes: inspect_string(vm.heap.strings[at]), encoding: vm.heap.strings[at].encoding })
+            return vm.heap.new_string(Cls.STRING, RString { bytes: vm.inspect_string(vm.heap.strings[at]), encoding: vm.shown })
         }
         if v is .Nil { return vm.new_ascii(b"nil") }
         if vm.is_real(v) || v is .Sym(_) { return vm.new_ascii(vm.inspect(v)?) }

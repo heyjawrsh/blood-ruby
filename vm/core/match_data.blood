@@ -286,7 +286,7 @@ priv fn match_names(mut vm: Vm, m: Val) -> Vec<Vec<u8>> {
 
 priv fn match_encoding(mut vm: Vm, re: Val) -> ruby.text.Encoding {
     let at = vm.data_at(re)
-    if at != NONE && vm.heap.data[at] is .Regexp(r) { return text_encoding(r.encoding) }
+    if at != NONE && vm.heap.data[at] is .Regexp(r) { return r.encoding }
     .Utf8
 }
 

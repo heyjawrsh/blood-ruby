@@ -4,7 +4,7 @@ priv fn error_text(e: ruby.num.RubyError) -> str { "${e.class.name()}: ${shown(e
 
 /// `Integer(text, base)` in decimal, or its error.
 priv fn integer(text: [u8], base: i32) -> str {
-    match try string_to_integer(text, .Utf8, base) {
+    match try string_to_integer(text, .Utf8, .Utf8, base) {
         .Ok(x) => "$x",
         .Err(e) => error_text(e),
     }
@@ -12,7 +12,7 @@ priv fn integer(text: [u8], base: i32) -> str {
 
 /// `Float(text)`, or its error.
 priv fn float(text: [u8]) -> str {
-    match try string_to_float(text, .Utf8) {
+    match try string_to_float(text, .Utf8, .Utf8) {
         .Ok(x) => float_text(x),
         .Err(e) => error_text(e),
     }
@@ -76,7 +76,7 @@ priv fn to_r(text: [u8]) -> str {
 }
 
 priv fn rational(text: [u8], raises: bool) -> str {
-    match try string_to_rational(text, .Utf8, raises) {
+    match try string_to_rational(text, .Utf8, .Utf8, raises) {
         .Ok(.Some((num, den))) => "$num/$den",
         .Ok(.None) => "nil",
         .Err(e) => error_text(e),
@@ -116,7 +116,7 @@ priv fn to_c(text: [u8]) -> str {
 }
 
 priv fn complex(text: [u8], raises: bool) -> str {
-    match try string_to_complex(text, .Utf8, raises) {
+    match try string_to_complex(text, .Utf8, .Utf8, raises) {
         .Ok(.Some(x)) => shown(complex_inspect(x)),
         .Ok(.None) => "nil",
         .Err(e) => error_text(e),

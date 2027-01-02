@@ -11,7 +11,7 @@ priv fn far_times(d: u64, n: i32) -> u64 {
 }
 
 /// The longest character of an encoding.
-priv fn widest(enc: Encoding) -> u64 { if enc is .Utf8 { 4 } else { 1 } }
+priv fn widest(enc: ruby.text.Encoding) -> u64 { enc.max_length() }
 
 @derive(Copy)
 priv struct Sum {

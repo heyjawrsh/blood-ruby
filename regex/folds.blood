@@ -56,7 +56,7 @@ priv const MAX_FOLD_ALTS: u64 = 8
 priv fn expand_folds(mut t: Tree, id: u32, state: u32) fails { Fault } {
     let n: Node = node_at(t, id)
     if has_state(n, ST_FOLDED) || n.len == 0 { return }
-    let enc: Encoding = t.enc
+    let enc: ruby.text.Encoding = t.enc
     let text: Vec<u8> = str_bytes(t, n).to_vec()
     let end: u64 = text.len()
     let out: Joined = Joined {}
@@ -95,7 +95,7 @@ priv fn flush_run(mut t: Tree, mut out: Joined, mut run: Vec<u8>, opt: u32) fail
     run.truncate(0)
 }
 
-priv fn folds_vary(enc: Encoding, items: [FoldItem], len: u64) -> bool {
+priv fn folds_vary(enc: ruby.text.Encoding, items: [FoldItem], len: u64) -> bool {
     for f in items {
         if f.took != len || f.n != 1 || code_len(enc, f.c[0]) != len { return true }
     }

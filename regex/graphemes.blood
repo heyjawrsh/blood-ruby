@@ -17,21 +17,32 @@ pub fn Graphemes.new() -> Graphemes { Graphemes { scratch: Scratch.new(), progra
 ///
 /// `text` may hold invalid bytes. Each is a cluster of its own, but a character cut off by the
 /// end of the text belongs to no cluster, as in CRuby, so the last offset can be less than
-/// `text.len()`. In US-ASCII and binary every byte is one cluster.
+/// `text.len()`. In encodings that are not Unicode every character is one cluster.
 ///
 /// Fails with `OutOfSteps`, `StackFull` or `SubjectTooLong`, never because the text is invalid.
-pub fn Graphemes.ends(mut g: Graphemes, text: [u8], enc: Encoding) -> Vec<u64> fails { MatchError } {
+pub fn Graphemes.ends(mut g: Graphemes, text: [u8], enc: ruby.text.Encoding) -> Vec<u64> fails { MatchError } {
     if text.len() > MAX_SUBJECT { fail .SubjectTooLong }
+    let engine: ruby.text.Encoding = engine_encoding(enc)
+    if is_translated(enc) && ruby.text.is_valid(text, enc) {
+        let (utf8, places) = ruby.text.to_utf8_with_places(text, enc)
+        let ends: Vec<u64> = g.ends(utf8, .Utf8)?
+        for i in 0..ends.len() { ends[i] = places[ends[i]] }
+        return ends
+    }
     let out: Vec<u64> = []
     let n: u64 = text.len()
     let at: u64 = 0
     let steps: u64 = g.scratch.budget
+    while at < n && (is_translated(enc) || !(engine is .Utf8 | .UsAscii | .Binary)) {
+        at += ruby.text.char_width(text, at, enc)
+        out.push(at)
+    }
     while at < n {
         let b: u8 = text[at]
         let next: u8 = if at + 1 < n { text[at + 1] } else { 0 }
-        if !(enc is .Utf8) || (b < 0x80 && next < 0x80) {
+        if !(engine is .Utf8) || (b < 0x80 && next < 0x80) {
             // Two ASCII characters only stay together as CR LF.
-            at += if enc is .Utf8 && b == '\r' && next == '\n' { 2 } else { 1 }
+            at += if engine is .Utf8 && b == '\r' && next == '\n' { 2 } else { 1 }
             out.push(at)
             continue
         }

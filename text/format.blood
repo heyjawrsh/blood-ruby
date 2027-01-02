@@ -2,7 +2,7 @@
 /// each argument at the moment CRuby would. Follows `rb_str_format` in CRuby's `sprintf.c`.
 ///
 /// ```text
-/// let f = Format.new(source, encoding, argument_count)
+/// let f = Format.new(source, encoding, shown, argument_count)
 /// loop {
 ///     match f.next()? {
 ///         .Lookup => // find `f.lookup_name()?` in the one Hash argument, or fail f.missing_key()
@@ -80,6 +80,8 @@ pub struct Format {
     priv at: u64
     priv out: Vec<u8>
     priv encoding: Encoding
+    /// The encoding of messages, see [[push_inspect]].
+    priv shown: Encoding
     priv arg_count: i64
     priv taken: i64
     priv style: ArgStyle
@@ -100,7 +102,7 @@ priv const INT_MAX: i64 = 2_147_483_647
 priv fn bad_format(message: str) -> ruby.num.RubyError { ruby.num.RubyError.new(.Argument, message) }
 
 /// Starts a `format` call with `arg_count` arguments after the format string.
-pub fn Format.new(source: [u8], encoding: Encoding, arg_count: u64) -> Format {
+pub fn Format.new(source: [u8], encoding: Encoding, shown: Encoding, arg_count: u64) -> Format {
     let owned: Vec<u8> = Vec.with_capacity(source.len())
     owned.push_bytes(source)
     Format {
@@ -108,6 +110,7 @@ pub fn Format.new(source: [u8], encoding: Encoding, arg_count: u64) -> Format {
         at: 0
         out: []
         encoding
+        shown
         arg_count: arg_count.to_i64()
         taken: 0
         style: .Unnumbered(0)
@@ -136,7 +139,7 @@ pub fn Format.hash_required() -> ruby.num.RubyError { bad_format("one hash requi
 pub fn Format.lookup_name(f: Format) -> Vec<u8> fails { ruby.num.RubyError } {
     let name: Vec<u8> = []
     if f.name_end >= f.name_start + 2 { name.push_bytes(f.source[f.name_start + 1..f.name_end - 1]) }
-    check_symbol(name, f.encoding)?
+    check_symbol(name, f.encoding, f.shown)?
     name
 }
 
@@ -428,8 +431,8 @@ pub fn Format.put_str(mut f: Format, bytes: [u8], encoding: Encoding) fails { ru
     let .Conversion(letter) = f.pending else { return }
     match letter {
         's' | 'p' | 'c' => {},
-        'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => return f.put_float(string_to_float(bytes, encoding)?)?,
-        _ => return f.put_int(string_to_integer(bytes, encoding, 0)?)?,
+        'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => return f.put_float(string_to_float(bytes, encoding, f.shown)?)?,
+        _ => return f.put_int(string_to_integer(bytes, encoding, f.shown, 0)?)?,
     }
     f.encoding = join_encoding(f.out, f.encoding, bytes, encoding)?
     let limit = if letter == 'c' { 1 } else { f.spec.precision }
@@ -458,9 +461,9 @@ pub fn Format.put_char(mut f: Format, code: i32) fails { ruby.num.RubyError } {
     if code < 0 { fail bad_format("invalid character") }
     let c = code.to_u32()
     let char: Vec<u8> = []
-    if f.encoding is .Utf8 {
-        if c > 0x10ffff { fail bad_format("invalid character") }
-        push_code_point(mut char, c)
+    if !(f.encoding is .UsAscii | .Binary) {
+        let .Bytes(n) = code_length(c, f.encoding) else { fail bad_format("invalid character") }
+        push_raw_code(mut char, c, n, f.encoding)
     } else {
         if c > 0xff { fail ruby.num.RubyError.new(.Range, "$c out of char range") }
         if c > 0x7f { f.encoding = .Binary }

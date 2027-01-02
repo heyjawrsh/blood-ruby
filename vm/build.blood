@@ -80,7 +80,8 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         .Intern => {
             if vm.heap.body(vm.top()) is .String(s) {
-                let id = vm.symbols.intern(vm.heap.strings[s].bytes)
+                ruby.text.check_symbol(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown) catch { e => fail vm.ruby_error(e) }
+                let id = vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding)
                 vm.set_top(.Sym(id))
             }
         },

@@ -84,7 +84,7 @@ priv fn Vm.is_variable(vm: Vm, name: u32) -> bool {
 pub fn Vm.compile_in(mut vm: Vm, text: Val, path: [u8], line: i32, env: u32) -> u32 needs { Host } fails { Unwind } {
     let .String(s) = vm.heap.body(text) else { return NONE }
     let chain = vm.env_chain(env)
-    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: encoding_name(vm.heap.strings[s].encoding), frozen_string_literal: vm.frozen_strings }
+    let options = ruby.syntax.ParseOptions { path: path.to_vec(), line, encoding: vm.heap.strings[s].encoding.name(), frozen_string_literal: vm.frozen_strings }
     let i = chain.len()
     while i > 0 {
         i -= 1

@@ -1,0 +1,79 @@
+/// What the regular expression engine has to know about encodings that are not Unicode: which letters are
+/// the same when case does not count, and the properties of Japanese encodings. All from `enc/*.c`.
+namespace ruby.text
+
+/// The encoding whose rules this one follows, by another name or none of its own: UTF-8 for UTF8-MAC,
+/// BINARY for IBM437 and for the encodings that CRuby cannot read.
+pub fn Encoding.base(encoding: Encoding) -> Encoding { Encoding.from_index(ENCODING_BASES[encoding.index()].to_u64()) }
+
+/// The row of an encoding in the single-byte tables.
+@inline
+priv fn single_row(encoding: Encoding) -> Option<u64> {
+    let row = ENCODING_ROWS[encoding.index()]
+    if row == 0xff { .None } else { .Some(row.to_u64()) }
+}
+
+/// The row of `JIS_PAIRS` for an encoding with the rules of EUC-JP or Shift_JIS.
+priv fn jis_row(encoding: Encoding) -> Option<u64> { match kind_of(encoding) { .EucJp => .Some(0), .Sjis => .Some(1), _ => .None } }
+
+/// A code in lower case, as a search that ignores case compares it. Not for Unicode.
+pub fn search_lower(code: u32, encoding: Encoding) -> u32 {
+    if code < 0x80 { return if code >= 'A' && code <= 'Z' { code + 32 } else { code } }
+    if single_row(encoding) is .Some(row) { return if code < 0x100 { SINGLE_SEARCH_LOWER[row * 128 + (code - 0x80).to_u64()].to_u32() } else { code } }
+    if jis_row(encoding) is .Some(row) {
+        for (upper, lower) in JIS_PAIRS[row] { if upper.to_u32() == code { return lower.to_u32() } }
+    }
+    code
+}
+
+/// The other letter of a pair, for a code above ASCII: the small one of a capital and the other way
+/// round. Not for Unicode.
+pub fn case_partner(code: u32, encoding: Encoding) -> Option<u32> {
+    for (upper, lower) in case_pairs(encoding) {
+        if upper == code { return .Some(lower) }
+        if lower == code { return .Some(upper) }
+    }
+    .None
+}
+
+/// All pairs of a capital and a small letter above ASCII. Not for Unicode.
+pub fn case_pairs(encoding: Encoding) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if single_row(encoding) is .Some(row) {
+        for (r, upper, lower) in SINGLE_PAIRS { if r.to_u64() == row { out.push((upper.to_u32(), lower.to_u32())) } }
+    }
+    if jis_row(encoding) is .Some(row) { for (upper, lower) in JIS_PAIRS[row] { out.push((upper.to_u32(), lower.to_u32())) } }
+    out
+}
+
+/// Whether 0xdf and `ss` are the same when case does not count.
+pub fn Encoding.folds_sharp_s(encoding: Encoding) -> bool {
+    single_row(encoding) is .Some(row) && SINGLE_PAIRS_SHARP_S[row]
+}
+
+/// How many properties such as `Hiragana` the encoding has beyond the POSIX ones.
+pub const JIS_PROPERTIES: [str; 6] = ["hiragana", "katakana", "han", "latin", "greek", "cyrillic"]
+
+/// The sorted `first, last` pairs of one of `JIS_PROPERTIES`. Empty for encodings without them.
+pub fn jis_property(index: u64, encoding: Encoding) -> Vec<u32> {
+    let set: u64 = match encoding.base() { .EucJp => 0, .ShiftJis => 1, .Windows31j => 2, _ => return [] }
+    if index >= 6 { return [] }
+    let (from, to) = JIS_SPANS[set * 6 + index]
+    JIS_RANGES[from.to_u64()..to.to_u64()].to_vec()
+}
+
+/// UTF-8 for text in another form of Unicode, and where each of its bytes comes from: one place more
+/// than there are bytes. The text has to be valid.
+pub fn to_utf8_with_places(bytes: [u8], encoding: Encoding) -> (Vec<u8>, Vec<u64>) {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let places: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
+    let at: u64 = 0
+    while char_at(bytes, at, encoding) is .Some((c, n)) {
+        let start = out.len()
+        let _ = push_code(mut out, c, .Utf8)
+        for _ in start..out.len() { places.push(at) }
+        at += n
+    }
+    places.push(at);
+    (out, places)
+}

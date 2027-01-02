@@ -138,7 +138,7 @@ priv fn either_anchors(a: Anchors, b: Anchors) -> Anchors {
     Anchors { left: a.left & b.left, right: a.right & b.right, head: a.head | b.head }
 }
 
-priv fn literal_push(enc: Encoding, mut l: Literal, s: [u8]) -> bool {
+priv fn literal_push(enc: ruby.text.Encoding, mut l: Literal, s: [u8]) -> bool {
     let p: u64 = 0
     while p < s.len() {
         let n: u64 = char_len(enc, s, p, s.len())
@@ -150,7 +150,7 @@ priv fn literal_push(enc: Encoding, mut l: Literal, s: [u8]) -> bool {
     true
 }
 
-priv fn literal_join(enc: Encoding, mut a: Literal, b: Literal) {
+priv fn literal_join(enc: ruby.text.Encoding, mut a: Literal, b: Literal) {
     if a.fold < 0 { a.fold = b.fold } else if a.fold != b.fold { return }
     let all: bool = literal_push(enc, mut a, b.s[0..b.len])
     a.open = all && b.open
@@ -158,7 +158,7 @@ priv fn literal_join(enc: Encoding, mut a: Literal, b: Literal) {
     if !a.open { a.anc.right = 0 }
 }
 
-priv fn literal_either(enc: Encoding, mut a: Literal, b: Literal) {
+priv fn literal_either(enc: ruby.text.Encoding, mut a: Literal, b: Literal) {
     if a.len == 0 || b.len == 0 || a.at != b.at {
         a = Literal {}
         return
@@ -236,7 +236,7 @@ priv fn no_facts(at: Reach) -> Facts {
 }
 
 /// `to` then `next`, in place.
-priv fn facts_join(enc: Encoding, mut to: Facts, next: Facts) {
+priv fn facts_join(enc: ruby.text.Encoding, mut to: Facts, next: Facts) {
     let add: Facts = next
     to.anc = join_anchors(to.anc, add.anc, to.len.max == 0, add.len.max == 0)
     if add.head.len > 0 && to.len.max == 0 {
@@ -286,7 +286,7 @@ priv fn facts_join(enc: Encoding, mut to: Facts, next: Facts) {
     to.len = Reach { min: far_add(to.len.min, add.len.min), max: far_add(to.len.max, add.len.max) }
 }
 
-priv fn facts_either(enc: Encoding, mut to: Facts, other: Facts) {
+priv fn facts_either(enc: ruby.text.Encoding, mut to: Facts, other: Facts) {
     to.anc = either_anchors(to.anc, other.anc)
     literal_either(enc, mut to.head, other.head)
     literal_either(enc, mut to.inner, other.inner)
@@ -501,7 +501,7 @@ priv fn tree_facts(mut t: Tree) -> Facts fails { Fault } {
 }
 
 /// How much of a folded literal has only characters whose spellings are equally long.
-priv fn even_folds(enc: Encoding, s: [u8]) -> u64 {
+priv fn even_folds(enc: ruby.text.Encoding, s: [u8]) -> u64 {
     let p: u64 = 0
     while p < s.len() {
         let len: u64 = char_len(enc, s, p, s.len())

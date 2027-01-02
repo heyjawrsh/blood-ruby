@@ -243,7 +243,7 @@ priv fn integer_function(mut vm: Vm, args: Args, loud: bool) -> Val needs { Host
         v = text
     }
     let .String(s) = vm.heap.body(v) else { return .Nil }
-    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, base) catch { e => {
+    let n = ruby.text.string_to_integer(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown, base) catch { e => {
         if !loud && !std.bytes.starts_with(e.message, b"invalid radix ") { return .Nil }
         fail vm.ruby_error(e)
     } }
@@ -254,7 +254,7 @@ priv fn float_function(mut vm: Vm, args: Args) -> Val needs { Host } fails { Unw
     let v = vm.arg(args, 0)
     if vm.is_real(v) { return .Flo(vm.real_to_float(v)) }
     if vm.heap.body(v) is .String(s) {
-        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) catch { e => fail vm.ruby_error(e) })
+        return .Flo(ruby.text.string_to_float(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown) catch { e => fail vm.ruby_error(e) })
     }
     if vm.check_call(v, Id.TO_F)? is .Some(x) {
         if x is .Flo(_) { return x }

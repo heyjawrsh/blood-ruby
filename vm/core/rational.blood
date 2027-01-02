@@ -312,13 +312,13 @@ priv fn decimal_ratio(mut vm: Vm, text: str) -> Option<Val> fails { Unwind } {
         let first = at
         while at < text.len() && ((text.byte(at) >= '0' && text.byte(at) <= '9') || text.byte(at) == '_') { at += 1 }
         if at == first { return .None }
-        let exp = ruby.text.string_to_integer(std.bytes.of_str(text[start..at]), .UsAscii, 10) catch { ruby.num.RubyError { .. } => return .None }
+        let exp = ruby.text.string_to_integer(std.bytes.of_str(text[start..at]), .UsAscii, .UsAscii, 10) catch { ruby.num.RubyError { .. } => return .None }
         exponent = exp.to_i64() ?? (if exp.is_negative() { -4611686018427387904 } else { 4611686018427387904 })
     }
     if at != text.len() { return .None }
     if exponent > 4611686018427387903 { fail vm.raise(Cls.FLOAT_DOMAIN_ERROR, if negative { "-Infinity" } else { "Infinity" }) }
     if exponent <= -4611686018427387904 { return .Some(vm.heap.new_rational(.Int(0), .Int(1))) }
-    let n = ruby.text.string_to_integer(digits, .UsAscii, 10) catch { e => fail vm.ruby_error(e) }
+    let n = ruby.text.string_to_integer(digits, .UsAscii, .UsAscii, 10) catch { e => fail vm.ruby_error(e) }
     if negative { n = n.neg() }
     let scale = fraction - exponent
     let power = ruby.num.Int.pow(.Small(10), .Small(if scale < 0 { -scale } else { scale })) catch { e => fail vm.ruby_error(e) }

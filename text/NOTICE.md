@@ -11,13 +11,16 @@ These files follow the algorithms of CRuby 4.1.0 closely enough to count as deri
 | `inspect.blood`, `undump.blood`, `encoding.blood`, `succ.blood` | `string.c`, `symbol.c`, `encoding.c` | 1 |
 | `case.blood` | `string.c`, `enc/unicode.c` | 1, 5 |
 | `char_class.blood` | `enc/unicode.c` | 5 |
+| `encodings.blood` | `encoding.c`, `regenc.c`, the encodings in `enc/` | 1, 5 |
+| `search_case.blood` | `regenc.c`, `enc/shift_jis.h`, `enc/euc_jp.c`, `enc/jis/props.kwd` | 1, 5 |
 | `unicode.blood` | `enc/unicode/18.0.0/casefold.h`, `name2ctype.h`, `enc/unicode.c` | 5, 6 |
 | `normalize.blood` | `lib/unicode_normalize/normalize.rb` (Ayumu Nojima, Martin J. Dürst) | 1 |
 | `normal_forms.blood` | `lib/unicode_normalize/tables.rb` | 1, 6 |
 | `format.blood` | `sprintf.c` | 1 |
 | `format_float.blood` | `sprintf.c`, `vsnprintf.c`, `missing/dtoa.c` (`dtoa` and `hdtoa`) | 1, 2, 3, 4 |
 
-`tools/gen_unicode.rb` writes `unicode.blood` and `tools/gen_normal_forms.rb` writes `normal_forms.blood`.
+`tools/gen_unicode.rb` writes `unicode.blood`, `tools/gen_normal_forms.rb` writes `normal_forms.blood`
+and `tools/gen_encodings.rb` writes `encodings.blood`.
 The two headers and the table file they read carry no licence line; their data
 comes from the Unicode Character Database.
 
@@ -127,7 +130,7 @@ latter:
 
 The University of California has since withdrawn clause 3.
 
-## 5. Onigmo (`enc/unicode.c`)
+## 5. Onigmo (`enc/`, `regenc.c`)
 
     Copyright (c) 2002-2018  K.Kosako  <sndgk393 AT ybb DOT ne DOT jp>
     Copyright (c) 2011-2019  K.Takata  <kentkt AT csc DOT jp>

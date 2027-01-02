@@ -42,7 +42,7 @@ pub struct Regex {
     pub source: Vec<u8>
     pub options: Options
     /// What `Regexp#encoding` answers.
-    pub encoding: Encoding
+    pub encoding: ruby.text.Encoding
     /// What `Regexp#fixed_encoding?` answers.
     pub fixed: bool
     /// Named groups in order of first appearance.
@@ -52,15 +52,16 @@ pub struct Regex {
 }
 
 /// Compile a pattern whose bytes are in the encoding `written`.
-pub fn Regex.compile(source: [u8], options: Options, written: Encoding) -> Regex fails { CompileError } {
-    let enc: Encoding = written
+pub fn Regex.compile(source: [u8], options: Options, written: ruby.text.Encoding) -> Regex fails { CompileError } {
+    let enc: ruby.text.Encoding = written
+    if enc.is_dummy() { fail CompileError { why: .DummyEncoding, quoted: [] } }
     if options.no_encoding && enc != .Binary {
         if !std.bytes.is_ascii(source) { fail CompileError { why: .NonAsciiInNoEncoding, quoted: [] } }
         enc = .Binary
     }
     let esc: Escaped = unescape_pattern(source, enc, options.extended) catch { f => fail refuse(f, []) }
     let fixed: bool = options.fixed_encoding
-    let to: Encoding = enc
+    let to: ruby.text.Encoding = enc
     if esc.fixed is .Some(own) {
         if (own != enc && fixed) || (own != .Binary && options.no_encoding) {
             fail CompileError { why: .IncompatibleEncoding, quoted: [] }
@@ -81,13 +82,15 @@ priv fn refuse(f: Fault, text: [u8]) -> CompileError {
 }
 
 /// Everything after the escape pass.
-priv fn build(text: [u8], options: Options, enc: Encoding, mut names: Vec<GroupName>) -> Program fails { Fault } {
+priv fn build(pattern: [u8], options: Options, written: ruby.text.Encoding, mut names: Vec<GroupName>) -> Program fails { Fault } {
+    let enc: ruby.text.Encoding = engine_encoding(written)
+    let text: Vec<u8> = if is_translated(written) { ruby.text.to_utf8_with_places(pattern, written).0 } else { pattern.to_vec() }
     if text.len() > MAX_PATTERN { fail fault(.TooBigCompiledProgram) }
     let opt: u32 = OPT_ASCII_RANGE | OPT_POSIX_ALL | OPT_WORD_ALL
     if options.ignore_case { opt = opt | OPT_ICASE }
     if options.multiline { opt = opt | OPT_MULTILINE }
     if options.extended { opt = opt | OPT_EXTEND }
-    let s: Scan = Scan { t: new_tree(enc), pat: text.to_vec(), at: 0, opt, depth: 0, class_bytes: 0 }
+    let s: Scan = Scan { t: new_tree(enc), pat: move text, at: 0, opt, depth: 0, class_bytes: 0 }
     parse_pattern(mut s)?
     if s.t.num_named > 0 {
         if s.t.num_named != s.t.num_mem { drop_plain_groups(mut s.t)? } else { check_numbered_refs(mut s.t)? }
@@ -99,7 +102,15 @@ priv fn build(text: [u8], options: Options, enc: Encoding, mut names: Vec<GroupN
     for n in std.mem.take(mut tree.names) {
         let nums: Vec<u32> = []
         for v in n.nums { nums.push(v.to_u32()) }
-        names.push(GroupName { name: n.text.clone(), numbers: move nums })
+        let name: Vec<u8> = n.text.clone()
+        if is_translated(written) {
+            name = []
+            for c in std.text.from_utf8_lossy(n.text).chars() {
+                let code: u32 = c
+                let _ = ruby.text.push_code(mut name, code, written)
+            }
+        }
+        names.push(GroupName { name: move name, numbers: move nums })
     }
     let hint: Hint = find_hint(mut tree)?
     emit_program(move tree, hint)?
@@ -146,18 +157,20 @@ pub fn Regex.named_group(re: Regex, name: [u8], sc: Scratch) -> Option<u32> {
 /// Find the first match that starts at or after byte `from`, which is also where `\G` matches.
 /// `range` is `enc.code_range(text)`; the caller keeps it so that a scan reads the subject once.
 pub fn Regex.search(
-    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch,
+    mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeRange, from: u64, mut sc: Scratch,
 ) -> bool fails { MatchError } {
-    let want: Encoding = prepare(mut re, text, enc, range)?
+    let want: ruby.text.Encoding = prepare(mut re, text, enc, range)?
+    if is_translated(want) { return search_translated(program_for(re, want), text, want, from, .Forward, mut sc)? }
     search_between(program_for(re, want), text, from, text.len(), mut sc)?
 }
 
 /// Match at byte `at` and nowhere else.
 pub fn Regex.match_at(
-    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, at: u64, mut sc: Scratch,
+    mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeRange, at: u64, mut sc: Scratch,
 ) -> bool fails { MatchError } {
-    let want: Encoding = prepare(mut re, text, enc, range)?
+    let want: ruby.text.Encoding = prepare(mut re, text, enc, range)?
     if at > text.len() { return false }
+    if is_translated(want) { return search_translated(program_for(re, want), text, want, at, .Here, mut sc)? }
     let p: view Program = program_for(re, want)
     begin(p, text, mut sc)
     let s: i32 = at.to_i32()
@@ -166,27 +179,52 @@ pub fn Regex.match_at(
 
 /// Find the last match that starts at or before byte `from`, as `String#rindex` does.
 pub fn Regex.search_back(
-    mut re: Regex, text: [u8], enc: Encoding, range: CodeRange, from: u64, mut sc: Scratch,
+    mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeRange, from: u64, mut sc: Scratch,
 ) -> bool fails { MatchError } {
-    let want: Encoding = prepare(mut re, text, enc, range)?
+    let want: ruby.text.Encoding = prepare(mut re, text, enc, range)?
+    if is_translated(want) { return search_translated(program_for(re, want), text, want, from, .Backward, mut sc)? }
     search_between(program_for(re, want), text, from, 0, mut sc)?
 }
 
+@derive(Copy)
+priv enum Direction { Forward, Backward, Here }
+
+/// A search in UTF-16, UTF-32 or CESU-8, by way of the same text in UTF-8.
+priv fn search_translated(p: Program, text: [u8], enc: ruby.text.Encoding, from: u64, how: Direction, mut sc: Scratch) -> bool fails { MatchError } {
+    let (utf8, places) = ruby.text.to_utf8_with_places(text, enc)
+    let start: u64 = 0
+    while start + 1 < places.len() && places[start] < from { start += 1 }
+    let found: bool = match how {
+        .Forward => search_between(p, utf8, start, utf8.len(), mut sc)?,
+        .Backward => search_between(p, utf8, start, 0, mut sc)?,
+        .Here => {
+            begin(p, utf8, mut sc)
+            let s: i32 = start.to_i32()
+            match_here(mut sc, p, utf8, s, head_before(p.enc, utf8, s, utf8.len().to_i32()), s)?
+        },
+    }
+    if found { for i in 0..sc.spans.len() { if sc.spans[i] >= 0 { sc.spans[i] = places[sc.spans[i].to_u64()].to_i32() } } }
+    found
+}
+
 /// The encoding CRuby would match in.
-priv fn match_encoding(re: Regex, enc: Encoding, range: CodeRange) -> Encoding fails { MatchError } {
+priv fn match_encoding(re: Regex, enc: ruby.text.Encoding, range: CodeRange) -> ruby.text.Encoding fails { MatchError } {
     if range == .Broken { fail .BrokenSubject }
     if re.encoding == enc || (range == .Ascii && re.encoding == .UsAscii) { return re.encoding }
+    if !enc.is_ascii_compatible() { fail .IncompatibleEncoding }
     if !re.fixed { return enc }
-    if range != .Ascii { fail .IncompatibleEncoding }
+    if range != .Ascii || !re.encoding.is_ascii_compatible() { fail .IncompatibleEncoding }
     re.encoding
 }
 
 /// Check the subject and make sure there is a program for its encoding, which is the answer.
-priv fn prepare(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange) -> Encoding fails { MatchError } {
+priv fn prepare(mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeRange) -> ruby.text.Encoding fails { MatchError } {
     if text.len() > MAX_SUBJECT { fail .SubjectTooLong }
-    let want: Encoding = match_encoding(re, enc, range)?
-    if want == re.main.enc { return want }
-    if re.other is .Some(p) { if p.enc == want { return want } }
+    let want: ruby.text.Encoding = match_encoding(re, enc, range)?
+    let engine: ruby.text.Encoding = engine_encoding(want)
+    // A pattern that is not tied to its encoding is ASCII, the same wherever the engine reads alike.
+    if engine == re.main.enc { return want }
+    if re.other is .Some(p) { if p.enc == engine { return want } }
     let esc: Escaped = unescape_pattern(re.source, want, re.options.extended) catch { f => fail .BadPattern(f.why) }
     let names: Vec<GroupName> = []
     re.other = .Some(build(esc.text, re.options, want, mut names) catch { f => fail .BadPattern(f.why) })
@@ -194,7 +232,7 @@ priv fn prepare(mut re: Regex, text: [u8], enc: Encoding, range: CodeRange) -> E
 }
 
 /// The program `prepare` settled on.
-priv fn program_for(re: Regex, want: Encoding) -> view Program {
-    if want != re.main.enc { if re.other is .Some(p) { return p } }
+priv fn program_for(re: Regex, want: ruby.text.Encoding) -> view Program {
+    if engine_encoding(want) != re.main.enc { if re.other is .Some(p) { return p } }
     re.main
 }

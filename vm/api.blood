@@ -66,6 +66,12 @@ pub fn Vm.new_str(mut vm: Vm, text: str) -> Val { vm.heap.new_string(Cls.STRING,
 /// A new string of these bytes, in UTF-8.
 pub fn Vm.new_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString.new(bytes)) }
 
+/// A new string of what `inspect` gave.
+pub fn Vm.new_inspected(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString { bytes, encoding: vm.shown }) }
+
+/// A new string in the default external encoding, for text from outside.
+pub fn Vm.new_external(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString { bytes, encoding: vm.external }) }
+
 /// A new string in US-ASCII if the bytes allow it, as CRuby has for the `to_s` of numbers and the
 /// `inspect` of collections, and in UTF-8 otherwise.
 pub fn Vm.new_ascii(mut vm: Vm, move bytes: Vec<u8>) -> Val {
@@ -442,8 +448,8 @@ pub fn Vm.range_bounds(mut vm: Vm, v: Val, range: RRange, len: u64) -> (u64, u64
 /// A method, variable or constant name: a symbol or a string.
 pub fn Vm.to_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     if v is .Sym(name) { return name }
-    if vm.heap.body(v) is .String(s) { return vm.symbols.intern(vm.heap.strings[s].bytes) }
-    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) && vm.heap.body(r) is .String(s) { return vm.symbols.intern(vm.heap.strings[s].bytes) }
+    if vm.heap.body(v) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
+    if vm.convert(v, Id.TO_STR, "String")? is .Some(r) && vm.heap.body(r) is .String(s) { return vm.symbols.intern_in(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding) }
     let text = std.text.from_utf8_lossy(vm.inspect(v)?)
     fail vm.raise(Cls.TYPE_ERROR, "$text is not a symbol nor a string")
 }
@@ -511,8 +517,8 @@ pub fn Vm.quick_to_s(mut vm: Vm, v: Val) -> Option<Vec<u8>> {
 /// The same for `inspect`.
 pub fn Vm.simple_inspect(mut vm: Vm, v: Val) -> Option<Vec<u8>> {
     if v is .Nil | .Undef { return .Some(b"nil") }
-    if v is .Sym(s) { return .Some(inspect_symbol(vm.symbols.name(s))) }
-    if vm.heap.body(v) is .String(s) { return .Some(inspect_string(vm.heap.strings[s])) }
+    if v is .Sym(s) { return .Some(vm.inspect_symbol(s)) }
+    if vm.heap.body(v) is .String(s) { return .Some(vm.inspect_string(vm.heap.strings[s])) }
     vm.quick_to_s(v)
 }
 

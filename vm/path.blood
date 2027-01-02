@@ -198,7 +198,7 @@ priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64) -> (bool, 
     let p = from + 1
     let not = p < pattern.len() && (pattern[p] == '!' || pattern[p] == '^')
     if not { p += 1 }
-    let code = code_point(char)
+    let code = ruby.text.char_code(char, .Utf8)
     if flags & MATCH_ANY_CASE != 0 && code < 128 { code = small(code.to_u8()).to_u32() }
     let found = false
     while p < pattern.len() && pattern[p] != ']' {
@@ -221,7 +221,7 @@ priv fn set_matches(pattern: [u8], from: u64, char: [u8], flags: i64) -> (bool, 
 priv fn set_letter(pattern: [u8], at: u64, flags: i64) -> (u32, u64) {
     let i = if flags & MATCH_NO_ESCAPE == 0 && pattern[at] == '\\' && at + 1 < pattern.len() { at + 1 } else { at }
     let size = std.num.max(utf8_len(pattern, i), 1)
-    let c = code_point(pattern[i..i + size])
+    let c = ruby.text.char_code(pattern[i..i + size], .Utf8)
     (if flags & MATCH_ANY_CASE != 0 && c < 128 { small(c.to_u8()).to_u32() } else { c }, i + size)
 }
 

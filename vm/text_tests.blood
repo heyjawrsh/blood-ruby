@@ -1,11 +1,11 @@
 namespace ruby.vm
 
 test "symbol keys are quoted when they have to be" {
-    assert inspect_key(b"a") == b"a: "
-    assert inspect_key(b"a?") == b"a?: "
-    assert inspect_key(b"a=") == b"\"a=\": "
-    assert inspect_key(b"+") == b"\"+\": "
-    assert inspect_key(b"@a") == b"\"@a\": "
-    assert inspect_key(b"a b") == b"\"a b\": "
-    assert inspect_key(b"\xc3\xa9") == b"\xc3\xa9: "
+    assert inspect_key(b"a", .UsAscii, .Utf8) == b"a: "
+    assert inspect_key(b"a?", .UsAscii, .Utf8) == b"a?: "
+    assert inspect_key(b"a=", .UsAscii, .Utf8) == b"\"a=\": "
+    assert inspect_key(b"+", .UsAscii, .Utf8) == b"\"+\": "
+    assert inspect_key(b"@a", .UsAscii, .Utf8) == b"\"@a\": "
+    assert inspect_key(b"a b", .UsAscii, .Utf8) == b"\"a b\": "
+    assert inspect_key(b"\xc3\xa9", .Utf8, .Utf8) == b"\xc3\xa9: "
 }
