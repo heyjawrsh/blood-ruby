@@ -20,3 +20,19 @@ test "instance_eval and class_eval take text" {
         ])?
     }
 }
+
+test "TOPLEVEL_BINDING sees the variables of the program" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p Object.const_defined?(:TOPLEVEL_BINDING), TOPLEVEL_BINDING.source_location, TOPLEVEL_BINDING.equal?(Object.const_get(:TOPLEVEL_BINDING)); a = 1; [1].each { |z| a += z }; p TOPLEVEL_BINDING.local_variables, eval(\"a\", TOPLEVEL_BINDING)", "true\n[\"<main>\", 0]\ntrue\n[:a]\n2\n"),
+        ])?
+    }
+}
+
+test "numbered parameters and it are no variables, but a binding has them" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p [1].map { _1; x = 1; [binding.local_variables, local_variables, binding.implicit_parameters, binding.implicit_parameter_get(:_1)] }, [2].map { it; [binding.local_variables, binding.implicit_parameters, binding.implicit_parameter_get(:it), binding.implicit_parameter_defined?(:_1)] }", "[[[:x], [:x], [:_1], 1]]\n[[[], [:it], 2, false]]\n"),
+        ])?
+    }
+}

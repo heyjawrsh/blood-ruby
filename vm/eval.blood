@@ -26,13 +26,44 @@ pub fn Vm.caller_frame(vm: Vm) -> Option<u64> {
     .None
 }
 
-/// The frame of the program itself.
+/// The frame of the program itself, not of a file it loads.
 pub fn Vm.main_frame(vm: Vm) -> Option<u64> {
     for i in 0..vm.ex.frames.len() {
         let code = vm.ex.frames[i].code
-        if vm.codes[code].kind is .Program && !vm.codes[code].internal { return .Some(i) }
+        if vm.codes[code].kind is .Program && !vm.codes[code].internal && vm.symbols.name(vm.codes[code].name).eq(b"<main>") { return .Some(i) }
     }
     .None
+}
+
+/// `TOPLEVEL_BINDING`. Made when it is first asked for, because the variables of the program are faster
+/// without it. Before the program has started, it has a scope of its own.
+pub fn Vm.toplevel_binding(mut vm: Vm) -> Val {
+    vm.files.push(b"<main>")
+    let file = vm.files.len().to_u32() - 1
+    let place = if vm.main_frame() is .Some(i) {
+        let env = vm.capture(i)
+        EvalPlace { env, self_val: vm.main, scope: vm.ex.frames[i].scope }
+    } else { EvalPlace { env: vm.empty_env(), self_val: vm.main, scope: vm.top_scope() } }
+    let b = vm.new_binding(place, file, 0)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("TOPLEVEL_BINDING"), b)
+    b
+}
+
+/// The program's frame is on top, and has not run yet: puts its variables into `TOPLEVEL_BINDING` when that
+/// is there already.
+pub fn Vm.join_toplevel_binding(mut vm: Vm) {
+    let b = vm.const_of(Cls.OBJECT, "TOPLEVEL_BINDING")
+    let name = vm.symbols.intern("env")
+    if !vm.is_a(b, Cls.BINDING) { return }
+    let .Obj(around) = vm.ivar_get(b, name) else { return }
+    let top = vm.ex.frames.len() - 1
+    let env = vm.capture(top)
+    vm.ex.frames[top].parent = around
+    vm.ex.frames[top].flags |= FrameFlag.PARENT_ENV
+    let at = vm.env_index(env)
+    vm.heap.envs[at].parent = around
+    vm.heap.envs[at].flags |= FrameFlag.PARENT_ENV
+    vm.ivar_set(b, name, .Obj(env))
 }
 
 /// The scope of the program code that called the native.
@@ -104,6 +135,7 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: RString, line: i32, env: u32) 
     }
     options.scopes.push(ruby.syntax.ParseScope {})
     let source = vm.parse_source(vm.heap.strings[s].bytes.clone(), options)?
+    vm.parser_warnings(source, path.bytes)?
     let file = vm.add_file(path.bytes, path.encoding)
     let code = vm.compile_eval(source, file, chain) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
@@ -115,6 +147,7 @@ pub fn Vm.compile_in(mut vm: Vm, text: Val, path: RString, line: i32, env: u32) 
             fail u
         },
     }
+    vm.compiler_warnings()?
     code
 }
 
@@ -126,17 +159,37 @@ pub fn Vm.parse_source(mut vm: Vm, source: [u8], options: ruby.syntax.ParseOptio
         .Err(_) => fail vm.raise(Cls.NO_MEMORY_ERROR, "failed to allocate memory"),
     }
     if result.errors.is_empty() { return result }
-    let (out, class) = syntax_report(source, options.path, result)
+    fail vm.syntax_error(result, source, options.path)
+}
+
+/// The error for text with mistakes in it.
+pub fn Vm.syntax_error(mut vm: Vm, source: ruby.syntax.ParseResult, text: [u8], path: [u8]) -> Unwind {
+    let (out, class) = syntax_report(text, path, source)
     let u = vm.raise_bytes(class, out)
-    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(options.path.clone()) }
-    fail u
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_bytes(path.to_vec()) }
+    u
+}
+
+/// Prints what the parser finds odd in the program's own text.
+pub fn Vm.parser_warnings(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) needs { Host } fails { Unwind } {
+    for w in source.warnings {
+        if vm.verbose is .Nil || (w.level is .Verbose && !vm.verbose.truthy()) { continue }
+        let message = std.text.from_utf8_lossy(w.message)
+        vm.send_warning("${std.text.from_utf8_lossy(path)}:${source.lines.line(w.loc.start())}: warning: $message\n")?
+    }
 }
 
 /// Ends a native by running text in `place`. `binding` is the `Binding` that keeps new variables, or
 /// `nil`.
 pub fn Vm.then_eval(mut vm: Vm, args: Args, text: Val, path: RString, line: i32, place: EvalPlace, binding: Val) -> Val needs { Host } fails { Unwind } {
     let code = vm.compile_in(text, path, line, place.env)?
-    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope: place.scope })
+    let scope = place.scope
+    if binding is .Nil {
+        // `private` and `using` in the text are for the text only.
+        vm.scopes.push(vm.scopes[scope])
+        scope = vm.scopes.len().to_u32() - 1
+    }
+    let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Block { code, env: place.env }, self_val: place.self_val, lambda: false, scope })
     vm.root(p)
     let id = if p is .Obj(id) { id } else { NONE }
     let result = vm.then_block(args, .Obj(id), [], false, .None, .Undef, NONE)?
@@ -173,18 +226,37 @@ pub fn Vm.then_eval_on(mut vm: Vm, args: Args, me: Val, class: u32, sees: u32) -
     let text = vm.to_str(vm.arg(args, 0))?
     let (path, line) = vm.eval_origin(args, 1)?
     let place = vm.caller_place()
-    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false, sees })
+    vm.scopes.push(Scope { module: class, parent: place.scope, eval: false, visibility: .Public, module_function: false, sees, overlay: vm.overlay_of(place.scope) })
     vm.then_eval(args, text, path, line, EvalPlace { self_val: me, scope: vm.scopes.len().to_u32() - 1, ..place }, .Nil)?
 }
 
 // Variables of a scope by name.
+
+/// `_1` to `_9`. Code can read those, but they are no variables.
+pub fn Vm.is_numbered(vm: Vm, name: u32) -> bool {
+    if name == NONE { return false }
+    let text = vm.symbols.name(name)
+    text.len() == 2 && text[0] == '_' && text[1] >= '1' && text[1] <= '9'
+}
+
+/// What the block of `env` itself has of `_1` and the like, or `it`, with the slots.
+pub fn Vm.implicit_parameters(mut vm: Vm, env: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let code = vm.heap.envs[vm.env_index(env)].code
+    if vm.codes[code].takes_it { out.push((vm.symbols.intern("it"), 0)) }
+    for i in 0..vm.codes[code].locals.len() {
+        let name = vm.codes[code].locals[i]
+        if vm.is_numbered(name) { out.push((name, i)) }
+    }
+    out
+}
 
 /// The names of the variables that code in `env` sees, innermost first.
 pub fn Vm.variable_names(vm: Vm, env: u32) -> Vec<u32> {
     let names: Vec<u32> = []
     for at in vm.env_chain(env) {
         for name in vm.codes[vm.heap.envs[at].code].locals {
-            if vm.is_variable(name) && position(names, name) is .None { names.push(name) }
+            if vm.is_variable(name) && !vm.is_numbered(name) && position(names, name) is .None { names.push(name) }
         }
     }
     names

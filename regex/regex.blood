@@ -47,6 +47,8 @@ pub struct Regex {
     pub fixed: bool
     /// Named groups in order of first appearance.
     pub names: Vec<GroupName>
+    /// What is odd about the pattern, for warnings. They go in front of the pattern.
+    pub warnings: Vec<str>
     priv main: Program
     priv other: Option<Program>
 }
@@ -72,8 +74,9 @@ pub fn Regex.compile(source: [u8], options: Options, written: ruby.text.Encoding
         to = .UsAscii
     }
     let names: Vec<GroupName> = []
-    let main: Program = build(esc.text, options, to, mut names) catch { f => fail refuse(f, esc.text) }
-    Regex { source: source.to_vec(), options, encoding: to, fixed, names: move names, main: move main, other: .None }
+    let warnings: Vec<str> = []
+    let main: Program = build(esc.text, options, to, mut names, mut warnings) catch { f => fail refuse(f, esc.text) }
+    Regex { source: source.to_vec(), options, encoding: to, fixed, names: move names, warnings: move warnings, main: move main, other: .None }
 }
 
 /// The encoding that characters or escapes in a part of a pattern tie the whole to, if they do.
@@ -93,7 +96,7 @@ priv fn refuse(f: Fault, text: [u8]) -> CompileError {
 }
 
 /// Everything after the escape pass.
-priv fn build(pattern: [u8], options: Options, written: ruby.text.Encoding, mut names: Vec<GroupName>) -> Program fails { Fault } {
+priv fn build(pattern: [u8], options: Options, written: ruby.text.Encoding, mut names: Vec<GroupName>, mut warnings: Vec<str>) -> Program fails { Fault } {
     let enc: ruby.text.Encoding = engine_encoding(written)
     let text: Vec<u8> = if is_translated(written) { ruby.text.to_utf8_with_places(pattern, written).0 } else { pattern.to_vec() }
     if text.len() > MAX_PATTERN { fail fault(.TooBigCompiledProgram) }
@@ -110,6 +113,7 @@ priv fn build(pattern: [u8], options: Options, written: ruby.text.Encoding, mut 
     setup_tree(mut s.t)?
     let Scan { t, .. } = move s
     let tree: Tree = move t
+    warnings = std.mem.take(mut tree.warnings)
     for n in std.mem.take(mut tree.names) {
         let nums: Vec<u32> = []
         for v in n.nums { nums.push(v.to_u32()) }
@@ -238,7 +242,7 @@ priv fn prepare(mut re: Regex, text: [u8], enc: ruby.text.Encoding, range: CodeR
     if re.other is .Some(p) { if p.enc == engine { return want } }
     let esc: Escaped = unescape_pattern(re.source, want, re.options.extended) catch { f => fail .BadPattern(f.why) }
     let names: Vec<GroupName> = []
-    re.other = .Some(build(esc.text, re.options, want, mut names) catch { f => fail .BadPattern(f.why) })
+    re.other = .Some(build(esc.text, re.options, want, mut names, mut []) catch { f => fail .BadPattern(f.why) })
     want
 }
 

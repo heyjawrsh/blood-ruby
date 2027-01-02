@@ -20,3 +20,12 @@ test "files are loaded, once with require and each time with load" {
         ])?
     }
 }
+
+test "the load path and RbConfig agree" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("p $$:.last(8).map { |x| x.instance_variables }.uniq, $$\".include?(\"set.rb\"), require(\"set\"), require(\"thread.rb\"), $$:.resolve_feature_path(\"monitor\").then { |k, f| [k, f.end_with?(\"/monitor.rb\")] }, $$:.resolve_feature_path(\"stringio\").then { |k, f| [k, f.end_with?(\"/stringio.bundle\")] }, $$:.resolve_feature_path(\"nope\"), $$:.resolve_feature_path(\"set\")", "[[:@gem_prelude_index]]\ntrue\nfalse\nfalse\n[:rb, true]\n[:so, true]\nnil\nnil\n"),
+            ("p defined?(RbConfig), RbConfig::CONFIG[\"ruby_version\"], RbConfig::CONFIG[\"sitelibdir\"] == $$:[-8], RbConfig.expand(\"a$$(MAJOR)b$$$$c$$(nope)\"), RbConfig::MAKEFILE_CONFIG[\"sitelibdir\"], RbConfig::CONFIG[\"rubyarchdir\"] == $$:[-1], RbConfig.ruby == File.join(RbConfig::CONFIG[\"bindir\"], RbConfig::CONFIG[\"ruby_install_name\"])", "\"constant\"\n\"4.1.0\"\ntrue\n\"a4b$$c$$(nope)\"\n\"$$(sitedir)/$$(ruby_version)\"\ntrue\ntrue\n"),
+        ])?
+    }
+}

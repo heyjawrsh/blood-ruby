@@ -128,14 +128,19 @@ priv fn Vm.nest(mut vm: Vm) fails { Unwind } {
 }
 
 /// Calls a method and waits for its value. Private methods are fine. The value is not rooted.
-pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
+pub fn Vm.call(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } { vm.call_in(NONE, on, name, args)? }
+
+/// The same as if the running Ruby code had written the call, with the refinements it sees.
+pub fn Vm.call_here(mut vm: Vm, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } { vm.call_in(vm.overlay(), on, name, args)? }
+
+priv fn Vm.call_in(mut vm: Vm, overlay: u32, on: Val, name: u32, args: [Val]) -> Val needs { Host } fails { Unwind } {
     vm.nest()?
     let at = vm.ex.stack.len()
     vm.ex.stack.push(on)
     for a in args { vm.ex.stack.push(a) }
     let frames = vm.ex.frames.len()
     let native = vm.native
-    let started: Result<(), Unwind> = try { vm.dispatch(name, at, args.len().to_u32(), Call.OWN, .None)? }
+    let started: Result<(), Unwind> = try { vm.dispatch_in(overlay, name, at, args.len().to_u32(), Call.OWN, .None)? }
     vm.await(started, at, frames, native)?
 }
 
@@ -220,7 +225,11 @@ pub fn Vm.check_call(mut vm: Vm, v: Val, name: u32) -> Option<Val> needs { Host 
 pub fn Vm.responds(mut vm: Vm, v: Val, name: u32) -> bool needs { Host } fails { Unwind } {
     let class = vm.dispatch_class(v)
     let asked = vm.find_method(class, Id.RESPOND_TO_P)
-    if asked.found() && !(vm.methods[asked.method].body is .Native(_)) { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+    if asked.found() && !(vm.methods[asked.method].body is .Native(_)) {
+        if vm.entry_arity(asked) != 1 { return vm.call(v, Id.RESPOND_TO_P, [.Sym(name), .True])?.truthy() }
+        let _ = vm.call(vm.library, vm.symbols.intern("warn_respond_to"), [v, .Sym(name)])?
+        return vm.call(v, Id.RESPOND_TO_P, [.Sym(name)])?.truthy()
+    }
     if vm.find_method(class, name).found() { return true }
     vm.responds_to_missing(v, name, true)?
 }
@@ -257,7 +266,7 @@ pub fn Vm.check_open(mut vm: Vm, v: Val) needs { Host } fails { Unwind } {
     fail vm.frozen_error(v, text)
 }
 
-priv fn Vm.frozen_error(mut vm: Vm, v: Val, text: [u8]) -> Unwind {
+pub fn Vm.frozen_error(mut vm: Vm, v: Val, text: [u8]) -> Unwind {
     let message = std.bytes.of_str("can't modify frozen ${vm.class_text(vm.class_of(v))}: ")
     message.push_bytes(text)
     let u = vm.raise_bytes(Cls.FROZEN_ERROR, message)
@@ -606,24 +615,28 @@ pub fn Vm.message_in(mut vm: Vm, u: Unwind, encoding: ruby.text.Encoding) {
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) && vm.heap.body(vm.heap.exceptions[x].message) is .String(s) { vm.heap.strings[s].encoding = encoding }
 }
 
+/// A message with a name in it, which is there as `known`. Messages are put together in UTF-8. A name in
+/// another encoding goes in as it is.
+pub fn Vm.named_message(mut vm: Vm, message: str, known: str, name: RString) -> Val {
+    let text = std.bytes.of_str(message)
+    let inside = std.bytes.of_str(known)
+    let encoding = name.encoding
+    if ruby.text.is_ascii(name.bytes) || (encoding is .Utf8 && std.bytes.eq(inside, name.bytes)) { return vm.new_ascii(text) }
+    let .Some(at) = find_bytes(text, inside, 0) else { return vm.new_ascii(text) }
+    let whole = text_in(text, encoding)
+    if whole.encoding != encoding {
+        whole = RString { bytes: text.view_of()[0..at].to_vec(), encoding }
+        whole.bytes.push_bytes(name.bytes)
+        whole.bytes.push_bytes(text.view_of()[at + inside.len()..])
+    }
+    vm.new_string(whole.bytes, encoding)
+}
+
 /// A `NameError` or `NoMethodError` about `name`.
 pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
     let u = vm.raise(class, message)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
-        let text = vm.new_ascii(std.bytes.of_str(message))
-        // The message is put together in UTF-8. A name in another encoding goes in as it is.
-        let known = std.bytes.of_str(vm.symbols.text(name))
-        let bytes = vm.symbols.name(name).to_vec()
-        if !ruby.text.is_ascii(bytes) && !(vm.symbols.encoding(name) is .Utf8 && std.bytes.eq(known, bytes)) && find_bytes(std.bytes.of_str(message), known, 0) is .Some(at) {
-            let encoding = vm.symbols.encoding(name)
-            let whole = text_in(std.bytes.of_str(message), encoding)
-            if whole.encoding != encoding {
-                whole = RString { bytes: std.bytes.of_str(message).view_of()[0..at].to_vec(), encoding }
-                whole.bytes.push_bytes(bytes)
-                whole.bytes.push_bytes(std.bytes.of_str(message).view_of()[at + known.len()..])
-            }
-            text = vm.new_string(whole.bytes, encoding)
-        }
+        let text = vm.named_message(message, vm.symbols.text(name), RString { bytes: vm.symbols.name(name).to_vec(), encoding: vm.symbols.encoding(name) })
         vm.heap.exceptions[x].message = text
         vm.heap.exceptions[x].detail = .Sym(name)
         vm.heap.exceptions[x].receiver = receiver
@@ -676,6 +689,12 @@ pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } {
 pub fn warning_text(vm: Vm, file: u32, line: u32, message: str) -> str {
     let where = if file == NONE { "" } else { "${std.text.from_utf8_lossy(vm.files[file])}:$line: " }
     "${where}warning: $message\n"
+}
+
+/// Whether the program wants the warnings of a category: `Warning[:name]`.
+pub fn Vm.warns_about(mut vm: Vm, category: str) -> bool {
+    let on = vm.ivar_get(.Obj(Cls.WARNING), vm.symbols.intern("on"))
+    vm.symbol_key(on, vm.symbols.intern(category)).truthy()
 }
 
 /// Prints a warning by way of `Warning.warn`, which the program can have changed.

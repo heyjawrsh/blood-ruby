@@ -62,7 +62,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         .ToS(_) => {
             let v = vm.top()
             if vm.heap.body(v) is .String(_) { return }
-            let s = vm.to_s(v)?
+            let s = if vm.refined_names.contains(Id.TO_S) { vm.refined_to_s(v)? } else { vm.to_s(v)? }
             vm.set_top(s)
         },
         .Concat(count) => {
@@ -115,6 +115,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             if vm.heap.body(vm.top()) is .String(s) {
                 let source = vm.heap.strings[s].bytes.clone()
                 let re = vm.new_regexp(source, literal_options(flags), vm.heap.strings[s].encoding)?
+                vm.warn_regexp(re)?
                 vm.set_top(re)
             }
         },
@@ -165,15 +166,19 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
         },
         .DefinedCall { name, own } => {
             let me = vm.top()
-            let entry = vm.find_method(vm.dispatch_class(me), name)
-            let yes = vm.call_problem(entry, me, if own { Call.OWN } else { 0 }) is .None
-            if !yes && !entry.found() { yes = vm.responds_to_missing(me, name, own)? }
+            let refined = vm.refined_names.contains(name) && vm.find_refined(vm.dispatch_class(me), name, vm.overlay()).found()
+            let yes = if own { refined || vm.responds(me, name)? } else {
+                let entry = vm.find_refined(vm.dispatch_class(me), name, vm.overlay())
+                if entry.found() { vm.call_problem(entry, me, 0) is .None } else {
+                    vm.responds(me, Id.RESPOND_TO_MISSING_P)? && vm.responds_to_missing(me, name, false)?
+                }
+            }
             vm.set_top(Val.bool(yes))
         },
         .DefinedConstIn(name) => {
             let base = vm.top()
             let yes = if vm.heap.body(base) is .Class(_) && base is .Obj(id) {
-                vm.find_const(id, name, true) is .Some(_)
+                vm.find_const_in(id, name) is .Some((_, c)) && !c.private
             } else {
                 vm.find_method(vm.dispatch_class(base), name).found()
             }
@@ -188,7 +193,7 @@ pub fn Vm.build(mut vm: Vm, op: Op) needs { Host } fails { Unwind } {
             let yes = false
             while !yes && vm.heap.body(list) is .Array(a) && i < vm.heap.arrays[a].len() {
                 let item = vm.heap.arrays[a].get(i)
-                yes = if subject is .Undef { item.truthy() } else { vm.call(item, Id.CASE_EQ, [subject])?.truthy() }
+                yes = if subject is .Undef { item.truthy() } else { vm.call_here(item, Id.CASE_EQ, [subject])?.truthy() }
                 i += 1
             }
             vm.set_top(Val.bool(yes))
@@ -215,6 +220,29 @@ pub fn Vm.copy_literal(mut vm: Vm, literal: Val) -> Val {
     let .String(s) = vm.heap.body(literal) else { return literal }
     let copy = RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }
     vm.heap.new_string(Cls.STRING, copy)
+}
+
+/// The one frozen string with the contents of `v`, a plain string. That can be `v` itself.
+pub fn Vm.interned_string(mut vm: Vm, v: Val) -> Val {
+    let .String(s) = vm.heap.body(v) else { return v }
+    let key = std.bytes.of_str(vm.heap.strings[s].encoding.label())
+    key.push(0)
+    key.push_bytes(vm.heap.strings[s].bytes)
+    if vm.interned.get_cloned(key) is .Some(known) { return known }
+    let kept = if vm.heap.is_frozen(v) { v } else { vm.copy_literal(v) }
+    vm.heap.freeze(kept)
+    vm.interned.insert(key, kept)
+    kept
+}
+
+/// Runs between marking and sweeping.
+pub fn Vm.forget_dead_strings(mut vm: Vm) {
+    let alive: Map<Vec<u8>, Val> = Map.new()
+    for i in 0..vm.interned.len() {
+        let v = vm.interned.values_view()[i]
+        if v is .Obj(id) && vm.heap.slots[id].flags & Flag.MARKED != 0 { alive.insert(vm.interned.keys_view()[i].clone(), v) }
+    }
+    vm.interned = alive
 }
 
 pub fn Vm.copy_array(mut vm: Vm, list: Val) -> Val {

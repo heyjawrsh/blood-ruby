@@ -124,7 +124,7 @@ module Enumerable
     memo = args[0]
     each_entry do |item|
       if started
-        memo = operator ? memo.__send__(operator, item) : yield(memo, item)
+        memo = operator ? Primitive.send_here(memo, operator, item) : yield(memo, item)
       else
         memo = item
         started = true
@@ -209,6 +209,12 @@ module Enumerable
       each_entry { |item| return item }
       return nil
     end
+    __take(count)
+  end
+
+  def take(count) = __take(count)
+
+  def __take(count)
     count = Primitive.to_long(count)
     raise ArgumentError, "attempt to take negative size" if count < 0
     out = []
@@ -218,10 +224,6 @@ module Enumerable
       break if out.size >= count
     end
     out
-  end
-
-  def take(count)
-    first(Primitive.to_long(count))
   end
 
   def take_while
@@ -292,7 +294,7 @@ module Enumerable
     best
   end
 
-  def minmax(&block) = to_a.minmax(&block)
+  def minmax(&block) = to_a.minmax(&(block || ->(a, b) { a <=> b }))
 
   # Runs the block unless a look at `count` is enough.
   def __most(count)
@@ -312,7 +314,7 @@ module Enumerable
   end
 
   def __size = respond_to?(:size) ? size : nil
-  private :__most, :__pairs, :__size
+  private :__most, :__pairs, :__size, :__take
 
   def min_by(count = (missing = true; nil), &block)
     return to_enum(:min_by, *(missing ? [] : [count])) { __size } unless block
@@ -405,6 +407,8 @@ module Enumerable
         respond_to?(:size) && size ? [size - count + 1, 0].max : nil
       end
     end
+    known = __size
+    return self if Integer === known && known < count
     part = []
     each_entry do |item|
       part.shift if part.size == count
@@ -444,12 +448,12 @@ module Enumerable
     found.values
   end
 
-  def to_h(&block)
+  def to_h(*args, &block)
     out = {}
-    each do |*item|
+    each(*args) do |*item|
       item = block ? yield(*item) : item.size > 1 ? item : item[0]
       list = Array.try_convert(item)
-      raise TypeError, "wrong element type #{item.class} (expected array)" unless list
+      raise TypeError, "wrong element type #{Primitive.type_name(item)} (expected array)" unless list
       item = list
       raise ArgumentError, "element has wrong array length (expected 2, was #{item.size})" if item.size != 2
       out[item[0]] = item[1]

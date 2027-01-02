@@ -40,3 +40,31 @@ test "procs copy, compose and curry" {
         ])?
     }
 }
+
+test "an alias belongs to the class that made it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("a = Class.new { def m = 1 }; b = Class.new(a) { alias n m }; p b.instance_method(:n).owner == b, b.instance_methods(false), b.instance_method(:n).original_name, b.new.n", "true\n[:n]\n:m\n1\n"),
+            ("class Array; alias my_entry each_entry; end; p Array.instance_method(:my_entry).owner, [].method(:my_entry), [].method(:my_entry).unbind", "Array\n#<Method: Array(Enumerable)#my_entry(each_entry)(*)>\n#<UnboundMethod: Array(Enumerable)#my_entry(each_entry)(*)>\n"),
+            ("class A; def m = \"A\"; end; class B < A; def m = \"B\" + super; alias n m; end; class C < B; alias o n; def m = \"C\"; end; p C.new.o, C.new.method(:o).owner, C.instance_method(:n).owner", "\"BA\"\nC\nB\n"),
+        ])?
+    }
+}
+
+test "ruby2_keywords works for define_method and says when it does not" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("c = Class.new { def bar(a, foo: nil) = [a, foo]; define_method(:f) { |*a| bar(*a) }; ruby2_keywords :f; def g(*a) = a; ruby2_keywords :g }; p c.new.f(1, foo: 2), Hash.ruby2_keywords_hash?(c.new.g(a: 1).last), Hash.ruby2_keywords_hash?(c.new.g({a: 1}).last)", "[1, 2]\ntrue\nfalse\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = false; class C; def a(x) = x; def b(*a, **k) = 1; attr_reader :z; ruby2_keywords :a, :b, :z; define_method(:d, &:foo); ruby2_keywords :d, :inspect; ruby2_keywords :nope rescue puts $$!.message; end", "-e:1: warning: Skipping set of ruby2_keywords flag for a (method accepts keywords or post arguments or method does not accept argument splat)\n-e:1: warning: Skipping set of ruby2_keywords flag for b (method accepts keywords or post arguments or method does not accept argument splat)\n-e:1: warning: Skipping set of ruby2_keywords flag for z (method not defined in Ruby)\n-e:1: warning: Skipping set of ruby2_keywords flag for d (method not defined in Ruby)\n-e:1: warning: Skipping set of ruby2_keywords flag for inspect (can only set in method defining module)\nundefined method 'nope' for class 'C'\n"),
+        ])?
+    }
+}
+
+test "a block that the method never uses gives a warning" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("$$stderr = $$stdout; $$VERBOSE = true; def a = 1; def b(&b) = 1; def c(&) = 1; def d = [1].each { yield }; def e = block_given?; def f(...) = 1; class P; def g = 1; def self.s = 1; def initialize; end; end; class Q < P; def g = super; end\n2.times { a { } }; a { }; b { }; c { }; d { }; e { }; f { }; Q.new.g { }; P.new { }; P.s { }; a(&proc { }); a(&nil)", "-e:2: warning: the block passed to 'Object#a' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'Object#e' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'P.s' defined at -e:1 may be ignored\n-e:2: warning: the block passed to 'Object#a' defined at -e:1 may be ignored\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = false; class A; def x = yield; end; class B; def x = 1; def y = 1; end; B.new.y { }; $$VERBOSE = true; B.new.x { }; Warning[:strict_unused_block] = true; $$VERBOSE = false; class C; def x = 1; end; C.new.x { }; Warning[:strict_unused_block] = false; class D; def z = 1; end; D.new.z { }", "-e:1: warning: the block passed to 'C#x' defined at -e:1 may be ignored\n"),
+        ])?
+    }
+}

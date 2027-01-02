@@ -150,6 +150,8 @@ priv struct Tree {
     pub backrefed: u32
     /// Steps the compiler may still take.
     pub work: u64
+    /// What is odd about the pattern, without the pattern itself.
+    pub warnings: Vec<str>
 }
 
 /// Compile steps allowed for one pattern.
@@ -162,7 +164,7 @@ priv const MAX_PATTERN: u64 = 0x1000_0000
 priv fn new_tree(enc: ruby.text.Encoding) -> Tree {
     Tree {
         enc, nodes: [], pool: [], classes: [], shared: Map.new(), refs: [], names: [], name_at: Map.new(), mems: [NIL],
-        num_mem: 0, num_named: 0, num_call: 0, root: NIL, bt_start: 0, bt_end: 0, backrefed: 0, work: MAX_WORK,
+        num_mem: 0, num_named: 0, num_call: 0, root: NIL, bt_start: 0, bt_end: 0, backrefed: 0, work: MAX_WORK, warnings: [],
     }
 }
 
@@ -294,6 +296,9 @@ priv fn popular(n: Node) -> i32 {
     -1
 }
 
+/// By the numbers that `popular` gives.
+priv const POPULAR: [str; 6] = ["?", "*", "+", "??", "*?", "+?"]
+
 @derive(Copy, Eq)
 priv enum Reduce { AsIs, Del, Star, LazyStar, LazyMark, PlusLazyMark }
 
@@ -315,6 +320,12 @@ priv fn reduce_nested(mut t: Tree, parent: u32, child: u32) {
     let cn: i32 = popular(c)
     if pn < 0 || cn < 0 { return }
     let i: u64 = parent.to_u64()
+    let to = match REDUCE[(cn * 6 + pn).to_u64()] { .Star => "*", .LazyStar => "*?", .LazyMark => "??", .PlusLazyMark => "+ and ??", .Del | .AsIs => "" }
+    if REDUCE[(cn * 6 + pn).to_u64()] == .Del {
+        t.warnings.push("regular expression has redundant nested repeat operator '${POPULAR[cn.to_u64()]}'")
+    } else if to != "" {
+        t.warnings.push("nested repeat operator '${POPULAR[cn.to_u64()]}' and '${POPULAR[pn.to_u64()]}' was replaced with '$to' in regular expression")
+    }
     match REDUCE[(cn * 6 + pn).to_u64()] {
         .Del => { t.nodes[i] = c },
         .Star => { t.nodes[i] = Node { sub: c.sub, lower: 0, upper: INFINITE, greedy: true, ..p } },

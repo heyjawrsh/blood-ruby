@@ -329,11 +329,15 @@ priv fn Gen.assign_prepared(
             let at = prepared[used]
             used += 1
             g.push(.At(at))
+            let skip = g.label()
+            if t.tree.flags(target).has(ruby.syntax.CallNodeFlags.SAFE_NAVIGATION) { g.emit(.JumpIfNil(skip)) }
             g.emit(.Swap)
             let own = t.tree.node(n.receiver) is .SelfNode
             g.at_node(t, target)
             g.call_plain(mut vm, g.name(n.name), 1, own)
-            g.take(.Pop, 1)
+            g.push(.Nil)
+            g.bind(skip)
+            g.cut(g.unit.depth - 2)
         },
         .IndexTargetNode(n) => {
             let at = prepared[used]

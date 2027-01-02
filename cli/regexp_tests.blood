@@ -76,3 +76,11 @@ test "regexp blocks and bad arguments" {
         ])?
     }
 }
+
+test "a pattern that repeats a repetition gives a warning" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("$$stderr = $$stdout; $$VERBOSE = false; [\"(A{0,1}+)b\", \"(?:a*)+\", \"(?:a+)??\", \"(?:a+?)*\", \"a++\"].each { |s| Regexp.new(s) }; eval \"x = 'a'; /(?:b?)*/; /(?:#\" + \"{x}*)*/\"; \"ab\".match(\"(?:b*)*\"); $$VERBOSE = nil; Regexp.new(\"(?:a*)*\")", "-e:1: warning: nested repeat operator '?' and '+' was replaced with '*' in regular expression: /(A{0,1}+)b/\n-e:1: warning: regular expression has redundant nested repeat operator '*': /(?:a*)+/\n(eval at -e:1):1: warning: regular expression has redundant nested repeat operator '*': /(?:a*)*/\n-e:1: warning: regular expression has redundant nested repeat operator '*': /(?:b*)*/\n"),
+        ])?
+    }
+}

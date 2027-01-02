@@ -261,7 +261,15 @@ pub fn Heap.is_frozen(h: Heap, v: Val) -> bool {
     if v is .Obj(id) { h.slots[id].flags & Flag.FROZEN != 0 } else { true }
 }
 
-pub fn Heap.freeze(mut h: Heap, v: Val) { if v is .Obj(id) { h.slots[id].flags |= Flag.FROZEN } }
+pub fn Heap.freeze(mut h: Heap, v: Val) {
+    let .Obj(id) = v else { return }
+    h.slots[id].flags |= Flag.FROZEN
+    // Its singleton class goes along, and that one's own.
+    while h.slots[id].flags & Flag.SINGLETON != 0 {
+        id = h.slots[id].class
+        h.slots[id].flags |= Flag.FROZEN
+    }
+}
 
 /// The number `object_id` gives for an object. Never reused.
 pub fn Heap.object_id(mut h: Heap, id: u32) -> i64 {
@@ -332,6 +340,9 @@ pub fn Heap.trace(mut h: Heap) {
             .Class(at) => {
                 reach_id(mut h.slots, mut h.gray, h.classes[at].superclass)
                 reach(mut h.slots, mut h.gray, h.classes[at].attached)
+                reach_id(mut h.slots, mut h.gray, h.classes[at].refined)
+                reach_id(mut h.slots, mut h.gray, h.classes[at].defined_at)
+                for r in h.classes[at].refinements { reach_id(mut h.slots, mut h.gray, r) }
                 for m in h.classes[at].mro { reach_id(mut h.slots, mut h.gray, m) }
                 for c in h.classes[at].consts.values_view() { reach(mut h.slots, mut h.gray, c.val) }
                 for v in h.classes[at].cvars.values_view() { reach(mut h.slots, mut h.gray, v) }

@@ -7,6 +7,9 @@ pub struct Vm {
     pub shapes: Shapes
     pub methods: Vec<Method>
     pub scopes: Vec<Scope>
+    pub overlays: Vec<Overlay>
+    /// Names of methods that some refinement has.
+    pub refined_names: Set<u32>
     /// Every instruction of the program, and the line each is on.
     pub ops: Vec<Op>
     pub lines: Vec<u32>
@@ -15,9 +18,17 @@ pub struct Vm {
     /// The encodings of those names, as far as they are not UTF-8.
     pub file_encodings: Map<u32, ruby.text.Encoding>
     pub sites: Vec<Site>
+    /// Names of methods that use their block. Nobody is warned about another one of that name.
+    pub block_users: Set<u32>
+    /// Calls with a block that the method never uses, by method, class of the receiver and number of
+    /// arguments with the flags of the site. Each such shape gives at most one warning.
+    pub unused_blocks: Set<(u32, u32, u64)>
     pub ivar_sites: Vec<IvarSite>
     pub const_sites: Vec<ConstSite>
     pub literals: Vec<Val>
+    /// Frozen strings that stand for all with the same contents, by encoding and bytes: literals and what
+    /// `String#-@` gives. Does not keep them alive.
+    priv interned: Map<Vec<u8>, Val>
     pub pads: Vec<Pad>
     pub globals: Map<u32, Val>
     /// `alias $new $old`
@@ -44,6 +55,8 @@ pub struct Vm {
     pub at_exit: Vec<Val>
     /// `$!` outside any `rescue`: the exception that ends the program, for `at_exit`.
     pub last_error: Val
+    /// The one that the program itself ended with, kept until it is printed.
+    program_error: Val
     /// Standard output not yet passed to `Host`.
     pub output: Vec<u8>
     pub verbose: Val
@@ -119,6 +132,11 @@ pub struct Vm {
     pub frozen_strings: Option<bool>
     /// From `-r`
     pub libraries: Vec<Vec<u8>>
+    /// The interpreter's own file, and the directory where it is installed: the one with `bin` and `lib`.
+    pub program_path: Vec<u8>
+    pub prefix: Vec<u8>
+    /// Warnings that came up while compiling, to print before the code runs.
+    pub compiler_notes: Vec<str>
 }
 
 /// One thread of control: a value stack and the calls running on it. A fiber has its own.
@@ -138,6 +156,8 @@ pub struct Options {
     pub frozen_strings: Option<bool> = .None
     /// `$LOAD_PATH`
     pub load_path: Vec<Vec<u8>> = []
+    /// The interpreter's own file.
+    pub program_path: Vec<u8> = b"/usr/local/bin/blood-ruby"
     /// `$-a`, `$-l` and `$-p`
     pub split: bool = false
     pub chomp: bool = false
@@ -158,35 +178,43 @@ pub struct Options {
     pub internal: Option<ruby.text.Encoding> = .None
 }
 
+priv fn installed_in(program: [u8]) -> Vec<u8> {
+    let dir = path_parent(program, 1)
+    if std.bytes.ends_with(dir, b"/bin") { path_parent(dir, 1) } else { dir }
+}
+
 /// An interpreter with the core classes and no program yet.
 pub fn Vm.new(options: Options) -> Vm needs { Host } {
     let line = CacheLine { class: NONE, name: NONE, epoch: 0, entry: Entry.MISSING }
     let locale: ruby.text.Encoding = ruby.text.Encoding.named(std.bytes.of_str(options.locale)) ?? .Utf8
     let external = options.external ?? locale
     let vm = Vm {
-        heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], ops: [], lines: [],
-        codes: [], files: [], file_encodings: Map.new(), given_paths: [], sites: [], ivar_sites: [], const_sites: [], literals: [], pads: [], globals: Map.new(), global_aliases: Map.new(),
+        heap: Heap.new(options.gc_stress), symbols: Symbols.new(), shapes: Shapes.new(), methods: [], scopes: [], overlays: [], refined_names: Set.new(), ops: [], lines: [],
+        codes: [], files: [], file_encodings: Map.new(), given_paths: [], sites: [], block_users: Set.new(), unused_blocks: Set.new(), ivar_sites: [], const_sites: [], literals: [], interned: Map.new(), pads: [], globals: Map.new(), global_aliases: Map.new(),
         cache: Vec.filled(CACHE_LINES, line), epoch: 1, const_epoch: 1, booted: false, basics_changed: false,
-        ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil,
+        ex: Exec { stack: [], frames: [] }, pc: 0, native: NONE, serial: 0, nesting: 0, main: .Nil, at_exit: [], last_error: .Nil, program_error: .Nil,
         output: [], verbose: if options.warnings == 0 { .Nil } else { Val.bool(options.warnings > 1) }, held: [], mismatch: .None,
         scratch: ruby.regex.Scratch.new(), visiting: [], encodings: [], unused_encodings: [], locale, locale_name: options.locale.clone(), external, internal: options.internal,
         shown: ruby.text.Encoding.for_inspect(external, options.internal), countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
-        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), frozen_strings: options.frozen_strings,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], program_path: options.program_path.clone(), prefix: installed_in(options.program_path), frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
     vm
 }
 
 /// Runs a parsed program and everything that comes after it, and gives the exit status.
-pub fn Vm.run_program(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) -> u8 needs { Host } {
+/// `text` is what was parsed, to show the mistakes in it.
+pub fn Vm.run_program(mut vm: Vm, source: ruby.syntax.ParseResult, text: [u8], path: [u8]) -> u8 needs { Host } {
     vm.watch_signals()
     let status = vm.finish_program(try {
         for name in vm.libraries {
             let feature = vm.new_locale(name.clone())
             let _ = vm.call(vm.main, vm.symbols.intern("require"), [feature])?
         }
+        if !source.errors.is_empty() { fail vm.syntax_error(source, text, path) }
+        vm.parser_warnings(source, path)?
         vm.set_up_data(source, path)
         let _ = vm.run_source(source, path)?
     })
@@ -217,17 +245,29 @@ pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) ->
     let code = vm.compile(source, file, false) catch {
         TooDeep { .. } => fail vm.raise(Cls.SYSTEM_STACK_ERROR, "stack level too deep"),
     }
-    vm.run_top(code)?
+    vm.compiler_warnings()?
+    vm.start_top(code)?
+    vm.join_toplevel_binding()
+    vm.run()?
+}
+
+/// Prints what the compiler found odd.
+pub fn Vm.compiler_warnings(mut vm: Vm) needs { Host } fails { Unwind } {
+    for text in std.mem.take(mut vm.compiler_notes) { if !(vm.verbose is .Nil) { vm.send_warning(text)? } }
 }
 
 /// Runs `code` at the top level: `self` is `main`, and `def` makes private methods of `Object`.
 pub fn Vm.run_top(mut vm: Vm, code: u32) -> Val needs { Host } fails { Unwind } {
+    vm.start_top(code)?
+    vm.run()?
+}
+
+priv fn Vm.start_top(mut vm: Vm, code: u32) fails { Unwind } {
     vm.scopes.push(Scope { module: Cls.OBJECT, parent: NONE, eval: false, visibility: if vm.booted { .Private } else { .Public }, module_function: false })
     let scope = vm.scopes.len().to_u32() - 1
     let at = vm.ex.stack.len()
     vm.ex.stack.push(vm.main)
     vm.enter_body(code, at, scope, FrameFlag.TOP)?
-    vm.run()?
 }
 
 /// Whether the frame with this number is a `catch`.
@@ -252,6 +292,7 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
         let path = if file == NONE { "" } else { std.text.from_utf8_lossy(vm.files[file]) }
         end_text = "$path:$line:in 'fork': unexpected $jump\n"
     }
+    if outcome is .Err(.Raise(e)) { vm.program_error = e }
     // `trap("EXIT")` comes before the `at_exit` blocks.
     if vm.traps.get_cloned(0) is .Some(handler) && vm.heap.body(handler) is .Proc(_) { vm.at_exit.push(handler) }
     while true {
@@ -285,12 +326,26 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
             // Not a call from a native: other threads have their turns meanwhile.
             if !vm.ex.frames.is_empty() { let _ = vm.run()? }
         }
-        // Another exception takes the place of the one before.
-        if result is .Err(_) { last = result }
+        // Another exception takes the place of the one before. It is printed right away, and the one
+        // before it, which is its cause, is not printed twice.
+        if result is .Err(u) {
+            if u is .Raise(e) { vm.report_uncaught(e, vm.last_error) }
+            last = result
+        }
     }
+    let first = vm.program_error
+    if !(first is .Nil) { vm.report_uncaught(first, .Nil) }
+    let signal = vm.signal_of(first)
     match last {
         .Ok(_) => 0,
-        .Err(.Raise(e)) => vm.report_uncaught(e),
+        .Err(.Raise(e)) => {
+            if signal == 0 { signal = vm.signal_of(e) }
+            if signal != 0 { vm.end_by_signal(signal) }
+            if signal == 0 && vm.is_a(e, Cls.SYSTEM_EXIT) {
+                return if vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) { n.to_u8() } else { 0 }
+            }
+            1
+        },
         .Err(.Fatal(status)) => status,
         .Err(.Break) | .Err(.Return) => {
             if (try vm.write_to(Id.STDERR, end_text)) is .Err(_) { vm.write_err(std.bytes.of_str(end_text)) }
@@ -300,26 +355,19 @@ priv fn Vm.finish_program(mut vm: Vm, outcome: Result<(), Unwind>) -> u8 needs {
     }
 }
 
-/// Prints the exception that ends the program, unless it is `exit`. Gives the exit status.
-priv fn Vm.report_uncaught(mut vm: Vm, e: Val) -> u8 needs { Host } {
-    if vm.is_a(e, Cls.SYSTEM_EXIT) {
-        return if vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) { n.to_u8() } else { 0 }
-    }
-    let signal: i32 = 0
-    if vm.is_a(e, Cls.SIGNAL_EXCEPTION) && vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) {
-        signal = n.to_i32()
-        // The process ends by that signal, and only `Interrupt` says so itself.
-        if signal != 2 {
-            vm.end_by_signal(signal)
-            return 1
-        }
-    }
+/// The signal that an exception stands for, or 0.
+priv fn Vm.signal_of(vm: Vm, e: Val) -> i32 {
+    if vm.is_a(e, Cls.SIGNAL_EXCEPTION) && vm.heap.body(e) is .Exception(x) && vm.heap.exceptions[x].detail is .Int(n) { n.to_i32() } else { 0 }
+}
+
+/// Prints an exception that nothing rescued, unless it is `exit`, and its causes up to `until`.
+priv fn Vm.report_uncaught(mut vm: Vm, e: Val, until: Val) needs { Host } {
+    // The process ends by the signal, and only `Interrupt` says so itself.
+    if vm.is_a(e, Cls.SYSTEM_EXIT) || !(vm.signal_of(e) is 0 | 2) { return }
     vm.ex.stack.push(e)
-    let text = vm.full_message(e) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.class_name(vm.class_of(e)) }
-    let written = try vm.write_to(Id.STDERR, text)
-    if written is .Err(_) { return 1 }
-    if signal != 0 { vm.end_by_signal(signal) }
-    1
+    let text = vm.full_message(e, until) catch { Unwind.Raise(_) | Unwind.Break { .. } | Unwind.Return { .. } | Unwind.Fatal(_) | Unwind.Wait | Unwind.Back => vm.class_name(vm.class_of(e)) }
+    // When that fails there is nobody left to tell.
+    let _ = (try vm.write_to(Id.STDERR, text)).is_ok()
 }
 
 /// Ends the process as the signal would have.
@@ -387,6 +435,7 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.mark_all(vm.encodings)
     vm.heap.mark(vm.main)
     vm.heap.mark(vm.last_error)
+    vm.heap.mark(vm.program_error)
     vm.heap.mark(vm.child_status)
     vm.heap.mark(vm.library)
     for v in vm.traces.values_view() { vm.heap.mark(v) }
@@ -402,6 +451,12 @@ priv fn Vm.collect(mut vm: Vm) {
         vm.heap.mark_id(s.module)
         if s.sees != NONE { vm.heap.mark_id(s.sees) }
     }
+    for o in vm.overlays {
+        for (class, list) in o.entries {
+            vm.heap.mark_id(class)
+            for r in list { vm.heap.mark_id(r) }
+        }
+    }
     for list in vm.heap.finalizers.values_view() { for v in list { vm.finalizer_values.push(v) } }
     for (_, list) in vm.heap.finished { for v in list { vm.finalizer_values.push(v) } }
     vm.heap.mark_all(vm.finalizer_values)
@@ -409,5 +464,6 @@ priv fn Vm.collect(mut vm: Vm) {
     vm.heap.trace()
     vm.heap.clean_weak()
     vm.forget_dead_classes()
+    if !vm.interned.is_empty() { vm.forget_dead_strings() }
     vm.heap.sweep()
 }

@@ -9,6 +9,7 @@ pub enum ModuleFn {
     IsPrivate, IsProtected, Public, Private, Protected, ModuleFunction, PrivateClass, PublicClass, ConstGet, ConstSet, IsConstDefined
     Constants, RemoveConst, ConstMissing, PrivateConstant, PublicConstant, DeprecateConstant, CopyMethods, CvarGet, CvarSet, IsCvarDefined, CvarNames, ClassExec
     ClassEval, Freeze, Hash, New, Nesting, MainInclude, MainPublic, MainPrivate, Descendants, PublicInstanceMethod, RemoveCvar, SetTemporaryName, IsSingletonClass, ConstPlace, Ruby2Keywords, ConstantsHere
+    Refine, Using, MainUsing, Refinements, UsedModules, UsedRefinements, Target, ImportMethods
 }
 
 pub fn ModuleFn.define(mut vm: Vm) {
@@ -90,13 +91,28 @@ pub fn ModuleFn.define(mut vm: Vm) {
     // Gives a class or module the methods of another one as its own, private ones if asked.
     vm.def_primitive("copy_methods", .Module(.CopyMethods))
     vm.def_single(m, "nesting", .Module(.Nesting), 0, 0)
+    vm.def_private(m, "refine", .Module(.Refine), 1, 1)
+    vm.def_private(m, "using", .Module(.Using), 1, 1)
+    vm.def(m, "refinements", .Module(.Refinements), 0, 0)
+    vm.def_single(m, "used_modules", .Module(.UsedModules), 0, 0)
+    vm.def_single(m, "used_refinements", .Module(.UsedRefinements), 0, 0)
+    vm.def(Cls.REFINEMENT, "target", .Module(.Target), 0, 0)
+    vm.def_private(Cls.REFINEMENT, "import_methods", .Module(.ImportMethods), 1, NONE)
+    for name in ["append_features", "prepend_features", "extend_object"] { undefine(mut vm, Cls.REFINEMENT, name) }
+    undefine(mut vm, Cls.CLASS, "refine")
     let main = vm.singleton_class(vm.main)
+    vm.def_private(main, "using", .Module(.MainUsing), 1, 1)
     vm.def_private(main, "include", .Module(.MainInclude), 1, NONE)
     vm.def_private(main, "public", .Module(.MainPublic), 0, NONE)
     vm.def_private(main, "private", .Module(.MainPrivate), 0, NONE)
 }
 
 pub const MODULE_RUBY: str = ""
+
+priv fn undefine(mut vm: Vm, class: u32, name: str) {
+    let id = vm.symbols.intern(name)
+    let _ = vm.add_method(class, id, Method { name: id, owner: class, visibility: .Public, body: .Undefined })
+}
 
 pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
@@ -130,7 +146,8 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Ancestors => {
             let list: Vec<Val> = []
-            for c in vm.heap.classes[at].mro { list.push(.Obj(c)) }
+            // A refinement does not show what it refines here.
+            for c in if vm.heap.classes[at].refined != NONE { vm.heap.classes[at].chain.clone() } else { vm.heap.classes[at].mro.clone() } { list.push(.Obj(c)) }
             vm.new_array(list)
         },
         .IncludedModules => {
@@ -143,9 +160,15 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             Val.bool(module != class && vm.inherits(class, module))
         },
         .Include | .Prepend | .MainInclude => {
-            let into: Val = if f is .MainInclude { .Obj(Cls.OBJECT) } else { me }
+            // In a file that `load` runs inside a module, `include` is for that module.
+            let into: Val = if !(f is .MainInclude) { me } else if vm.at_top() { .Obj(vm.scope_module(vm.ex.frames[vm.ex.frames.len() - 1].scope)) } else { .Obj(Cls.OBJECT) }
             let i = args.count
-            for n in 0..args.count { let _ = module_argument(mut vm, vm.arg(args, n))? }
+            let word = if f is .Prepend { "prepend" } else { "include" }
+            if vm.is_refinement(into) { fail vm.raise(Cls.TYPE_ERROR, "Refinement#$word has been removed") }
+            for n in 0..args.count {
+                let _ = module_argument(mut vm, vm.arg(args, n))?
+                if vm.is_refinement(vm.arg(args, n)) { fail vm.raise(Cls.TYPE_ERROR, "Cannot $word refinement") }
+            }
             while i > 0 {
                 i -= 1
                 let module = vm.arg(args, i)
@@ -220,16 +243,8 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .IsSingletonClass => Val.bool(vm.heap.classes[at].kind is .Singleton),
         .ConstPlace => {
-            let inherit = args.count < 2 || vm.arg(args, 1).truthy()
-            let parts = const_parts(mut vm, first)?
-            let c = class
-            let place: Option<Const> = .None
-            for part in parts {
-                place = vm.find_const(c, part, inherit)
-                let .Some(k) = place else { return .Nil }
-                if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
-            }
-            let .Some(k) = place else { return .Nil }
+            let .Some((owner, name)) = const_walk(mut vm, class, first, args.count < 2 || vm.arg(args, 1).truthy())? else { return .Nil }
+            let .Some(k) = vm.own_const(owner, name) else { return .Nil }
             if k.file == NONE { return vm.new_array([]) }
             let file = vm.new_file_name(k.file)
             vm.new_array([file, .Int(k.line.to_i64())])
@@ -237,8 +252,23 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Ruby2Keywords => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
-                let .Some(m) = vm.heap.classes[at].methods.get_cloned(name) else { fail vm.undefined_method(class, name) }
-                if vm.methods[m].body is .Code { vm.methods[m].keywords = true }
+                vm.check_frozen(me)?
+                let problem = "can only set in method defining module"
+                if vm.heap.classes[at].methods.get_cloned(name) is .Some(m) && !(vm.methods[m].body is .Undefined) {
+                    problem = "method not defined in Ruby"
+                    if vm.method_code(Entry { method: m, pos: 0, visibility: .Public }) is .Some(code) && !vm.codes[code].internal {
+                        let p = vm.codes[code].params
+                        problem = "method accepts keywords or post arguments or method does not accept argument splat"
+                        if p.rest is .Slot && p.post == 0 && !p.takes_keywords() {
+                            vm.methods[m].keywords = true
+                            continue
+                        }
+                    }
+                } else if !vm.find_method(class, name).found() { fail vm.undefined_method(class, name) }
+                if vm.verbose is .Nil { continue }
+                let (file, line) = vm.place()
+                let method = vm.symbols.text(name)
+                vm.send_warning(warning_text(vm, file, line, "Skipping set of ruby2_keywords flag for $method ($problem)"))?
             }
             .Nil
         },
@@ -302,14 +332,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .InstanceMethod | .PublicInstanceMethod => {
             let name = vm.to_name(first)?
-            let entry = vm.find_method(class, name)
+            let entry = vm.find_refined(class, name, vm.overlay())
             if !entry.found() { fail vm.undefined_method(class, name) }
             if f is .PublicInstanceMethod && !(entry.visibility is .Public) { fail vm.hidden_method(class, name, entry.visibility) }
             vm.heap.new_method(Cls.UNBOUND_METHOD, RMethod { receiver: .Undef, class, name, entry })
         },
         .IsDefined | .IsPublic | .IsPrivate | .IsProtected => {
             let entry = vm.find_method(class, vm.to_name(first)?)
-            if !entry.found() { return .False }
+            if !entry.found() || (args.count > 1 && !vm.arg(args, 1).truthy() && vm.methods[entry.method].holder() != class) { return .False }
             Val.bool(match f {
                 .IsPublic => entry.visibility is .Public,
                 .IsPrivate => entry.visibility is .Private,
@@ -361,20 +391,12 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .ConstGet => const_get(mut vm, class, first, args.count < 2 || vm.arg(args, 1).truthy())?,
         .ConstSet => {
-            let name = const_name(mut vm, first)?
+            let name = const_name(mut vm, me, first)?
             vm.define_const(me, name, vm.arg(args, 1))?
             vm.arg(args, 1)
         },
         .IsConstDefined => {
-            let inherit = args.count < 2 || vm.arg(args, 1).truthy()
-            let parts = const_parts(mut vm, first)?
-            let c = class
-            for part in parts {
-                let found = vm.find_const(c, part, inherit)
-                let .Some(k) = vm.settled(found)? else { return .False }
-                if k.val is .Obj(id) && vm.heap.slots[id].body is .Class(_) { c = id }
-            }
-            .True
+            Val.bool(const_walk(mut vm, class, first, args.count < 2 || vm.arg(args, 1).truthy())? is .Some(_))
         },
         .Constants => {
             let names: Vec<Val> = []
@@ -391,10 +413,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             vm.new_array(names)
         },
         .RemoveConst => {
-            let name = const_name(mut vm, first)?
+            let name = vm.to_name(first)?
+            let text = vm.symbols.text(name)
+            if !is_const_name(vm, name) {
+                fail named_error(mut vm, "'$text' is not allowed as a constant variable name", me, first)
+            }
             let .Some(old) = vm.heap.classes[at].consts.shift_remove(name) else {
-                let path = vm.const_path_text(class, name)
-                fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
+                let on = vm.class_text(class)
+                fail vm.name_error(Cls.NAME_ERROR, "constant $on::$text not defined", name, me)
             }
             vm.const_epoch += 1
             if old.deprecated { vm.warn_deprecated(class, name)? }
@@ -402,15 +428,14 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .ConstMissing => {
             let name = vm.to_name(first)?
-            let path = vm.const_path_text(class, name)
-            fail vm.name_error(Cls.NAME_ERROR, "uninitialized constant $path", name, me)
+            fail vm.uninitialized_const(class, name)
         },
         .PrivateConstant | .PublicConstant | .DeprecateConstant => {
             for v in vm.args_from(args, 0) {
                 let name = vm.to_name(v)?
                 let .Some(c) = vm.own_const(class, name) else {
-                    let path = vm.const_path_text(class, name)
-                    fail vm.name_error(Cls.NAME_ERROR, "constant $path not defined", name, me)
+                    let on = vm.class_text(class)
+                    fail vm.name_error(Cls.NAME_ERROR, "constant $on::${vm.symbols.text(name)} not defined", name, me)
                 }
                 vm.heap.classes[at].consts.insert(name, if f is .DeprecateConstant { Const { deprecated: true, ..c } } else { Const { private: f is .PrivateConstant, ..c } })
                 vm.const_epoch += 1
@@ -483,7 +508,82 @@ pub fn ModuleFn.run(f: ModuleFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             vm.new_array(list)
         },
+        .Refine => {
+            if args.block is .None { fail vm.raise(Cls.ARGUMENT_ERROR, "no block given") }
+            let .Lit { frame, .. } = args.block else { fail vm.raise(Cls.ARGUMENT_ERROR, "can't pass a Proc as a block to Module#refine") }
+            let .Class(_) = vm.heap.body(first) else { fail vm.raise(Cls.TYPE_ERROR, "wrong argument type ${vm.type_text(first)} (expected Class or Module)") }
+            let refined = if first is .Obj(id) { id } else { NONE }
+            let made = vm.refinement(class, refined)
+            let parent = vm.ex.frames[frame].scope
+            let overlay = vm.refine_overlay(class, vm.overlay_of(parent))
+            let scope = vm.eval_scope(args.block, made)
+            vm.scopes[scope].overlay = overlay
+            run_body_in(mut vm, args, .Obj(made), [], scope)?
+        },
+        .Using | .MainUsing => {
+            let scope = vm.ex.frames[vm.ex.frames.len() - 1].scope
+            let called = if f is .Using { "Module#" } else { "main." }
+            if f is .Using {
+                if vm.in_method() { fail vm.raise(Cls.RUNTIME_ERROR, "Module#using is not permitted in methods") }
+                if !vm.frame_self().same(me) { fail vm.raise(Cls.RUNTIME_ERROR, "Module#using is not called on self") }
+            } else if !vm.at_top() || vm.scopes[scope].eval || vm.scopes[scope].sees != NONE {
+                fail vm.raise(Cls.RUNTIME_ERROR, "main.using is permitted only at toplevel")
+            }
+            if !vm.takes_using(scope) { fail vm.raise(Cls.RUNTIME_ERROR, "${called}using is not permitted in a proc with refinements") }
+            let module = module_argument(mut vm, first)?
+            if !(args.block is .None) && !(vm.verbose is .Nil) {
+                let (file, line) = vm.place()
+                let hint = if vm.heap.classes[vm.class_at(module)].name.is_empty() { ", maybe for Module.new" } else { "" }
+                vm.send_warning(warning_text(vm, file, line, "${called}using doesn't call the given block$hint."))?
+            }
+            vm.use_module(scope, module)
+            me
+        },
+        .Refinements => {
+            let list: Vec<Val> = []
+            for r in vm.heap.classes[at].refinements { list.push(.Obj(r)) }
+            vm.new_array(list)
+        },
+        .UsedModules | .UsedRefinements => {
+            let list: Vec<Val> = []
+            let seen: Set<u32> = Set.new()
+            for r in vm.used_refinements(vm.ex.frames[vm.ex.frames.len() - 1].scope) {
+                let module = vm.heap.classes[vm.class_at(r)].defined_at
+                if f is .UsedRefinements { list.push(.Obj(r)) } else if seen.insert(module) { list.push(.Obj(module)) }
+            }
+            vm.new_array(list)
+        },
+        .Target => if vm.heap.classes[at].refined == NONE { .Nil } else { .Obj(vm.heap.classes[at].refined) },
+        .ImportMethods => {
+            for v in vm.args_from(args, 0) {
+                let from = module_argument(mut vm, v)?
+                if vm.heap.classes[vm.class_at(from)].mro.len() > 1 && !(vm.verbose is .Nil) {
+                    let (file, line) = vm.place()
+                    vm.send_warning(warning_text(vm, file, line, "${vm.class_text(from)} has ancestors, but Refinement#import_methods doesn't import their methods"))?
+                }
+            }
+            let overlay = vm.overlay()
+            for v in vm.args_from(args, 0) {
+                let from = module_argument(mut vm, v)?
+                let methods = vm.heap.classes[vm.class_at(from)].methods.clone()
+                for i in 0..methods.len() {
+                    let name = methods.keys_view()[i]
+                    let m = vm.methods[methods.values_view()[i]]
+                    let .Code { code, scope } = m.body else { fail not_importable(mut vm, from, name) }
+                    if vm.codes[code].internal { fail not_importable(mut vm, from, name) }
+                    vm.scopes.push(Scope { overlay, ..vm.scopes[scope] })
+                    let _ = vm.add_method(class, name, Method { owner: class, body: .Code { code, scope: vm.scopes.len().to_u32() - 1 }, ..m })
+                }
+            }
+            me
+        },
     }
+}
+
+priv fn not_importable(mut vm: Vm, module: u32, name: u32) -> Unwind {
+    let on = vm.class_text(module)
+    let method = vm.symbols.text(name)
+    vm.raise(Cls.ARGUMENT_ERROR, "Can't import method which is not defined with Ruby code: $on#$method")
 }
 
 /// The ancestors with the class itself in front of prepended modules, the order for constants.
@@ -493,7 +593,7 @@ priv fn own_first(mro: [u32], class: u32) -> Vec<u32> {
     out
 }
 
-priv fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
+pub fn module_argument(mut vm: Vm, v: Val) -> u32 fails { Unwind } {
     if vm.is_module(v) && v is .Obj(id) { return id }
     let class = vm.type_text(v)
     fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
@@ -513,22 +613,38 @@ pub fn define_method(mut vm: Vm, class: u32, args: Args, visibility: Visibility)
     let name = vm.to_name(vm.arg(args, 0))?
     vm.check_frozen(.Obj(class))?
     let given = if args.count > 1 { vm.arg(args, 1) } else { vm.block_val(args.block) }
-    if given is .Nil { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+    if given is .Nil && args.count == 1 { fail vm.raise(Cls.ARGUMENT_ERROR, "tried to create Proc object without a block") }
+    let source = Method { name, owner: class, visibility, body: .Undefined }
     let body: MethodBody = match vm.heap.body(given) {
         .Proc(p) => if vm.heap.procs[p].kind is .Block {
+            if vm.scopes[vm.heap.procs[p].scope].fixed { fail vm.raise(Cls.ARGUMENT_ERROR, "can't define a method from a Proc with refinements") }
             // The method has its own `Proc`, a lambda. The one that was passed stays as it is.
             let own = vm.heap.new_proc(Cls.PROC, RProc { lambda: true, ..vm.heap.procs[p] })
             .Proc(if own is .Obj(id) { id } else { NONE })
         } else {
             .Proc(if given is .Obj(id) { id } else { NONE })
         },
-        .Method(m) => vm.methods[vm.heap.methods[m].entry.method].body,
+        .Method(m) => {
+            let method = vm.heap.methods[m].entry.method
+            // For one that `respond_to_missing?` promised, `method_missing` is there already.
+            if method == NONE && vm.heap.methods[m].class == class { return .Sym(name) }
+            let owner = if method == NONE { vm.heap.methods[m].class } else { vm.methods[method].owner }
+            let refined = vm.heap.classes[vm.class_at(owner)].refined
+            if refined != NONE { owner = refined }
+            let single = vm.heap.classes[vm.class_at(owner)].kind is .Singleton
+            if !vm.is_module(.Obj(owner)) && !vm.inherits(class, owner) && vm.heap.classes[vm.class_at(class)].refined != owner {
+                fail vm.raise(Cls.TYPE_ERROR, if single { "can't bind singleton method to a different class" } else { "bind argument must be a subclass of ${vm.class_text(owner)}" })
+            }
+            if method == NONE { return .Sym(name) }
+            source = vm.methods[method]
+            source.body
+        },
         _ => {
-            let type_name = vm.type_text(given)
+            let type_name = vm.class_text(vm.class_of(given))
             fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $type_name (expected Proc/Method/UnboundMethod)")
         },
     }
-    let _ = vm.add_method(class, name, Method { name, owner: class, visibility, body })
+    let _ = vm.add_method(class, name, Method { name, called: NONE, home: NONE, owner: class, visibility, body, ..source })
     vm.method_added(class, name)?
     .Sym(name)
 }
@@ -570,43 +686,42 @@ priv fn change_visibility(mut vm: Vm, class: u32, name: u32, visibility: Visibil
     }
 }
 
-priv fn const_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
+priv fn const_name(mut vm: Vm, on: Val, v: Val) -> u32 needs { Host } fails { Unwind } {
     let name = vm.to_name(v)?
-    let text = vm.symbols.text(name)
-    if !ruby.text.is_constant_name(vm.symbols.name(name), vm.symbols.encoding(name)) {
-        fail vm.name_error(Cls.NAME_ERROR, "wrong constant name $text", name, v)
-    }
+    if !is_const_name(vm, name) { fail wrong_const_name(mut vm, on, v) }
     name
 }
+
+/// The error for `v`, a symbol or string, as the name of a constant.
+priv fn wrong_const_name(mut vm: Vm, on: Val, v: Val) -> Unwind {
+    let text = name_text(vm, v)
+    named_error(mut vm, "wrong constant name $text", on, v)
+}
+
+/// The name that `v`, a symbol or string, gives, for a message.
+priv fn name_text(vm: Vm, v: Val) -> str {
+    if v is .Sym(name) { return vm.symbols.text(name) }
+    if vm.heap.body(v) is .String(s) { std.text.from_utf8_lossy(system_path(vm.heap.strings[s])) } else { "" }
+}
+
+/// A `NameError` whose `name` is what the program gave, perhaps a string.
+priv fn named_error(mut vm: Vm, message: str, on: Val, v: Val) -> Unwind {
+    let name = if v is .Sym(id) { RString { bytes: vm.symbols.name(id).to_vec(), encoding: vm.symbols.encoding(id) } } else { vm.text_of(v) }
+    let u = vm.name_error(Cls.NAME_ERROR, message, 0, on)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
+        vm.heap.exceptions[x].message = vm.named_message(message, name_text(vm, v), name)
+        vm.heap.exceptions[x].detail = v
+    }
+    u
+}
+
+priv fn is_const_name(vm: Vm, name: u32) -> bool { ruby.text.is_constant_name(vm.symbols.name(name), vm.symbols.encoding(name)) }
 
 priv fn cvar_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
     let name = vm.to_name(v)?
     let text = vm.symbols.text(name)
     if !ruby.text.is_cvar_name(vm.symbols.name(name), vm.symbols.encoding(name)) { fail vm.name_error(Cls.NAME_ERROR, "'$text' is not allowed as a class variable name", name, v) }
     name
-}
-
-/// The name of a constant, or a path such as `A::B`.
-priv fn const_path_name(mut vm: Vm, v: Val) -> u32 needs { Host } fails { Unwind } {
-    if v is .Sym(name) { return name }
-    let text = vm.to_str(v)?
-    if !vm.text_of(text).encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid class path encoding (non ASCII)") }
-    vm.to_name(text)?
-}
-
-/// The names in the path of a constant.
-priv fn const_parts(mut vm: Vm, v: Val) -> Vec<u32> needs { Host } fails { Unwind } {
-    let whole = const_path_name(mut vm, v)?
-    let encoding = vm.symbols.encoding(whole)
-    let name = vm.symbols.name(whole).to_vec()
-    let parts: Vec<u32> = []
-    let from: u64 = 0
-    while from < name.len() {
-        let end = find_bytes(name, b"::", from) ?? name.len()
-        if end > from { parts.push(vm.symbols.intern_in(name.view_of()[from..end], encoding)) }
-        from = end + 2
-    }
-    parts
 }
 
 /// The symbol with something before or after its name.
@@ -640,30 +755,88 @@ priv fn is_constant_path(name: [u8]) -> bool {
 }
 
 priv fn const_get(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Val needs { Host } fails { Unwind } {
-    let parts = const_parts(mut vm, v)?
-    let on = class
-    let result: Val = .Obj(class)
-    for part in parts {
-        let name = const_name(mut vm, .Sym(part))?
-        if !(vm.heap.body(result) is .Class(_)) {
-            let shown = std.text.from_utf8_lossy(vm.quick_inspect(result))
-            fail vm.raise(Cls.TYPE_ERROR, "$shown does not refer to class/module")
-        }
-        on = if result is .Obj(id) { id } else { on }
-        result = if vm.settled(vm.find_const(on, name, inherit))? is .Some(c) {
+    let parts = const_parts(mut vm, .Obj(class), v)?
+    let on = if parts.top { Cls.OBJECT } else { class }
+    for i in 0..parts.names.len() {
+        let name = part_name(mut vm, on, v, parts, i)?
+        let value = if vm.settled(part_const(vm, on, name, inherit, i).map { move found => found.1 })? is .Some(c) {
             if c.deprecated { vm.warn_deprecated(vm.const_holder(on, name), name)? }
             vm.const_value(on, name, c)?
         } else { vm.const_missing(on, name)? }
+        if i + 1 == parts.names.len() { return value }
+        on = part_module(mut vm, v, value)?
     }
-    result
+    .Nil
+}
+
+/// Who has the constant that `v` names, and its last name. `.None` when it is not there.
+priv fn const_walk(mut vm: Vm, class: u32, v: Val, inherit: bool) -> Option<(u32, u32)> needs { Host } fails { Unwind } {
+    let parts = const_parts(mut vm, .Obj(class), v)?
+    let on = if parts.top { Cls.OBJECT } else { class }
+    for i in 0..parts.names.len() {
+        let name = part_name(mut vm, on, v, parts, i)?
+        let .Some((owner, found)) = part_const(vm, on, name, inherit, i) else { return .None }
+        let .Some(c) = vm.settled(.Some(found))? else { return .None }
+        if i + 1 == parts.names.len() { return .Some((owner, name)) }
+        on = part_module(mut vm, v, vm.const_value(on, name, c)?)?
+    }
+    .None
+}
+
+/// A path such as `A::B` taken apart. `bad` says that it goes wrong at the last name.
+priv struct ConstParts { names: Vec<Vec<u8>> = [], encoding: ruby.text.Encoding, top: bool = false, bad: bool = false }
+
+priv fn const_parts(mut vm: Vm, on: Val, v: Val) -> ConstParts needs { Host } fails { Unwind } {
+    if v is .Sym(name) {
+        if !is_const_name(vm, name) { fail wrong_const_name(mut vm, on, v) }
+        return ConstParts { names: [vm.symbols.name(name).to_vec()], encoding: vm.symbols.encoding(name) }
+    }
+    let text = vm.text_of(vm.to_str(v)?)
+    if !text.encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid class path encoding (non ASCII)") }
+    let path = text.bytes
+    let parts = ConstParts { encoding: text.encoding, top: path.len() > 2 && std.bytes.starts_with(path, b"::") }
+    let from: u64 = if parts.top { 2 } else { 0 }
+    while true {
+        let end = find_bytes(path, b":", from) ?? path.len()
+        parts.names.push(path.view_of()[from..end].to_vec())
+        parts.bad = end == from || (end < path.len() && (end + 2 >= path.len() || path[end + 1] != ':'))
+        if parts.bad || end == path.len() { break }
+        from = end + 2
+    }
+    parts
+}
+
+priv fn part_name(mut vm: Vm, on: u32, v: Val, parts: ConstParts, i: u64) -> u32 fails { Unwind } {
+    if parts.bad && i + 1 == parts.names.len() { fail wrong_const_name(mut vm, .Obj(on), v) }
+    if !ruby.text.is_constant_name(parts.names[i], parts.encoding) {
+        // The error names it with a symbol only if there is one.
+        fail wrong_const_name(mut vm, .Obj(on), if vm.symbols.find(parts.names[i], parts.encoding) is .Some(name) { .Sym(name) } else { vm.new_string(parts.names[i].clone(), parts.encoding) })
+    }
+    vm.symbols.intern_in(parts.names[i], parts.encoding)
+}
+
+/// Only the first name is looked up in `Object` as well.
+priv fn part_const(vm: Vm, on: u32, name: u32, inherit: bool, i: u64) -> Option<(u32, Const)> {
+    if i > 0 && inherit { return vm.find_const_in(on, name) }
+    if vm.find_const(on, name, inherit) is .Some(c) { .Some((if inherit { vm.const_holder(on, name) } else { on }, c)) } else { .None }
+}
+
+/// The module that `value`, a part of path `v`, has to be for the next part.
+priv fn part_module(mut vm: Vm, v: Val, value: Val) -> u32 fails { Unwind } {
+    if vm.heap.body(value) is .Class(_) && value is .Obj(id) { return id }
+    let path = std.text.from_utf8_lossy(vm.bytes_of(v))
+    fail vm.raise(Cls.TYPE_ERROR, "$path does not refer to class/module")
 }
 
 /// Runs the block of `Class.new` or `Module.new` as the body of what was made, and gives that.
 priv fn run_body(mut vm: Vm, args: Args, made: Val) -> Val needs { Host } fails { Unwind } {
     if args.block is .None { return made }
     let class = if made is .Obj(id) { id } else { NONE }
-    let scope = vm.eval_scope(args.block, class)
-    let result = vm.then_block(args, args.block, [made], false, .None, made, scope)?
+    run_body_in(mut vm, args, made, [made], vm.eval_scope(args.block, class))?
+}
+
+priv fn run_body_in(mut vm: Vm, args: Args, made: Val, with: [Val], scope: u32) -> Val needs { Host } fails { Unwind } {
+    let result = vm.then_block(args, args.block, with, false, .None, made, scope)?
     if result is .Undef {
         // The frame gives the class, not the block's value.
         let top = vm.ex.frames.len() - 1
@@ -679,7 +852,7 @@ pub fn Vm.eval_scope(mut vm: Vm, block: Blk, class: u32) -> u32 {
         .Obj(id) => if vm.heap.slots[id].body is .Proc(p) { vm.heap.procs[p].scope } else { NONE },
         .None => NONE,
     }
-    vm.scopes.push(Scope { module: class, parent, eval: true, visibility: .Public, module_function: false })
+    vm.scopes.push(Scope { module: class, parent, eval: true, visibility: .Public, module_function: false, overlay: vm.overlay_of(parent) })
     vm.scopes.len().to_u32() - 1
 }
 
@@ -720,9 +893,12 @@ pub fn Vm.copy_class(mut vm: Vm, class: u32) -> Val {
     vm.heap.classes[to].alloc = vm.heap.classes[at].alloc
     vm.heap.classes[to].consts = vm.heap.classes[at].consts.clone()
     vm.heap.classes[to].cvars = vm.heap.classes[at].cvars.clone()
+    vm.heap.classes[to].refinements = vm.heap.classes[at].refinements.clone()
+    vm.heap.classes[to].activates = vm.heap.classes[at].activates
     if vm.heap.slots[class].flags & Flag.SINGLETON != 0 {
         let single = vm.singleton_class(.Obj(copy))
         vm.copy_class_tables(vm.heap.slots[class].class, single)
+        vm.heap.classes[vm.class_at(single)].consts = vm.heap.classes[vm.class_at(vm.heap.slots[class].class)].consts.clone()
     }
     .Obj(copy)
 }
@@ -803,7 +979,7 @@ pub fn ClassFn.run(f: ClassFn, mut vm: Vm, args: Args) -> Val needs { Host } fai
         },
         .Subclasses => {
             let list: Vec<Val> = []
-            for c in vm.heap.classes[at].subclasses { if !(vm.heap.classes[vm.class_at(c)].kind is .Singleton) { list.push(.Obj(c)) } }
+            for c in vm.heap.classes[at].subclasses { if vm.heap.classes[vm.class_at(c)].kind is .Class { list.push(.Obj(c)) } }
             list.reverse()
             vm.new_array(list)
         },

@@ -163,6 +163,13 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.hash(mut vm, t, n.elements)?
             g.drop_unless(want)
         },
+        .RangeNode(n) if g.is_plain_range(t, n) => if want {
+            // One object, however often it runs.
+            let first = vm.plain_value(g, t, n.left)
+            let last = vm.plain_value(g, t, n.right)
+            let r = vm.heap.new_range(Cls.RANGE, RRange { first, last, exclusive: t.tree.flags(id).has(ruby.syntax.RangeFlags.EXCLUDE_END) })
+            g.literal(mut vm, r)
+        },
         .RangeNode(n) => {
             g.maybe(mut vm, t, n.left, true)?
             g.maybe(mut vm, t, n.right, true)?
@@ -218,7 +225,11 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             g.operator_write(mut vm, t, id, p, n.binary_operator, n.value, want)?
         },
 
-        .GlobalVariableReadNode(n) => if want { g.load_place(.Global(g.name(n.name))) },
+        // Reading one can give a warning.
+        .GlobalVariableReadNode(n) => {
+            g.load_place(.Global(g.name(n.name)))
+            g.drop_unless(want)
+        },
         .GlobalVariableWriteNode(n) => g.write(mut vm, t, .Global(g.name(n.name)), n.value, want)?,
         .GlobalVariableAndWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .And, want)?,
         .GlobalVariableOrWriteNode(n) => g.logic_write(mut vm, t, .Global(g.name(n.name)), n.value, .Or, want)?,
@@ -316,10 +327,7 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             }
             g.constant(.Nil, want)
         },
-        .DefinedNode(n) => {
-            g.defined(mut vm, t, n.value)?
-            g.drop_unless(want)
-        },
+        .DefinedNode(n) => if want { g.defined(mut vm, t, n.value)? },
         .PostExecutionNode(n) => {
             let code = g.plain_block(mut vm, t, id, n.statements)?
             // Once, however often the program comes by.
@@ -384,7 +392,8 @@ pub fn Gen.node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syn
             }
         },
         .BackReferenceReadNode(n) => g.constant(.GetGlobal(g.name(n.name)), want),
-        .NumberedReferenceReadNode(n) => g.constant(.LastGroup(n.number), want),
+        // A number that is too big comes as 0, and there is never such a group.
+        .NumberedReferenceReadNode(n) => g.constant(if n.number == 0 { .Nil } else { .LastGroup(n.number) }, want),
         .XStringNode(n) => {
             g.push(.SelfVal)
             g.string(mut vm, t, id, n.unescaped)
@@ -435,6 +444,25 @@ priv fn Gen.each_void(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, list: 
 
 // Literals.
 
+/// Whether a range literal is the same each time: between integers, or between strings. CRuby makes a new one
+/// with strings when it is the first thing in a block, a loop, a `begin` with `rescue` and the like.
+priv fn Gen.is_plain_range(g: Gen, t: ruby.syntax.ParseResult, n: ruby.syntax.RangeNode) -> bool {
+    if n.left is .Some(a) && n.right is .Some(b) && t.tree.node(a) is .StringNode(_) && t.tree.node(b) is .StringNode(_) {
+        return g.unit.started != g.here()
+    }
+    for end in [n.left, n.right] { if end is .Some(e) && !(t.tree.node(e) is .IntegerNode(_) | .NilNode) { return false } }
+    true
+}
+
+priv fn Vm.plain_value(mut vm: Vm, g: Gen, t: ruby.syntax.ParseResult, id: Option<ruby.syntax.NodeId>) -> Val {
+    let .Some(e) = id else { return .Nil }
+    match t.tree.node(e) {
+        .IntegerNode(n) => vm.integer_literal(t, n.value),
+        .StringNode(n) => vm.interned_string(vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(n.unescaped).to_vec(), encoding: g.string_encoding(t.tree.flags(e)) })),
+        _ => .Nil,
+    }
+}
+
 priv fn Gen.integer(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.Integer) {
     if t.tree.integer_i64(n) is .Some(i) && i >= std.i32.MIN.to_i64() && i <= std.i32.MAX.to_i64() {
         g.push(.Int(i.to_i32()))
@@ -476,6 +504,7 @@ priv fn Gen.string(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     let flags = t.tree.flags(id)
     let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(text).to_vec(), encoding: g.string_encoding(flags) })
     vm.heap.freeze(s)
+    if flags.has(ruby.syntax.StringFlags.FROZEN) { s = vm.interned_string(s) }
     if !flags.has(ruby.syntax.StringFlags.MUTABLE) && s is .Obj(made) { vm.heap.slots[made].flags |= Flag.LITERAL }
     vm.literals.push(s)
     let at = vm.literals.len().to_u32() - 1
@@ -525,7 +554,11 @@ priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
     let encoding = regexp_encoding(flags) ?? g.encoding
     let bits = regexp_bits(flags)
     match try vm.new_regexp(t.tree.text(source), literal_options(bits), encoding) {
-        .Ok(re) => g.literal(mut vm, re),
+        .Ok(re) => {
+            g.at_node(t, id)
+            if !g.internal { vm.note_regexp(re, g.file, g.line) }
+            g.literal(mut vm, re)
+        },
         .Err(_) => {
             // The parser lets a few patterns through that the engine refuses: raises when it runs.
             let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(source).to_vec(), encoding })
@@ -784,14 +817,14 @@ priv fn Gen.flip_flop(
     g.load(up, slot)
     g.take(.JumpIf(running), 1)
     // Off: the left side turns it on.
-    if n.left is .Some(left) { g.branch(mut vm, t, left, no, false)? }
+    if n.left is .Some(left) { g.flip_flop_end(mut vm, t, left, no)? }
     g.push(.True)
     g.store(up, slot)
     if exclusive { g.emit(.Jump(yes)) }
     // On: the right side turns it off, but this time it still counts.
     g.bind(running)
     if n.right is .Some(right) {
-        g.branch(mut vm, t, right, yes, false)?
+        g.flip_flop_end(mut vm, t, right, yes)?
         g.push(.False)
         g.store(up, slot)
     }
@@ -804,6 +837,15 @@ priv fn Gen.flip_flop(
         g.emit(.Jump(to))
         g.bind(past)
     }
+}
+
+/// Goes to `to` when one side of a flip-flop is false. An integer there is compared with `$.`.
+priv fn Gen.flip_flop_end(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.syntax.NodeId, to: u32) fails { TooDeep } {
+    if !(t.tree.node(id) is .IntegerNode(_)) { return g.branch(mut vm, t, id, to, false)? }
+    g.expr(mut vm, t, id, true)?
+    g.push(.GetGlobal(Id.LINE_NUMBER))
+    g.send(mut vm, Id.EQ, 1)
+    g.take(.JumpUnless(to), 1)
 }
 
 priv fn Gen.case_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, n: ruby.syntax.CaseNode, want: bool) fails { TooDeep } {
@@ -860,6 +902,7 @@ priv fn Gen.def_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: rub
     g.parameters(mut vm, t, n.parameters)
     g.add_locals(t, n.locals)
     g.parameter_values(mut vm, t, n.parameters)?
+    g.unit.started = NONE
     g.maybe(mut vm, t, n.body, true)?
     g.emit(.Ret)
     let code = g.finish(mut vm)
@@ -894,7 +937,7 @@ priv fn Gen.class_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: r
     let name = g.name(n.name)
     let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
     g.unit.depth -= 1
-    g.run_body(mut vm, .ClassBody { name, code })
+    g.run_body(mut vm, .ClassBody { name, code, path: t.tree.node(n.constant_path) is .ConstantPathNode(_) })
     g.drop_unless(want)
 }
 
@@ -902,7 +945,7 @@ priv fn Gen.module_node(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: 
     g.definition_base(mut vm, t, n.constant_path)?
     let name = g.name(n.name)
     let code = g.class_body(mut vm, t, id, name, n.locals, n.body)?
-    g.run_body(mut vm, .ModuleBody { name, code })
+    g.run_body(mut vm, .ModuleBody { name, code, path: t.tree.node(n.constant_path) is .ConstantPathNode(_) })
     g.drop_unless(want)
 }
 

@@ -88,8 +88,7 @@ pub fn Symbols.intern(mut s: Symbols, name: [u8]) -> u32 {
 
 /// The number of the symbol that a string in `encoding` names. ASCII text always names the same one.
 pub fn Symbols.intern_in(mut s: Symbols, name: [u8], encoding: ruby.text.Encoding) -> u32 {
-    if encoding is .Utf8 | .UsAscii && std.bytes.is_valid_utf8(name) && (encoding is .Utf8 || ruby.text.is_ascii(name)) { return s.intern(name) }
-    if ruby.text.is_ascii_text(name, encoding) || encoding == symbol_encoding(name) { return s.intern(name) }
+    if is_usual_name(name, encoding) { return s.intern(name) }
     let key: Vec<u8> = [encoding.index().to_u8()]
     key.push_bytes(name)
     if s.others.index_of_slice_opt(key) is .Some(at) { return s.others.values_view()[at] }
@@ -100,11 +99,22 @@ pub fn Symbols.intern_in(mut s: Symbols, name: [u8], encoding: ruby.text.Encodin
     id
 }
 
+/// Whether the name alone tells the encoding.
+priv fn is_usual_name(name: [u8], encoding: ruby.text.Encoding) -> bool {
+    if encoding is .Utf8 | .UsAscii && std.bytes.is_valid_utf8(name) && (encoding is .Utf8 || ruby.text.is_ascii(name)) { return true }
+    ruby.text.is_ascii_text(name, encoding) || encoding == symbol_encoding(name)
+}
+
 /// `Symbol#encoding`
 pub fn Symbols.encoding(s: Symbols, id: u32) -> ruby.text.Encoding { s.encodings[id] }
 
 /// The number of the symbol with this name, if the program has made it.
-pub fn Symbols.find(s: Symbols, name: [u8]) -> Option<u32> {
+pub fn Symbols.find(s: Symbols, name: [u8], encoding: ruby.text.Encoding = .Utf8) -> Option<u32> {
+    if !is_usual_name(name, encoding) {
+        let key: Vec<u8> = [encoding.index().to_u8()]
+        key.push_bytes(name)
+        return if s.others.index_of_slice_opt(key) is .Some(at) { .Some(s.others.values_view()[at]) } else { .None }
+    }
     if s.numbers.index_of_slice_opt(name) is .Some(at) { .Some(s.numbers.values_view()[at]) } else { .None }
 }
 

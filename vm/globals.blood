@@ -17,6 +17,17 @@ priv const ALIASES: [(str, str); 10] = [
     ("$$LOADED_FEATURES", "$$\""), ("$$-d", "$$DEBUG"), ("$$-v", "$$VERBOSE"), ("$$-w", "$$VERBOSE")
 ]
 
+/// `$LOAD_PATH` after what `-I` adds, below the directory where the program is installed.
+priv const STANDARD_DIRS: [str; 8] = [
+    "/lib/ruby/site_ruby/4.1.0", "/lib/ruby/site_ruby/4.1.0/arm64-darwin25", "/lib/ruby/site_ruby", "/lib/ruby/vendor_ruby/4.1.0",
+    "/lib/ruby/vendor_ruby/4.1.0/arm64-darwin25", "/lib/ruby/vendor_ruby", "/lib/ruby/4.1.0", "/lib/ruby/4.1.0/arm64-darwin25",
+]
+
+/// What is in `$LOADED_FEATURES` from the start: features that older versions loaded from a file.
+priv const BUILT_IN: [str; 10] = [
+    "enumerator.so", "thread.rb", "fiber.so", "rational.so", "complex.so", "pathname.so", "ruby2_keywords.rb", "set.rb", "io/wait.rb", "io/wait.so",
+]
+
 priv fn is_in(list: [str], name: [u8]) -> bool {
     for x in list { if std.bytes.eq(std.bytes.of_str(x), name) { return true } }
     false
@@ -51,9 +62,24 @@ pub fn Vm.set_up_globals(mut vm: Vm, options: Options) needs { Host } {
     for dir in options.load_path {
         match try vm.current_directory() { .Ok(here) => path.push(vm.new_locale(path_expand(dir, here))), .Err(_) => {} }
     }
+    let index = path.len()
+    for dir in STANDARD_DIRS {
+        let v = vm.new_bytes(vm.prefix.clone())
+        if vm.heap.body(v) is .String(s) { vm.heap.strings[s].bytes.push_str(dir) }
+        // RubyGems marks those that are not the program's own like this.
+        vm.ivar_set(v, vm.symbols.intern("@gem_prelude_index"), .Int(index.to_i64()))
+        path.push(v)
+        index += 1
+    }
     let load_path = vm.new_array(path)
     vm.globals.insert(vm.symbols.intern("$$:"), load_path)
-    let features = vm.new_array([])
+    let built_in: Vec<Val> = []
+    for name in BUILT_IN {
+        let v = vm.new_str(name)
+        vm.heap.freeze(v)
+        built_in.push(v)
+    }
+    let features = vm.new_array(built_in)
     vm.globals.insert(vm.symbols.intern("$$\""), features)
     vm.globals.insert(vm.symbols.intern("$$-a"), Val.bool(options.split))
     vm.globals.insert(vm.symbols.intern("$$-l"), Val.bool(options.chomp))
@@ -91,6 +117,28 @@ pub fn Vm.get_global(mut vm: Vm, name: u32) -> Val needs { Host } {
         Id.WARNING_LEVEL => .Int(if vm.verbose is .Nil { 0 } else if vm.verbose is .False { 1 } else { 2 }),
         _ => .Nil,
     }
+}
+
+/// `$,` or `$;` for a method that got no separator.
+pub fn Vm.default_separator(mut vm: Vm, name: str) -> Val needs { Host } fails { Unwind } {
+    let v = vm.get_global(vm.symbols.intern(name))
+    if !(v is .Nil) { vm.deprecated("$name is set to non-nil value")? }
+    v
+}
+
+/// What the program gets for a global variable that came out as `nil`, with the warning about it if there is
+/// one.
+pub fn Vm.odd_global(mut vm: Vm, name: u32) -> Val needs { Host } fails { Unwind } {
+    if vm.symbols.name(name).eq(b"$=") {
+        vm.deprecated("variable $$= is no longer effective")?
+        return .False
+    }
+    if vm.verbose is .True && !vm.is_global_defined(vm.global_aliases.get_cloned(name) ?? name) {
+        let (file, line) = vm.place()
+        let variable = vm.symbols.text(name)
+        vm.send_warning(warning_text(vm, file, line, "global variable '$variable' not initialized"))?
+    }
+    .Nil
 }
 
 pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unwind } {
@@ -140,14 +188,23 @@ pub fn Vm.set_global(mut vm: Vm, name: u32, val: Val) needs { Host } fails { Unw
                     vm.globals.insert(id, vm.verbose)
                     return
                 },
-                "$$/" | "$$," | "$$\\" => if !(val is .Nil) && !(vm.heap.body(val) is .String(_)) {
+                "$$/" | "$$," | "$$\\" => if !(val is .Nil) {
                     let variable = vm.symbols.text(name)
-                    fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String")
+                    let .String(s) = vm.heap.body(val) else { fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String") }
+                    if id == Id.RECORD_END && !(vm.heap.is_frozen(val) && vm.class_of(val) == Cls.STRING && vm.ivar_names(val).is_empty()) {
+                        let copy = vm.copy_literal(val)
+                        vm.heap.freeze(copy)
+                        vm.globals.insert(id, copy)
+                        return vm.deprecated("non-nil '$variable' is deprecated")?
+                    }
+                    vm.deprecated("non-nil '$variable' is deprecated")?
                 },
-                "$$;" => if !(val is .Nil) && !(vm.heap.body(val) is .String(_)) && !vm.is_a(val, Cls.REGEXP) {
+                "$$;" => if !(val is .Nil) {
                     let variable = vm.symbols.text(name)
-                    fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String or Regexp")
+                    if !vm.is_a(val, Cls.REGEXP) && vm.string_or_undef(val)? is .Undef { fail vm.raise(Cls.TYPE_ERROR, "value of $variable must be String or Regexp") }
+                    vm.deprecated("non-nil '$variable' is deprecated")?
                 },
+                "$$=" => return vm.deprecated("variable $$= is no longer effective; ignored")?,
                 _ => {},
             }
             vm.globals.insert(id, val)

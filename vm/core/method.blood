@@ -12,6 +12,7 @@ pub fn MethodFn.define(mut vm: Vm) {
     vm.def(m, "unbind", .Method(.Unbind), 0, 0)
     vm.def(Cls.UNBOUND_METHOD, "bind", .Method(.Bind), 1, 1)
     vm.def_primitive("copy_method", .Method(.Copy))
+    vm.def_primitive("method_of", .Object(.Method))
     for class in [m, Cls.UNBOUND_METHOD] {
         vm.def(class, "name", .Method(.Name), 0, 0)
         vm.def(class, "original_name", .Method(.OriginalName), 0, 0)
@@ -76,7 +77,7 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Name => .Sym(method_of(vm, me).name),
         .Owner => {
             let m = method_of(vm, me)
-            .Obj(if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class })
+            .Obj(if m.entry.found() { vm.methods[m.entry.method].holder() } else { m.class })
         },
         .Receiver => method_of(vm, me).receiver,
         .Arity => .Int(vm.entry_arity(method_of(vm, me).entry)),
@@ -85,9 +86,16 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .SuperMethod => {
             let m = method_of(vm, me)
             if !m.entry.found() { return .Nil }
-            let above = vm.search_method(m.class, vm.methods[m.entry.method].name, m.entry.pos + 1)
+            // What the method itself sees counts, not what the caller does.
+            let scope = match vm.methods[m.entry.method].body {
+                .Code { scope, .. } => scope,
+                .Proc(p) => if vm.heap.slots[p].body is .Proc(at) { vm.heap.procs[at].scope } else { NONE },
+                _ => NONE,
+            }
+            let class = if m.receiver is .Undef { m.class } else { vm.dispatch_class(m.receiver) }
+            let above = vm.super_entry(class, m.entry.method, m.entry.pos, vm.overlay_of(scope))
             if !above.found() { return .Nil }
-            vm.heap.new_method(vm.class_of(me), RMethod { entry: above, ..m })
+            vm.heap.new_method(vm.class_of(me), RMethod { entry: above, class: if vm.inherits(m.class, vm.methods[above.method].owner) { m.class } else { class }, ..m })
         },
         .SourceLocation => {
             let m = method_of(vm, me)
@@ -99,11 +107,15 @@ pub fn MethodFn.run(f: MethodFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .Bind => {
             let m = method_of(vm, me)
-            let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
+            let owner = if m.entry.found() { vm.methods[m.entry.method].holder() } else { m.class }
+            let refined = vm.heap.classes[vm.class_at(owner)].refined
+            if refined != NONE { owner = refined }
             if !vm.is_module(.Obj(owner)) && !vm.is_a(first, owner) {
                 let class = vm.class_text(owner)
                 fail vm.raise(Cls.TYPE_ERROR, "bind argument must be an instance of $class")
             }
+            if refined != NONE && m.class == vm.methods[m.entry.method].owner { m.entry.pos = Entry.FRONT }
+            if !vm.is_module(.Obj(owner)) { m.class = vm.dispatch_class(first) }
             vm.heap.new_method(Cls.METHOD, RMethod { receiver: first, ..m })
         },
         .Equal => {
@@ -137,7 +149,13 @@ priv fn method_inspect(mut vm: Vm, me: Val) -> RString needs { Host } fails { Un
     let owner = if m.entry.found() { vm.methods[m.entry.method].owner } else { m.class }
     let single = vm.heap.body(.Obj(owner)) is .Class(at) && vm.heap.classes[at].kind is .Singleton
     if m.receiver is .Undef {
-        out.push_str(vm.class_text(owner))
+        let holder = if m.entry.found() { vm.methods[m.entry.method].holder() } else { owner }
+        out.push_str(vm.class_text(holder))
+        if holder != owner {
+            out.push('(')
+            out.push_str(vm.class_text(owner))
+            out.push(')')
+        }
     } else if single {
         out.push_str(vm.inspect_str(m.receiver)?)
     } else {
@@ -195,7 +213,7 @@ priv fn method_inspect(mut vm: Vm, me: Val) -> RString needs { Host } fails { Un
 }
 
 /// The code of a method written in Ruby.
-priv fn Vm.method_code(vm: Vm, entry: Entry) -> Option<u32> {
+pub fn Vm.method_code(vm: Vm, entry: Entry) -> Option<u32> {
     if !entry.found() { return .None }
     match vm.methods[entry.method].body {
         .Code { code, .. } => .Some(code),

@@ -56,7 +56,7 @@ pub fn Graphemes.ends(mut g: Graphemes, text: [u8], enc: ruby.text.Encoding) -> 
         }
         if g.program is .None {
             let names: Vec<GroupName> = []
-            g.program = .Some(build(['\\', 'X'], Options {}, .Utf8, mut names) catch { _ => fail .Internal })
+            g.program = .Some(build(['\\', 'X'], Options {}, .Utf8, mut names, mut []) catch { _ => fail .Internal })
         }
         let .Some(p) = g.program else { fail .Internal }
         begin(p, text[at..], mut g.scratch)

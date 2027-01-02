@@ -70,6 +70,9 @@ pub enum Op {
     JumpIfNil(u32)
     /// `Undef` on top: drops it and jumps.
     JumpIfUndef(u32)
+    /// Pattern matching: leaves the value, and jumps when it is a plain array, or hash, that does not have to
+    /// be asked for its parts.
+    JumpIfPlain { hash: bool, to: u32 }
     /// `/#{x}/o`: when the literal is there already, pushes it and jumps. `KeepOnce` puts it there.
     Once { literal: u32, to: u32 }
     /// At the start of every loop body: a point where the collector may run.
@@ -99,6 +102,8 @@ pub enum Op {
     Aref(u32)
     Aset(u32)
     Succ(u32)
+    /// `[a, b].max`: the site after this one is the same call for when `Array#max` has changed.
+    SendLiteral(u32)
     /// `Primitive.name(...)` in the prelude: runs a native with the first argument as receiver.
     Primitive { native: Native, argc: u8 }
 
@@ -142,9 +147,10 @@ pub enum Op {
     /// Stack: the object.
     DefSingleton { name: u32, code: u32 }
     /// Stack: module, superclass or `Undef`.
-    ClassBody { name: u32, code: u32 }
+    /// With `path` the module was written out, as in `class A::B`.
+    ClassBody { name: u32, code: u32, path: bool }
     /// Stack: module.
-    ModuleBody { name: u32, code: u32 }
+    ModuleBody { name: u32, code: u32, path: bool }
     /// Stack: the object.
     SingletonBody(u32)
     /// Stack: new name, old name.
@@ -223,6 +229,8 @@ pub struct Site {
 pub struct Call {}
 /// The receiver is `self` or left out, so private methods are fine.
 pub const Call.OWN: u32 = 0x1
+/// A refinement has a method of the name.
+pub const Call.REFINED: u32 = 0x1000
 /// Just a name: a missing method is reported as an undefined variable or method.
 pub const Call.VARIABLE: u32 = 0x2
 /// The last argument (after a splat, the value after it) is a hash of keywords.
@@ -272,6 +280,10 @@ pub struct Code {
     pub line: u32
     /// Part of the prelude: left out of backtraces.
     pub internal: bool = false
+    /// For a method: it does something with the block it gets. `block_given?` does not count.
+    pub uses_block: bool = false
+    /// Its parameter is `it`, in the first slot, which has no name.
+    pub takes_it: bool = false
     /// The body of a `for` and the like: a block that the parser does not count as a scope.
     pub transparent: bool = false
     /// For a block: where its call goes on after a `break`, and the stack depth there.

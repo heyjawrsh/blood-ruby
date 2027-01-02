@@ -1,14 +1,17 @@
 /// `ARGF`, the `Kernel` functions that read from it, and `open`. All in Ruby.
 namespace ruby.vm
 
-/// `Todo` keeps the place until there is a native.
 @derive(Copy)
-pub enum ArgfFn { Todo }
+pub enum ArgfFn { NameClass }
 
-pub fn ArgfFn.define(mut vm: Vm) {}
+pub fn ArgfFn.define(mut vm: Vm) {
+    // The class of `ARGF` has a name for good, but no constant.
+    vm.def_primitive("name_argf", .Argf(.NameClass))
+}
 
 pub const ARGF_RUBY: str = r##"
-class << (ARGF = Object.new)
+ARGF = Primitive.name_argf(Class.new).new
+ARGF.class.class_eval do
   include Enumerable
 
   def argv = ARGV
@@ -261,8 +264,12 @@ module Kernel
 end
 "##
 
-pub fn ArgfFn.run(f: ArgfFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+pub fn ArgfFn.run(f: ArgfFn, mut vm: Vm, args: Args) -> Val {
     match f {
-        .Todo => vm.to_s(vm.recv(args))?,
+        .NameClass => {
+            let class = vm.recv(args)
+            if vm.heap.body(class) is .Class(at) { vm.heap.classes[at].name = b"ARGF.class" }
+            class
+        },
     }
 }

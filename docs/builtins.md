@@ -88,6 +88,8 @@ Where things are when the name does not say it:
 | `errno.blood` | `SystemCallError` and `Errno`, complete |
 | `binding.blood` | `Binding`, `Kernel#binding` |
 | `stringio.blood` | `StringIO`, which is only there after `require "stringio"`: `define` makes the class then |
+| `module.blood` | `Module`, `Class` and `Refinement`; the lookup that sees refinements is in `vm/refine.blood` |
+| `vm/library.blood`, `vm/pretty.blood` | libraries for `require`: `monitor`, `tempfile`, `pp` and others |
 | `rational.blood`, `complex.blood` | also `Rational()` and `Complex()` |
 
 ### Defining natives

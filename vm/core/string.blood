@@ -199,7 +199,7 @@ class String
     found && block_given? ? yield(found) : found
   end
 
-  def split(separator = $;, limit = 0)
+  def split(separator = nil, limit = 0)
     parts = Primitive.string_split(self, separator, limit)
     return parts unless block_given?
     original = dup
@@ -814,6 +814,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .UPlus => if vm.heap.is_frozen(me) || (me is .Obj(id) && vm.heap.slots[id].flags & Flag.LITERAL != 0) { vm.heap.new_string(vm.class_of(me), RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding }) } else { me },
         .UMinus => {
+            if vm.class_of(me) == Cls.STRING && vm.ivar_names(me).is_empty() { return vm.interned_string(me) }
             if vm.heap.is_frozen(me) { return me }
             let copy = vm.heap.new_string(vm.class_of(me), RString { bytes: vm.heap.strings[s].bytes.clone(), encoding: vm.heap.strings[s].encoding })
             vm.heap.freeze(copy)
@@ -867,6 +868,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 vm.new_regexp(vm.heap.strings[p].bytes.clone(), ruby.regex.Options {}, vm.heap.strings[p].encoding)?
             }
             vm.root(re)
+            if !vm.is_regexp(other) { vm.warn_regexp(re)? }
             let from = if args.count > 1 { vm.to_i64(vm.arg(args, 1))? } else { 0 }
             let count = vm.heap.strings[s].char_count().to_i64()
             if from < 0 { from += count }
@@ -1704,6 +1706,7 @@ priv fn string_split(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
     let limit = vm.to_i64(vm.arg(args, 1))?
     if limit == 1 { return vm.new_array(if vm.heap.strings[s].bytes.is_empty() { [] } else { [vm.copy_literal(me)] }) }
     let other = vm.arg(args, 0)
+    if other is .Nil { other = vm.default_separator("$$;")? }
     let part = if other is .Nil || vm.is_regexp(other) { other } else {
         let v = vm.string_or_undef(other)?
         if v is .Undef { vm.check_regexp(other)? }

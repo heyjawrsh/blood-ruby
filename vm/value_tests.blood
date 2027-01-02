@@ -17,6 +17,9 @@ test "a name is one symbol" {
     assert s.intern("a") == a && s.intern("b") != a
     assert s.find("a") is .Some(x) && x == a
     assert s.find("c") is .None
+    let wide = s.intern_in(b"\xa4\xa2", .EucJp)
+    assert s.find(b"\xa4\xa2", .EucJp) is .Some(x) && x == wide
+    assert s.find(b"\xa4\xa2", .ShiftJis) is .None
 }
 
 test "the known classes have the numbers of their constants" {

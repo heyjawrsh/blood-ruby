@@ -193,3 +193,52 @@ test "long chains and deep nesting compile" {
         assert run_once(sum, false)? == "20000"
     }
 }
+
+test "return in a class body leaves the method around it" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def a; class << self; return :inner; end; :outer; end; def b; class << self; [1].each { return 2 }; end; 3; end; p a, b", ":inner\n2\n"),
+            ("begin; eval \"class C; 1.times { return }; end\"; rescue LocalJumpError => e; p e.message, e.reason; end; def m; eval \"class C; [1].each { return 5 }; end\"; end; p m", "\"unexpected return\"\n:return\n5\n"),
+            ("def m; class << self; begin; return 7; ensure; print \"a\"; end; end; ensure; print \"b\"; end; p m; def l = lambda { class << self; return 8; end }.(); p l", "ab7\n8\n"),
+        ])?
+    }
+}
+
+test "global variables that warn, check and copy" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("\"a\" =~ /(.)/; $$VERBOSE = nil; p eval(\"$$4294967296\"), $$1", "nil\n\"a\"\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = false; Warning[:deprecated] = true\na = +\"x\"; $$/ = a; p $$/, $$/.equal?(a), $$/.frozen?, a.frozen?; $$-0 = \"y\".freeze; $$/ = nil; $$, = \"-\"; p [1, [2]].join; $$, = nil; $$; = \"b\"; p \"abc\".split; $$; = nil; $$\\ = nil; p $$=; $$= = 1\n%w[$$/ $$, $$;].each { |g| begin; eval \"#{g} = 5\"; rescue TypeError => e; puts e.message; end }", "-e:2: warning: non-nil '$$/' is deprecated\n\"x\"\nfalse\ntrue\nfalse\n-e:2: warning: non-nil '$$-0' is deprecated\n-e:2: warning: non-nil '$$,' is deprecated\n-e:2: warning: $$, is set to non-nil value\n\"1-2\"\n-e:2: warning: non-nil '$$;' is deprecated\n-e:2: warning: $$; is set to non-nil value\n[\"a\", \"c\"]\n-e:2: warning: variable $$= is no longer effective\nfalse\n-e:2: warning: variable $$= is no longer effective; ignored\nvalue of $$/ must be String\nvalue of $$, must be String\nvalue of $$; must be String or Regexp\n"),
+            ("$$stderr = $$stdout; $$VERBOSE = true; p $$nope; p defined?($$nope); alias $$new $$nope2; $$new; $$nope = 1; p $$nope", "-e:1: warning: global variable '$$nope' not initialized\nnil\nnil\n-e:1: warning: global variable '$$new' not initialized\n1\n"),
+        ])?
+    }
+}
+
+test "a literal that never changes is one object" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("def r = (1..3); def s = (\"a\"..\"b\"); def t = (1..); def u = (1.0..2.0); def v = (1..1 + 1); p %i[r s t u v].map { |m| send(m).equal?(send(m)) }, r, t, s.begin.frozen?", "[true, true, true, false, false]\n1..3\n1..\ntrue\n"),
+            ("a, b = 2.times.map { eval(\"# frozen_string_literal: true\\n'zz'\") }; p a.equal?(b), a.equal?(-\"zz\"), (-\"q\".dup).equal?(-\"q\".dup), (-\"q\".b).equal?(-\"q\"); 20.times { |i| GC.start if i % 5 == 0; -\"k#{i}\" }; p -\"k3\"", "true\ntrue\ntrue\nfalse\n\"k3\"\n"),
+        ])?
+    }
+}
+
+test "safe navigation works in every target" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("class T; attr_accessor :v; def t(o) = (for o&.v in [1, 2]; end); def u(o) = (begin; raise \"x\"; rescue => o&.v; end; 5); end; t = T.new; p t.t(nil), t.t(t), t.v, t.u(nil), t.u(t), t.v", "[1, 2]\n[1, 2]\n2\n5\n5\n#<RuntimeError: x>\n"),
+        ])?
+    }
+}
+
+test "patterns ask an object for its parts, and its subclass for its methods" {
+    provide { ruby.libc.Native, ruby.prism.Native, ruby.prism.Live } {
+        check_programs([
+            ("L = []; class H2 < Hash; def key?(k) = (L << k; super(k.to_s)); def [](k) = super(k.to_s); def delete(k) = (L << [k]; super(k.to_s)); def deconstruct_keys(k) = (L << k; self); end\nh = H2.new; h[\"a\"] = 1; h[\"b\"] = 2; h => {a:, b: Integer => z}; p a, z, L; L.clear; h => {a:, **r}; p a, r, r.class, L; L.clear; begin; h => {a:, **nil}; rescue => e; p e.class, e.message; end; h => {a:, **}; p L.last", "1\n2\n[[:a, :b], :a, :b]\n1\n{\"b\" => 2}\nH2\n[nil, :a, [:a]]\nNoMatchingPatternError\n\"{\\\"a\\\" => 1, \\\"b\\\" => 2}: rest of {\\\"b\\\" => 2} is not empty\"\n:a\n"),
+            ("class Sub < Array; def [](*a) = (print a; super); def deconstruct = (print \"d\"; self); end; s = Sub.new([1, 2, 3]); case s; in [1]; in [a, *b, c]; p a, b, c; end; o = [1, 2]; def o.deconstruct = [3, 4]; p((o in [3, 4]))", "d[0][1, 1][2]1\n[2]\n3\ntrue\n"),
+            ("o = Object.new; def o.respond_to?(n, all = false) = (p n; true); def o.deconstruct = [1]; def o.deconstruct_keys(k) = (p k; {a: 1}); case o; in [2]; in [3]; in {b: 1}; in {a: 1, **r}; p r; end; r = Object.new; class << r; private def deconstruct = [1]; end; p((r in [1]))", ":deconstruct\n:deconstruct_keys\n[:b]\n:deconstruct_keys\nnil\n{}\nfalse\n"),
+            ("a = 9; begin; {a: 1} => {a:, b:}; rescue NoMatchingPatternKeyError => e; p a, e.key; end; x = [1, 2, 3]; e = Object.new; e.define_singleton_method(:===) { |v| x.clear; true }; x => [^e, *m, z]; p m, z; {a: 1} => {a:, **nil}; p a; begin; {a: 1, b: 2} => {a:, **nil}; rescue => e; puts e.message; end", "9\n:b\nnil\nnil\n1\n{a: 1, b: 2}: rest of {b: 2} is not empty\n"),
+            ("class Array; def deconstruct = [:changed]; end; p(([1, 2] in [:changed])); class Hash; def deconstruct_keys(k) = {ch: k}; end; {a: 1} => {ch:}; p ch", "true\n[:ch]\n"),
+        ])?
+    }
+}

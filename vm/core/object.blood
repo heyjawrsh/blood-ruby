@@ -6,7 +6,7 @@ pub enum ObjectFn {
     Initialize, Hook, Same, NotEqual, Not, Send, PublicSend, InstanceEval, InstanceExec, MethodMissing, Id
     Class, SingletonClass, Freeze, IsFrozen, IsNil, CaseEqual, Compare, NoMatch, Hash, Inspect, ToS, IsA, InstanceOf, RespondTo
     RespondToMissing, Dup, Clone, InitializeCopy, InitializeDup, Extend, Method, Methods, SingletonMethods, IvarGet, IvarSet, IvarDefined
-    IvarNames, IvarRemove, DefineSingleton, Itself, PrivateMethods, ProtectedMethods, SingletonMethod, PublicMethod
+    IvarNames, IvarRemove, DefineSingleton, Itself, PrivateMethods, ProtectedMethods, SingletonMethod, PublicMethod, SendHere
 }
 
 pub fn ObjectFn.define(mut vm: Vm) {
@@ -67,6 +67,8 @@ pub fn ObjectFn.define(mut vm: Vm) {
     vm.def(k, "remove_instance_variable", .Object(.IvarRemove), 1, 1)
     vm.def(k, "define_singleton_method", .Object(.DefineSingleton), 1, 2)
     vm.def(k, "itself", .Object(.Itself), 0, 0)
+    // `public_send` for `inject`, which finds methods in refinements that the class does not have.
+    vm.def_primitive("send_here", .Object(.SendHere))
 }
 
 pub const OBJECT_RUBY: str = ""
@@ -84,14 +86,18 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Same => Val.bool(me.same(first)),
         .NotEqual => Val.bool(!vm.equal(me, first)?),
         .Not => Val.bool(!me.truthy()),
-        .Send | .PublicSend => {
+        .Send | .PublicSend | .SendHere => {
             if args.count == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no method name given") }
             let name = vm.to_name(first)?
             let own = if f is .Send { Call.OWN } else { 0 }
+            let overlay = vm.overlay()
+            if f is .SendHere && vm.refined_names.contains(name) && !vm.find_method(vm.dispatch_class(me), name).found() && vm.caller_frame() is .Some(i) {
+                overlay = vm.overlay_of(vm.ex.frames[i].scope)
+            }
             // Drop the name, so that the rest is laid out as a call.
             let _ = vm.ex.stack.remove_copy(args.at + 1) ?? .Nil
             let argc = args.count - 1 + (if args.keywords { 1u32 } else { 0 })
-            vm.dispatch(name, args.at, argc, own | (if args.keywords { Call.KEYWORDS } else { 0 }), args.block)?
+            vm.dispatch_in(overlay, name, args.at, argc, own | (if args.keywords { Call.KEYWORDS } else { 0 }), args.block)?
             vm.passed_on(args)
         },
         .InstanceEval | .InstanceExec => {
@@ -122,7 +128,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Class => .Obj(vm.class_of(me)),
         .SingletonClass => {
             if !vm.can_have_singleton(me) { fail vm.raise(Cls.TYPE_ERROR, "can't define singleton") }
-            .Obj(vm.singleton_class(me))
+            .Obj(vm.shown_singleton(me))
         },
         .Freeze => {
             vm.heap.freeze(me)
@@ -149,7 +155,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         },
         .RespondTo => {
             let name = vm.to_name(first)?
-            let entry = vm.find_method(vm.dispatch_class(me), name)
+            let entry = vm.find_refined(vm.dispatch_class(me), name, vm.overlay())
             let private = vm.arg(args, 1).truthy()
             if entry.found() && (entry.visibility is .Public || private) { return .True }
             Val.bool(vm.responds_to_missing(me, name, private)?)
@@ -173,6 +179,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     let class = vm.type_text(m)
                     fail vm.raise(Cls.TYPE_ERROR, "wrong argument type $class (expected Module)")
                 }
+                if vm.is_refinement(m) { fail vm.raise(Cls.TYPE_ERROR, "Cannot extend object with refinement") }
                 let _ = vm.call(m, Id.EXTEND_OBJECT, [me])?
                 let _ = vm.call(m, Id.EXTENDED, [me])?
             }
@@ -181,7 +188,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Method | .PublicMethod => {
             let name = vm.to_name(first)?
             let class = vm.dispatch_class(me)
-            let entry = vm.find_method(class, name)
+            let entry = vm.find_refined(class, name, vm.overlay())
             if !entry.found() {
                 if vm.responds_to_missing(me, name, true)? {
                     return vm.heap.new_method(Cls.METHOD, RMethod { receiver: me, class, name, entry: Entry.MISSING })
@@ -337,6 +344,8 @@ pub fn object_copy(mut vm: Vm, me: Val, clone: bool) -> Val needs { Host } fails
     if clone && vm.heap.slots[id].flags & Flag.SINGLETON != 0 && !(vm.heap.slots[id].body is .Class(_)) {
         let single = vm.singleton_class(copy)
         vm.copy_class_tables(vm.heap.slots[id].class, single)
+        vm.heap.classes[vm.class_at(single)].consts = vm.heap.classes[vm.class_at(vm.heap.slots[id].class)].consts.clone()
+        vm.const_epoch += 1
     }
     let _ = vm.call(copy, if clone { Id.INITIALIZE_CLONE } else { Id.INITIALIZE_DUP }, [me])?
     copy

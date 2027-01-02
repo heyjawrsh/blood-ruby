@@ -62,12 +62,15 @@ pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     let me = vm.ex.stack[at]
     let class = vm.dispatch_class(me)
     let entry = s.entry
-    if s.class != class || s.epoch != vm.epoch {
+    if s.flags & Call.REFINED != 0 {
+        entry = vm.find_refined(class, s.name, vm.overlay_of(vm.ex.frames[top].scope))
+    } else if s.class != class || s.epoch != vm.epoch {
         entry = vm.find_method(class, s.name)
         vm.sites[site].class = class
         vm.sites[site].epoch = vm.epoch
         vm.sites[site].entry = entry
         vm.sites[site].start = NONE
+        if !(block is .None) && entry.found() { vm.check_block_use(site, entry)? }
         let plain = s.flags & (Call.BLOCK_ARG | Call.SPLAT | Call.KEYWORDS) == 0
         if plain && entry.found() && (s.flags & Call.OWN != 0 || entry.visibility is .Public) {
             if vm.methods[entry.method].body is .Code { code, scope } && vm.codes[code].simple && vm.codes[code].params.required == argc {
@@ -87,6 +90,28 @@ pub fn Vm.send(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     vm.invoke(entry, at, argc, s.flags & Call.KEYWORDS != 0, block)?
 }
 
+/// Warns when the method at a site gets a block that it never uses. Happens when the site has just looked
+/// the method up, so that the calls after that cost nothing.
+@inline(never)
+priv fn Vm.check_block_use(mut vm: Vm, site: u32, entry: Entry) needs { Host } fails { Unwind } {
+    let .Code { code, .. } = vm.methods[entry.method].body else { return }
+    if vm.codes[code].uses_block || vm.codes[code].internal || vm.codes[vm.ex.frames[vm.ex.frames.len() - 1].code].internal { return }
+    let s = vm.sites[site]
+    if !vm.unused_blocks.insert((entry.method, s.class, s.argc.to_u64() << 32 | s.flags.to_u64())) { return }
+    let strict = vm.warns_about("strict_unused_block")
+    let name = vm.codes[code].name
+    if !strict && (!(vm.verbose is .True) || vm.block_users.contains(name) || is_block_method(vm.symbols.name(name))) { return }
+    let (file, line) = vm.place()
+    let method = std.text.from_utf8_lossy(vm.method_label(entry.method))
+    let defined = "${std.text.from_utf8_lossy(vm.files[vm.codes[code].file])}:${vm.codes[code].line}"
+    vm.send_warning(warning_text(vm, file, line, "the block passed to '$method' defined at $defined may be ignored"))?
+}
+
+/// Methods that CRuby itself has in Ruby, with a `yield`.
+priv fn is_block_method(name: [u8]) -> bool {
+    match std.text.from_utf8_lossy(name) { "tap" | "then" | "loop" | "each" | "map" | "collect" | "select" | "filter" | "times" => true, _ => false }
+}
+
 /// Why a call finds no method it may use.
 @derive(Copy, Eq)
 pub enum Problem { Missing, Private, Protected, NoSuper }
@@ -99,6 +124,8 @@ pub fn Vm.call_problem(vm: Vm, entry: Entry, me: Val, flags: u32) -> Option<Prob
         .Private => .Some(.Private),
         .Protected => {
             let owner = vm.methods[entry.method].owner
+            let refined = vm.heap.classes[vm.class_at(owner)].refined
+            if refined != NONE { owner = refined }
             if vm.is_a(vm.frame_self(), owner) { .None } else { .Some(.Protected) }
         },
     }
@@ -143,11 +170,12 @@ pub fn Vm.to_block(mut vm: Vm, v: Val) -> Blk needs { Host } fails { Unwind } {
     }
     if v is .Nil { return .None }
     if v is .Sym(name) {
-        let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Symbol(name), self_val: .Nil, lambda: true, scope: NONE })
+        let p = vm.heap.new_proc(Cls.PROC, RProc { kind: .Symbol(name), self_val: .Nil, lambda: true, scope: vm.refined_scope() })
         if p is .Obj(id) { return .Obj(id) }
     }
-    if vm.responds(v, Id.TO_PROC)? {
-        let p = vm.call(v, Id.TO_PROC, [])?
+    let refined = vm.refined_names.contains(Id.TO_PROC) && vm.find_refined(vm.dispatch_class(v), Id.TO_PROC, vm.overlay()).found()
+    let given: Option<Val> = if refined { .Some(vm.call_here(v, Id.TO_PROC, [])?) } else { vm.check_call(v, Id.TO_PROC)? }
+    if given is .Some(p) {
         if vm.heap.body(p) is .Proc(_) && p is .Obj(id) { return .Obj(id) }
         fail vm.wrong_conversion(v, Id.TO_PROC, "Proc", p)
     }
@@ -184,11 +212,7 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
     match m.body {
         .Code { code, scope } => {
             let given = block
-            if m.keywords && keywords && vm.heap.body(vm.top()) is .Hash(h) && !vm.codes[code].params.takes_keywords() && !vm.is_empty_hash(vm.top()) {
-                let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
-                if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
-                vm.set_top(copy)
-            }
+            if m.keywords && keywords { vm.mark_keywords() }
             if vm.codes[code].simple && !keywords {
                 if argc != vm.codes[code].params.required { fail vm.arity_error(code, entry.method, argc) }
             } else {
@@ -245,10 +269,20 @@ pub fn Vm.invoke(mut vm: Vm, entry: Entry, at: u64, argc: u32, keywords: bool, b
         },
         .Proc(p) => {
             let me = vm.ex.stack[at]
+            if m.keywords && keywords { vm.mark_keywords() }
             vm.enter_block(.Obj(p), at, at, argc, keywords, block, BlockCall { self_val: me, method: entry.method, pos: entry.pos, ..BlockCall {} })?
         },
         .Undefined | .Inherited => fail vm.raise(Cls.NOT_IMPLEMENTED_ERROR, "method has no body"),
     }
+}
+
+/// Notes on the hash of keywords on top that it was one, for a method with `ruby2_keywords`.
+priv fn Vm.mark_keywords(mut vm: Vm) {
+    let .Hash(h) = vm.heap.body(vm.top()) else { return }
+    if vm.heap.hashes[h].len() == 0 { return }
+    let copy = vm.heap.new_hash(Cls.HASH, vm.heap.hashes[h].clone())
+    if copy is .Obj(id) { vm.heap.slots[id].flags |= Flag.RUBY2_KEYWORDS }
+    vm.set_top(copy)
 }
 
 /// `Primitive.name(...)`: like a native method, without the lookup.
@@ -275,8 +309,13 @@ priv fn Vm.is_empty_hash(vm: Vm, v: Val) -> bool { if vm.heap.body(v) is .Hash(h
 /// Finds method `name` of the receiver at `at` and runs or starts it. With `Call.OWN` in `flags`
 /// private methods count.
 pub fn Vm.dispatch(mut vm: Vm, name: u32, at: u64, argc: u32, flags: u32, block: Blk) needs { Host } fails { Unwind } {
+    vm.dispatch_in(NONE, name, at, argc, flags, block)?
+}
+
+/// The same for code that sees the refinements of `overlay`.
+pub fn Vm.dispatch_in(mut vm: Vm, overlay: u32, name: u32, at: u64, argc: u32, flags: u32, block: Blk) needs { Host } fails { Unwind } {
     let me = vm.ex.stack[at]
-    let entry = vm.find_method(vm.dispatch_class(me), name)
+    let entry = vm.find_refined(vm.dispatch_class(me), name, overlay)
     if vm.call_problem(entry, me, flags) is .Some(problem) {
         vm.call_missing(name, at, argc, flags, block, problem)?
         return
@@ -390,7 +429,9 @@ pub fn Vm.enter_block(
                     if argc == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "no receiver given") }
                     // The first argument is the receiver.
                     let _ = vm.ex.stack.remove_copy(at) ?? .Nil
-                    vm.pass_result(try vm.dispatch(name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg), at, ret)?
+                    // One that `to_proc` gave sees what its caller does.
+                    let overlay = if proc.scope == NONE { vm.overlay() } else { vm.overlay_of(proc.scope) }
+                    vm.pass_result(try vm.dispatch_in(overlay, name, at, argc - 1, if keywords { Call.KEYWORDS } else { 0 }, block_arg), at, ret)?
                     return
                 },
                 .Method(id) => {
@@ -461,7 +502,9 @@ pub fn Vm.call_super(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     // Without a block of its own, `super` passes on the method's.
     if s.block == NONE && s.flags & Call.BLOCK_ARG == 0 { block = vm.method_block() }
     let me = vm.ex.stack[at]
-    let entry = vm.super_entry(me, f.method, f.pos)
+    let class = vm.super_class(f)
+    let entry = vm.super_entry(class, f.method, f.pos, vm.overlay_of(f.scope))
+    if class != vm.dispatch_class(me) { vm.check_super(me, f.method, entry)? }
     let name = vm.methods[f.method].name
     if !entry.found() {
         vm.call_missing(name, at, argc, s.flags, block, .NoSuper)?
@@ -470,18 +513,31 @@ pub fn Vm.call_super(mut vm: Vm, site: u32) needs { Host } fails { Unwind } {
     vm.invoke(entry, at, argc, s.flags & Call.KEYWORDS != 0, block)?
 }
 
-/// The method that `super` runs in `method`, which was found at `pos` among the ancestors of `me`.
-pub fn Vm.super_entry(vm: Vm, me: Val, method: u32, pos: u32) -> Entry {
-    let class = vm.dispatch_class(me)
-    let m = vm.methods[method]
-    let at = vm.class_at(class)
-    let from = pos.to_u64()
-    if from >= vm.heap.classes[at].mro.len() || vm.heap.classes[at].mro[from] != m.owner {
-        // The ancestry has changed since, or the method runs on an object of another class.
-        let .Some(now) = position(vm.heap.classes[at].mro, m.owner) else { return Entry.MISSING }
-        from = now
+/// The class that `super` in frame `f` goes on in: that of the method's `self`, which `instance_exec` and the
+/// like do not change.
+pub fn Vm.super_class(vm: Vm, f: Frame) -> u32 {
+    if f.flags & FrameFlag.BLOCK == 0 || f.flags & FrameFlag.BLOCK_METHOD != 0 { return vm.dispatch_class(vm.frame_self()) }
+    let scope: Outer = .Frame(vm.ex.frames.len() - 1)
+    while vm.around(scope) is .Some(next) {
+        scope = next
+        if vm.scope_mark(scope).1 & FrameFlag.BLOCK_METHOD != 0 { break }
     }
-    vm.search_method(class, m.name, from.to_u32() + 1)
+    vm.dispatch_class(match scope { .Frame(i) => vm.ex.stack[vm.ex.frames[i].base.to_u64() - 1], .Env(at) => vm.heap.envs[at].self_val })
+}
+
+/// A method of a class does not run on something that is no instance of it, which `super` inside
+/// `instance_exec` can ask for.
+priv fn Vm.check_super(mut vm: Vm, me: Val, method: u32, entry: Entry) fails { Unwind } {
+    let expected = vm.methods[method].owner
+    if vm.is_module(.Obj(expected)) {
+        if !entry.found() { return }
+        expected = vm.methods[entry.method].owner
+        let refined = vm.heap.classes[vm.class_at(expected)].refined
+        if refined != NONE { expected = refined }
+        if vm.is_module(.Obj(expected)) { return }
+    }
+    if vm.is_a(me, expected) { return }
+    fail vm.raise(Cls.TYPE_ERROR, "self has wrong type to call super in this context: ${vm.class_text(vm.class_of(me))} (expected ${vm.class_text(expected)})")
 }
 
 // Parameters.

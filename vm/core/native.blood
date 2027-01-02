@@ -62,7 +62,7 @@ pub enum Native {
 /// Runs a native. Gives its value, or `Undef` when it has started a frame that will give it.
 pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     match n {
-        .Argf(f) => f.run(mut vm, args)?,
+        .Argf(f) => f.run(mut vm, args),
         .Array(f) => f.run(mut vm, args)?,
         .Binding(f) => f.run(mut vm, args)?,
         .Class(f) => f.run(mut vm, args)?,

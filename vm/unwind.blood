@@ -48,7 +48,7 @@ pub fn Vm.unwind(mut vm: Vm, u: Unwind) -> Landing {
 /// Where the result of the call that frame `f` is waiting for goes.
 priv fn Vm.break_depth(vm: Vm, f: Frame) -> u32 {
     let base = vm.codes[f.code].locals.len().to_u32()
-    match vm.ops[f.pc - 1] { .Send(s) | .Super(s) => vm.sites[s].depth + base, _ => base }
+    match vm.ops[f.pc - 1] { .Send(s) | .Super(s) | .SendLiteral(s) => vm.sites[s].depth + base, _ => base }
 }
 
 priv fn Vm.handler_at(vm: Vm, f: Frame, u: Unwind) -> Option<Catch> {
@@ -92,10 +92,17 @@ pub fn Vm.return_target(mut vm: Vm, val: Val) -> Unwind {
     let scope: Outer = .Frame(vm.ex.frames.len() - 1)
     while true {
         let (serial, flags) = vm.scope_mark(scope)
+        if flags & FrameFlag.CLASS != 0 {
+            // The code around a class body is the frame below it.
+            let .Some(i) = vm.running_frame(serial) else { break }
+            if i == 0 { break }
+            scope = .Frame(i - 1)
+            continue
+        }
         if flags & (FrameFlag.LAMBDA | FrameFlag.METHOD) != 0 {
             // At the top level this ends the program, but not from within a class body.
             if flags & FrameFlag.TOP != 0 && vm.in_class_above(serial) { break }
-            if vm.is_running(serial) { return .Return { serial, val } }
+            if vm.running_frame(serial) is .Some(_) { return .Return { serial, val } }
             break
         }
         let .Some(next) = vm.around(scope) else { break }
@@ -142,15 +149,16 @@ pub fn Vm.scope_mark(vm: Vm, scope: Outer) -> (u64, u32) {
     }
 }
 
-priv fn Vm.is_running(vm: Vm, serial: u64) -> bool {
+/// The index of the frame with this serial number, if it is still there.
+priv fn Vm.running_frame(vm: Vm, serial: u64) -> Option<u64> {
     let i = vm.ex.frames.len()
     while i > 0 {
         i -= 1
-        if vm.ex.frames[i].serial == serial { return true }
+        if vm.ex.frames[i].serial == serial { return .Some(i) }
         // Serial numbers go up with the frames.
-        if vm.ex.frames[i].serial < serial { return false }
+        if vm.ex.frames[i].serial < serial { return .None }
     }
-    false
+    .None
 }
 
 pub fn Vm.jump_error(mut vm: Vm, message: str, reason: str, val: Val) -> Unwind {
@@ -195,11 +203,11 @@ pub fn Vm.rescue_match(mut vm: Vm, list: bool) needs { Host } fails { Unwind } {
 
 priv fn Vm.class_rescues(mut vm: Vm, class: Val, e: Val) -> bool needs { Host } fails { Unwind } {
     let .Class(_) = vm.heap.body(class) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required for rescue clause") }
-    let entry = vm.find_method(vm.dispatch_class(class), Id.CASE_EQ)
+    let entry = vm.find_refined(vm.dispatch_class(class), Id.CASE_EQ, vm.overlay())
     if entry.found() && vm.methods[entry.method].owner == Cls.MODULE && vm.methods[entry.method].body is .Native(_) && class is .Obj(id) {
         return vm.is_a(e, id)
     }
-    vm.call(class, Id.CASE_EQ, [e])?.truthy()
+    vm.call_here(class, Id.CASE_EQ, [e])?.truthy()
 }
 
 // Exceptions.
