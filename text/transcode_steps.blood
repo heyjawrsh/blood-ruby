@@ -1,0 +1,386 @@
+/// The functions of transcoders, for what a tree of bytes cannot say: arithmetic between Unicode's own
+/// encodings, and escapes that change the meaning of what follows. Ports of those in `enc/trans/*.trans`.
+namespace ruby.text
+
+// The character sets that an ISO-2022-JP text switches between, in the first byte of the state.
+priv const ASCII_SET: u8 = 0
+priv const JIS_1978: u8 = 1
+priv const JIS_1983: u8 = 2
+priv const KATAKANA: u8 = 3
+
+// Byte orders, for UTF-16 and UTF-32 that begin with a mark.
+priv const BIG: u8 = 1
+priv const LITTLE: u8 = 2
+
+/// The action for the character read so far, when that depends on the state.
+pub fn Step.choose(mut s: Step, how: Choose) -> u32 {
+    let first = s.read[0]
+    let second = s.read[1]
+    let printable = first >= 0x21 && first <= 0x7e
+    match how {
+        .None => INVALID,
+        .SiIso2022jpDecoder => if s.state[0] == ASCII_SET { NOMAP } else if printable { NODE_ISO2022JP_DECODER_JISX0208_REST << 5 } else { INVALID },
+        .SiIso2022jpKddiDecoder => if s.state[0] == ASCII_SET { NOMAP } else if printable { NODE_ISO2022JP_KDDI_DECODER_JISX0208_REST << 5 } else { INVALID },
+        .SiCp50221Decoder => {
+            let common = first >= 0x21 && first <= 0x28 || first >= 0x30 && first <= 0x74
+            match s.state[0] {
+                ASCII_SET => if first >= 0xa1 && first <= 0xdf { CONVERT } else { NOMAP },
+                KATAKANA => if first & 0x7f >= 0x21 && first & 0x7f <= 0x5f { CONVERT } else { INVALID },
+                JIS_1978 => if common { NODE_ISO2022JP_DECODER_JISX0208_REST << 5 } else { INVALID },
+                _ => if common || first == 0x2d || first >= 0x79 && first <= 0x7c { NODE_ISO2022JP_DECODER_JISX0208_REST << 5 } else { INVALID },
+            }
+        },
+        .SiFromUtf16 => match s.state[0] {
+            BIG => if first < 0xd8 || first > 0xdf { CONVERT } else if first <= 0xdb { NODE_FROM_UTF_16BE_D8_TO_DB_00_TO_FF << 5 } else { INVALID },
+            LITTLE => if second < 0xd8 || second > 0xdf { CONVERT } else if second <= 0xdb { NODE_FROM_UTF_16LE_00_TO_FF_D8_TO_DB << 5 } else { INVALID },
+            _ => s.mark(if first == 0xfe && second == 0xff { BIG } else if first == 0xff && second == 0xfe { LITTLE } else { 0 }),
+        },
+        .SiFromUtf32 => {
+            let third = s.read[2]
+            let fourth = s.read[3]
+            let scalar = match s.state[0] {
+                BIG => first == 0 && (second > 0 && second <= 0x10 || second == 0 && (third < 0xd8 || third > 0xdf)),
+                LITTLE => fourth == 0 && (third > 0 && third <= 0x10 || third == 0 && (second < 0xd8 || second > 0xdf)),
+                _ => {
+                    let order: u8 = if first == 0 && second == 0 && third == 0xfe && fourth == 0xff { BIG } else if first == 0xff && second == 0xfe && third == 0 && fourth == 0 { LITTLE } else { 0 }
+                    return s.mark(order)
+                },
+            }
+            if scalar { CONVERT } else { INVALID }
+        },
+    }
+}
+
+/// Remembers the byte order and drops the mark that gave it.
+pub fn Step.mark(mut s: Step, order: u8) -> u32 {
+    s.state[0] = order
+    if order == 0 { INVALID } else { DROP }
+}
+
+priv fn push_all(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// Writes a character in UTF-8, or half of a pair as if it were one.
+@inline
+priv fn write_utf8(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 { out.push(code.to_u8()) } else { push_utf8(mut out, code, if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }) }
+}
+
+/// The code of a character in UTF-8 that the tree has found valid.
+@inline
+priv fn utf8_code(s: [u8]) -> u32 {
+    let first = s[0].to_u32()
+    match s.len() {
+        1 => first,
+        2 => (first & 0x1f) << 6 | s[1].to_u32() & 0x3f,
+        3 => (first & 15) << 12 | (s[1].to_u32() & 0x3f) << 6 | s[2].to_u32() & 0x3f,
+        _ => (first & 7) << 18 | (s[1].to_u32() & 0x3f) << 12 | (s[2].to_u32() & 0x3f) << 6 | s[3].to_u32() & 0x3f,
+    }
+}
+
+/// Writes a number of 16 bits.
+@inline
+priv fn push_pair(mut out: Vec<u8>, unit: u32, little: bool) {
+    let high = (unit >> 8 & 0xff).to_u8()
+    let low = (unit & 0xff).to_u8()
+    out.push(if little { low } else { high })
+    out.push(if little { high } else { low })
+}
+
+@inline
+priv fn push_utf16(mut out: Vec<u8>, code: u32, little: bool) {
+    if code < 0x10000 { push_pair(mut out, code, little) } else {
+        push_pair(mut out, 0xd800 | code - 0x10000 >> 10, little)
+        push_pair(mut out, 0xdc00 | code & 0x3ff, little)
+    }
+}
+
+@inline
+priv fn push_utf32(mut out: Vec<u8>, code: u32, little: bool) {
+    push_pair(mut out, if little { code & 0xffff } else { code >> 16 }, little)
+    push_pair(mut out, if little { code >> 16 } else { code & 0xffff }, little)
+}
+
+@inline
+priv fn utf16_scalar(s: [u8], little: bool) -> u32 {
+    let high: u64 = if little { 1 } else { 0 }
+    let first = s[high].to_u32() << 8 | s[1 - high].to_u32()
+    if s.len() == 2 { first } else { ((first & 0x3ff) << 10 | (s[2 + high].to_u32() & 3) << 8 | s[3 - high].to_u32()) + 0x10000 }
+}
+
+@inline
+priv fn utf32_scalar(s: [u8], little: bool) -> u32 {
+    if little { s[2].to_u32() << 16 | s[1].to_u32() << 8 | s[0].to_u32() } else { s[1].to_u32() << 16 | s[2].to_u32() << 8 | s[3].to_u32() }
+}
+
+/// The escape that switches to another character set, when that is not the one in use.
+priv fn switch_set(mut state: [u8; 18], mut out: Vec<u8>, before: u8, set: u8) {
+    if before == set { return }
+    push_all(mut out, match set {
+        ASCII_SET => b"\x1b(B",
+        KATAKANA => b"\x1b(I",
+        JIS_1978 => b"\x1b$@",
+        _ => b"\x1b$B",
+    })
+    state[0] = set
+}
+
+/// Takes in such an escape.
+priv fn read_switch(mut state: [u8; 18], s: [u8], katakana: bool) {
+    let last = s[s.len() - 1]
+    if s[1] == '(' {
+        if last == 'B' || last == 'J' { state[0] = ASCII_SET }
+        if last == 'I' && katakana { state[0] = KATAKANA }
+    } else if last == '@' { state[0] = JIS_1978 } else if last == 'B' { state[0] = JIS_1983 }
+}
+
+/// Writes what the character `s` is in the other encoding.
+priv fn convert_bytes(how: Convert, s: [u8], mut state: [u8; 18], mut out: Vec<u8>) {
+    match how {
+        .SoFromUtf16be => write_utf8(mut out, utf16_scalar(s, false)),
+        .SoFromUtf16le => write_utf8(mut out, utf16_scalar(s, true)),
+        .SoFromUtf16 => write_utf8(mut out, utf16_scalar(s, state[0] == LITTLE)),
+        .SoFromUtf32be => write_utf8(mut out, utf32_scalar(s, false)),
+        .SoFromUtf32le => write_utf8(mut out, utf32_scalar(s, true)),
+        .SoFromUtf32 => write_utf8(mut out, utf32_scalar(s, state[0] == LITTLE)),
+        .SoToUtf16be => push_utf16(mut out, utf8_code(s), false),
+        .SoToUtf16le => push_utf16(mut out, utf8_code(s), true),
+        .SoToUtf32be => push_utf32(mut out, utf8_code(s), false),
+        .SoToUtf32le => push_utf32(mut out, utf8_code(s), true),
+        .SoToUtf16 => {
+            if state[0] == 0 { push_utf16(mut out, 0xfeff, false) }
+            state[0] = 1
+            push_utf16(mut out, utf8_code(s), false)
+        },
+        .SoToUtf32 => {
+            if state[0] == 0 { push_utf32(mut out, 0xfeff, false) }
+            state[0] = 1
+            push_utf32(mut out, utf8_code(s), false)
+        },
+        .SoFromCesu8 => write_utf8(mut out, ((s[1].to_u32() & 15) << 16 | (s[2].to_u32() & 0x3f) << 10 | (s[4].to_u32() & 15) << 6 | s[5].to_u32() & 0x3f) + 0x10000),
+        .SoToCesu8 => {
+            let code = utf8_code(s) - 0x10000
+            write_utf8(mut out, 0xd800 | code >> 10)
+            write_utf8(mut out, 0xdc00 | code & 0x3ff)
+        },
+        .SoFromGb18030 => write_utf8(mut out, gb18030_place(s) - 0x90 * 12600 - 0x30 * 1260 - 0x81 * 10 - 0x30 + 0x10000),
+        .SoToGb18030 => push_gb18030(mut out, utf8_code(s) - 0x10000 + 0x90 * 12600 - 0x81 * 12600),
+        .SoIso2022jpDecoder | .SoIso2022jpKddiDecoder => {
+            if s[0] == 0x1b { read_switch(mut state, s, false) } else {
+                out.push(if state[0] == JIS_1978 { 0x90 } else { 0x92 })
+                out.push(s[0] | 0x80)
+                out.push(s[1] | 0x80)
+            }
+        },
+        .SoIso2022jpEncoder | .SoIso2022jpKddiEncoder => {
+            switch_set(mut state, mut out, state[0], if s.len() == 1 { ASCII_SET } else if s[0] == 0x90 { JIS_1978 } else { JIS_1983 })
+            for b in if s.len() == 1 { s } else { s[1..3] } { out.push(b & 0x7f) }
+        },
+        .SoStatelessIso2022jpToEucjp => push_all(mut out, s[1..3]),
+        .SoEucjpToStatelessIso2022jp => {
+            out.push(0x92)
+            push_all(mut out, s[0..2])
+        },
+        .SoCp50221Decoder => match s[0] {
+            0x1b => read_switch(mut state, s, true),
+            0x0e => state[0] = KATAKANA,
+            0x0f => state[0] = ASCII_SET,
+            first => {
+                let single = state[0] == KATAKANA || state[0] == ASCII_SET && first >= 0xa1 && first <= 0xdf
+                out.push(if single { 0x8e } else { first | 0x80 })
+                out.push(if single { first | 0x80 } else { s[1] | 0x80 })
+            },
+        },
+        .SoCp5022xEncoder => cp50221(s, mut state, mut out),
+        .SoCp50220Encoder => cp50220(s, mut state, mut out),
+        .SoEucjp2sjis => {
+            if s[0] == 0x8e {
+                out.push(s[1])
+                return
+            }
+            let odd = s[0] & 1
+            let low = s[1].to_i32() - odd.to_i32() * 94 - 3
+            if low >= 0x7f { low += 1 }
+            out.push(((s[0].to_u32() + odd.to_u32() >> 1) + if s[0] < 0xdf { 0x30 } else { 0x70 }).to_u8())
+            out.push((low & 0xff).to_u8())
+        },
+        .SoSjis2eucjp => {
+            if s.len() == 1 {
+                out.push(0x8e)
+                out.push(s[0])
+                return
+            }
+            let high = (if s[0] >= 0xe0 { s[0].to_u32() - 64 } else { s[0].to_u32() }) * 2 - 0x61
+            let low = s[1].to_u32() + if s[1] < 0x80 { 0x61 } else { 0x60 }
+            if low > 0xfe {
+                low -= 94
+                high += 1
+            }
+            out.push((high & 0xff).to_u8())
+            out.push((low & 0xff).to_u8())
+        },
+        .SoEscapeXmlAttrQuote => {
+            if state[0] == 0 { out.push('"') }
+            state[0] = 1
+            out.push(s[0])
+        },
+        .SoUniversalNewline => {
+            // The state says whether a CR came just before, whose LF is still to be written.
+            if s[0] == '\n' {
+                out.push('\n')
+                state[0] = 0
+                return
+            }
+            if state[0] == 1 { out.push('\n') }
+            state[0] = if s[0] == '\r' { 1 } else { 0 }
+            if s[0] != '\r' { out.push(s[0]) }
+        },
+        .SoFromUtf8Mac => compose_mac(s, mut state, mut out),
+        _ => {},
+    }
+}
+
+/// What a transcoder writes after the last character.
+pub fn Step.write_end(mut s: Step, how: Finish) {
+    match how {
+        .EscapeXmlAttrQuoteFinish => {
+            if s.state[0] == 0 { s.pending.push('"') }
+            s.pending.push('"')
+            s.state[0] = 0
+        },
+        .FinishIso2022jpEncoder | .FinishIso2022jpKddiEncoder => switch_set(mut s.state, mut s.pending, s.state[0], ASCII_SET),
+        .FinishCp50220Encoder => {
+            if s.state[0] == ASCII_SET { return }
+            if s.state[0] == KATAKANA && s.state[2] != 0 {
+                let wide = FULL_KATAKANA[(s.state[2] & 0x7f).to_u64() - 0x21]
+                switch_set(mut s.state, mut s.pending, s.state[1], JIS_1983)
+                s.state[0] = JIS_1983
+                push_pair(mut s.pending, wide.to_u32(), false)
+            }
+            switch_set(mut s.state, mut s.pending, s.state[0], ASCII_SET)
+        },
+        .FromUtf8MacFinish => flush(mut s.state, mut s.pending),
+        .UniversalNewlineFinish => {
+            if s.state[0] == 1 { s.pending.push('\n') }
+            s.state[0] = 0
+        },
+        .None => {},
+    }
+}
+
+// GB18030 ---------------------------------------------------------------------------------------------
+
+/// The number of a code of four bytes, without taking the lowest of each off.
+@inline
+priv fn gb18030_place(s: [u8]) -> u32 { ((s[0].to_u32() * 10 + s[1].to_u32()) * 126 + s[2].to_u32()) * 10 + s[3].to_u32() }
+
+/// Writes the code with this place, counted from 81 30 81 30.
+@inline
+priv fn push_gb18030(mut out: Vec<u8>, place: u32) {
+    out.push((0x81 + place / 12600).to_u8())
+    out.push((0x30 + place / 1260 % 10).to_u8())
+    out.push((0x81 + place / 10 % 126).to_u8())
+    out.push((0x30 + place % 10).to_u8())
+}
+
+/// Characters whose codes of four bytes follow each other, at a distance from Unicode.
+priv fn shift_gb18030(how: Convert, s: [u8], distance: u32, mut out: Vec<u8>) {
+    if how is .SioFromGb18030 { write_utf8(mut out, gb18030_place(s) - distance - 0x170000) } else {
+        push_gb18030(mut out, utf8_code(s) + distance + 0x170000 - 1_687_218)
+    }
+}
+
+// Half-width katakana ---------------------------------------------------------------------------------
+
+/// What half-width katakana from A1 on are in JIS X 0208.
+priv const FULL_KATAKANA: [u16; 63] = [
+    0x2123, 0x2156, 0x2157, 0x2122, 0x2126, 0x2572, 0x2521, 0x2523, 0x2525, 0x2527, 0x2529, 0x2563, 0x2565, 0x2567, 0x2543, 0x213c,
+    0x2522, 0x2524, 0x2526, 0x2528, 0x252a, 0x252b, 0x252d, 0x252f, 0x2531, 0x2533, 0x2535, 0x2537, 0x2539, 0x253b, 0x253d, 0x253f,
+    0x2541, 0x2544, 0x2546, 0x2548, 0x254a, 0x254b, 0x254c, 0x254d, 0x254e, 0x254f, 0x2552, 0x2555, 0x2558, 0x255b, 0x255e, 0x255f,
+    0x2560, 0x2561, 0x2562, 0x2564, 0x2566, 0x2568, 0x2569, 0x256a, 0x256b, 0x256c, 0x256d, 0x256f, 0x2573, 0x212b, 0x212c,
+]
+
+priv fn cp50221(s: [u8], mut state: [u8; 18], mut out: Vec<u8>) {
+    let half = s.len() > 1 && s[0] == 0x8e
+    switch_set(mut state, mut out, state[0], if s.len() == 1 { ASCII_SET } else if half { KATAKANA } else { JIS_1983 })
+    for b in if s.len() == 1 { s } else if half { s[1..2] } else { s[0..2] } { out.push(b & 0x7f) }
+}
+
+/// Writes half-width katakana at full width. One that a voice mark can follow waits in `state[2]` for that,
+/// and the character set before it in `state[1]`.
+priv fn cp50220(s: [u8], mut state: [u8; 18], mut out: Vec<u8>) {
+    let half = s.len() == 2 && s[0] == 0x8e
+    if state[0] == KATAKANA && state[2] != 0 {
+        let c = state[2] & 0x7f
+        let wide = FULL_KATAKANA[c.to_u64() - 0x21]
+        state[2] = 0
+        switch_set(mut state, mut out, state[1], JIS_1983)
+        state[0] = JIS_1983
+        let voiced: u16 = if half && s[1] == 0xde { 1 } else if half && s[1] == 0xdf && c >= 0x4a && c <= 0x4e { 2 } else { 0 }
+        push_pair(mut out, (wide + voiced).to_u32(), false)
+        if voiced != 0 { return }
+    }
+    if !half { return cp50221(s, mut state, mut out) }
+    let c = s[1]
+    if c >= 0xa1 && c <= 0xb5 || c >= 0xc5 && c <= 0xc9 || c >= 0xcf && c <= 0xdf {
+        switch_set(mut state, mut out, state[0], JIS_1983)
+        push_pair(mut out, FULL_KATAKANA[c.to_u64() - 0xa1].to_u32(), false)
+    } else if c > 0xdf {
+        switch_set(mut state, mut out, state[0], KATAKANA)
+        out.push(c & 0x7f)
+        state[2] = 0
+    } else {
+        state[2] = c
+        state[1] = state[0]
+        state[0] = KATAKANA
+    }
+}
+
+// UTF8-MAC --------------------------------------------------------------------------------------------
+
+// Composes characters as they come. Those that may still be composed wait in the state, a ring of 16
+// bytes with its beginning and its end after it.
+priv const RING: u64 = 16
+
+@inline
+priv fn ring_size(state: [u8; 18]) -> u64 { ((state[17].to_u64() + RING) - state[16].to_u64()) % RING }
+
+priv fn ring_push(mut state: [u8; 18], bytes: [u8]) {
+    for b in bytes {
+        state[state[17].to_u64()] = b
+        state[17] = (state[17] + 1) % 16
+    }
+}
+
+priv fn ring_shift(mut state: [u8; 18]) -> u8 {
+    let b = state[state[16].to_u64()]
+    state[16] = (state[16] + 1) % 16
+    b
+}
+
+/// Writes everything that waits.
+priv fn flush(mut state: [u8; 18], mut out: Vec<u8>) { while state[16] != state[17] { out.push(ring_shift(mut state)) } }
+
+priv fn compose_mac(s: [u8], mut state: [u8; 18], mut out: Vec<u8>) {
+    if s.len() == 1 || s.len() == 4 { flush(mut state, mut out) }
+    if s.len() == 4 { return push_all(mut out, s) }
+    ring_push(mut state, s)
+    let size = ring_size(state)
+    if size < 3 || size == 3 && state[state[16].to_u64()] >= 0xe0 { return }
+    let action = NODE_FROM_UTF8_MAC_NFC2 << 5
+    let at: u64 = 0
+    while at < size && action & 0x1f == 0 {
+        action = node_action(action >> 5, state[(state[16].to_u64() + at) % RING])
+        at += 1
+    }
+    if action & 0x1f == TWO_BYTES || action & 0x1f == THREE_BYTES {
+        state[16] = 0
+        state[17] = 0
+        ring_push(mut state, [(action >> 8 & 0xff).to_u8(), (action >> 16 & 0xff).to_u8()])
+        if action & 0x1f == THREE_BYTES { ring_push(mut state, [(action >> 24).to_u8()]) }
+        return
+    }
+    while state[16] != state[17] {
+        out.push(ring_shift(mut state))
+        if state[state[16].to_u64()] & 0xc0 != 0x80 { break }
+    }
+}

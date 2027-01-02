@@ -9,6 +9,7 @@ pub enum RData {
     None
     Random(Twister)
     Regexp(ruby.regex.Regex)
+    Converter(RConverter)
     Match(RMatch)
     Stat(FileInfo)
     /// Places in `heap.fibers` and `heap.threads`. The collector knows those.

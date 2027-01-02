@@ -1,0 +1,578 @@
+/// `Encoding::Converter`, `String#encode`, and text that changes its encoding on the way into the program.
+/// The conversion itself is `ruby.text.Converter`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum ConverterFn {
+    Initialize, Inspect, Convpath, SourceEncoding, DestinationEncoding, PrimitiveConvert, Convert, Finish, Errinfo, InsertOutput, Putback, LastError, Replacement,
+    SetReplacement, Equal, AsciicompatEncoding, SearchConvpath, Encode, EncodeSelf
+}
+
+/// What an `Encoding::Converter` carries.
+pub struct RConverter {
+    pub converter: ruby.text.Converter
+    pub from: Option<ruby.text.Encoding> = .None
+    pub to: Option<ruby.text.Encoding> = .None
+}
+
+pub fn ConverterFn.define(mut vm: Vm) {
+    vm.def_keywords(Cls.STRING, "encode", .Converter(.Encode), 0, 2)
+    vm.def_keywords(Cls.STRING, "encode!", .Converter(.EncodeSelf), 0, 2)
+    let c = vm.new_class(Cls.OBJECT)
+    vm.set_const(Cls.ENCODING, vm.symbols.intern("Converter"), .Obj(c))
+    let name = vm.symbols.intern("initialize")
+    let _ = vm.add_method(c, name, Method { name, owner: c, visibility: .Private, body: .Native(.Converter(.Initialize)), min: 0, max: 3, keywords: true })
+    vm.def(c, "inspect", .Converter(.Inspect), 0, 0)
+    vm.def(c, "convpath", .Converter(.Convpath), 0, 0)
+    vm.def(c, "source_encoding", .Converter(.SourceEncoding), 0, 0)
+    vm.def(c, "destination_encoding", .Converter(.DestinationEncoding), 0, 0)
+    vm.def_keywords(c, "primitive_convert", .Converter(.PrimitiveConvert), 2, 5)
+    vm.def(c, "convert", .Converter(.Convert), 1, 1)
+    vm.def(c, "finish", .Converter(.Finish), 0, 0)
+    vm.def(c, "primitive_errinfo", .Converter(.Errinfo), 0, 0)
+    vm.def(c, "insert_output", .Converter(.InsertOutput), 1, 1)
+    vm.def(c, "putback", .Converter(.Putback), 0, 1)
+    vm.def(c, "last_error", .Converter(.LastError), 0, 0)
+    vm.def(c, "replacement", .Converter(.Replacement), 0, 0)
+    vm.def(c, "replacement=", .Converter(.SetReplacement), 1, 1)
+    vm.def(c, "==", .Converter(.Equal), 1, 1)
+    vm.def_single(c, "asciicompat_encoding", .Converter(.AsciicompatEncoding), 1, 1)
+    vm.def_keywords(vm.singleton_class(.Obj(c)), "search_convpath", .Converter(.SearchConvpath), 2, 3)
+    for (name, value) in [
+        ("INVALID_MASK", ruby.text.ECONV_INVALID_MASK), ("INVALID_REPLACE", ruby.text.ECONV_INVALID_REPLACE), ("UNDEF_MASK", ruby.text.ECONV_UNDEF_MASK),
+        ("UNDEF_REPLACE", ruby.text.ECONV_UNDEF_REPLACE), ("UNDEF_HEX_CHARREF", ruby.text.ECONV_UNDEF_HEX_CHARREF), ("PARTIAL_INPUT", ruby.text.ECONV_PARTIAL_INPUT),
+        ("AFTER_OUTPUT", ruby.text.ECONV_AFTER_OUTPUT), ("UNIVERSAL_NEWLINE_DECORATOR", ruby.text.ECONV_UNIVERSAL_NEWLINE), ("LF_NEWLINE_DECORATOR", ruby.text.ECONV_LF_NEWLINE),
+        ("CRLF_NEWLINE_DECORATOR", ruby.text.ECONV_CRLF_NEWLINE), ("CR_NEWLINE_DECORATOR", ruby.text.ECONV_CR_NEWLINE), ("XML_TEXT_DECORATOR", ruby.text.ECONV_XML_TEXT),
+        ("XML_ATTR_CONTENT_DECORATOR", ruby.text.ECONV_XML_ATTR_CONTENT), ("XML_ATTR_QUOTE_DECORATOR", ruby.text.ECONV_XML_ATTR_QUOTE),
+    ] { vm.set_const(c, vm.symbols.intern(name), .Int(value.to_i64())) }
+}
+
+pub const CONVERTER_RUBY: str = r##"
+class Encoding
+  class UndefinedConversionError
+    def source_encoding_name = @source_encoding_name
+    def destination_encoding_name = @destination_encoding_name
+    def source_encoding = @source_encoding
+    def destination_encoding = @destination_encoding
+    def error_char = @error_char
+  end
+
+  class InvalidByteSequenceError
+    def source_encoding_name = @source_encoding_name
+    def destination_encoding_name = @destination_encoding_name
+    def source_encoding = @source_encoding
+    def destination_encoding = @destination_encoding
+    def error_bytes = @error_bytes
+    def readagain_bytes = @readagain_bytes
+    def incomplete_input? = @incomplete_input
+  end
+end
+"##
+
+// Options ---------------------------------------------------------------------------------------------
+
+/// How a conversion goes over what it cannot convert, and what else it changes.
+@derive(Copy)
+pub struct ConvertOptions {
+    /// `ECONV_*` bits
+    pub flags: u32 = 0
+    /// A string, or nil.
+    pub replacement: Val = .Nil
+    /// A `Hash`, `Proc`, `Method` or something else with `[]`, or nil.
+    pub fallback: Val = .Nil
+}
+
+/// Argument `i`, or nil when only keywords follow.
+@inline
+priv fn Vm.positional(vm: Vm, args: Args, i: u32) -> Val { if i < args.count { vm.arg(args, i) } else { .Nil } }
+
+/// The value of a key in a hash of options, or nil.
+priv fn Vm.option(mut vm: Vm, hash: Val, name: str) -> Val needs { Host } fails { Unwind } { vm.hash_get(hash, vm.sym(name))?.or_nil() }
+
+/// Reads the options that `encode`, `Encoding::Converter.new` and `File.open` share out of a hash.
+pub fn Vm.convert_options(mut vm: Vm, hash: Val, before: u32) -> ConvertOptions needs { Host } fails { Unwind } {
+    let out = ConvertOptions { flags: before }
+    if !(vm.heap.body(hash) is .Hash(_)) { return out }
+    for (name, bit, problem) in [
+        ("invalid", ruby.text.ECONV_INVALID_REPLACE, "unknown value for invalid character option"), ("undef", ruby.text.ECONV_UNDEF_REPLACE, "unknown value for undefined character option"),
+    ] {
+        let v = vm.option(hash, name)?
+        if v is .Nil { continue }
+        if !v.same(vm.sym("replace")) { fail vm.raise(Cls.ARGUMENT_ERROR, problem) }
+        out.flags |= bit
+    }
+    let replacement = vm.option(hash, "replace")?
+    if !(replacement is .Nil) && out.flags & ruby.text.ECONV_INVALID_REPLACE == 0 { out.flags |= ruby.text.ECONV_UNDEF_REPLACE }
+    let xml = vm.option(hash, "xml")?
+    if !(xml is .Nil) {
+        out.flags |= if xml.same(vm.sym("text")) { ruby.text.ECONV_XML_TEXT } else if xml.same(vm.sym("attr")) { ruby.text.ECONV_XML_ATTR_CONTENT | ruby.text.ECONV_XML_ATTR_QUOTE }
+            else { fail vm.bad_option("xml", xml) }
+        out.flags |= ruby.text.ECONV_UNDEF_HEX_CHARREF
+    }
+    let newline = vm.option(hash, "newline")?
+    if !(newline is .Nil) {
+        out.flags &= ~ruby.text.ECONV_NEWLINE_MASK
+        out.flags |= if newline.same(vm.sym("universal")) { ruby.text.ECONV_UNIVERSAL_NEWLINE } else if newline.same(vm.sym("crlf")) { ruby.text.ECONV_CRLF_NEWLINE }
+            else if newline.same(vm.sym("cr")) { ruby.text.ECONV_CR_NEWLINE } else if newline.same(vm.sym("lf")) { ruby.text.ECONV_LF_NEWLINE } else { fail vm.bad_option("newline", newline) }
+    }
+    let given = false
+    let set: u32 = 0
+    for (name, bit) in [
+        ("universal_newline", ruby.text.ECONV_UNIVERSAL_NEWLINE), ("crlf_newline", ruby.text.ECONV_CRLF_NEWLINE), ("cr_newline", ruby.text.ECONV_CR_NEWLINE),
+        ("lf_newline", ruby.text.ECONV_LF_NEWLINE),
+    ] {
+        let v = vm.option(hash, name)?
+        if v.truthy() { set |= bit }
+        if !(v is .Nil) { given = true }
+    }
+    if given {
+        if newline is .Nil { out.flags = out.flags & ~ruby.text.ECONV_NEWLINE_MASK | set } else if vm.verbose is .True { vm.warn(":newline option precedes other newline options") }
+    }
+    if !(replacement is .Nil) {
+        out.replacement = vm.to_str(replacement)?
+        vm.root(out.replacement)
+        let .String(r) = vm.heap.body(out.replacement) else { return out }
+        if !ruby.text.is_valid(vm.heap.strings[r].bytes, vm.heap.strings[r].encoding) {
+            let encoding = vm.heap.strings[r].encoding
+            let (shown, _) = ruby.text.dump(vm.heap.strings[r].bytes, encoding)
+            fail vm.raise(Cls.ARGUMENT_ERROR, "replacement string is broken: ${std.text.from_utf8_lossy(shown)} as ${encoding.name()}")
+        }
+    }
+    let fallback = vm.option(hash, "fallback")?
+    if !(fallback is .Nil) {
+        let table = vm.hash_or_undef(fallback)?
+        if !(table is .Undef) { out.fallback = table } else if vm.is_a(fallback, Cls.PROC) || vm.is_a(fallback, Cls.METHOD) || vm.responds(fallback, Id.AREF)? { out.fallback = fallback }
+        vm.root(out.fallback)
+    }
+    out
+}
+
+priv fn Vm.bad_option(mut vm: Vm, name: str, v: Val) -> Unwind {
+    let what = if v is .Sym(s) { ": ${vm.symbols.text(s)}" } else { "" }
+    vm.raise(Cls.ARGUMENT_ERROR, "unexpected value for $name option$what")
+}
+
+/// An encoding argument that can also be a name that only converters know.
+priv fn Vm.encoding_or_name(mut vm: Vm, v: Val) -> (Option<ruby.text.Encoding>, str) needs { Host } fails { Unwind } {
+    if vm.encoding_of(v) is .Some(e) { return (.Some(e), e.name().clone()) }
+    let text = vm.to_str(v)?
+    let .String(s) = vm.heap.body(text) else { return (.None, "") }
+    let name = vm.heap.strings[s].bytes.clone()
+    if !vm.heap.strings[s].encoding.is_ascii_compatible() {
+        // No encoding has such a name. What CRuby says about it ends where C text would.
+        name.truncate(name.view_of().find_byte(0, name.len(), 0))
+        return (.None, std.text.from_utf8_lossy(name))
+    }
+    for b in name { if b == 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "string contains null byte") } }
+    if vm.encoding_named(name) is .Some(.Some(e)) { return (.Some(e), e.name().clone()) }
+    (.None, std.text.from_utf8_lossy(name))
+}
+
+/// A converter with these options, or `Encoding::ConverterNotFoundError`.
+pub fn Vm.open_converter(mut vm: Vm, from: str, to: str, options: ConvertOptions) -> ruby.text.Converter fails { Unwind } {
+    if ruby.text.Converter.open(from, to, options.flags) is .Some(c) {
+        let .String(r) = vm.heap.body(options.replacement) else { return c }
+        if c.set_replacement(vm.heap.strings[r].bytes, vm.heap.strings[r].encoding.name()) { return c }
+    }
+    fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${ruby.text.describe_conversion(from, to, options.flags)})")
+}
+
+/// The exception for what stopped a converter.
+pub fn Vm.conversion_error(mut vm: Vm, c: ruby.text.Converter) -> Unwind {
+    let undefined = c.error.outcome == .UndefinedConversion
+    let u = vm.raise(if undefined { Cls.UNDEFINED_CONVERSION_ERROR } else { Cls.INVALID_BYTE_SEQUENCE_ERROR }, c.problem())
+    let .Raise(e) = u else { return u }
+    vm.root(e)
+    let from = ruby.text.Encoding.named(std.bytes.of_str(c.error.from))
+    let to = ruby.text.Encoding.named(std.bytes.of_str(c.error.to))
+    if undefined {
+        let char = vm.heap.new_string(Cls.STRING, RString { bytes: c.error.bytes.clone(), encoding: from ?? .Binary })
+        vm.ivar_set(e, vm.symbols.intern("error_char"), char)
+    } else {
+        vm.ivar_set(e, vm.symbols.intern("error_bytes"), vm.new_binary(c.error.bytes.clone()))
+        if !c.error.again.is_empty() { vm.ivar_set(e, vm.symbols.intern("readagain_bytes"), vm.new_binary(c.error.again.clone())) }
+        vm.ivar_set(e, vm.symbols.intern("incomplete_input"), Val.bool(c.error.outcome == .IncompleteInput))
+    }
+    vm.ivar_set(e, vm.symbols.intern("source_encoding_name"), vm.new_binary(std.bytes.of_str(c.error.from)))
+    vm.ivar_set(e, vm.symbols.intern("destination_encoding_name"), vm.new_binary(std.bytes.of_str(c.error.to)))
+    if from is .Some(x) { vm.ivar_set(e, vm.symbols.intern("source_encoding"), vm.encoding_val(x)) }
+    if to is .Some(x) { vm.ivar_set(e, vm.symbols.intern("destination_encoding"), vm.encoding_val(x)) }
+    u
+}
+
+priv fn Vm.new_binary(mut vm: Vm, move bytes: Vec<u8>) -> Val { vm.heap.new_string(Cls.STRING, RString { bytes, encoding: .Binary }) }
+
+// String#encode ---------------------------------------------------------------------------------------
+
+/// What came out of `Vm.transcode`.
+priv enum Transcoded {
+    /// The string stays as it is, encoding included.
+    Same
+    /// Only its encoding changes.
+    Retagged(ruby.text.Encoding)
+    Made(Vec<u8>, ruby.text.Encoding)
+}
+
+/// Converts the text of string `v` from one encoding to another. CRuby's `str_transcode0`. Without `to` it
+/// goes to the default internal encoding.
+priv fn Vm.transcode(mut vm: Vm, v: Val, to: Option<Val>, from: Val, options: ConvertOptions) -> Transcoded needs { Host } fails { Unwind } {
+    let .String(s) = vm.heap.body(v) else { return .Same }
+    let own = vm.heap.strings[s].encoding
+    let flags = options.flags
+    let scrubs = flags & ruby.text.ECONV_INVALID_MASK != 0
+    let target: (Option<ruby.text.Encoding>, str) = (.None, "")
+    if to is .Some(name) { target = vm.encoding_or_name(name)? } else {
+        if vm.internal is .None && flags == 0 { return .Same }
+        let e = vm.internal ?? own
+        target = (.Some(e), e.name().clone())
+        flags |= ruby.text.ECONV_INVALID_REPLACE | ruby.text.ECONV_UNDEF_REPLACE
+    }
+    let source: (Option<ruby.text.Encoding>, str) = if from is .Nil { (.Some(own), own.name().clone()) } else { vm.encoding_or_name(from)? }
+    let (destination, to_name) = target
+    let (origin, from_name) = source
+    let text = vm.heap.strings[s].bytes.clone()
+    let same_name = ruby.text.same_ignoring_case(std.bytes.of_str(from_name), std.bytes.of_str(to_name))
+    let decorates = false
+    if flags & ruby.text.ECONV_DECORATORS == 0 {
+        if origin is .Some(a) && destination is .Some(b) {
+            if a == b {
+                if scrubs { return .Made(vm.scrubbed(text, a, options.replacement)?, a) }
+                return if from is .Nil { .Same } else { .Retagged(b) }
+            }
+            if ruby.text.is_ascii_text(text, own) && a.is_ascii_compatible() && b.is_ascii_compatible() { return .Retagged(b) }
+        }
+        if same_name {
+            return if from is .Nil { .Same } else { .Retagged(destination ?? .Binary) }
+        }
+    } else {
+        if origin is .Some(a) && destination is .Some(b) && !a.is_ascii_compatible() && !b.is_ascii_compatible() {
+            let first = ConvertOptions { flags: flags & ruby.text.ECONV_HANDLER_MASK, replacement: options.replacement, fallback: options.fallback }
+            if vm.transcode(v, .Some(vm.encoding_val(.Utf8)), vm.encoding_val(a), first)? is .Made(bytes, _) { text = bytes }
+            from_name = "UTF-8"
+            same_name = b is .Utf8
+        }
+        if same_name {
+            from_name = ""
+            to_name = ""
+            decorates = true
+        }
+    }
+    let c = vm.open_converter(from_name, to_name, ConvertOptions { flags, replacement: options.replacement, fallback: options.fallback })?
+    let at: u64 = 0
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 30)
+    loop {
+        let outcome = c.convert(text, mut at, mut out, RString.MAX_LEN)
+        if outcome == .Finished { break }
+        if outcome == .DestinationBufferFull { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
+        if outcome != .UndefinedConversion || options.fallback is .Nil { fail vm.conversion_error(c) }
+        let char = vm.heap.new_string(Cls.STRING, RString { bytes: c.error.bytes.clone(), encoding: ruby.text.Encoding.named(std.bytes.of_str(c.error.from)) ?? .Binary })
+        let callable = vm.is_a(options.fallback, Cls.PROC) || vm.is_a(options.fallback, Cls.METHOD)
+        let given = vm.call(options.fallback, if callable { Id.CALL } else { Id.AREF }, [char])?
+        if !(given is .Nil) { given = vm.to_str(given)? }
+        if from_name == source.1 && !std.bytes.eq(vm.heap.strings[s].bytes, text) { fail vm.raise(Cls.RUNTIME_ERROR, "string modified") }
+        let .String(g) = vm.heap.body(given) else { fail vm.conversion_error(c) }
+        if !c.insert(vm.heap.strings[g].bytes, vm.heap.strings[g].encoding.name()) { fail vm.raise(Cls.ARGUMENT_ERROR, "too big fallback string") }
+    }
+    .Made(out, destination ?? if decorates { origin ?? .Binary } else { .Binary })
+}
+
+/// A text without the bytes that are no characters of its encoding, as `String#scrub` gives it.
+priv fn Vm.scrubbed(mut vm: Vm, text: [u8], encoding: ruby.text.Encoding, replacement: Val) -> Vec<u8> fails { Unwind } {
+    let instead: Option<Vec<u8>> = .None
+    if vm.heap.body(replacement) is .String(r) {
+        let _ = ruby.text.join_encoding(text, encoding, vm.heap.strings[r].bytes, vm.heap.strings[r].encoding) catch { e => fail vm.ruby_error(e) }
+        instead = .Some(vm.heap.strings[r].bytes.clone())
+    }
+    ruby.text.scrub(text, encoding, instead)
+}
+
+priv fn Vm.encode(mut vm: Vm, args: Args, inplace: bool) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    if inplace { vm.check_frozen(me)? }
+    let options = vm.convert_options(vm.keywords(args), 0)?
+    let to: Option<Val> = if args.count > 0 { .Some(vm.positional(args, 0)) } else { .None }
+    let made = vm.transcode(me, to, vm.positional(args, 1), options)?
+    let .String(s) = vm.heap.body(me) else { return .Nil }
+    let (bytes, encoding) = match move made {
+        .Same => {
+            if inplace { return me }
+            (vm.heap.strings[s].bytes.clone(), vm.heap.strings[s].encoding)
+        },
+        .Retagged(e) => {
+            if inplace {
+                vm.check_frozen(me)?
+                vm.heap.strings[s].encoding = e
+                return me
+            }
+            (vm.heap.strings[s].bytes.clone(), e)
+        },
+        .Made(bytes, e) => (bytes, e),
+    }
+    if !inplace { return vm.heap.new_string(vm.class_of(me), RString { bytes, encoding }) }
+    vm.check_frozen(me)?
+    vm.heap.strings[s] = RString { bytes, encoding }
+    me
+}
+
+/// A new string from outside, in `encoding`: converted to the default internal encoding when there is one
+/// and that works.
+pub fn Vm.new_outside(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding) -> Val {
+    if vm.internal is .Some(to) && to != encoding {
+        if ruby.text.is_ascii_text(bytes, encoding) && to.is_ascii_compatible() { return vm.heap.new_string(Cls.STRING, RString { bytes, encoding: to }) }
+        if ruby.text.convert_all(bytes, encoding.name(), to.name()) is .Some(converted) { return vm.heap.new_string(Cls.STRING, RString { bytes: converted, encoding: to }) }
+    }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+
+// Encoding::Converter ---------------------------------------------------------------------------------
+
+/// The arguments that `new` and `search_convpath` share: both encodings with their names, and options.
+priv fn Vm.converter_arguments(mut vm: Vm, args: Args) -> ((Option<ruby.text.Encoding>, str), (Option<ruby.text.Encoding>, str), ConvertOptions) needs { Host } fails { Unwind } {
+    if args.count < 2 { fail vm.raise(Cls.ARGUMENT_ERROR, "wrong number of arguments (given ${args.count}, expected 2..3)") }
+    let options = vm.keywords(args)
+    let set = ConvertOptions {}
+    if !(vm.positional(args, 2) is .Nil) {
+        if !(options is .Nil) { fail vm.raise(Cls.ARGUMENT_ERROR, "wrong number of arguments (given ${args.count + 1}, expected 2..3)") }
+        set.flags = (vm.to_i32(vm.to_integer(vm.positional(args, 2))?)? & 0xffff_ffff).to_u32()
+    } else { set = vm.convert_options(options, 0)? }
+    let from = vm.encoding_or_name(vm.positional(args, 0))?
+    let to = vm.encoding_or_name(vm.positional(args, 1))?
+    (from, to, set)
+}
+
+/// A step of a way between encodings: a pair, or the name of a decorator.
+priv fn Vm.path_step(mut vm: Vm, from: str, to: str) -> Val {
+    if from == "" { return vm.new_binary(std.bytes.of_str(to)) }
+    let pair: Vec<Val> = []
+    for name in [from.clone(), to.clone()] { pair.push(if ruby.text.Encoding.named(std.bytes.of_str(name)) is .Some(e) { vm.encoding_val(e) } else { .Nil }) }
+    vm.new_array(pair)
+}
+
+priv fn Vm.initialize_converter(mut vm: Vm, me: Val, args: Args) needs { Host } fails { Unwind } {
+    let .None = vm.converter_at(me) else { fail vm.raise(Cls.TYPE_ERROR, "already initialized") }
+    let path: Val = if args.count == 1 && vm.keywords(args) is .Nil { vm.array_or_undef(vm.positional(args, 0))? } else { .Undef }
+    if path is .Undef {
+        let (from, to, options) = vm.converter_arguments(args)?
+        let converter = vm.open_converter(from.1, to.1, options)?
+        let named = from.1 != ""
+        vm.set_data(me, .Converter(RConverter { converter, from: if named { from.0 } else { .None }, to: if named { to.0 } else { .None } }))
+        return
+    }
+    vm.root(path)
+    let made = RConverter { converter: ruby.text.Converter.empty() }
+    let first = true
+    let i: u64 = 0
+    while vm.heap.body(path) is .Array(a) && i < vm.heap.arrays[a].len() {
+        let step = vm.heap.arrays[a].get(i)
+        i += 1
+        let pair = vm.array_or_undef(step)?
+        let .Array(p) = vm.heap.body(pair) else {
+            let name = std.text.from_utf8_lossy(vm.bytes_of(vm.to_str(step)?))
+            if !made.converter.add("", name) { fail vm.raise(Cls.ARGUMENT_ERROR, "decoration failed: $name") }
+            continue
+        }
+        if vm.heap.arrays[p].len() != 2 { fail vm.raise(Cls.ARGUMENT_ERROR, "not a 2-element array in convpath") }
+        let from = vm.encoding_or_name(vm.heap.arrays[p].get(0))?
+        let to = vm.encoding_or_name(vm.heap.arrays[p].get(1))?
+        let steps = made.converter.path().len()
+        if !made.converter.add(from.1, to.1) { fail vm.raise(Cls.ARGUMENT_ERROR, "adding conversion failed: ${from.1} to ${to.1}") }
+        let path = made.converter.path()
+        if first {
+            made.from = from.0
+            made.converter.from = path[steps].0.clone()
+        }
+        first = false
+        made.to = to.0
+        made.converter.to = path[path.len() - 1].1.clone()
+    }
+    vm.set_data(me, .Converter(made))
+}
+
+/// Where a converter is in `heap.data`.
+priv fn Vm.converter_at(vm: Vm, v: Val) -> Option<u64> {
+    let at = vm.data_at(v)
+    if at != NONE && vm.heap.data[at] is .Converter(_) { .Some(at.to_u64()) } else { .None }
+}
+
+priv fn outcome_name(outcome: ruby.text.Outcome) -> str {
+    match outcome {
+        .InvalidByteSequence => "invalid_byte_sequence",
+        .UndefinedConversion => "undefined_conversion",
+        .DestinationBufferFull => "destination_buffer_full",
+        .SourceBufferEmpty => "source_buffer_empty",
+        .Finished => "finished",
+        .AfterOutput => "after_output",
+        .IncompleteInput => "incomplete_input",
+    }
+}
+
+/// Converts all of `input`, or what is left at the end when that is nil.
+priv fn Vm.convert_part(mut vm: Vm, me: Val, mut r: RConverter, input: Val) -> Val needs { Host } fails { Unwind } {
+    let source = if input is .Nil { [] } else { vm.bytes_of(vm.to_str(input)?) }
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    let outcome = r.converter.convert(source, mut at, mut out, RString.MAX_LEN, if input is .Nil { 0 } else { ruby.text.ECONV_PARTIAL_INPUT })
+    match outcome {
+        .InvalidByteSequence | .UndefinedConversion | .IncompleteInput => fail vm.conversion_error(r.converter),
+        .DestinationBufferFull => fail vm.raise(Cls.ARGUMENT_ERROR, "too long conversion result"),
+        .Finished => if !(input is .Nil) { fail vm.raise(Cls.ARGUMENT_ERROR, "converter already finished") },
+        _ => {},
+    }
+    vm.heap.new_string(Cls.STRING, RString { bytes: out, encoding: r.to ?? .Binary })
+}
+
+priv fn Vm.primitive_convert(mut vm: Vm, mut r: RConverter, args: Args) -> Val needs { Host } fails { Unwind } {
+    let input = vm.positional(args, 0)
+    let offset = vm.positional(args, 2)
+    let size = vm.positional(args, 3)
+    let start = if offset is .Nil { 0 } else { vm.to_i64(offset)? }
+    let room = if size is .Nil { 0 } else { vm.to_i64(size)? }
+    let options = vm.keywords(args)
+    let flags: u32 = 0
+    if !(vm.positional(args, 4) is .Nil) {
+        if !(options is .Nil) { fail vm.raise(Cls.ARGUMENT_ERROR, "wrong number of arguments (given ${args.count + 1}, expected 2..5)") }
+        flags = (vm.to_i32(vm.to_integer(vm.positional(args, 4))?)? & 0xffff_ffff).to_u32()
+    } else if !(options is .Nil) {
+        if vm.option(options, "partial_input")?.truthy() { flags |= ruby.text.ECONV_PARTIAL_INPUT }
+        if vm.option(options, "after_output")?.truthy() { flags |= ruby.text.ECONV_AFTER_OUTPUT }
+    }
+    let output = vm.to_str(vm.positional(args, 1))?
+    if !(input is .Nil) { input = vm.to_str(input)? }
+    vm.check_frozen(output)?
+    if input.same(output) { fail vm.raise(Cls.ARGUMENT_ERROR, "cannot convert into the source string") }
+    let .String(o) = vm.heap.body(output) else { return .Nil }
+    let length = vm.heap.strings[o].bytes.len().to_i64()
+    if offset is .Nil { start = length }
+    if start < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative output_byteoffset") }
+    if length < start { fail vm.raise(Cls.ARGUMENT_ERROR, "output_byteoffset too big") }
+    if room < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative output_bytesize") }
+    if start > std.i64.MAX - room { fail vm.raise(Cls.ARGUMENT_ERROR, "output_byteoffset+output_bytesize too big") }
+    let limit = if size is .Nil { RString.MAX_LEN } else { std.num.min((start + room).to_u64(), RString.MAX_LEN) }
+    let source = vm.bytes_of(input)
+    let out = vm.heap.strings[o].bytes.view_of()[0..start.to_u64()].to_vec()
+    let at: u64 = 0
+    let outcome = r.converter.convert(source, mut at, mut out, limit, flags)
+    vm.heap.strings[o].bytes = out
+    if vm.heap.body(input) is .String(i) {
+        vm.check_frozen(input)?
+        vm.heap.strings[i].bytes = source.view_of()[at..].to_vec()
+    }
+    if r.to is .Some(e) { vm.heap.strings[o].encoding = e }
+    vm.sym(outcome_name(outcome))
+}
+
+pub fn ConverterFn.run(f: ConverterFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let other = vm.positional(args, 0)
+    match f {
+        .Encode => return vm.encode(args, false)?,
+        .EncodeSelf => return vm.encode(args, true)?,
+        .Initialize => {
+            vm.initialize_converter(me, args)?
+            return me
+        },
+        .AsciicompatEncoding => {
+            let (_, name) = vm.encoding_or_name(other)?
+            let .Some(found) = ruby.text.ascii_compatible_name(name) else { return .Nil }
+            return if ruby.text.Encoding.named(std.bytes.of_str(found)) is .Some(e) { vm.encoding_val(e) } else { .Nil }
+        },
+        .SearchConvpath => {
+            let (from, to, options) = vm.converter_arguments(args)?
+            let path = ruby.text.conversion_path(from.1, to.1)
+            let extra = ruby.text.decorators(options.flags)
+            let (.Some(steps), .Some(names)) = (path, extra) else {
+                fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${ruby.text.describe_conversion(from.1, to.1, options.flags)})")
+            }
+            // Decorators go where text is still compatible with ASCII.
+            let at = if ruby.text.ends_in_encoder(from.1, to.1) { steps.len() - 1 } else { steps.len() }
+            let out: Vec<Val> = []
+            for i in 0..steps.len() + 1 {
+                if i == at { for name in names { out.push(vm.path_step("", name)) } }
+                if i < steps.len() { out.push(vm.path_step(steps[i].0, steps[i].1)) }
+                for v in out { vm.root(v) }
+            }
+            return vm.new_array(out)
+        },
+        .Inspect => if vm.converter_at(me) is .None { return vm.new_shown(std.bytes.of_str("#<${vm.class_text(vm.class_of(me))}: uninitialized>")) },
+        _ => {},
+    }
+    if vm.converter_at(me) is .None { fail vm.raise(Cls.TYPE_ERROR, "uninitialized encoding converter") }
+    if f is .Equal {
+        let .Some(a) = vm.converter_at(me) else { return .False }
+        let .Some(b) = vm.converter_at(other) else { return if vm.data_at(other) == NONE && vm.class_of(other) == vm.class_of(me) { .False } else { .Nil } }
+        if vm.heap.data[a] is .Converter(x) && vm.heap.data[b] is .Converter(y) { return Val.bool(x.converter.same(y.converter)) }
+        return .False
+    }
+    let .Converter(r) = vm.take_data(me) else { return .Nil }
+    let result: Result<Val, Unwind> = try vm.use_converter(f, me, mut r, args)
+    vm.set_data(me, .Converter(r))
+    result?
+}
+
+/// The methods of a converter that is out of the heap for as long.
+priv fn Vm.use_converter(mut vm: Vm, f: ConverterFn, me: Val, mut r: RConverter, args: Args) -> Val needs { Host } fails { Unwind } {
+    let other = vm.positional(args, 0)
+    match f {
+        .Inspect => vm.new_shown(std.bytes.of_str("#<${vm.class_text(vm.class_of(me))}: ${ruby.text.describe_conversion(r.converter.from, r.converter.to, r.converter.flags)}>")),
+        .Convpath => {
+            let out: Vec<Val> = []
+            for (from, to) in r.converter.path() {
+                out.push(vm.path_step(from, to))
+                vm.root(out[out.len() - 1])
+            }
+            vm.new_array(out)
+        },
+        .SourceEncoding => if r.from is .Some(e) { vm.encoding_val(e) } else { .Nil },
+        .DestinationEncoding => if r.to is .Some(e) { vm.encoding_val(e) } else { .Nil },
+        .PrimitiveConvert => vm.primitive_convert(mut r, args)?,
+        .Convert => vm.convert_part(me, mut r, vm.to_str(other)?)?,
+        .Finish => vm.convert_part(me, mut r, .Nil)?,
+        .Errinfo => {
+            let e = r.converter.error
+            let out: Vec<Val> = [vm.sym(outcome_name(e.outcome)), .Nil, .Nil, .Nil, .Nil]
+            if e.from != "" {
+                let parts: Vec<Vec<u8>> = [std.bytes.of_str(e.from), std.bytes.of_str(e.to), e.bytes.clone(), e.again.clone()]
+                for i in 0..4 {
+                    out[i + 1] = vm.new_binary(parts[i].clone())
+                    vm.root(out[i + 1])
+                }
+            }
+            vm.new_array(out)
+        },
+        .InsertOutput => {
+            let text = vm.to_str(other)?
+            let name = r.converter.insert_name()
+            let .String(s) = vm.heap.body(text) else { return .Nil }
+            let encoding = ruby.text.Encoding.named(std.bytes.of_str(name)) ?? vm.heap.strings[s].encoding
+            let bytes = vm.heap.strings[s].bytes.clone()
+            if vm.transcode(text, .Some(vm.encoding_val(encoding)), .Nil, ConvertOptions {})? is .Made(converted, _) { bytes = converted }
+            if !r.converter.insert(bytes, name) { fail vm.raise(Cls.ARGUMENT_ERROR, "too big string") }
+            .Nil
+        },
+        .Putback => {
+            let count = r.converter.again().to_i64()
+            if !(other is .Nil) { count = std.num.min(count, vm.to_i32(other)?) }
+            if count < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative string size (or size too big)") }
+            vm.heap.new_string(Cls.STRING, RString { bytes: r.converter.put_back(count.to_u64()), encoding: r.from ?? .Binary })
+        },
+        .LastError => {
+            if !(r.converter.error.outcome is .InvalidByteSequence | .UndefinedConversion | .IncompleteInput) { return .Nil }
+            if vm.conversion_error(r.converter) is .Raise(e) {
+                if vm.heap.body(e) is .Exception(x) { vm.heap.exceptions[x].trace = [] }
+                return e
+            }
+            .Nil
+        },
+        .Replacement => {
+            let (bytes, name) = r.converter.replacement()
+            vm.heap.new_string(Cls.STRING, RString { bytes, encoding: ruby.text.Encoding.named(std.bytes.of_str(name)) ?? .Binary })
+        },
+        .SetReplacement => {
+            let text = vm.to_str(other)?
+            let .String(s) = vm.heap.body(text) else { return .Nil }
+            if !r.converter.set_replacement(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding.name()) { fail vm.raise(Cls.UNDEFINED_CONVERSION_ERROR, "replacement character setup failed") }
+            other
+        },
+        _ => .Nil,
+    }
+}

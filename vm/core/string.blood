@@ -4,7 +4,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum StringFn {
-    Encode, Unpack, Unpack1, Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
+    Unpack, Unpack1, Initialize, Plus, Repeat, Append, Equal, Eql, Compare, Aref, Aset, Length, Bytesize, IsEmpty, ToS, Inspect, ToSym, ToI, ToF, Hash, Succ
     Upcase, Downcase, Capitalize, Swapcase, Reverse, Dup, UPlus, UMinus, Include, StartWith, EndWith, Index, Split, Lines, Chars, Bytes
     Strip, Lstrip, Rstrip, Chomp, Chop, Replace, Concat, Format, Ord, Sub, Gsub, Center, Ljust, Rjust, Hex, Oct, Encoding, Tr
     IsValidEncoding, IsAscii, Slice, Insert, Prepend, Delete, Squeeze, Count, Getbyte, Match, Clear, DeletePrefix, DeletePrefixSelf, AllDigits
@@ -13,7 +13,6 @@ pub enum StringFn {
 
 pub fn StringFn.define(mut vm: Vm) {
     let c = Cls.STRING
-    vm.def_primitive("string_encode", .String(.Encode))
     vm.def_keywords(c, "unpack1", .String(.Unpack1), 1, 1)
     vm.def_primitive("string_unpack", .String(.Unpack))
     vm.def_primitive("string_initialize", .String(.Initialize))
@@ -156,51 +155,6 @@ pub fn StringFn.define(mut vm: Vm) {
 
 pub const STRING_RUBY: str = r##"
 class String
-  def encode(destination = (missing = true; encoding), source = nil, **options)
-    __encode(destination, source, options, false, missing)
-  end
-
-  def encode!(destination = (missing = true; encoding), source = nil, **options)
-    Primitive.check_frozen(self)
-    __encode(destination, source, options, true, missing)
-  end
-
-  def __encode(destination, source, options, inplace, missing)
-    invalid = options[:invalid]
-    undefine = options[:undef]
-    raise ArgumentError, 'unknown value for invalid character option' unless invalid.nil? || invalid == :replace
-    raise ArgumentError, 'unknown value for undefined character option' unless undefine.nil? || undefine == :replace
-    xml = options[:xml]
-    unless xml.nil? || xml == :text || xml == :attr
-      message = 'unexpected value for xml option'
-      message += ": #{xml}" if xml.is_a?(Symbol)
-      raise ArgumentError, message
-    end
-    replacement = options[:replace]
-    replacement = Primitive.to_string(replacement) unless replacement.nil?
-    begin
-      Primitive.string_encode(self, destination, source, invalid == :replace, undefine == :replace || (!replacement.nil? && invalid != :replace), replacement, xml, options[:universal_newline], options[:crlf_newline], options[:cr_newline], inplace)
-    rescue Encoding::UndefinedConversionError
-      fallback = options[:fallback]
-      raise unless fallback && fallback.respond_to?(:[])
-      text = source.nil? ? self : dup.force_encoding(source)
-      converted = ''.force_encoding(destination)
-      text.each_char do |char|
-        begin
-          piece = Primitive.string_encode(char, destination, nil, invalid == :replace, false, replacement, nil, nil, nil, nil, false)
-        rescue Encoding::UndefinedConversionError
-          piece = fallback[char]
-          raise if piece.nil?
-          piece = Primitive.to_string(piece).encode(destination)
-        end
-        converted << piece
-      end
-      converted = Primitive.string_encode(converted, destination, nil, false, false, nil, xml, options[:universal_newline], options[:crlf_newline], options[:cr_newline], false)
-      inplace ? replace(converted) : converted
-    end
-  end
-  private :__encode
-
   def unpack(format, offset: 0)
     return Primitive.string_unpack(self, format, offset) unless block_given?
     format = Primitive.to_string(format)
@@ -605,7 +559,6 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
     let other = vm.arg(args, 0)
     match f {
         .TryConvert | .BitInteger => .Nil,
-        .Encode => string_encode(mut vm, me, s, args)?,
         .Unpack | .Unpack1 => string_unpack(mut vm, s, args, f is .Unpack1)?,
         .Freeze => { vm.heap.freeze(me)
             me },
@@ -1171,7 +1124,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             if other is .Nil {
                 let encoding = vm.heap.strings[s].encoding
                 let bytes: Vec<u8> = []
-                let _ = ruby.text.push_code(mut bytes, if encoding is .Utf8 | .Utf16be | .Utf16le | .Utf32be | .Utf32le { 0xfffd } else { '?' }, encoding)
+                ruby.text.push_replacement(mut bytes, encoding)
                 return vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
             }
             let replacement = vm.to_str(other)?
@@ -2244,127 +2197,3 @@ priv fn string_unpack_raise(mut vm: Vm, class: u32, message: str) -> Unwind {
     u
 }
 
-priv fn string_encode(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
-    let inplace = vm.arg(args, 9).truthy()
-    if inplace { vm.check_frozen(me)? }
-    let target_value = vm.arg(args, 0)
-    let (target_encoding, target_name) = string_encode_argument(mut vm, target_value)?
-    let (source_encoding, source_name): (Option<ruby.text.Encoding>, str) = if vm.arg(args, 1) is .Nil { (.Some(vm.heap.strings[s].encoding), ruby.text.Encoding.name(vm.heap.strings[s].encoding)) } else { string_encode_argument(mut vm, vm.arg(args, 1))? }
-    let decorators = ""
-    if vm.arg(args, 6).truthy() { decorators.push("universal_newline,") }
-    if vm.arg(args, 7).truthy() { decorators.push("crlf_newline,") }
-    if vm.arg(args, 8).truthy() { decorators.push("cr_newline,") }
-    if vm.arg(args, 5).same(vm.sym("text")) { decorators.push("xml_text,") }
-    if vm.arg(args, 5).same(vm.sym("attr")) { decorators.push("xml_attr_content,xml_attr_quote,") }
-    let suffix = if decorators.is_empty() { "" } else { " with ${decorators[0..decorators.len() - 1]}" }
-    let .Some(source) = source_encoding else { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${if source_name.is_empty() { target_name } else { "$source_name to $target_name" }}$suffix)") }
-    let .Some(target) = target_encoding else {
-        fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found ($source_name${if target_name.is_empty() { "" } else { " to $target_name" }}$suffix)")
-    }
-    if vm.arg(args, 6).truthy() && (vm.arg(args, 7).truthy() || vm.arg(args, 8).truthy()) { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${ruby.text.Encoding.name(source)} to ${ruby.text.Encoding.name(target)}$suffix)") }
-    let invalid = vm.arg(args, 2).truthy()
-    let undef = vm.arg(args, 3).truthy()
-    let xml = vm.arg(args, 5)
-    let attr = xml.same(vm.sym("attr"))
-    let replacement: Vec<u8> = if vm.arg(args, 4) is .Nil { if target is .Utf8 { std.bytes.of_str("�") } else { std.bytes.of_str("?") } } else {
-        let v = vm.to_str(vm.arg(args, 4))?
-        let .String(r) = vm.heap.body(v) else { return .Nil }
-        let repl = vm.heap.strings[r]
-        if !ruby.text.is_valid(repl.bytes, repl.encoding) { let shown = std.text.from_utf8_lossy(vm.inspect_string(repl)); fail vm.raise(Cls.ARGUMENT_ERROR, "replacement string is broken: $shown as ${ruby.text.Encoding.name(repl.encoding)}") }
-
-        repl.bytes.clone()
-    }
-    let bytes = vm.heap.strings[s].bytes.clone()
-    let out: Vec<u8> = []
-    let at: u64 = 0
-    if attr { out.push('"') }
-    while at < bytes.len() {
-        let start = at
-        let decoded = ruby.text.char_at(bytes, at, source)
-        let c: u32 = bytes[at].to_u32()
-        let size: u64 = 1
-        let bad = false
-        if source == target && !invalid {
-            // Identical encodings only need byte decorators; invalid bytes pass through.
-        } else if decoded is .Some((code, n)) { c = code; size = n } else {
-            bad = true
-            if source is .Utf8 {
-                let first = bytes[at]
-                let expected: u64 = if first >= 194 && first <= 223 { 2 } else if first >= 224 && first <= 239 { 3 } else if first >= 240 && first <= 244 { 4 } else { 1 }
-                while size < expected && at + size < bytes.len() {
-                    let next = bytes[at + size]
-                    if next < 128 || next >= 192 || (size == 1 && ((first == 224 && next < 160) || (first == 237 && next >= 160) || (first == 240 && next < 144) || (first == 244 && next >= 144))) { break }
-                    size += 1
-                }
-                if !invalid {
-                    let shown = string_encode_bytes(bytes.view_of()[at..at + size])
-                    let message = if size < expected && at + size == bytes.len() { "incomplete $shown on UTF-8" } else if expected > size { let next = string_encode_bytes(bytes.view_of()[at + size..at + size + 1]); "$shown followed by $next on UTF-8" } else { "$shown on UTF-8" }
-                    fail vm.raise(Cls.INVALID_BYTE_SEQUENCE_ERROR, message)
-                }
-            } else if !invalid { let shown = string_encode_bytes(bytes.view_of()[at..at + 1]); fail vm.raise(Cls.INVALID_BYTE_SEQUENCE_ERROR, "$shown on ${ruby.text.Encoding.name(source)}") }
-        }
-        at += size
-        if bad {
-            if target is .Utf8 && vm.heap.body(vm.arg(args, 4)) is .String(r) && vm.heap.strings[r].encoding is .Binary && !ruby.text.is_ascii(replacement) { fail vm.raise(Cls.COMPATIBILITY_ERROR, "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)") }
-            if !(target is .Utf8) && !ruby.text.is_ascii(replacement) && !(source == target) { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${ruby.text.Encoding.name(source)} to ${ruby.text.Encoding.name(target)})") }
-            out.push_bytes(replacement)
-        } else if source != target && c >= 128 && (!(target is .Utf8) || source is .Binary) {
-            if !(xml is .Nil) && !(source is .Binary) {
-                let hex: Vec<u8> = []
-                hex.push_hex(c.to_u64(), 0, .Upper)
-                out.push_str("&#x${std.text.from_utf8_lossy(hex)};")
-            } else if undef {
-                if !(target is .Utf8) && !ruby.text.is_ascii(replacement) {
-                    let .String(r) = vm.heap.body(vm.arg(args, 4)) else { return .Nil }
-                    if vm.heap.strings[r].encoding != target { fail vm.raise(Cls.CONVERTER_NOT_FOUND_ERROR, "code converter not found (${ruby.text.Encoding.name(source)} to ${ruby.text.Encoding.name(target)})") }
-                }
-                out.push_bytes(replacement)
-            } else {
-                let message = if source is .Binary {
-                    let shown = string_encode_bytes(bytes.view_of()[start..at])
-                    if target is .Utf8 { "$shown from ASCII-8BIT to UTF-8" } else { "$shown to UTF-8 in conversion from ASCII-8BIT to UTF-8 to ${ruby.text.Encoding.name(target)}" }
-                } else {
-                    let hex: Vec<u8> = []
-                    hex.push_hex(c.to_u64(), 0, .Upper)
-                    let h = std.text.from_utf8_lossy(hex)
-                    let padding = if h.len() < 4 { "0000"[0..4 - h.len()] } else { "" }
-                    "U+$padding$h from UTF-8 to ${ruby.text.Encoding.name(target)}"
-                }
-                fail vm.raise(Cls.UNDEFINED_CONVERSION_ERROR, message)
-            }
-        } else if vm.arg(args, 6).truthy() && c == 13 {
-            out.push('\n')
-            if at < bytes.len() && bytes[at] == 10 { at += 1 }
-        } else if c == 10 && (vm.arg(args, 7).truthy() || vm.arg(args, 8).truthy()) {
-            out.push('\r')
-            if vm.arg(args, 7).truthy() { out.push('\n') }
-        } else if !(xml is .Nil) && c == 38 { out.push_str("&amp;") } else if !(xml is .Nil) && c == 60 { out.push_str("&lt;") } else if !(xml is .Nil) && c == 62 { out.push_str("&gt;") } else if attr && c == 34 { out.push_str("&quot;") } else { out.push_bytes(bytes.view_of()[start..at]) }
-        if out.len() > RString.MAX_LEN { fail vm.raise(Cls.ARGUMENT_ERROR, "argument too big") }
-    }
-    if attr { out.push('"') }
-    if inplace { vm.check_frozen(me)?; vm.heap.strings[s] = RString { bytes: out, encoding: target }; me } else { vm.heap.new_string(vm.class_of(me), RString { bytes: out, encoding: target }) }
-}
-
-priv fn string_encode_bytes(bytes: [u8]) -> str {
-    let out: Vec<u8> = b"\""
-    for c in bytes {
-        if c >= 32 && c < 127 && c != '"' && c != '\\' { out.push(c) } else {
-            out.push_str("\\x")
-            out.push(b"0123456789ABCDEF"[c >> 4])
-            out.push(b"0123456789ABCDEF"[c & 15])
-        }
-    }
-    out.push('"')
-    std.text.from_utf8_lossy(out)
-}
-
-priv fn string_encode_argument(mut vm: Vm, value: Val) -> (Option<ruby.text.Encoding>, str) needs { Host } fails { Unwind } {
-    if vm.encoding_of(value) is .Some(e) { return (.Some(e), ruby.text.Encoding.name(e)) }
-    let converted = vm.to_str(value)?
-    let name = std.text.from_utf8_lossy(vm.bytes_of(converted))
-    let encoding = vm.to_encoding(converted) catch { u => {
-        if u is .Raise(e) && vm.is_a(e, Cls.ARGUMENT_ERROR) { return (.None, name) }
-        fail u
-    } }
-    (.Some(encoding), ruby.text.Encoding.name(encoding))
-}

@@ -14,6 +14,7 @@ pub enum Native {
     Data(DataFn)
     Dir(DirFn)
     Encoding(EncodingFn)
+    Converter(ConverterFn)
     Enumerable(EnumerableFn)
     Enumerator(EnumeratorFn)
     Env(EnvFn)
@@ -69,6 +70,7 @@ pub fn Native.run(n: Native, mut vm: Vm, args: Args) -> Val needs { Host } fails
         .Data(f) => f.run(mut vm, args)?,
         .Dir(f) => f.run(mut vm, args)?,
         .Encoding(f) => f.run(mut vm, args)?,
+        .Converter(f) => f.run(mut vm, args)?,
         .Enumerable(f) => f.run(mut vm, args)?,
         .Enumerator(f) => f.run(mut vm, args),
         .Env(f) => f.run(mut vm, args)?,
@@ -134,6 +136,7 @@ priv fn define_natives(mut vm: Vm) {
     BindingFn.define(mut vm)
     DataFn.define(mut vm)
     EncodingFn.define(mut vm)
+    ConverterFn.define(mut vm)
     EnumerableFn.define(mut vm)
     EnumeratorFn.define(mut vm)
     EnvFn.define(mut vm)
@@ -168,7 +171,7 @@ priv fn define_natives(mut vm: Vm) {
 }
 
 /// The Ruby parts of the core classes, in the order they are loaded.
-priv const PRELUDE: [(str, str); 49] = [
+priv const PRELUDE: [(str, str); 50] = [
     ("<internal:kernel>", KERNEL_RUBY),
     ("<internal:kernel_convert>", KERNEL_CONVERT_RUBY),
     ("<internal:kernel_output>", KERNEL_OUTPUT_RUBY),
@@ -183,6 +186,7 @@ priv const PRELUDE: [(str, str); 49] = [
     ("<internal:complex>", COMPLEX_RUBY),
     ("<internal:data>", DATA_RUBY),
     ("<internal:encoding>", ENCODING_RUBY),
+    ("<internal:converter>", CONVERTER_RUBY),
     ("<internal:env>", ENV_RUBY),
     ("<internal:errno>", ERRNO_RUBY),
     ("<internal:exception>", EXCEPTION_RUBY),

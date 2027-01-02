@@ -12,6 +12,8 @@ These files follow the algorithms of CRuby 4.1.0 closely enough to count as deri
 | `case.blood` | `string.c`, `enc/unicode.c` | 1, 5 |
 | `char_class.blood` | `enc/unicode.c` | 5 |
 | `encodings.blood` | `encoding.c`, `regenc.c`, the encodings in `enc/` | 1, 5 |
+| `transcode.blood`, `transcode_steps.blood` | `transcode.c` (Martin J. Dürst), the functions in `enc/trans/*.trans` | 1 |
+| `transcoders.blood` | the tables in `enc/trans/` | 1, 6, 7 |
 | `search_case.blood` | `regenc.c`, `enc/shift_jis.h`, `enc/euc_jp.c`, `enc/jis/props.kwd` | 1, 5 |
 | `unicode.blood` | `enc/unicode/18.0.0/casefold.h`, `name2ctype.h`, `enc/unicode.c` | 5, 6 |
 | `normalize.blood` | `lib/unicode_normalize/normalize.rb` (Ayumu Nojima, Martin J. Dürst) | 1 |
@@ -20,7 +22,8 @@ These files follow the algorithms of CRuby 4.1.0 closely enough to count as deri
 | `format_float.blood` | `sprintf.c`, `vsnprintf.c`, `missing/dtoa.c` (`dtoa` and `hdtoa`) | 1, 2, 3, 4 |
 
 `tools/gen_unicode.rb` writes `unicode.blood`, `tools/gen_normal_forms.rb` writes `normal_forms.blood`
-and `tools/gen_encodings.rb` writes `encodings.blood`.
+`tools/gen_encodings.rb` writes `encodings.blood` and `tools/gen_transcoders.rb` writes
+`transcoders.blood`.
 The two headers and the table file they read carry no licence line; their data
 comes from the Unicode Character Database.
 
@@ -133,6 +136,8 @@ The University of California has since withdrawn clause 3.
 ## 5. Onigmo (`enc/`, `regenc.c`)
 
     Copyright (c) 2002-2018  K.Kosako  <sndgk393 AT ybb DOT ne DOT jp>
+    Copyright (c) 2005-2007  KUBO Takehiro <kubo AT jiubao DOT org>
+    Copyright (c) 2006-2007  Byte      <byte AT mail DOT kna DOT ru>
     Copyright (c) 2011-2019  K.Takata  <kentkt AT csc DOT jp>
     All rights reserved.
 
@@ -198,3 +203,19 @@ The University of California has since withdrawn clause 3.
     not be used in advertising or otherwise to promote the sale, use or other
     dealings in these Data Files or Software without prior written
     authorization of the copyright holder.
+
+## 7. Conversion tables (`enc/trans/`)
+
+The tables for GB 2312, GB 12345, JIS X 0201, JIS X 0208, JIS X 0212 and the extensions of CP932 come from
+files of NetBSD's Citrus project that were made from data of Unicode, Inc. (notice 6), and for the
+Microsoft variants from data of The Open Group Japan. The tables for JIS X 0213:
+
+    Copyright (C) 2001 earthian@tama.or.jp, All Rights Reserved.
+    Copyright (C) 2001 I'O, All Rights Reserved.
+    Copyright (C) 2006 Project X0213, All Rights Reserved.
+    You can use, modify, distribute this table freely.
+
+The tables for Big5, CP950 and their Hong Kong variants, from ICU:
+
+    Copyright (C) 2001-2005, International Business Machines
+    Corporation and others.  All Rights Reserved.

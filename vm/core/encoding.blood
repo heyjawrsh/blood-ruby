@@ -47,18 +47,6 @@ class Encoding
   class << self
     undef_method :new, :allocate
   end
-
-  class UndefinedConversionError
-    attr_reader :source_encoding_name, :destination_encoding_name, :source_encoding, :destination_encoding, :error_char
-  end
-
-  class InvalidByteSequenceError
-    attr_reader :source_encoding_name, :destination_encoding_name, :source_encoding, :destination_encoding, :error_bytes, :readagain_bytes
-
-    def incomplete_input?
-      @incomplete_input
-    end
-  end
 end
 "##
 

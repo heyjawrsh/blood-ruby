@@ -458,3 +458,26 @@ pub fn broken_length(bytes: [u8], at: u64, encoding: Encoding) -> u64 {
     }
     n
 }
+
+/// The text with everything that is no character replaced, by U+FFFD or `?` when it does not matter with what.
+pub fn scrub(bytes: [u8], encoding: Encoding, replacement: Option<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let instead: Vec<u8> = []
+    if replacement is .Some(given) { instead = given.clone() } else { push_replacement(mut instead, encoding) }
+    let at: u64 = 0
+    while at < bytes.len() {
+        if char_length(bytes, at, encoding) is .Whole(n) {
+            out.push_bytes(bytes[at..at + n])
+            at += n
+        } else {
+            out.push_bytes(instead)
+            at += broken_length(bytes, at, encoding)
+        }
+    }
+    out
+}
+
+/// What stands for a broken character: U+FFFD where there is one, and `?`.
+pub fn push_replacement(mut out: Vec<u8>, encoding: Encoding) {
+    let _ = push_code(mut out, if encoding is .Utf8 | .Utf16be | .Utf16le | .Utf32be | .Utf32le { 0xfffd } else { '?' }, encoding)
+}

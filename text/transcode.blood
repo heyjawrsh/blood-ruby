@@ -1,0 +1,906 @@
+/// Converts text between encodings, as CRuby's transcode.c does: step by step along a chain of
+/// transcoders, each of which walks a tree of bytes and writes what it finds there. A step can stop
+/// anywhere, when its input or the room for its output runs out, and goes on from there.
+namespace ruby.text
+
+/// One conversion that the tables know.
+@derive(Copy)
+priv struct Transcoder {
+    /// Places in `TRANSCODER_NAMES`. The first is 0 for a decorator.
+    from: u16
+    to: u16
+    /// The name to show for `to`, when that is spelled in another way. 0 for the usual one.
+    to_spelled: u16 = 0
+    root: u16
+    /// How many bytes an invalid character has at least.
+    unit: u8
+    max_output: u8
+    kind: TranscoderKind
+    /// ASCII stays as it is.
+    plain: bool = false
+    choose: Choose = .None
+    convert: Convert = .None
+    finish: Finish = .None
+    shift: Convert = .None
+}
+
+@derive(Copy, Eq)
+priv enum TranscoderKind {
+    Same
+    /// From an encoding that ASCII is no part of.
+    Decoder
+    /// To one.
+    Encoder
+}
+
+/// How a conversion stopped. In the order of CRuby's `rb_econv_result_t`.
+@derive(Copy, Eq)
+pub enum Outcome {
+    InvalidByteSequence
+    UndefinedConversion
+    DestinationBufferFull
+    SourceBufferEmpty
+    Finished
+    AfterOutput
+    IncompleteInput
+}
+
+// Bits of `Converter.flags`, and of those of one call of `Converter.convert`: the constants of
+// `Encoding::Converter`.
+pub const ECONV_HANDLER_MASK: u32 = 0xff
+pub const ECONV_INVALID_MASK: u32 = 0xf
+pub const ECONV_INVALID_REPLACE: u32 = 0x2
+pub const ECONV_UNDEF_MASK: u32 = 0xf0
+pub const ECONV_UNDEF_REPLACE: u32 = 0x20
+pub const ECONV_UNDEF_HEX_CHARREF: u32 = 0x30
+pub const ECONV_NEWLINE_MASK: u32 = 0x7f00
+pub const ECONV_UNIVERSAL_NEWLINE: u32 = 0x100
+pub const ECONV_CRLF_NEWLINE: u32 = 0x1000
+pub const ECONV_CR_NEWLINE: u32 = 0x2000
+pub const ECONV_LF_NEWLINE: u32 = 0x4000
+pub const ECONV_XML_TEXT: u32 = 0x8000
+pub const ECONV_XML_ATTR_CONTENT: u32 = 0x10000
+pub const ECONV_XML_ATTR_QUOTE: u32 = 0x100000
+/// All that changes text and is not an encoding.
+pub const ECONV_DECORATORS: u32 = ECONV_NEWLINE_MASK | ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT | ECONV_XML_ATTR_QUOTE
+pub const ECONV_PARTIAL_INPUT: u32 = 0x20000
+pub const ECONV_AFTER_OUTPUT: u32 = 0x40000
+
+// What the lowest five bits of an action say, see transcode_data.h. With 0 the rest is another node.
+priv const NOMAP: u32 = 0x01
+priv const ONE_BYTE: u32 = 0x02
+priv const TWO_BYTES: u32 = 0x03
+priv const THREE_BYTES: u32 = 0x05
+priv const FOUR_BYTES: u32 = 0x06
+priv const INVALID: u32 = 0x07
+priv const UNDEFINED: u32 = 0x09
+priv const DROP: u32 = 0x0a
+priv const CHOOSE: u32 = 0x0d
+priv const CONVERT: u32 = 0x0f
+priv const TEXT: u32 = 0x11
+priv const GB18030_BYTES: u32 = 0x12
+priv const SHIFT: u32 = 0x13
+
+/// The action of a node for a byte.
+priv fn node_action(node: u32, byte: u8) -> u32 {
+    let at = NODE_STARTS[node.to_u64()].to_u64()
+    let span = NODE_WORDS[at]
+    let first = (span & 0xff).to_u8()
+    let last = (span >> 8).to_u8()
+    if byte < first || byte > last { return INVALID }
+    let i = (byte - first).to_u64()
+    let head = NODE_WORDS[at + 1]
+    let word = match head >> 3 {
+        0 => NODE_WORDS[at + 2 + i],
+        1 => {
+            // A bit for each entry that is not the common one.
+            let sets = (last - first).to_u64() / 16 + 1
+            let set = NODE_WORDS[at + 3 + i / 16]
+            let bit = (i % 16).to_u16()
+            if set >> bit & 1 == 0 { NODE_WORDS[at + 2] } else {
+                let before = (set & ((1 << bit) - 1)).popcount().to_u64()
+                for k in 0..i / 16 { before += NODE_WORDS[at + 3 + k].popcount().to_u64() }
+                NODE_WORDS[at + 3 + sets + before]
+            }
+        },
+        _ => {
+            // Runs of the same entry, each with its last place.
+            let k = at + 3
+            while NODE_WORDS[k].to_u64() < i { k += 2 }
+            NODE_WORDS[k + 1]
+        },
+    }
+    let v = word.to_u32()
+    match head & 7 {
+        0 => {
+            if v >= 0xd800 && v < 0xe000 { return ACTIONS[(v - 0xd800).to_u64()] }
+            if v < 0x80 { return v << 8 | ONE_BYTE }
+            let end = 0x80 | (v & 0x3f)
+            if v < 0x800 { return (0xc0 | v >> 6) << 8 | end << 16 | TWO_BYTES }
+            (0xe0 | v >> 12) << 8 | (0x80 | (v >> 6 & 0x3f)) << 16 | end << 24 | THREE_BYTES
+        },
+        1 => if v < 0x8000 { ACTIONS[v.to_u64()] } else { v & 0xff00 | (v & 0xff) << 16 | TWO_BYTES },
+        4 => if v < 0x4000 { v << 5 } else { ACTIONS[(v - 0x4000).to_u64()] },
+        style => {
+            if v < 0x8000 { return ACTIONS[v.to_u64()] }
+            if v & 0x80 != 0 { return v & 0xff00 | (v & 0xff) << 16 | TWO_BYTES }
+            let lead: u32 = if style == 2 { 0x8f } else { 0x92 }
+            lead << 8 | (v & 0xff00) << 8 | (v & 0xff | 0x80) << 24 | THREE_BYTES
+        },
+    }
+}
+
+/// Where a transcoder is, between two bytes.
+@derive(Copy)
+priv enum Phase {
+    /// Before a character.
+    Begin
+    /// Reads the first byte of one.
+    First
+    /// May stop after output, before it reads another byte.
+    Check
+    /// Reads another byte, which goes to the node in `action`.
+    Follow
+    InvalidCheck
+    /// Reads the rest of an invalid unit of several bytes.
+    InvalidRest
+    /// Has a function write something as soon as there is room for a byte.
+    Call
+    /// Writes what is in `pending`.
+    Pending
+    Finish
+    FinishPending
+    Done
+}
+
+/// A transcoder at work.
+priv struct Step {
+    /// Its place in `TRANSCODERS`.
+    which: u16
+    /// What its functions remember, all zero at first.
+    state: [u8; 18] = [0; 18]
+    phase: Phase = .Begin
+    action: u32 = 0
+    /// The bytes of the character being read. After an invalid one, `again` more bytes follow that
+    /// are to be read once more.
+    read: [u8; 32] = [0; 32]
+    known: u64 = 0
+    again: u64 = 0
+    pending: Vec<u8> = []
+    pending_at: u64 = 0
+    /// What it wrote for the next step, and how much of that is used. For the last step, text that was
+    /// inserted.
+    out: Vec<u8> = []
+    out_at: u64 = 0
+    last: Outcome = .SourceBufferEmpty
+}
+
+/// With this much room no action has to wait for more.
+priv const ROOM: u64 = 300
+
+priv fn Step.take(mut s: Step, byte: u8) {
+    s.read[s.known] = byte
+    s.known += 1
+}
+
+/// Converts `input` from `at` on, writing to `out` until that has `limit` bytes.
+priv fn Step.run(mut s: Step, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64, flags: u32) -> Outcome {
+    if s.again > 0 {
+        let bytes: [u8; 16] = [0; 16]
+        let count = s.again
+        for i in 0..count { bytes[i] = s.read[s.known + i] }
+        s.again = 0
+        let from: u64 = 0
+        let result = s.run_over(bytes[0..count], mut from, mut out, limit, flags | ECONV_PARTIAL_INPUT)
+        if result != .SourceBufferEmpty {
+            for i in from..count {
+                s.read[s.known + s.again] = bytes[i]
+                s.again += 1
+            }
+            return result
+        }
+    }
+    s.run_over(input, mut at, mut out, limit, flags)
+}
+
+priv fn Step.run_over(mut s: Step, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64, flags: u32) -> Outcome {
+    let t = TRANSCODERS[s.which.to_u64()]
+    let partial = flags & ECONV_PARTIAL_INPUT != 0
+    let each = flags & ECONV_AFTER_OUTPUT != 0
+    let from = out.len()
+    loop {
+        match s.phase {
+            .Begin => {
+                s.known = 0
+                s.phase = .First
+                if each && out.len() != from { return .AfterOutput }
+            },
+            .First => {
+                if t.plain && !each {
+                    while at < input.len() && input[at] < 0x80 && out.len() < limit {
+                        out.push(input[at])
+                        at += 1
+                    }
+                }
+                if at >= input.len() {
+                    if partial { return .SourceBufferEmpty }
+                    s.phase = .Finish
+                    continue
+                }
+                let byte = input[at]
+                at += 1
+                s.take(byte)
+                if s.act(t, node_action(t.root.to_u32(), byte), mut out, limit) is .Some(result) { return result }
+            },
+            .Check => {
+                s.phase = .Follow
+                if each && out.len() != from { return .AfterOutput }
+            },
+            .Follow => {
+                if at >= input.len() {
+                    if partial { return .SourceBufferEmpty }
+                    s.phase = .Begin
+                    return .IncompleteInput
+                }
+                let byte = input[at]
+                at += 1
+                s.take(byte)
+                if s.act(t, node_action(s.action >> 5, byte), mut out, limit) is .Some(result) { return result }
+            },
+            .InvalidCheck => {
+                s.phase = .InvalidRest
+                if each && out.len() != from { return .AfterOutput }
+            },
+            .InvalidRest => {
+                let unit = t.unit.to_u64()
+                let short = partial && s.known + (input.len() - at) < unit
+                while s.known < unit && at < input.len() {
+                    s.take(input[at])
+                    at += 1
+                }
+                if short { return .SourceBufferEmpty }
+                s.phase = .Begin
+                return .InvalidByteSequence
+            },
+            .Call => {
+                if out.len() >= limit { return .DestinationBufferFull }
+                s.write(t, s.action, mut out, limit)
+            },
+            .Finish => {
+                if t.finish is .None {
+                    s.phase = .Done
+                    continue
+                }
+                if out.len() >= limit { return .DestinationBufferFull }
+                s.pending.clear()
+                s.pending_at = 0
+                s.write_end(t.finish)
+                s.phase = .FinishPending
+            },
+            .Pending | .FinishPending => {
+                while s.pending_at < s.pending.len() {
+                    if out.len() >= limit { return .DestinationBufferFull }
+                    out.push(s.pending[s.pending_at])
+                    s.pending_at += 1
+                }
+                s.phase = if s.phase is .Pending { .Begin } else { .Done }
+            },
+            .Done => return .Finished,
+        }
+    }
+}
+
+/// Does what an action says for the bytes read so far. Gives an outcome when it ends the run.
+@inline
+priv fn Step.act(mut s: Step, t: Transcoder, action: u32, mut out: Vec<u8>, limit: u64) -> Option<Outcome> {
+    let now = action
+    if now & 0x1f == CHOOSE { now = s.choose(t.choose) }
+    match now & 0x1f {
+        0 => {
+            s.action = now
+            s.phase = .Check
+        },
+        DROP => s.phase = .Begin,
+        CONVERT | SHIFT => {
+            s.action = now
+            s.phase = .Call
+        },
+        INVALID => {
+            let unit = t.unit.to_u64()
+            if s.known < unit { s.phase = .InvalidCheck } else if s.known == unit { s.phase = .InvalidRest } else {
+                let whole = (s.known - 1) / unit * unit
+                s.again = s.known - whole
+                s.known = whole
+                s.phase = .Begin
+                return .Some(.InvalidByteSequence)
+            }
+        },
+        UNDEFINED => {
+            s.phase = .Begin
+            return .Some(.UndefinedConversion)
+        },
+        _ => s.write(t, now, mut out, limit),
+    }
+    .None
+}
+
+/// Writes what an action stands for, or puts it in `pending` when there may be too little room.
+@inline
+priv fn Step.write(mut s: Step, t: Transcoder, action: u32, mut out: Vec<u8>, limit: u64) {
+    if limit - out.len() >= ROOM {
+        s.write_to(t, action, mut out)
+        s.phase = .Begin
+        return
+    }
+    let pending = std.mem.replace(mut s.pending, [])
+    pending.clear()
+    s.write_to(t, action, mut pending)
+    s.pending = pending
+    s.pending_at = 0
+    s.phase = .Pending
+}
+
+priv fn Step.write_to(mut s: Step, t: Transcoder, action: u32, mut out: Vec<u8>) {
+    let first = (action >> 8 & 0xff).to_u8()
+    let second = (action >> 16 & 0xff).to_u8()
+    let third = (action >> 24).to_u8()
+    match action & 0x1f {
+        NOMAP => for i in 0..s.known { out.push(s.read[i]) },
+        ONE_BYTE => out.push(first),
+        TWO_BYTES => {
+            out.push(first)
+            out.push(second)
+        },
+        THREE_BYTES => {
+            out.push(first)
+            out.push(second)
+            out.push(third)
+        },
+        FOUR_BYTES => {
+            out.push((action >> 5 & 7).to_u8() | 0xf0)
+            out.push(first)
+            out.push(second)
+            out.push(third)
+        },
+        GB18030_BYTES => {
+            out.push(first)
+            out.push(third & 15 | 0x30)
+            out.push(second)
+            out.push(third >> 4 | 0x30)
+        },
+        TEXT => {
+            let at = (action >> 8).to_u64()
+            for i in 0..ACTION_TEXTS[at].to_u64() { out.push(ACTION_TEXTS[at + 1 + i]) }
+        },
+        _ => {
+            let read = s.read
+            let bytes = read[0..s.known]
+            if action & 0x1f == SHIFT { shift_gb18030(t.shift, bytes, action >> 8, mut out) } else { convert_bytes(t.convert, bytes, mut s.state, mut out) }
+        },
+    }
+}
+
+/// A chain of transcoders and everything around it: CRuby's `rb_econv_t`.
+pub struct Converter {
+    /// The names of the encodings at both ends, empty when there are only decorators.
+    pub from: str = ""
+    pub to: str = ""
+    pub flags: u32 = 0
+    priv started: bool = false
+    priv steps: Vec<Step> = []
+    /// How many steps have written everything.
+    priv finished: u64 = 0
+    /// Input that goes before the next.
+    priv held: Vec<u8> = []
+    priv held_at: u64 = 0
+    priv replacement: Option<Vec<u8>> = .None
+    priv replacement_name: str = ""
+    pub error: ConvertError = ConvertError {}
+}
+
+/// How the last call of `Converter.convert` stopped, and on what.
+pub struct ConvertError {
+    pub outcome: Outcome = .SourceBufferEmpty
+    priv step: Option<u64> = .None
+    /// The step it stopped in. Empty when nothing was wrong.
+    pub from: str = ""
+    pub to: str = ""
+    pub bytes: Vec<u8> = []
+    /// Bytes that it read after those, which come again.
+    pub again: Vec<u8> = []
+}
+
+/// The place of a name in `TRANSCODER_NAMES`.
+priv fn transcoder_name(name: str) -> Option<u64> {
+    let wanted = std.bytes.of_str(name)
+    for i in 0..TRANSCODER_NAMES.len() { if same_ignoring_case(std.bytes.of_str(TRANSCODER_NAMES[i]), wanted) { return .Some(i) } }
+    .None
+}
+
+/// The shortest chain of transcoders from one encoding to another, or a decorator when `from` is empty.
+priv fn find_steps(from: str, to: str) -> Option<Vec<u16>> {
+    let start = transcoder_name(from)?
+    let goal = transcoder_name(to)?
+    if start == goal { return .None }
+    // The transcoder that leads to each name, and the names in the order they are found.
+    let came: [u16; 128] = [0xffff; 128]
+    let queue: Vec<u64> = [start]
+    let next: u64 = 0
+    while next < queue.len() {
+        let here = queue[next]
+        next += 1
+        let (first, count) = TRANSCODERS_FROM[here]
+        let edges = first.to_u64()..first.to_u64() + count.to_u64()
+        for i in edges {
+            if TRANSCODERS[i].to.to_u64() != goal { continue }
+            let out: Vec<u16> = [i.to_u16()]
+            let at = here
+            while at != start {
+                out.push(came[at])
+                at = TRANSCODERS[came[at].to_u64()].from.to_u64()
+            }
+            out.reverse()
+            return .Some(out)
+        }
+        for i in edges {
+            let there = TRANSCODERS[i].to.to_u64()
+            if there == start || came[there] != 0xffff { continue }
+            came[there] = i.to_u16()
+            queue.push(there)
+        }
+    }
+    .None
+}
+
+/// The names of the encodings on the way from one to another, both included. None when there is none.
+pub fn conversion_path(from: str, to: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for i in find_steps(from, to)? { out.push((from_name(i).clone(), to_name(i).clone())) }
+    .Some(out)
+}
+
+/// The encoding that stands in for one that ASCII is no part of.
+pub fn ascii_compatible_name(name: str) -> Option<str> {
+    let (first, count) = TRANSCODERS_FROM[transcoder_name(name)?]
+    if count == 1 && TRANSCODERS[first.to_u64()].kind == .Decoder { .Some(to_name(first).clone()) } else { .None }
+}
+
+/// Whether the last of these steps writes an encoding that ASCII is no part of, so that decorators go before it.
+pub fn ends_in_encoder(from: str, to: str) -> bool {
+    if find_steps(from, to) is .Some(steps) && !steps.is_empty() { TRANSCODERS[steps[steps.len() - 1].to_u64()].kind == .Encoder } else { false }
+}
+
+priv fn from_name(which: u16) -> str { TRANSCODER_NAMES[TRANSCODERS[which.to_u64()].from.to_u64()] }
+
+priv fn to_name(which: u16) -> str {
+    let t = TRANSCODERS[which.to_u64()]
+    TRANSCODER_NAMES[if t.to_spelled == 0 { t.to.to_u64() } else { t.to_spelled.to_u64() }]
+}
+
+/// The decorators that flags ask for, in order. None when they go against each other.
+pub fn decorators(flags: u32) -> Option<Vec<str>> {
+    let newlines = flags & ECONV_NEWLINE_MASK
+    if !(newlines == 0 || newlines == ECONV_UNIVERSAL_NEWLINE || newlines == ECONV_CRLF_NEWLINE || newlines == ECONV_CR_NEWLINE || newlines == ECONV_LF_NEWLINE) { return .None }
+    if flags & ECONV_XML_TEXT != 0 && flags & ECONV_XML_ATTR_CONTENT != 0 { return .None }
+    let out: Vec<str> = []
+    if flags & ECONV_XML_TEXT != 0 { out.push("xml_text_escape") }
+    if flags & ECONV_XML_ATTR_CONTENT != 0 { out.push("xml_attr_content_escape") }
+    if flags & ECONV_XML_ATTR_QUOTE != 0 { out.push("xml_attr_quote") }
+    if newlines == ECONV_CRLF_NEWLINE { out.push("crlf_newline") }
+    if newlines == ECONV_CR_NEWLINE { out.push("cr_newline") }
+    if newlines == ECONV_LF_NEWLINE { out.push("lf_newline") }
+    if newlines == ECONV_UNIVERSAL_NEWLINE { out.push("universal_newline") }
+    .Some(out)
+}
+
+/// A converter that leaves text as it is, for `add` to fill.
+pub fn Converter.empty() -> Converter { Converter {} }
+
+/// A converter from one encoding to another, or with both names empty one that only decorates. None when
+/// there is no way.
+pub fn Converter.open(from: str, to: str, flags: u32) -> Option<Converter> {
+    let extra = decorators(flags)?
+    let c = Converter { flags }
+    if from != "" || to != "" {
+        let steps = find_steps(from, to)?
+        c.from = from_name(steps[0]).clone()
+        c.to = to_name(steps[steps.len() - 1]).clone()
+        for which in steps { c.steps.push(Step { which }) }
+    }
+    for name in extra { if !c.decorate(name) { return .None } }
+    .Some(c)
+}
+
+/// Adds the steps from one encoding to another at the end, or a decorator when `from` is empty. False when
+/// there is no way, or the converter has been used.
+pub fn Converter.add(mut c: Converter, from: str, to: str) -> bool {
+    if c.started { return false }
+    let steps = find_steps(from, to) ?? []
+    for which in steps { c.steps.push(Step { which }) }
+    !steps.is_empty()
+}
+
+/// Adds a decorator where it still sees text that ASCII is part of.
+priv fn Converter.decorate(mut c: Converter, name: str) -> bool {
+    let .Some(found) = find_steps("", name) else { return false }
+    let at = c.steps.len()
+    if at > 0 && c.steps[at - 1].is_encoder() && !c.steps[at - 1].is_decorator() { at -= 1 }
+    (try c.steps.insert(at, Step { which: found[0] })) is .Ok(_)
+}
+
+/// The same at the beginning.
+pub fn Converter.decorate_first(mut c: Converter, name: str) -> bool {
+    let .Some(found) = find_steps("", name) else { return false }
+    let decodes = !c.steps.is_empty() && !c.steps[0].is_decorator() && TRANSCODERS[c.steps[0].which.to_u64()].kind == .Decoder
+    (try c.steps.insert(if decodes { 1 } else { 0 }, Step { which: found[0] })) is .Ok(_)
+}
+
+/// Takes the decorators for newlines out.
+pub fn Converter.keep_newlines(mut c: Converter) {
+    let names = decorators(c.flags & ECONV_NEWLINE_MASK) ?? []
+    let all = std.mem.replace(mut c.steps, [])
+    all.reverse()
+    while (try all.pop()) is .Ok(s) { if !(s.is_decorator() && names.any({ name => name == to_name(s.which) })) { c.steps.push(s) } }
+    c.flags &= ~ECONV_NEWLINE_MASK
+}
+
+priv fn Step.is_decorator(s: Step) -> bool { TRANSCODERS[s.which.to_u64()].from == 0 }
+
+priv fn Step.is_encoder(s: Step) -> bool { TRANSCODERS[s.which.to_u64()].kind == .Encoder }
+
+/// The names each step converts between, the first empty for a decorator.
+pub fn Converter.path(c: Converter) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in c.steps { out.push((from_name(s.which).clone(), to_name(s.which).clone())) }
+    out
+}
+
+/// Whether two converters do the same.
+pub fn Converter.same(a: Converter, b: Converter) -> bool {
+    if a.from != b.from || a.to != b.to || a.flags != b.flags || a.replacement_name != b.replacement_name || a.steps.len() != b.steps.len() { return false }
+    let alike = match (a.replacement, b.replacement) {
+        (.Some(x), .Some(y)) => std.bytes.eq(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !alike { return false }
+    for i in 0..a.steps.len() { if a.steps[i].which != b.steps[i].which { return false } }
+    true
+}
+
+/// The last step that is no decorator.
+priv fn Converter.main_step(c: Converter) -> Option<u64> {
+    let i = c.steps.len()
+    while i > 0 {
+        i -= 1
+        if !c.steps[i].is_decorator() { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs each step from `start` on over what the one before it wrote, until none gets further. Gives the
+/// step that something happened in.
+priv fn Converter.sweep(mut c: Converter, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64, asked: u32, first: u64) -> Option<u64> {
+    let flags = asked
+    let start = first
+    let moved = true
+    while moved {
+        moved = false
+        let i = start
+        while i < c.steps.len() {
+            let own = flags
+            if c.finished != i { own |= ECONV_PARTIAL_INPUT }
+            if i == 0 && flags & ECONV_AFTER_OUTPUT != 0 {
+                start = 1
+                flags &= ~ECONV_AFTER_OUTPUT
+            }
+            if i != 0 { own &= ~ECONV_AFTER_OUTPUT }
+            let is_last = i + 1 == c.steps.len()
+            let target = if is_last { [] } else { std.mem.replace(mut c.steps[i].out, []) }
+            let size = if is_last { out.len() } else { target.len() }
+            let result: Outcome = .Finished
+            if i == 0 {
+                let before = at
+                result = if is_last { c.steps[0].run(input, mut at, mut out, limit, own) } else { c.steps[0].run(input, mut at, mut target, std.u64.MAX, own) }
+                if before != at { moved = true }
+            } else {
+                let source = std.mem.replace(mut c.steps[i - 1].out, [])
+                let from = c.steps[i - 1].out_at
+                let before = from
+                result = if is_last { c.steps[i].run(source, mut from, mut out, limit, own) } else { c.steps[i].run(source, mut from, mut target, std.u64.MAX, own) }
+                if before != from { moved = true }
+                if from == source.len() {
+                    source.clear()
+                    from = 0
+                }
+                c.steps[i - 1].out = source
+                c.steps[i - 1].out_at = from
+            }
+            if size != (if is_last { out.len() } else { target.len() }) { moved = true }
+            if !is_last { c.steps[i].out = target }
+            c.steps[i].last = result
+            match result {
+                .InvalidByteSequence | .IncompleteInput | .UndefinedConversion | .AfterOutput => return .Some(i),
+                .Finished => c.finished = i + 1,
+                _ => {},
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Runs the whole chain until something happens. Also gives the step that it happened in.
+priv fn Converter.run(mut c: Converter, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64, flags: u32) -> (Outcome, Option<u64>) {
+    let n = c.steps.len()
+    if c.steps[0].last == .AfterOutput { c.steps[0].last = .SourceBufferEmpty }
+    let start: Option<u64> = .None
+    let i = n
+    while i > 0 && start is .None {
+        i -= 1
+        if !(c.steps[i].last is .DestinationBufferFull | .SourceBufferEmpty) { start = .Some(i + 1) }
+    }
+    if start is .None && c.steps[n - 1].last == .DestinationBufferFull && flags & ECONV_AFTER_OUTPUT != 0 {
+        let nothing: u64 = 0
+        let (result, step) = c.run([], mut nothing, mut out, limit, flags & ~ECONV_AFTER_OUTPUT | ECONV_PARTIAL_INPUT)
+        return (if result == .SourceBufferEmpty { .AfterOutput } else { result }, step)
+    }
+    let from = start ?? 0
+    loop {
+        match c.sweep(input, mut at, mut out, limit, flags, from) {
+            .Some(step) => {
+                if step + 1 == n { break }
+                from = step + 1
+            },
+            .None => break,
+        }
+    }
+    i = n
+    while i > 0 {
+        i -= 1
+        let result = c.steps[i].last
+        if result == .SourceBufferEmpty { continue }
+        if result is .InvalidByteSequence | .IncompleteInput | .UndefinedConversion | .AfterOutput { c.steps[i].last = .SourceBufferEmpty }
+        return (result, .Some(i))
+    }
+    (.SourceBufferEmpty, .None)
+}
+
+/// Moves what there is room for from `from` on to `out`. Whether that was all.
+priv fn move_bytes(source: [u8], mut from: u64, mut out: Vec<u8>, limit: u64) -> bool {
+    let count = std.num.min(source.len() - from, limit - std.num.min(limit, out.len()))
+    out.push_bytes(source[from..from + count])
+    from += count
+    from == source.len()
+}
+
+priv fn Converter.convert_once(mut c: Converter, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64, flags: u32) -> (Outcome, Option<u64>) {
+    let each = flags & ECONV_AFTER_OUTPUT != 0
+    if c.steps.is_empty() {
+        if c.held_at < c.held.len() {
+            if !move_bytes(c.held, mut c.held_at, mut out, limit) { return (.DestinationBufferFull, .None) }
+            c.held.clear()
+            c.held_at = 0
+            if each { return (.AfterOutput, .None) }
+        }
+        if each && at < input.len() && out.len() < limit {
+            out.push(input[at])
+            at += 1
+            return (.AfterOutput, .None)
+        }
+        if !move_bytes(input, mut at, mut out, limit) { return (.DestinationBufferFull, .None) }
+        return (if flags & ECONV_PARTIAL_INPUT != 0 { .SourceBufferEmpty } else { .Finished }, .None)
+    }
+    let last = c.steps.len() - 1
+    let wrote = false
+    if c.steps[last].out_at < c.steps[last].out.len() {
+        let inserted = std.mem.replace(mut c.steps[last].out, [])
+        let all = move_bytes(inserted, mut c.steps[last].out_at, mut out, limit)
+        if !all {
+            c.steps[last].out = inserted
+            return (.DestinationBufferFull, .None)
+        }
+        c.steps[last].out_at = 0
+        wrote = true
+    }
+    if c.held_at < c.held.len() {
+        let held = std.mem.replace(mut c.held, [])
+        let from = c.held_at
+        let result = c.run(held, mut from, mut out, limit, flags & ~ECONV_AFTER_OUTPUT | ECONV_PARTIAL_INPUT)
+        c.held = held
+        c.held_at = from
+        if result.0 != .SourceBufferEmpty { return result }
+    }
+    if wrote && each && at < input.len() {
+        let nothing: u64 = 0
+        let (result, step) = c.run([], mut nothing, mut out, limit, flags | ECONV_PARTIAL_INPUT)
+        return (if result == .SourceBufferEmpty { .AfterOutput } else { result }, step)
+    }
+    if each || last == 0 { return c.run(input, mut at, mut out, limit, flags) }
+    loop {
+        let result = c.run(input, mut at, mut out, limit, flags | ECONV_AFTER_OUTPUT)
+        if result.0 != .AfterOutput { return result }
+    }
+}
+
+/// Converts `input` from `at` on and adds the result to `out`, until that has `limit` bytes. Goes over
+/// what cannot be converted as the converter's flags say, or stops there with the details in `error`.
+pub fn Converter.convert(mut c: Converter, input: [u8], mut at: u64, mut out: Vec<u8>, limit: u64 = std.u64.MAX, flags: u32 = 0) -> Outcome {
+    c.started = true
+    loop {
+        let (outcome, step) = c.convert_once(input, mut at, mut out, limit, flags)
+        c.error = ConvertError { outcome }
+        let goes_on = match outcome {
+            .InvalidByteSequence | .IncompleteInput | .UndefinedConversion => {
+                let i = step ?? 0
+                let read = c.steps[i].read
+                let known = c.steps[i].known
+                c.error = ConvertError {
+                    outcome, step: .Some(i), from: from_name(c.steps[i].which).clone(), to: to_name(c.steps[i].which).clone(), bytes: read[0..known].to_vec(),
+                    again: read[known..known + c.steps[i].again].to_vec(),
+                }
+                if outcome == .UndefinedConversion {
+                    match c.flags & ECONV_UNDEF_MASK {
+                        ECONV_UNDEF_REPLACE => c.insert_replacement(),
+                        ECONV_UNDEF_HEX_CHARREF => c.insert_references(),
+                        _ => false,
+                    }
+                } else { c.flags & ECONV_INVALID_MASK == ECONV_INVALID_REPLACE && c.insert_replacement() }
+            },
+            _ => false,
+        }
+        if !goes_on { return outcome }
+    }
+}
+
+/// Converts a whole text, or gives nothing when any of it cannot be converted.
+pub fn convert_all(text: [u8], from: str, to: str) -> Option<Vec<u8>> {
+    let c = Converter.open(from, to, 0)?
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    if c.convert(text, mut at, mut out) == .Finished { .Some(out) } else { .None }
+}
+
+/// The encoding in which `insert` takes text as it is. Empty when any will do.
+pub fn Converter.insert_name(c: Converter) -> str {
+    let .Some(i) = c.main_step() else { return "" }
+    if c.steps[i].is_encoder() { from_name(c.steps[i].which).clone() } else { to_name(c.steps[i].which).clone() }
+}
+
+/// What goes in place of what cannot be converted, and its encoding.
+pub fn Converter.replacement(mut c: Converter) -> (Vec<u8>, str) {
+    if c.replacement is .None {
+        let name = c.insert_name()
+        let unicode = same_ignoring_case(std.bytes.of_str(name), b"UTF-8")
+        c.replacement = .Some(if unicode { [0xef, 0xbf, 0xbd] } else { ['?'] })
+        c.replacement_name = if unicode { "UTF-8" } else if name == "" { "" } else { "US-ASCII" }
+    }
+    (if c.replacement is .Some(text) { text.clone() } else { [] }, c.replacement_name.clone())
+}
+
+/// Changes that. False when `text` cannot be converted.
+pub fn Converter.set_replacement(mut c: Converter, text: [u8], name: str) -> bool {
+    let wanted = c.insert_name()
+    if wanted == "" || same_ignoring_case(std.bytes.of_str(name), std.bytes.of_str(wanted)) {
+        c.replacement = .Some(text.to_vec())
+        c.replacement_name = name.clone()
+        return true
+    }
+    let .Some(converted) = convert_all(text, name, wanted) else { return false }
+    c.replacement = .Some(converted)
+    c.replacement_name = wanted
+    true
+}
+
+priv fn Converter.insert_replacement(mut c: Converter) -> bool {
+    let (text, name) = c.replacement()
+    c.insert(text, name)
+}
+
+/// Puts `&#x3042;` and the like in place of the characters that cannot be converted.
+priv fn Converter.insert_references(mut c: Converter) -> bool {
+    let codes = if c.error.from == "UTF-32BE" { c.error.bytes.clone() } else {
+        let .Some(converted) = convert_all(c.error.bytes, c.error.from, "UTF-32BE") else { return false }
+        converted
+    }
+    if codes.len() % 4 != 0 { return false }
+    let at: u64 = 0
+    while at < codes.len() {
+        let code = codes[at].to_u32() << 24 | codes[at + 1].to_u32() << 16 | codes[at + 2].to_u32() << 8 | codes[at + 3].to_u32()
+        let reference = b"&#x".to_vec()
+        reference.push_hex(code.to_u64(), 1, .Upper)
+        reference.push(';')
+        if !c.insert(reference, "US-ASCII") { return false }
+        at += 4
+    }
+    true
+}
+
+/// Puts text into the output, after all that is converted so far. False when it cannot be converted.
+pub fn Converter.insert(mut c: Converter, text: [u8], name: str) -> bool {
+    c.started = true
+    if text.is_empty() { return true }
+    // The first encoder from the step that failed on takes it as its input.
+    let n = c.steps.len()
+    let at = if n == 0 { 0 } else { c.error.step ?? n - 1 }
+    while at + 1 < n && !c.steps[at].is_encoder() { at += 1 }
+    let wanted = c.insert_name()
+    if at + 1 < n && !c.steps[at].is_decorator() { wanted = from_name(c.steps[at].which).clone() }
+    let bytes = if same_ignoring_case(std.bytes.of_str(wanted), std.bytes.of_str(name)) { text.to_vec() } else {
+        let .Some(converted) = convert_all(text, name, wanted) else { return false }
+        converted
+    }
+    if n == 0 {
+        c.held.push_bytes(bytes)
+        return true
+    }
+    if !c.steps[at].is_encoder() {
+        c.steps[n - 1].out.push_bytes(bytes)
+        return true
+    }
+    // What the step rejects would fail again forever.
+    let trial = Step { which: c.steps[at].which }
+    let from: u64 = 0
+    let ignored: Vec<u8> = []
+    if trial.run(bytes, mut from, mut ignored, std.u64.MAX, 0) != .Finished { return false }
+    // Input that waits for the step comes after the text, and before that the bytes it reads again.
+    let known = c.steps[at].known
+    let read = c.steps[at].read
+    bytes.push_bytes(read[known..known + c.steps[at].again])
+    c.steps[at].again = 0
+    if at == 0 {
+        bytes.push_bytes(c.held.view_of()[c.held_at..])
+        c.held = bytes
+        c.held_at = 0
+    } else {
+        bytes.push_bytes(c.steps[at - 1].out.view_of()[c.steps[at - 1].out_at..])
+        c.steps[at - 1].out = bytes
+        c.steps[at - 1].out_at = 0
+    }
+    true
+}
+
+/// How many bytes `put_back` can give.
+pub fn Converter.again(c: Converter) -> u64 { if c.steps.is_empty() { 0 } else { c.steps[0].again } }
+
+/// Takes back the last `count` of the bytes that are to be read again.
+pub fn Converter.put_back(mut c: Converter, count: u64) -> Vec<u8> {
+    if c.steps.is_empty() || count == 0 { return [] }
+    let end = c.steps[0].known + c.steps[0].again
+    let read = c.steps[0].read
+    c.steps[0].again -= count
+    read[end - count..end].to_vec()
+}
+
+/// What a converter for these names and flags does, in words.
+pub fn describe_conversion(from: str, to: str, flags: u32) -> str {
+    let out = if from != "" && to != "" { "$from to $to" } else { "$from$to" }
+    let extra: Vec<str> = []
+    for (bit, name) in [
+        (ECONV_UNIVERSAL_NEWLINE, "universal_newline"), (ECONV_CRLF_NEWLINE, "crlf_newline"), (ECONV_CR_NEWLINE, "cr_newline"), (ECONV_LF_NEWLINE, "lf_newline"),
+        (ECONV_XML_TEXT, "xml_text"), (ECONV_XML_ATTR_CONTENT, "xml_attr_content"), (ECONV_XML_ATTR_QUOTE, "xml_attr_quote"),
+    ] { if flags & bit != 0 { extra.push(name.clone()) } }
+    if !extra.is_empty() { return "${if out == "" { "" } else { "$out with " }}${std.text.join(extra, ",")}" }
+    if out == "" { "no-conversion" } else { out }
+}
+
+/// What went wrong in the last call of `convert`, in words.
+pub fn Converter.problem(c: Converter) -> str {
+    let e = c.error
+    let quoted = std.text.from_utf8_lossy(dump(e.bytes, .Binary).0)
+    if e.outcome == .IncompleteInput { return "incomplete $quoted on ${e.from}" }
+    if e.outcome == .InvalidByteSequence {
+        if e.again.is_empty() { return "$quoted on ${e.from}" }
+        let after = std.text.from_utf8_lossy(dump(e.again, .Binary).0)
+        return "$quoted followed by $after on ${e.from}"
+    }
+    if e.from == "UTF-8" && char_length(e.bytes, 0, .Utf8) is .Whole(n) && n == e.bytes.len() {
+        let name = b"U+".to_vec()
+        name.push_hex(char_code(e.bytes, .Utf8).to_u64(), 4, .Upper)
+        quoted = std.text.from_utf8_lossy(name)
+    }
+    if e.from == c.from && e.to == c.to { return "$quoted from ${e.from} to ${e.to}" }
+    let out = "$quoted to ${e.to} in conversion from ${c.from}"
+    for s in c.steps { if !s.is_decorator() { out = "$out to ${to_name(s.which)}" } }
+    out
+}
