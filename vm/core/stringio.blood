@@ -1,0 +1,92 @@
+/// `StringIO`. The class is not there from the start: `require "stringio"` makes it, by running `define`
+/// here and then the prelude part. See `library.blood`.
+namespace ruby.vm
+
+@derive(Copy)
+pub enum StringIoFn { String, Write, Read, Gets, Rewind }
+
+/// Makes the class and the two modules that CRuby gives it, and defines the natives. There is no `Cls`
+/// number for a class like this: in a native it is `vm.class_of(me)`.
+pub fn StringIoFn.define(mut vm: Vm) {
+    let c = vm.new_class(Cls.OBJECT)
+    vm.set_const(Cls.OBJECT, vm.symbols.intern("StringIO"), .Obj(c))
+    let _ = vm.include_module(c, Cls.ENUMERABLE)
+    let readable = vm.new_module()
+    vm.heap.classes[vm.class_at(readable)].name = b"IO::generic_readable"
+    let _ = vm.include_module(c, readable)
+    let writable = vm.new_module()
+    vm.heap.classes[vm.class_at(writable)].name = b"IO::generic_writable"
+    let _ = vm.include_module(c, writable)
+
+    vm.def(c, "string", .StringIo(.String), 0, 0)
+    vm.def(c, "write", .StringIo(.Write), 0, NONE)
+    vm.def(c, "read", .StringIo(.Read), 0, 2)
+    vm.def(c, "gets", .StringIo(.Gets), 0, 2)
+    vm.def(c, "rewind", .StringIo(.Rewind), 0, 0)
+}
+
+/// `@string` and `@pos` are hidden instance variables, and the natives use them too.
+pub const STRING_IO_RUBY: str = r##"
+class StringIO
+  VERSION = "3.2.3"
+  MAX_LENGTH = 9223372036854775807
+
+  def initialize(string = +"", mode = nil)
+    @string = Primitive.to_string(string)
+    @pos = 0
+  end
+end
+
+# Nothing but `ancestors` can name this module.
+StringIO.ancestors[1].class_eval do
+  def puts(*values)
+    write(values.empty? ? "\n" : Primitive.output_lines(values))
+    nil
+  end
+
+  def print(*values)
+    values << $_ if values.empty?
+    write(values.join($,), $\)
+    nil
+  end
+end
+"##
+
+pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
+    let me = vm.recv(args)
+    let string = vm.ivar_get(me, vm.symbols.intern("string")).or_nil()
+    let pos_name = vm.symbols.intern("pos")
+    match f {
+        .String => string,
+        .Write => {
+            let text: Vec<u8> = []
+            for v in vm.args_from(args, 0) { text.push_bytes(vm.bytes_of(vm.to_s(v)?)) }
+            vm.check_frozen(string)?
+            let .String(s) = vm.heap.body(string) else { return .Int(0) }
+            let bytes = vm.bytes_of(string)
+            let pos = place_in(vm.ivar_get(me, pos_name), bytes.len())
+            let end = pos + text.len()
+            let out = bytes.view_of()[0..pos].to_vec()
+            out.push_bytes(text)
+            if end < bytes.len() { out.push_bytes(bytes.view_of()[end..]) }
+            vm.heap.strings[s].bytes = out
+            vm.ivar_set(me, pos_name, .Int(end.to_i64()))
+            .Int(text.len().to_i64())
+        },
+        .Read | .Gets => {
+            let bytes = vm.bytes_of(string)
+            let pos = place_in(vm.ivar_get(me, pos_name), bytes.len())
+            if f is .Gets && pos == bytes.len() { return .Nil }
+            let end = if f is .Gets && find_bytes(bytes, b"\n", pos) is .Some(at) { at + 1 } else { bytes.len() }
+            vm.ivar_set(me, pos_name, .Int(end.to_i64()))
+            vm.new_bytes(bytes.view_of()[pos..end].to_vec())
+        },
+        .Rewind => {
+            vm.ivar_set(me, pos_name, .Int(0))
+            .Int(0)
+        },
+    }
+}
+
+/// A position as an index that is good for `len` bytes.
+priv fn place_in(pos: Val, len: u64) -> u64 { if pos is .Int(n) && n > 0 { std.num.min(n.to_u64(), len) } else { 0 } }
