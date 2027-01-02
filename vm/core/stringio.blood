@@ -3,7 +3,7 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum StringIoFn {
-    Initialize, Reopen, Copy, Finalize, Text, Codepoint, String, SetString, Write, Read, Pread, Gets, LineArgs, Line, Getc, Getbyte, Ungetc, Ungetbyte, Putc
+    Initialize, Reopen, Copy, Finalize, Text, EndsLine, Codepoint, String, SetString, Write, Read, Pread, Gets, LineArgs, Line, Getc, Getbyte, Ungetc, Ungetbyte, Putc
     Pos, SetPos, Lineno, SetLineno, Rewind, Seek, Truncate, Size, Close, CloseRead, CloseWrite, Closed, ClosedRead, ClosedWrite, Eof
     Binmode, Encoding, SetEncoding, Bom, Internal, Nil, False, True, Itself, Zero, First, Fcntl
 }
@@ -69,6 +69,7 @@ pub fn StringIoFn.define(mut vm: Vm) {
     vm.def_primitive("stringio_getbyte", .StringIo(.Getbyte))
     vm.def_primitive("stringio_encoding", .StringIo(.Encoding))
     vm.def_primitive("stringio_text", .StringIo(.Text))
+    vm.def_primitive("ends_line", .StringIo(.EndsLine))
     vm.def_primitive("stringio_codepoint", .StringIo(.Codepoint))
     vm.def_primitive("stringio_finalize", .StringIo(.Finalize))
     vm.def_primitive("stringio_copy", .StringIo(.Copy))
@@ -234,7 +235,7 @@ module Library__
       text = Primitive.stringio_text(value)
       if text.empty?
         io.write(STRINGIO_NEWLINE)
-      elsif text.end_with?("\n")
+      elsif Primitive.ends_line(text)
         io.write(text)
       else
         io.write(text, STRINGIO_NEWLINE)
@@ -303,6 +304,7 @@ pub fn StringIoFn.run(f: StringIoFn, mut vm: Vm, args: Args) -> Val needs { Host
     let me = vm.recv(args)
     let first = vm.arg(args, 0)
     if f is .Text { return vm.to_s(me)? }
+    if f is .EndsLine { return if vm.heap.body(me) is .String(s) { Val.bool(vm.heap.strings[s].ends_in_newline()) } else { .False } }
     if f is .Internal { return .Nil }
     if f is .Initialize { return sio_initialize(mut vm, me, args)? }
     if f is .Reopen {

@@ -53,10 +53,23 @@ pub fn Vm.push_text(vm: Vm, mut t: OutText, v: Val) {
 
 /// The encoding of the whole, if it has one.
 pub fn OutText.encoding(t: OutText) -> ruby.text.Encoding {
-    if t.parts.is_empty() { return .Utf8 }
-    let encoding = t.parts[0].0
-    for (other, _) in t.parts { if other != encoding { return .Utf8 } }
-    encoding
+    if t.parts.is_empty() || t.is_mixed() { .Utf8 } else { t.parts[0].0 }
+}
+
+pub fn OutText.is_mixed(t: OutText) -> bool {
+    for (other, _) in t.parts { if other != t.parts[0].0 { return true } }
+    false
+}
+
+/// What was added, each with its encoding.
+pub fn OutText.pieces(t: OutText) -> Vec<RString> {
+    let out: Vec<RString> = []
+    for i in 0..t.parts.len() {
+        let (encoding, from) = t.parts[i]
+        let end = if i + 1 < t.parts.len() { t.parts[i + 1].1 } else { t.bytes.len() }
+        out.push(RString { bytes: t.bytes.view_of()[from..end].to_vec(), encoding })
+    }
+    out
 }
 
 /// The internal encoding that someone asks for.
@@ -96,7 +109,7 @@ pub fn Vm.set_default_encodings(mut vm: Vm, f: u32) {
 }
 
 /// Reads the encodings in a mode or an option: `name`, `external:internal` or `external:-`.
-priv fn Vm.read_file_encodings(mut vm: Vm, mut t: FileText, names: [u8], mut marked: bool) needs { Host } {
+priv fn Vm.read_file_encodings(mut vm: Vm, mut t: FileText, names: [u8], mut marked: bool) needs { Host } fails { Unwind } {
     let end = names.len()
     let split = end
     while split > 0 && names[split - 1] != ':' { split -= 1 }
@@ -107,19 +120,28 @@ priv fn Vm.read_file_encodings(mut vm: Vm, mut t: FileText, names: [u8], mut mar
     }
     if marked && !(first.len() >= 4 && ruby.text.same_ignoring_case(first.view_of()[0..4], b"utf-")) {
         let whole = std.text.from_utf8_lossy(names[names.len() - std.num.min(names.len(), first.len() + if split == 0 { 0 } else { names.len() - split + 1 })..])
-        vm.warn("BOM with non-UTF encoding $whole is nonsense")
+        vm.warn("BOM with non-UTF encoding $whole is nonsense")?
         marked = false
     }
     let external = vm.encoding_named(first) ?? .None
-    if external is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(first)} ignored") }
+    if external is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(first)} ignored")? }
     let internal = Inside.Default
     if split > 0 {
         let second = names[split..].to_vec()
         if std.bytes.eq(second, b"-") { internal = .None } else if vm.encoding_named(second) is .Some(.Some(e)) {
             internal = if !marked && external is .Some(x) && x == e { .None } else { .Given(e) }
-        } else { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(second)} ignored") }
+        } else { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(second)} ignored")? }
     }
     vm.set_file_encodings(mut t, external, internal, marked)
+}
+
+/// The bytes of a string that C functions of CRuby would take whole.
+priv fn Vm.c_string(mut vm: Vm, text: Val) -> Vec<u8> fails { Unwind } {
+    let .String(s) = vm.heap.body(text) else { return [] }
+    let own = vm.heap.strings[s].encoding
+    if !own.is_ascii_compatible() { fail vm.raise(Cls.COMPATIBILITY_ERROR, "ASCII incompatible encoding: ${own.name()}") }
+    if find_bytes(vm.heap.strings[s].bytes, b"\0", 0) is .Some(_) { fail vm.raise(Cls.ARGUMENT_ERROR, "string contains null byte") }
+    vm.heap.strings[s].bytes.clone()
 }
 
 /// The encodings in the options `encoding`, `external_encoding` and `internal_encoding`. Whether there were any.
@@ -132,12 +154,12 @@ priv fn Vm.encodings_option(mut vm: Vm, mut t: FileText, options: Val, mut marke
         let name = vm.to_s(both)?
         if vm.heap.body(both) is .String(s) && vm.encoding_named(vm.heap.strings[s].bytes) is .Some(.Some(e)) { name = vm.to_s(vm.encoding_val(e))? }
         let which = if external is .Undef { "internal" } else { "external" }
-        vm.warn("Ignoring encoding parameter '${std.text.from_utf8_lossy(vm.bytes_of(name))}': ${which}_encoding is used")
+        vm.warn("Ignoring encoding parameter '${std.text.from_utf8_lossy(vm.bytes_of(name))}': ${which}_encoding is used")?
         both = .Nil
     }
     if !(both is .Nil) {
         let text = vm.string_or_undef(both)?
-        if text is .Undef { vm.set_file_encodings(mut t, .Some(vm.to_encoding(both)?), .Default, false) } else { vm.read_file_encodings(mut t, vm.bytes_of(text), mut marked) }
+        if text is .Undef { vm.set_file_encodings(mut t, .Some(vm.to_encoding(both)?), .Default, false) } else { vm.read_file_encodings(mut t, vm.c_string(text)?, mut marked)? }
         return true
     }
     if external is .Undef && internal is .Undef { return false }
@@ -192,7 +214,7 @@ pub fn Vm.file_mode(mut vm: Vm, args: Args, from: u32) -> OpenMode needs { Host 
         if v.truthy() { if text { mode.newlines = true } else { mode.binary = true } }
     }
     let marked = false
-    if mode.names is .Some(names) { vm.read_file_encodings(mut mode.text, names, mut marked) } else {
+    if mode.names is .Some(names) { vm.read_file_encodings(mut mode.text, names, mut marked)? } else {
         vm.set_file_encodings(mut mode.text, if mode.binary { .Some(.Binary) } else { .None }, .Default, false)
     }
     let reads = mode.flags & 3 != WRITE_ONLY
@@ -209,9 +231,11 @@ pub fn Vm.file_mode(mut vm: Vm, args: Args, from: u32) -> OpenMode needs { Host 
 /// An encoding argument. Warns when it names none.
 priv fn Vm.known_encoding(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> needs { Host } fails { Unwind } {
     if vm.encoding_of(v) is .Some(e) { return .Some(e) }
-    let name = vm.bytes_of(vm.to_str(v)?)
+    let text = vm.to_str(v)?
+    vm.check_encoding_name(text)?
+    let name = vm.bytes_of(text)
     let found = vm.encoding_named(name) ?? .None
-    if found is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(name)} ignored") }
+    if found is .None { vm.warn("Unsupported encoding ${std.text.from_utf8_lossy(name)} ignored")? }
     found
 }
 
@@ -227,7 +251,7 @@ pub fn Vm.set_encoding(mut vm: Vm, f: u32, first: Val, second: Val, options: Val
         let text = vm.string_or_undef(first)?
         let named = vm.heap.body(text) is .String(s) && vm.heap.strings[s].encoding.is_ascii_compatible()
         let marked = false
-        if named { vm.read_file_encodings(mut t, vm.bytes_of(text), mut marked) } else { vm.set_file_encodings(mut t, .Some(vm.to_encoding(first)?), .Default, false) }
+        if named { vm.read_file_encodings(mut t, before_nul(vm.bytes_of(text)), mut marked)? } else { vm.set_file_encodings(mut t, .Some(vm.to_encoding(first)?), .Default, false) }
     }
     if !(second is .Nil && first is .Nil) { vm.text_options(mut t, options)? }
     vm.check_file_text(mut t, vm.heap.files[f].reads, vm.heap.files[f].binary)?
@@ -311,7 +335,7 @@ pub fn Vm.fill_chars(mut vm: Vm, f: u32, each: bool) -> bool needs { Host } fail
         }
         // Newlines for writing do not count here.
         let c = vm.file_converter(f, from, to, vm.heap.files[f].text.flags & ~0x7000)?
-        vm.heap.files[f].converters = FileConverters { reader: .Some(c), writer_made: false }
+        vm.heap.files[f].converters.reader = .Some(c)
     }
     if vm.chars_ready(f) == 0 {
         vm.heap.files[f].converters.chars.clear()
@@ -422,10 +446,15 @@ priv fn Vm.read_unit(mut vm: Vm, f: u32, wide: bool) -> Option<Vec<u8>> needs { 
 }
 
 priv fn Vm.unread(mut vm: Vm, f: u32, move bytes: Vec<u8>) {
-    if vm.reads_converted(f) { return vm.put_back_chars(f, bytes) }
-    bytes.push_bytes(vm.heap.files[f].input.view_of()[vm.heap.files[f].at..])
-    vm.heap.files[f].input = bytes
-    vm.heap.files[f].at = 0
+    if vm.reads_converted(f) { vm.put_back_chars(f, bytes) } else { vm.give_back(f, bytes) }
+}
+
+/// Refuses a separator that is not made of whole characters.
+pub fn Vm.check_separator(mut vm: Vm, text: [u8], encoding: ruby.text.Encoding) fails { Unwind } {
+    if text.is_empty() { return }
+    let last = ruby.text.char_head(text, 0, text.len() - 1, encoding)
+    let (_, size) = ruby.text.code_at(text, last, encoding) catch { e => fail vm.ruby_error(e) }
+    if last + size != text.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "broken separator") }
 }
 
 /// A line like `Vm.read_line`, for files with conversion and encodings where that is not enough.
@@ -439,12 +468,14 @@ pub fn Vm.read_text_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: 
     if limit == 0 { return .Some([]) }
     let end: Vec<u8> = separator ?? []
     let paragraph = separator is .Some(_) && end.is_empty()
-    if paragraph { end = b"\n\n" }
-    if wide && !end.is_empty() {
-        if ruby.text.convert_all(end, "UTF-8", encoding.name()) is .Some(converted) { end = converted }
-    }
     let newline: Vec<u8> = []
     let _ = ruby.text.push_code(mut newline, '\n', encoding)
+    if paragraph {
+        end = newline.clone()
+        end.push_bytes(newline)
+    }
+    let last: u32 = 0
+    if wide && ruby.text.char_at(end, if end.is_empty() { 0 } else { ruby.text.char_head(end, 0, end.len() - 1, encoding) }, encoding) is .Some((code, _)) { last = code }
     if paragraph { vm.skip_units(f, newline, wide)? }
     let out: Vec<u8> = []
     let left = limit
@@ -459,19 +490,29 @@ pub fn Vm.read_text_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: 
         }
         let .Some(more) = unit else { return if out.is_empty() { .None } else { .Some(out) } }
         out.push_bytes(more)
+        // CRuby knows a character that goes past the limit by its last byte only.
+        let known = !wide || limit < 0 || more.len().to_i64() <= left || more[more.len() - 1].to_u32() == last
         if limit > 0 { left -= more.len().to_i64() }
-        if !end.is_empty() && std.bytes.ends_with(out, end) && ruby.text.char_head(out, 0, out.len() - end.len(), encoding) == out.len() - end.len() {
+        if known && !end.is_empty() && std.bytes.ends_with(out, end) && ruby.text.char_head(out, 0, out.len() - end.len(), encoding) == out.len() - end.len() {
+            if paragraph {
+                vm.skip_units(f, newline, wide) catch { u => {
+                    if u is .Wait { vm.unread(f, out) }
+                    fail u
+                } }
+            }
             if chomp {
                 out.truncate(out.len() - end.len())
                 if std.bytes.eq(end, newline) && std.bytes.ends_with(out, b"\r") { out.truncate(out.len() - 1) }
             }
-            if paragraph { vm.skip_units(f, newline, wide)? }
             return .Some(out)
         }
         if limit > 0 && left <= 0 {
             // A character is not cut in two.
             let start = ruby.text.char_head(out, 0, out.len() - 1, encoding)
-            if extra == 0 || !(ruby.text.char_length(out, start, encoding) is .Missing(_)) { return .Some(out) }
+            if extra == 0 || !(ruby.text.char_length(out, start, encoding) is .Missing(_)) {
+                vm.heap.files[f].cut = true
+                return .Some(out)
+            }
             left = 1
             extra -= 1
         }

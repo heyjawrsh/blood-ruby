@@ -400,9 +400,11 @@ pub fn FileFn.run(f: FileFn, mut vm: Vm, args: Args) -> Val needs { Host } fails
             .Int(0)
         },
         .TruncateSelf | .ChmodSelf => {
-            let at = vm.open_file(me)?
-            vm.flush_file(at)?
             let value = vm.to_i64(first)?
+            let at = vm.open_file(me)?
+            if f is .TruncateSelf && !vm.heap.files[at].writes { fail vm.raise(Cls.IO_ERROR, "not opened for writing") }
+            vm.flush_file(at)?
+            if f is .TruncateSelf { vm.unread_input(at) }
             Host.file_op(if f is .ChmodSelf { .Chmod } else { .Truncate }, vm.heap.files[at].fd, value) catch {
                 e => fail vm.file_error(e, at),
             }

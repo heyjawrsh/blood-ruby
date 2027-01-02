@@ -170,8 +170,7 @@ priv fn Vm.warn_historical(mut vm: Vm, re: Val, encoding: ruby.text.Encoding) ne
     let at = vm.data_at(re)
     if vm.verbose is .Nil || at == NONE { return }
     if vm.heap.data[at] is .Regexp(r) && r.options.no_encoding && !r.fixed && encoding.is_ascii_compatible() {
-        let (file, line) = vm.place()
-        vm.send_warning(warning_text(vm, file, line, "historical binary regexp match /.../n against ${encoding.name()} string"))?
+        vm.warn("historical binary regexp match /.../n against ${encoding.name()} string")?
     }
 }
 

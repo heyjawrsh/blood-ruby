@@ -126,7 +126,7 @@ pub fn Vm.convert_options(mut vm: Vm, hash: Val, before: u32) -> ConvertOptions 
         if !(v is .Nil) { given = true }
     }
     if given {
-        if newline is .Nil { out.flags = out.flags & ~ruby.text.ECONV_NEWLINE_MASK | set } else if vm.verbose is .True { vm.warn(":newline option precedes other newline options") }
+        if newline is .Nil { out.flags = out.flags & ~ruby.text.ECONV_NEWLINE_MASK | set } else if vm.verbose is .True { vm.warn(":newline option precedes other newline options")? }
     }
     if !(replacement is .Nil) {
         out.replacement = vm.to_str(replacement)?
@@ -351,12 +351,13 @@ priv fn Vm.path_step(mut vm: Vm, from: str, to: str) -> Val {
 }
 
 priv fn Vm.initialize_converter(mut vm: Vm, me: Val, args: Args) needs { Host } fails { Unwind } {
-    let .None = vm.converter_at(me) else { fail vm.raise(Cls.TYPE_ERROR, "already initialized") }
+    vm.check_new_converter(me)?
     let path: Val = if args.count == 1 && vm.keywords(args) is .Nil { vm.array_or_undef(vm.positional(args, 0))? } else { .Undef }
     if path is .Undef {
         let (from, to, options) = vm.converter_arguments(args)?
         let converter = vm.open_converter(from.1, to.1, options)?
         let named = from.1 != ""
+        vm.check_new_converter(me)?
         vm.set_data(me, .Converter(RConverter { converter, from: if named { from.0 } else { .None }, to: if named { to.0 } else { .None } }))
         return
     }
@@ -387,7 +388,13 @@ priv fn Vm.initialize_converter(mut vm: Vm, me: Val, args: Args) needs { Host } 
         made.to = to.0
         made.converter.to = path[path.len() - 1].1.clone()
     }
+    vm.check_new_converter(me)?
     vm.set_data(me, .Converter(made))
+}
+
+/// The arguments can have run `initialize` on the same object, so this is asked before it is filled as well.
+priv fn Vm.check_new_converter(mut vm: Vm, me: Val) fails { Unwind } {
+    if vm.converter_at(me) is .Some(_) { fail vm.raise(Cls.TYPE_ERROR, "already initialized") }
 }
 
 /// Where a converter is in `heap.data`.

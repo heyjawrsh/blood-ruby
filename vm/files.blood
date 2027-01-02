@@ -33,6 +33,8 @@ pub struct RFile {
     /// Not a plain file, so reading can take for ever.
     pub waits: bool = false
     pub line: i64 = 0
+    /// Whether the last piece of text ended at a limit.
+    pub cut: bool = false
     /// The process at the other end, 0 for none.
     pub child: i64 = 0
     /// Leave the descriptor open when the object goes: the standard streams, and `autoclose = false`.
@@ -78,6 +80,14 @@ pub fn Vm.path_error(mut vm: Vm, e: OsError, place: str, path: [u8]) -> Unwind {
 /// The same for an open file.
 pub fn Vm.file_error(mut vm: Vm, e: OsError, f: u32) -> Unwind { vm.os_error(e, vm.heap.files[f].path.clone(), vm.heap.files[f].path_encoding) }
 
+/// The same with the C function of CRuby that failed, which its `rb_sys_fail_path` tells.
+pub fn Vm.file_error_in(mut vm: Vm, e: OsError, function: str, f: u32) -> Unwind {
+    if vm.heap.files[f].path.is_empty() { return vm.os_error(e, []) }
+    let detail = std.bytes.of_str("@ $function - ")
+    detail.push_bytes(vm.heap.files[f].path)
+    vm.os_error(e, detail, vm.heap.files[f].path_encoding)
+}
+
 /// For calls whose failure changes nothing, such as closing a descriptor for good.
 pub fn ignore(result: Result<(), OsError>) {}
 
@@ -106,15 +116,20 @@ pub fn Vm.file_to_read(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwind
 pub fn Vm.file_to_write(mut vm: Vm, io: Val) -> u32 needs { Host } fails { Unwind } {
     let f = vm.open_file(io)?
     if !vm.heap.files[f].writes { fail vm.raise(Cls.IO_ERROR, "not opened for writing") }
-    vm.drop_input(f)
+    vm.unread_input(f)
     f
 }
 
-/// Forgets what was read ahead, and goes back to where the program thinks the file is.
-pub fn Vm.drop_input(mut vm: Vm, f: u32) needs { Host } {
+/// What writing, `tell` and `flush` do to what was read ahead. Converted characters stay when there is nothing
+/// else left.
+pub fn Vm.unread_input(mut vm: Vm, f: u32, all: bool = true) needs { Host } { if vm.input_ready(f) > 0 { vm.drop_input(f, all) } }
+
+/// Forgets what was read ahead, and goes back to where the program thinks the file is. What was put back at
+/// the start of a file has no place there, and only goes with `all`.
+pub fn Vm.drop_input(mut vm: Vm, f: u32, all: bool = true) needs { Host } {
     let ahead = vm.heap.files[f].input.len() - vm.heap.files[f].at
     // A pipe cannot go back, so what came through it stays.
-    if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { OsError { .. } => return } }
+    if ahead > 0 { let _ = Host.seek_file(vm.heap.files[f].fd, -ahead.to_i64(), 1) catch { e => if !all || e.code == 29 { return } else { 0i64 } } }
     vm.heap.files[f].input.clear()
     vm.heap.files[f].at = 0
     vm.heap.files[f].converters.reader = .None
@@ -143,8 +158,8 @@ pub fn Vm.wait_for(mut vm: Vm, fd: i32, write: bool) needs { Host } fails { Unwi
     }
 }
 
-/// Reads another piece into the buffer. False at the end of the file.
-pub fn Vm.fill_file(mut vm: Vm, f: u32) -> bool needs { Host } fails { Unwind } {
+/// Reads another piece into the buffer, `most` bytes at once. False at the end of the file.
+pub fn Vm.fill_file(mut vm: Vm, f: u32, most: u64 = CHUNK) -> bool needs { Host } fails { Unwind } {
     if vm.heap.files[f].at >= vm.heap.files[f].input.len() {
         vm.heap.files[f].input.clear()
         vm.heap.files[f].at = 0
@@ -153,7 +168,7 @@ pub fn Vm.fill_file(mut vm: Vm, f: u32) -> bool needs { Host } fails { Unwind } 
         if vm.heap.files[f].waits { vm.wait_for(vm.heap.files[f].fd, false)? }
         // Another thread or a handler can have closed it.
         if vm.heap.files[f].fd < 0 { fail vm.raise(Cls.IO_ERROR, "stream closed in another thread") }
-        let more = Host.read_file(vm.heap.files[f].fd, CHUNK) catch {
+        let more = Host.read_file(vm.heap.files[f].fd, most) catch {
             OsError { code } => {
                 // EINTR, EAGAIN
                 if code == 4 || code == 35 { continue }
@@ -179,6 +194,22 @@ pub fn Vm.take_input(mut vm: Vm, f: u32, n: u64) -> Vec<u8> {
 
 /// Bytes in the buffer.
 pub fn Vm.input_ready(vm: Vm, f: u32) -> u64 { vm.heap.files[f].input.len() - vm.heap.files[f].at }
+
+/// Whether the buffers have something that no other thread is about to read. A thread that waits for the rest of
+/// a line has left the start of it in the buffer.
+pub fn Vm.has_free_input(vm: Vm, f: u32) -> bool {
+    if vm.input_ready(f) == 0 && vm.chars_ready(f) == 0 { return false }
+    let fd = vm.heap.files[f].fd
+    for v in vm.threads {
+        let t = vm.thread_at(v)
+        if v.same(vm.thread) || !(vm.heap.threads[t].state is .Waiting) { continue }
+        let w = vm.heap.threads[t].wait
+        if w.fd != fd || w.write { continue }
+        let again = vm.heap.fibers[vm.fiber_at(vm.heap.threads[t].fiber)].again
+        if !(again is .Some(a) && a.native is .Io(.Wait | .Select)) { return false }
+    }
+    true
+}
 
 /// Everything up to the end of the file, or `limit` bytes.
 pub fn Vm.read_bytes(mut vm: Vm, f: u32, limit: Option<u64>) -> Vec<u8> needs { Host } fails { Unwind } {
@@ -210,12 +241,16 @@ pub fn Vm.read_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: i64) 
         let ready = vm.input_ready(f)
         if !end.is_empty() && ready > 0 {
             let start = from + seen
-            let found = if end.len() == 1 { byte_from(vm.heap.files[f].input, end[0], start) } else { find_bytes(vm.heap.files[f].input, end, start) }
+            let found = vm.find_separator(f, end, start)
             if found is .Some(at) {
                 let size = at + end.len() - from
                 if limit < 0 || size.to_i64() <= limit {
                     let line = vm.take_input(f, size)
-                    if paragraph { vm.skip_newlines(f)? }
+                    // The native starts over when it has waited, and then the line has to be there.
+                    if paragraph { vm.skip_newlines(f) catch { u => {
+                        if u is .Wait { vm.give_back(f, line) }
+                        fail u
+                    } } }
                     return .Some(line)
                 }
             }
@@ -234,12 +269,33 @@ pub fn Vm.read_line(mut vm: Vm, f: u32, separator: Option<Vec<u8>>, limit: i64) 
                 size += 1
                 extra += 1
             }
+            vm.heap.files[f].cut = true
             return .Some(vm.take_input(f, size))
         }
         if !vm.fill_file(f)? {
             let rest = vm.take_input(f, vm.input_ready(f))
             return if rest.is_empty() { .None } else { .Some(rest) }
         }
+    }
+}
+
+/// Puts bytes back in front of the buffer.
+pub fn Vm.give_back(mut vm: Vm, f: u32, move bytes: Vec<u8>) {
+    bytes.push_bytes(vm.heap.files[f].input.view_of()[vm.heap.files[f].at..])
+    vm.heap.files[f].input = bytes
+    vm.heap.files[f].at = 0
+}
+
+/// Where `end` is in the buffer from `start` on. It does not begin inside a character.
+priv fn Vm.find_separator(vm: Vm, f: u32, end: [u8], start: u64) -> Option<u64> {
+    let input = vm.heap.files[f].input
+    if end.len() == 1 && end[0] < '0' { return byte_from(input, end[0], start) }
+    let encoding = vm.read_encoding(f)
+    let from = start
+    loop {
+        let .Some(at) = find_bytes(input, end, from) else { return .None }
+        if encoding.max_length() == 1 || ruby.text.char_head(input, vm.heap.files[f].at, at, encoding) == at { return .Some(at) }
+        from = at + 1
     }
 }
 
@@ -448,11 +504,17 @@ pub struct OpenMode {
     pub marked: bool = false
 }
 
+/// The text as the C functions of CRuby see it: up to the first NUL.
+pub fn before_nul(move text: Vec<u8>) -> Vec<u8> {
+    if find_bytes(text, b"\0", 0) is .Some(n) { text.truncate(n) }
+    text
+}
+
 /// Reads a mode, a string or a number.
 pub fn Vm.open_mode(mut vm: Vm, v: Val) -> OpenMode needs { Host } fails { Unwind } {
     if v is .Nil | .Undef { return OpenMode {} }
     if v is .Int(_) { return OpenMode { flags: vm.to_i32(v)?.to_i32() } }
-    let whole = vm.bytes_of(vm.to_str(v)?)
+    let whole = before_nul(vm.bytes_of(vm.to_str(v)?))
     let end = find_bytes(whole, b":", 0) ?? whole.len()
     let mode = OpenMode {}
     let bad = whole.is_empty()

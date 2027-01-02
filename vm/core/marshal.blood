@@ -2,7 +2,7 @@
 namespace ruby.vm
 
 @derive(Copy)
-pub enum MarshalFn { Info, Ivars, SetIvar, Reclass, Range, FloatText, Pair, Regexp }
+pub enum MarshalFn { Info, Ivars, SetIvar, Reclass, Range, FloatText, Pair, Regexp, Unknown }
 
 pub fn MarshalFn.define(mut vm: Vm) {
     vm.set_const(Cls.MARSHAL, vm.symbols.intern("MAJOR_VERSION"), .Int(4))
@@ -15,12 +15,18 @@ pub fn MarshalFn.define(mut vm: Vm) {
     vm.def_primitive("marshal_float", .Marshal(.FloatText))
     vm.def_primitive("marshal_pair", .Marshal(.Pair))
     vm.def_primitive("marshal_regexp", .Marshal(.Regexp))
+    vm.def_primitive("marshal_unknown", .Marshal(.Unknown))
 }
 
 pub fn MarshalFn.run(f: MarshalFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { Unwind } {
     let me = vm.recv(args)
     let check = !vm.arg(args, 0).truthy()
     match f {
+        .Unknown => {
+            let u = vm.raise(Cls.ARGUMENT_ERROR, "")
+            vm.set_message(u, "undefined class/module ", vm.text_of(me), "")
+            fail u
+        },
         .Info => {
             let tag = "o"
             let payload = Val.Nil
@@ -64,7 +70,12 @@ pub fn MarshalFn.run(f: MarshalFn, mut vm: Vm, args: Args) -> Val needs { Host }
                     if ancestor != vm.heap.slots[id].class { extensions.push(.Obj(ancestor)) }
                 }
             }
-            if check && vm.is_a(me, Cls.IO) { fail vm.raise(Cls.TYPE_ERROR, "can't dump IO") }
+            if check && vm.is_a(me, Cls.IO) {
+                let c = vm.class_of(me)
+                let u = vm.raise(Cls.TYPE_ERROR, "")
+                vm.set_message(u, "can't dump ", RString { bytes: vm.class_name(c), encoding: vm.class_encoding(c) }, "")
+                fail u
+            }
             if check && vm.is_a(me, Cls.ENUMERATOR) { fail vm.raise(Cls.TYPE_ERROR, "no _dump_data is defined for class ${vm.class_text(vm.class_of(me))}") }
             if check && vm.is_a(me, Cls.MATCH_DATA) { fail vm.raise(Cls.TYPE_ERROR, "can't dump MatchData") }
             if vm.is_a(me, Cls.REGEXP) { tag = "/" }
@@ -278,19 +289,6 @@ module Marshal
       end
     end
 
-    def __extensions(out, extensions, symbols)
-      extensions.each do |extension|
-        out << 'e'
-        name = __name(extension).to_sym
-        if symbols.key?(name)
-          out << ';' << __long(symbols[name])
-        else
-          symbols[name] = symbols.size
-          out << ':' << __bytes(name.to_s)
-        end
-      end
-    end
-
     # The instance variable that says what encoding text is in. Names come up once in a dump, and then again
     # as links.
     def __encoding(encoding, names)
@@ -318,6 +316,10 @@ module Marshal
         end
         if mode == :raw
           out << value
+          next
+        end
+        if mode == :body
+          __body(out, work, task)
           next
         end
         if mode == :ivars
@@ -413,7 +415,11 @@ module Marshal
         elsif tag == 'f'
           out << 'f' << __bytes(__float_text(value))
         elsif tag == 'c' || tag == 'm'
-          out << tag << __bytes(__name(value))
+          name = __name(value)
+          ivars = name.ascii_only? ? [] : __encoding(name.encoding, names)
+          out << 'I' unless ivars.empty?
+          work << [:ivars, ivars, depth] unless ivars.empty?
+          out << tag << __bytes(name)
         else
           if tag == '/'
             ivars = __encoding(value.source.encoding, names) + ivars
@@ -425,62 +431,67 @@ module Marshal
             out << 'I'
             work << [:ivars, ivars, depth]
           end
-          __extensions(out, extensions, symbols)
+          # The names of modules and of an own class come before the value itself.
+          before = extensions.flat_map { |extension| ['e', __name(extension).to_sym] }
           base = tag == '"' ? String : (tag == '[' ? Array : (tag == '{' ? Hash : (tag == '/' ? Regexp : nil)))
-          if base && (klass != base || (Hash === value && value.compare_by_identity?))
-            out << 'C'
-            name = __name(klass).to_sym
-            if symbols.key?(name)
-              out << ';' << __long(symbols[name])
-            else
-              symbols[name] = symbols.size
-              out << ':' << __bytes(name.to_s)
-            end
-          end
-          if tag == '/'
-            out << '/' << __bytes(value.source) << (value.options & 255).chr
-          elsif tag == '"'
-            out << '"' << __bytes(value)
-          elsif tag == '['
-            out << '[' << __long(value.size)
-            i = value.size - 1
-            while i >= 0
-              work << [:value, value[i], next_depth]
-              i -= 1
-            end
-          elsif tag == '{'
-            raise TypeError, "can't dump hash with default proc" if value.default_proc
-            has_default = !value.default.nil?
-            out << (has_default ? '}' : '{') << __long(value.size)
-            work << [:value, value.default, next_depth] if has_default
-            pairs = value.to_a
-            i = pairs.size - 1
-            while i >= 0
-              work << [:value, pairs[i][1], next_depth]
-              work << [:value, pairs[i][0], next_depth]
-              i -= 1
-            end
-          elsif tag == 'U'
-            out << 'U'
-            work << [:value, payload, next_depth]
-            work << [:value, __name(klass).to_sym, depth]
-          elsif Struct === value || Data === value
-            out << 'S'
-            fields = []
-            value.to_h.each { |name, item| fields << name << item }
-            work << [:ivars, fields, next_depth]
-            work << [:value, __name(klass).to_sym, depth]
+          before << 'C' << __name(klass).to_sym if base && (klass != base || (Hash === value && value.compare_by_identity?))
+          body = [:body, value, depth, tag, klass, payload, ivars]
+          if before.empty?
+            __body(out, work, body)
           else
-            out << 'o'
-            if tag == 'r'
-              ivars = [:excl, payload[0], :begin, payload[1], :end, payload[2]] + ivars
-            end
-            work << [:ivars, ivars, next_depth]
-            work << [:value, __name(klass).to_sym, depth]
+            work << body
+            before.reverse_each { |part| work << [Symbol === part ? :value : :raw, part, depth] }
           end
         end
       end
       out
+    end
+
+    # Writes a value that holds others, without its instance variables unless they are part of it.
+    def __body(out, work, body)
+      _, value, depth, tag, klass, payload, ivars = body
+      next_depth = depth < 0 ? -1 : depth - 1
+      if tag == '/'
+        out << '/' << __bytes(value.source) << (value.options & 255).chr
+      elsif tag == '"'
+        out << '"' << __bytes(value)
+      elsif tag == '['
+        out << '[' << __long(value.size)
+        i = value.size - 1
+        while i >= 0
+          work << [:value, value[i], next_depth]
+          i -= 1
+        end
+      elsif tag == '{'
+        raise TypeError, "can't dump hash with default proc" if value.default_proc
+        has_default = !value.default.nil?
+        out << (has_default ? '}' : '{') << __long(value.size)
+        work << [:value, value.default, next_depth] if has_default
+        pairs = value.to_a
+        i = pairs.size - 1
+        while i >= 0
+          work << [:value, pairs[i][1], next_depth]
+          work << [:value, pairs[i][0], next_depth]
+          i -= 1
+        end
+      elsif tag == 'U'
+        out << 'U'
+        work << [:value, payload, next_depth]
+        work << [:value, __name(klass).to_sym, depth]
+      elsif Struct === value || Data === value
+        out << 'S'
+        fields = []
+        value.to_h.each { |name, item| fields << name << item }
+        work << [:ivars, fields, next_depth]
+        work << [:value, __name(klass).to_sym, depth]
+      else
+        out << 'o'
+        if tag == 'r'
+          ivars = [:excl, payload[0], :begin, payload[1], :end, payload[2]] + ivars
+        end
+        work << [:ivars, ivars, next_depth]
+        work << [:value, __name(klass).to_sym, depth]
+      end
     end
 
     def __byte(s)
@@ -533,12 +544,18 @@ module Marshal
       current = Object
       path.split('::').each do |part|
         unless current.const_defined?(part, false)
-          raise ArgumentError, "undefined class/module #{path}"
+          Primitive.marshal_unknown(path)
         end
         current = current.const_get(part, false)
       end
       raise ArgumentError, "#{path} does not refer to class/module" unless Module === current
       current
+    end
+
+    def __module(path, kind)
+      value = __resolve(path)
+      raise ArgumentError, "#{path} does not refer to #{kind.name.downcase}" unless value.instance_of?(kind)
+      value
     end
 
     def __complete(s, value, raw, index = nil)
@@ -570,6 +587,8 @@ module Marshal
           s[3][index] = value unless index.nil?
         elsif klass == Encoding
           value = Encoding.find(data)
+        elsif klass == Class || klass == Module
+          value = __module(data, klass)
         else
           value = klass.send(:_load, data)
         end
@@ -658,6 +677,7 @@ module Marshal
             end
           else
             pending = s[7][value]
+            raise TypeError, "can't override instance variable of #{pending.name.downcase} '#{value}'" if pending == Class || pending == Module
             pending[3] = true if Array === pending
             Primitive.marshal_set_ivar(value, name, item)
           end
@@ -704,8 +724,8 @@ module Marshal
           else
             is_range = klass == Range || klass < Range
             value = is_range ? nil : klass.allocate
-            index = s[3].size
-            s[3] << value
+            index = task[3]
+            s[3][index] = value
             s[8][value] = true unless value.nil?
             n = __read_long(s)
             raise ArgumentError, 'negative instance variable count' if n < 0
@@ -826,7 +846,9 @@ module Marshal
             work << [:read, true]
             next
           when 111, 83, 85, 117
-            work << [:class, tag, raw]
+            # Its place comes before the encoding of the name of its class, which is a string with a place too.
+            s[3] << nil if tag == 111 || tag == 83
+            work << [:class, tag, raw, s[3].size - 1]
             work << [:read, true]
             next
           when 47
@@ -871,8 +893,14 @@ module Marshal
             work << [:sequence, tag, value, n, index, raw]
             next
           when 99, 109, 77
-            value = __resolve(__read_bytes(s))
-            s[3] << value
+            value = __read_bytes(s)
+            if raw
+              # Its encoding comes after it.
+              s[7][value] = tag == 99 ? Class : Module
+            else
+              value = tag == 77 ? __resolve(value) : __module(value, tag == 99 ? Class : Module)
+              s[3] << value
+            end
           else
             raise ArgumentError, "dump format error(0x#{tag.to_s(16)})"
           end

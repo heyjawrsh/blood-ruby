@@ -521,7 +521,9 @@ priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, par
         forced = regexp_encoding(flags)
         if forced is .None && g.encoding is .UsAscii { forced = .Some(.Binary) }
     }
-    if list.len() == 0 || !(t.tree.node(list[0]) is .StringNode(_)) {
+    // A regexp of several parts starts as its first one, but a literal is part of the text around it.
+    let starts = if regexp is .Some(_) { (list.len() < 2) != t.is_literal_part(list) } else { true }
+    if starts && (list.len() == 0 || !(t.tree.node(list[0]) is .StringNode(_))) {
         // The encoding of the source counts, even when all parts have another one.
         let empty = vm.heap.new_string(Cls.STRING, RString { bytes: [], encoding: forced ?? g.encoding })
         vm.heap.freeze(empty)
@@ -537,6 +539,16 @@ priv fn Gen.interpolated(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, par
     }
     g.emit(if regexp is .Some(flags) { .ConcatRegexp { count: n, flags: regexp_bits(flags) } } else { .Concat(n) })
     g.unit.depth = g.unit.depth - n + 1
+}
+
+/// Whether the first part is `#{}` around a string literal.
+priv fn ruby.syntax.ParseResult.is_literal_part(t: ruby.syntax.ParseResult, list: [ruby.syntax.NodeId]) -> bool {
+    if list.len() == 0 { return false }
+    let .EmbeddedStatementsNode(n) = t.tree.node(list[0]) else { return false }
+    let .Some(inside) = n.statements else { return false }
+    let .StatementsNode(s) = t.tree.node(inside) else { return false }
+    let body = t.tree.nodes(s.body)
+    body.len() == 1 && t.tree.node(body[0]) is .StringNode(_)
 }
 
 /// The encoding that the letters and escapes of a regexp literal give its text.
@@ -559,12 +571,12 @@ priv fn Gen.regexp(mut g: Gen, mut vm: Vm, t: ruby.syntax.ParseResult, id: ruby.
             if !g.internal { vm.note_regexp(re, g.file, g.line) }
             g.literal(mut vm, re)
         },
-        .Err(_) => {
-            // The parser lets a few patterns through that the engine refuses: raises when it runs.
-            let s = vm.heap.new_string(Cls.STRING, RString { bytes: t.tree.text(source).to_vec(), encoding })
-            g.literal(mut vm, s)
+        .Err(u) => {
+            // The parser lets a few patterns through that the engine refuses.
             g.at_node(t, id)
-            g.emit(.NewRegexp(bits))
+            if u is .Raise(e) && vm.refused_regexp is .None { vm.refused_regexp = .Some((g.file, g.line, e)) }
+            // The code never runs, but keeps the error.
+            g.literal(mut vm, if u is .Raise(e) { e } else { .Nil })
         },
     }
 }

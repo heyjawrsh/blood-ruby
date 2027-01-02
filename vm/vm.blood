@@ -137,6 +137,8 @@ pub struct Vm {
     pub prefix: Vec<u8>
     /// Warnings that came up while compiling, to print before the code runs.
     pub compiler_notes: Vec<str>
+    /// The file, line and error of the first regexp literal that the engine refuses and the parser does not.
+    pub refused_regexp: Option<(u32, u32, Val)>
 }
 
 /// One thread of control: a value stack and the calls running on it. A fiber has its own.
@@ -198,7 +200,7 @@ pub fn Vm.new(options: Options) -> Vm needs { Host } {
         shown: ruby.text.Encoding.for_inspect(external, options.internal), countdown: PATIENCE,
         traps: Map.new(), signals: -1, arrived: [], handling: false, child_status: .Nil, last_line_number: 0,
         fiber: .Nil, thread: .Nil, main_thread: .Nil, threads: [], turn_end: 0, skew: 0, beginners: Map.new(), again: .None, done: .Undef, outcome: .None,
-        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], program_path: options.program_path.clone(), prefix: installed_in(options.program_path), frozen_strings: options.frozen_strings,
+        library: .Nil, traces: Map.new(), loading: [], real_files: Map.new(), forked: false, collect_now: false, finalizer_values: [], libraries: options.libraries.clone(), compiler_notes: [], refused_regexp: .None, program_path: options.program_path.clone(), prefix: installed_in(options.program_path), frozen_strings: options.frozen_strings,
     }
     vm.boot(options)
     vm
@@ -251,8 +253,19 @@ pub fn Vm.run_source(mut vm: Vm, source: ruby.syntax.ParseResult, path: [u8]) ->
     vm.run()?
 }
 
-/// Prints what the compiler found odd.
+/// Prints what the compiler found odd. Raises `SyntaxError` for a regexp literal that is wrong.
 pub fn Vm.compiler_warnings(mut vm: Vm) needs { Host } fails { Unwind } {
+    if std.mem.take(mut vm.refused_regexp) is .Some((file, line, e)) {
+        vm.compiler_notes.clear()
+        let text = vm.text_of(vm.to_s(e)?)
+        let message = vm.files[file].clone()
+        message.push_str(":$line: ")
+        message.push_bytes(text.bytes)
+        let u = vm.raise_bytes(Cls.SYNTAX_ERROR, message)
+        vm.message_in(u, if ruby.text.is_ascii(text.bytes) { .Binary } else { text.encoding })
+        if u is .Raise(made) && vm.heap.body(made) is .Exception(x) { vm.heap.exceptions[x].detail = vm.new_file_name(file) }
+        fail u
+    }
     for text in std.mem.take(mut vm.compiler_notes) { if !(vm.verbose is .Nil) { vm.send_warning(text)? } }
 }
 

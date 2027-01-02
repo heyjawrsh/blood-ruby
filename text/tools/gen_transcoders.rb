@@ -239,7 +239,7 @@ names.drop(1).product(names.drop(1)) do |from, to|
 end
 
 spelled = names.size
-names.concat(found.map(&:to).uniq - names)
+names.concat((found.map(&:to) + found.map(&:from)).uniq - names)
 
 # --- Write -----------------------------------------------------------------------------------------
 camel = ->(name) { name ? name.delete_prefix("fun_").split("_").map(&:capitalize).join : "None" }
@@ -282,7 +282,7 @@ out = <<~BLOOD
   priv const TRANSCODERS: [Transcoder; #{grouped.size}] = [
   #{grouped.map do |t, i|
     functions = { choose: t.choose, convert: t.convert, finish: t.finish, shift: t.shift }.filter_map { |field, name| ", #{field}: .#{camel[name]}" if name }.join
-    spelling = names.index(t.to) >= spelled ? ", to_spelled: #{names.index(t.to)}" : ""
+    spelling = { to: t.to, from: t.from }.filter_map { |field, name| ", #{field}_spelled: #{names.index(name)}" if names.index(name) >= spelled }.join
     root = NODES[starts[i]]
     plain = root[0] == 0 && root[1].first(128) == [:nomap] * 128 ? ", plain: true" : ""
     kind = { "converter" => "Same", "decoder" => "Decoder", "encoder" => "Encoder" }.fetch(t.kind)

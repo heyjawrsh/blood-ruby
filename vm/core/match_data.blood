@@ -53,7 +53,7 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
     match f {
         .Aref => {
             if (args.count == 1 || vm.arg(args, 1) is .Nil) && !(vm.heap.body(first) is .Range(_)) {
-                let i = match_index(mut vm, me, first)?
+                let i = match_index(mut vm, me, first, true)?
                 return if i is .Some(n) { vm.match_text(me, n) } else { .Nil }
             }
             let span = if vm.arg(args, 1) is .Nil && vm.heap.body(first) is .Range(r) {
@@ -141,7 +141,7 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
                 let re = vm.match_regexp(me)
                 let encoding = match_encoding(mut vm, re)
                 for name in names {
-                    let key: Val = if symbolize { .Sym(vm.symbols.intern(name)) } else {
+                    let key: Val = if symbolize { .Sym(vm.symbols.intern_in(name, encoding)) } else {
                         vm.heap.new_string(Cls.STRING, RString { bytes: name.clone(), encoding })
                     }
                     vm.heap.freeze(key)
@@ -168,7 +168,7 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
                         vm.heap.arrays[a].push(value)
                     }
                 } else {
-                    let i = match_index(mut vm, me, arg)?
+                    let i = match_index(mut vm, me, arg, true)?
                     let value: Val = if i is .Some(n) { vm.match_text(me, n) } else { .Nil }
                     if vm.heap.body(out) is .Array(a) { vm.heap.arrays[a].push(value) }
                 }
@@ -246,8 +246,9 @@ pub fn MatchDataFn.run(f: MatchDataFn, mut vm: Vm, args: Args) -> Val needs { Ho
 }
 
 /// The group that `v` means: a number, which can count from the end, or a name. `.None` when the number
-/// is outside. Raises `IndexError` for a name that the pattern does not have.
-pub fn match_index(mut vm: Vm, m: Val, v: Val) -> Option<u64> needs { Host } fails { Unwind } {
+/// is outside. Raises `IndexError` for a name that the pattern does not have. With `checked` its encoding has
+/// to go with that of the pattern.
+pub fn match_index(mut vm: Vm, m: Val, v: Val, checked: bool = false) -> Option<u64> needs { Host } fails { Unwind } {
     let name: Vec<u8> = []
     if v is .Sym(s) { name = vm.symbols.name(s).to_vec() } else if vm.heap.body(v) is .String(s) { name = vm.heap.strings[s].bytes.clone() } else {
         let i = vm.to_i32(v)?
@@ -258,12 +259,18 @@ pub fn match_index(mut vm: Vm, m: Val, v: Val) -> Option<u64> needs { Host } fai
         }
         return if i < 0 || i >= count { .None } else { .Some(i.to_u64()) }
     }
-    if vm.named_group(m, name) is .Some(i) { return .Some(i) }
-    let message = std.bytes.of_str("undefined group name reference: ")
-    message.push_bytes(name)
-    let u = vm.raise_bytes(Cls.INDEX_ERROR, message)
-    if !ruby.text.is_ascii(name) { vm.message_in(u, if v is .Sym(s) { vm.symbols.encoding(s) } else { vm.text_of(v).encoding }) }
+    let encoding = if v is .Sym(s) { vm.symbols.encoding(s) } else { vm.text_of(v).encoding }
+    if !checked || vm.goes_with_pattern(m, name, encoding) { if vm.named_group(m, name) is .Some(i) { return .Some(i) } }
+    let u = vm.raise(Cls.INDEX_ERROR, "")
+    vm.set_message(u, "undefined group name reference: ", RString { bytes: name, encoding }, "")
     fail u
+}
+
+priv fn Vm.goes_with_pattern(mut vm: Vm, m: Val, name: [u8], encoding: ruby.text.Encoding) -> bool {
+    let re = vm.data_at(vm.match_regexp(m))
+    if re == NONE { return true }
+    let .Regexp(r) = vm.heap.data[re] else { return true }
+    ruby.text.compatible_encoding(r.source, r.encoding, name, encoding) is .Some(_)
 }
 
 /// The texts of the groups `from..to` as an array.

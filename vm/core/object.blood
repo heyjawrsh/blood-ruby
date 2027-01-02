@@ -146,7 +146,7 @@ pub fn ObjectFn.run(f: ObjectFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         .Inspect => object_inspect(mut vm, me)?,
         .ToS => {
             if me.same(vm.main) { return vm.new_shown(b"main") }
-            vm.new_shown(vm.any_to_s(me))
+            vm.default_to_s(me)
         },
         .IsA | .InstanceOf => {
             let .Class(_) = vm.heap.body(first) else { fail vm.raise(Cls.TYPE_ERROR, "class or module required") }

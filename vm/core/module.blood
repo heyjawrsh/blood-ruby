@@ -1015,7 +1015,7 @@ pub fn Vm.allocate(mut vm: Vm, class: u32) -> Val fails { Unwind } {
     if vm.heap.classes[at].kind is .Singleton { fail vm.raise(Cls.TYPE_ERROR, "can't create instance of singleton class") }
     match vm.heap.classes[at].alloc {
         .Object => vm.heap.new_object(class),
-        .String => vm.heap.new_string(class, RString.new([])),
+        .String => vm.heap.new_string(class, RString { bytes: [], encoding: .Binary }),
         .Array => vm.heap.new_array(class, RArray.new()),
         .Hash => vm.heap.new_hash(class, RHash.new()),
         .Exception => vm.heap.new_exception(class, RException.new(.Undef)),

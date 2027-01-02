@@ -157,7 +157,13 @@ pub fn KernelOutputFn.run(f: KernelOutputFn, mut vm: Vm, args: Args) -> Val need
         .Warn => {
             let out = OutText {}
             for v in vm.list_items(vm.recv(args)) { put_line(mut vm, v, mut out)? }
-            vm.heap.new_string(Cls.STRING, RString { encoding: out.encoding(), bytes: out.bytes })
+            let whole = RString { encoding: out.encoding(), bytes: [] }
+            if out.is_mixed() {
+                let parts = out.pieces()
+                whole = parts[0].clone()
+                for i in 1..parts.len() { vm.append(mut whole, vm.heap.new_string(Cls.STRING, parts[i].clone()))? }
+            } else { whole.bytes = out.bytes }
+            vm.heap.new_string(Cls.STRING, whole)
         },
     }
 }
@@ -186,7 +192,8 @@ pub fn put_line(mut vm: Vm, v: Val, mut out: OutText) needs { Host } fails { Unw
     out.cut()
     vm.push_text(mut out, s)
     let .String(at) = vm.heap.body(s) else { return }
-    if !std.bytes.ends_with(vm.heap.strings[at].bytes, b"\n") { out.push(b"\n", vm.heap.strings[at].encoding) }
+    let encoding = vm.heap.strings[at].encoding
+    if !vm.heap.strings[at].ends_in_newline() { out.push(b"\n", if encoding.is_ascii_compatible() { encoding } else { .UsAscii }) }
 }
 
 /// Whether `$stderr` is the standard error output, as it came with the program.

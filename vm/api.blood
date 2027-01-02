@@ -488,10 +488,14 @@ pub fn Vm.bytes_of(vm: Vm, v: Val) -> Vec<u8> { if vm.heap.body(v) is .String(s)
 /// `#<Class>`.
 pub fn Vm.to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     if vm.heap.body(v) is .String(_) { return v }
-    if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) { return vm.new_ascii(text) }
+    if vm.is_native(vm.dispatch_class(v), Id.TO_S) && vm.quick_to_s(v) is .Some(text) {
+        if v is .Sym(id) && vm.symbols.encoding(id) != .Utf8 { return vm.heap.new_string(Cls.STRING, RString { bytes: text, encoding: vm.symbols.encoding(id) }) }
+        if v is .Obj(c) && vm.heap.body(v) is .Class(_) { return vm.heap.new_string(Cls.STRING, RString { bytes: text, encoding: vm.class_encoding(c) }) }
+        return vm.new_ascii(text)
+    }
     let s = vm.call(v, Id.TO_S, [])?
     if vm.heap.body(s) is .String(_) { return s }
-    vm.new_shown(vm.any_to_s(v))
+    vm.default_to_s(v)
 }
 
 /// The bytes that `inspect` gives.
@@ -530,6 +534,13 @@ pub fn Vm.any_to_s(mut vm: Vm, v: Val) -> Vec<u8> {
     if v is .Obj(id) { vm.push_address(mut out, id) }
     out.push('>')
     out
+}
+
+/// The same as a string, with the encoding of the name.
+pub fn Vm.default_to_s(mut vm: Vm, v: Val) -> Val {
+    let bytes = vm.any_to_s(v)
+    if ruby.text.is_ascii(bytes) { return vm.new_shown(bytes) }
+    vm.heap.new_string(Cls.STRING, RString { bytes, encoding: vm.class_encoding(vm.class_of(v)) })
 }
 
 /// A made-up address that is the same every time for one object.
@@ -646,12 +657,19 @@ pub fn Vm.named_message(mut vm: Vm, message: str, known: str, name: RString) -> 
     vm.new_string(out, encoding)
 }
 
-/// A `NameError` or `NoMethodError` about `name`.
-pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
+/// An error with the text of a symbol in its message.
+pub fn Vm.symbol_error(mut vm: Vm, class: u32, message: str, name: u32) -> Unwind {
     let u = vm.raise(class, message)
     if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
-        let text = vm.named_message(message, vm.symbols.text(name), RString { bytes: vm.symbols.name(name).to_vec(), encoding: vm.symbols.encoding(name) })
-        vm.heap.exceptions[x].message = text
+        vm.heap.exceptions[x].message = vm.named_message(message, vm.symbols.text(name), RString { bytes: vm.symbols.name(name).to_vec(), encoding: vm.symbols.encoding(name) })
+    }
+    u
+}
+
+/// A `NameError` or `NoMethodError` about `name`.
+pub fn Vm.name_error(mut vm: Vm, class: u32, message: str, name: u32, receiver: Val) -> Unwind {
+    let u = vm.symbol_error(class, message, name)
+    if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
         vm.heap.exceptions[x].detail = .Sym(name)
         vm.heap.exceptions[x].receiver = receiver
     }
@@ -693,10 +711,10 @@ pub fn Vm.receiver_text(mut vm: Vm, me: Val) -> str {
 }
 
 /// Prints a warning, unless warnings are off.
-pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } {
+pub fn Vm.warn(mut vm: Vm, message: str) needs { Host } fails { Unwind } {
     if vm.verbose is .Nil { return }
     let (file, line) = vm.place()
-    vm.write_err(warning_text(vm, file, line, message))
+    vm.send_warning(warning_text(vm, file, line, message))?
 }
 
 /// The text of a warning about a place in the program.

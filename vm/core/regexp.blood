@@ -105,7 +105,7 @@ pub fn RegexpFn.run(f: RegexpFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 source = r.source.clone()
                 options = r.options
                 encoding = r.encoding
-                if args.count > 1 { vm.warn("flags ignored") }
+                if args.count > 1 { vm.warn("flags ignored")? }
             } else {
                 if args.count > 1 { options = regexp_options(mut vm, vm.arg(args, 1))? }
                 if vm.heap.body(vm.to_str(other)?) is .String(s) {

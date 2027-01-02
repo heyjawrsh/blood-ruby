@@ -143,7 +143,7 @@ pub fn Vm.note_refined(mut vm: Vm, class: u32, name: u32) {
 /// `to_s` for `"#{v}"` in the running code.
 pub fn Vm.refined_to_s(mut vm: Vm, v: Val) -> Val needs { Host } fails { Unwind } {
     let s = vm.call_here(v, Id.TO_S, [])?
-    if vm.heap.body(s) is .String(_) { s } else { vm.new_shown(vm.any_to_s(v)) }
+    if vm.heap.body(s) is .String(_) { s } else { vm.default_to_s(v) }
 }
 
 // Making refinements.

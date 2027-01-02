@@ -11,6 +11,8 @@ priv struct Transcoder {
     to: u16
     /// The name to show for `to`, when that is spelled in another way. 0 for the usual one.
     to_spelled: u16 = 0
+    /// The same for `from`.
+    from_spelled: u16 = 0
     root: u16
     /// How many bytes an invalid character has at least.
     unit: u8
@@ -470,7 +472,10 @@ pub fn ends_in_encoder(from: str, to: str) -> bool {
     if find_steps(from, to) is .Some(steps) && !steps.is_empty() { TRANSCODERS[steps[steps.len() - 1].to_u64()].kind == .Encoder } else { false }
 }
 
-priv fn from_name(which: u16) -> str { TRANSCODER_NAMES[TRANSCODERS[which.to_u64()].from.to_u64()] }
+priv fn from_name(which: u16) -> str {
+    let t = TRANSCODERS[which.to_u64()]
+    TRANSCODER_NAMES[if t.from_spelled == 0 { t.from.to_u64() } else { t.from_spelled.to_u64() }]
+}
 
 priv fn to_name(which: u16) -> str {
     let t = TRANSCODERS[which.to_u64()]

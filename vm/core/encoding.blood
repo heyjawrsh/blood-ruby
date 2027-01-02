@@ -207,12 +207,19 @@ priv fn Vm.encoding_by_name(mut vm: Vm, v: Val) -> Option<ruby.text.Encoding> ne
     }
 }
 
+/// Refuses strings that cannot be the name of an encoding.
+pub fn Vm.check_encoding_name(mut vm: Vm, name: Val) fails { Unwind } {
+    let .String(s) = vm.heap.body(name) else { return }
+    if !vm.heap.strings[s].encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (non ASCII)") }
+    let bytes = vm.heap.strings[s].bytes
+    if bytes.view_of().find_byte(0, bytes.len(), 0) < bytes.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (NUL byte)") }
+}
+
 /// The encoding with the name in a string, `.None` for `internal` when that is not set.
 pub fn Vm.find_encoding(mut vm: Vm, name: Val) -> Option<ruby.text.Encoding> fails { Unwind } {
     let .String(s) = vm.heap.body(name) else { return .None }
-    if !vm.heap.strings[s].encoding.is_ascii_compatible() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (non ASCII)") }
+    vm.check_encoding_name(name)?
     let bytes = vm.heap.strings[s].bytes.clone()
-    if bytes.view_of().find_byte(0, bytes.len(), 0) < bytes.len() { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid encoding name (NUL byte)") }
     if vm.encoding_named(bytes) is .Some(found) { return found }
     let message = std.bytes.of_str("unknown encoding name - ")
     message.push_bytes(bytes)

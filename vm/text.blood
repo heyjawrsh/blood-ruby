@@ -42,7 +42,7 @@ pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fai
     let f = ruby.text.Format.new(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.shown, args.len())
     let named: Val = .Nil
     loop {
-        let step = f.next() catch { e => fail vm.ruby_error(e) }
+        let step = f.next() catch { e => fail vm.format_error(e, vm.heap.strings[s].encoding) }
         match step {
             .Done => break,
             .Lookup => {
@@ -54,9 +54,8 @@ pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fai
                 if named is .Undef {
                     named = vm.call(table, vm.symbols.intern("default"), [key])?
                     if named is .Nil {
-                        let e = f.missing_key()
-                        let u = vm.ruby_error(e)
-                        if !ruby.text.is_ascii(e.message) { vm.message_in(u, vm.heap.strings[s].encoding) }
+                        let u = vm.ruby_error(f.missing_key())
+                        vm.message_in(u, vm.heap.strings[s].encoding)
                         if u is .Raise(e) && vm.heap.body(e) is .Exception(x) {
                             vm.heap.exceptions[x].receiver = table
                             vm.heap.exceptions[x].detail = key
@@ -76,10 +75,17 @@ pub fn Vm.format(mut vm: Vm, format: Val, args: [Val]) -> Val needs { Host } fai
         }
     }
     if f.has_unused_arguments() && vm.verbose is .True && !(args.len() == 1 && vm.heap.body(args[0]) is .Hash(_)) {
-        vm.warn("too many arguments for format string")
+        vm.warn("too many arguments for format string")?
     }
     let (bytes, encoding) = f.finish()
     vm.heap.new_string(Cls.STRING, RString { bytes, encoding })
+}
+
+/// Errors that show a name from the format are in its encoding.
+priv fn Vm.format_error(mut vm: Vm, e: ruby.num.RubyError, encoding: ruby.text.Encoding) -> Unwind {
+    let u = vm.ruby_error(e)
+    if std.bytes.starts_with(e.message, b"named") { vm.message_in(u, encoding) }
+    u
 }
 
 /// Converts an argument as asked and hands it over.

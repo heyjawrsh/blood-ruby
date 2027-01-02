@@ -329,7 +329,7 @@ pub fn Vm.run_finalizers(mut vm: Vm) needs { Host } {
             if result is .Err(.Raise(e)) && !(vm.verbose is .Nil) {
                 vm.root(e)
                 let shown = std.text.from_utf8_lossy(vm.quick_inspect(f))
-                vm.warn("Exception in finalizer $shown")
+                let _ = (try vm.warn("Exception in finalizer $shown")).is_ok()
                 match try vm.full_message(e, .Nil) { .Ok(text) => vm.write_err(text), .Err(_) => {} }
             }
         }

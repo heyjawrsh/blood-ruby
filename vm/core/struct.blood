@@ -226,7 +226,7 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         let out = vm.class_name(c)
         if vm.ivar_get(me, vm.symbols.intern("struct_keyword")).truthy() { out.push_str("(keyword_init: true)") }
         let named = !vm.heap.classes[vm.class_at(c)].name.is_empty()
-        return vm.heap.new_string(Cls.STRING, RString { encoding: if named { symbol_encoding(out) } else { .Binary }, bytes: out })
+        return vm.heap.new_string(Cls.STRING, RString { encoding: if named { vm.class_encoding(c) } else { .Binary }, bytes: out })
     }
     if f is .Create {
         let inputs = vm.list_items(first)
@@ -236,8 +236,8 @@ pub fn StructFn.run(f: StructFn, mut vm: Vm, args: Args) -> Val needs { Host } f
         for i in start..inputs.len() {
             let id = vm.to_name(inputs[i])?
             let text = vm.symbols.text(id)
-            if text.ends_with("=") && !text.contains(" ") && text != "==" && text != "===" && text != "!=" && text != "<=" && text != ">=" && text != "=" && text != "[]=" { fail vm.raise(Cls.ARGUMENT_ERROR, "invalid struct member: $text") }
-            if (names.any { v => v.same(.Sym(id)) }) { fail vm.raise(Cls.ARGUMENT_ERROR, "duplicate member: $text") }
+            if text.ends_with("=") && !text.contains(" ") && text != "==" && text != "===" && text != "!=" && text != "<=" && text != ">=" && text != "=" && text != "[]=" { fail vm.symbol_error(Cls.ARGUMENT_ERROR, "invalid struct member: $text", id) }
+            if (names.any { v => v.same(.Sym(id)) }) { fail vm.symbol_error(Cls.ARGUMENT_ERROR, "duplicate member: $text", id) }
             names.push(.Sym(id))
         }
         let .Obj(parent) = me else { return .Nil }

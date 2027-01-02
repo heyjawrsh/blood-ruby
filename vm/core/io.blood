@@ -3,9 +3,9 @@ namespace ruby.vm
 
 @derive(Copy)
 pub enum IoFn {
-    Initialize, FileInitialize, Copied, Sysopen, Pipe, Select, Write, Print, Puts, Append, Syswrite, Read, Readpartial, ReadNonblock, WriteNonblock, Pread, Pwrite
+    Initialize, FileInitialize, Copied, Sysopen, Pipe, Select, Write, Print, Puts, Append, Syswrite, Read, Readpartial, Sysread, ReadNonblock, WriteNonblock, Pread, Pwrite
     Gets, Readline, Line, Getc, Readchar, Getbyte, Readbyte, Ungetc, Ungetbyte, IsEof, Close, CloseRead, CloseWrite, IsClosed, Flush, Fsync, Fileno, IsTty, Sync, SetSync, Tell
-    Seek, SysSeek, Rewind, Lineno, SetLineno, Binmode, IsBinmode, External, Internal, SetEncoding, PipeEncoding, ByMark, Info, Reopen, Pid, Inspect, ToIo, Autoclose, SetAutoclose, OnExec, SetOnExec, Path
+    Seek, SetPos, SysSeek, Rewind, Lineno, SetLineno, Binmode, IsBinmode, External, Internal, SetEncoding, PipeEncoding, ByMark, Info, Reopen, Pid, Inspect, ToIo, Autoclose, SetAutoclose, OnExec, SetOnExec, Path
     Fcntl, Wait, SetChild
 }
 
@@ -28,7 +28,7 @@ pub fn IoFn.define(mut vm: Vm) {
     vm.def(c, "pwrite", .Io(.Pwrite), 2, 2)
     vm.def(c, "read", .Io(.Read), 0, 2)
     vm.def(c, "readpartial", .Io(.Readpartial), 1, 2)
-    vm.def(c, "sysread", .Io(.Readpartial), 1, 2)
+    vm.def(c, "sysread", .Io(.Sysread), 1, 2)
     vm.def_keywords(c, "read_nonblock", .Io(.ReadNonblock), 1, 2)
     vm.def(c, "pread", .Io(.Pread), 2, 3)
     vm.def_keywords(c, "gets", .Io(.Gets), 0, 2)
@@ -56,7 +56,7 @@ pub fn IoFn.define(mut vm: Vm) {
     vm.def(c, "sync=", .Io(.SetSync), 1, 1)
     vm.def(c, "pos", .Io(.Tell), 0, 0)
     vm.def(c, "tell", .Io(.Tell), 0, 0)
-    vm.def(c, "pos=", .Io(.Seek), 1, 1)
+    vm.def(c, "pos=", .Io(.SetPos), 1, 1)
     vm.def(c, "seek", .Io(.Seek), 1, 2)
     vm.def(c, "sysseek", .Io(.SysSeek), 1, 2)
     vm.def(c, "rewind", .Io(.Rewind), 0, 0)
@@ -172,9 +172,19 @@ class IO
   end
   private_class_method :__io
 
-  def self.read(path, length = nil, offset = nil, mode: "r", **options)
-    raise ArgumentError, "negative length #{length} given" if length && length < 0
-    File.open(path, mode, **options) do |io|
+  # Opens a file for the methods of the class that read or write one: `open_args` goes before the other options.
+  def self.__open(path, options, perm = nil, &block)
+    list = options[:open_args]
+    return File.open(path, nil, perm, **options.except(:open_args), &block) if list.nil?
+    list = Primitive.to_array(list)
+    raise ArgumentError, "wrong number of arguments (given #{list.size}, expected 0..3)" if list.size > 3
+    *list, options = list if Hash === list.last
+    File.open(path, *list, **(options if Hash === options && !options.key?(:open_args)), &block)
+  end
+
+  def self.read(path, length = nil, offset = nil, **options)
+    raise ArgumentError, "negative length #{length} given" if length && (length = Primitive.to_long(length)) < 0
+    __open(path, options) do |io|
       io.seek(offset) if offset
       io.read(length)
     end
@@ -186,7 +196,7 @@ class IO
 
   def self.write(path, text, offset = nil, mode: nil, perm: 0666, **options)
     mode ||= offset ? File::WRONLY | File::CREAT : "w"
-    File.open(path, mode, perm, **options) do |io|
+    __open(path, {mode: mode, **options}, perm) do |io|
       io.seek(offset) if offset
       io.write(text)
     end
@@ -198,12 +208,15 @@ class IO
   end
 
   def self.readlines(path, *args, chomp: false, **options)
-    File.open(path, **options) { |io| io.readlines(*args, chomp: chomp) }
+    __open(path, options) { |io| io.readlines(*args, chomp: chomp) }
   end
 
   def self.foreach(path, *args, chomp: false, **options, &block)
     return to_enum(:foreach, path, *args, chomp: chomp, **options) unless block
-    File.open(path, **options) { |io| io.each_line(*args, chomp: chomp, &block) }
+    __open(path, options) do |io|
+      Primitive.io_line(io, args, chomp) && raise(ArgumentError, "invalid limit: 0 for foreach") if args[-1] == 0
+      io.each_line(*args, chomp: chomp, &block)
+    end
     nil
   end
 
@@ -237,7 +250,8 @@ class IO
 
   def each_line(*args, chomp: false)
     return to_enum(__callee__, *args, chomp: chomp) unless block_given?
-    raise ArgumentError, "invalid limit: 0 for #{__callee__}" if args[-1] == 0
+    # A line of no bytes reads nothing, but looks at the other arguments.
+    Primitive.io_line(self, args, chomp) && raise(ArgumentError, "invalid limit: 0 for #{__callee__}") if args[-1] == 0
     while (line = Primitive.io_line(self, args, chomp))
       yield line
     end
@@ -246,7 +260,7 @@ class IO
   alias each each_line
 
   def readlines(*args, chomp: false)
-    raise ArgumentError, "invalid limit: 0 for readlines" if args[-1] == 0
+    Primitive.io_line(self, args, chomp) && raise(ArgumentError, "invalid limit: 0 for readlines") if args[-1] == 0
     out = []
     while (line = Primitive.io_line(self, args, chomp))
       out << line
@@ -290,11 +304,11 @@ class IO
   end
 
   def wait_readable(timeout = nil)
-    Primitive.io_wait(self, 1, timeout&.to_f) ? self : nil
+    Primitive.io_wait(self, 1, timeout&.to_f)
   end
 
   def wait_writable(timeout = nil)
-    Primitive.io_wait(self, 4, timeout&.to_f) ? self : nil
+    Primitive.io_wait(self, 4, timeout&.to_f)
   end
 
   def wait_priority(timeout = nil)
@@ -302,6 +316,10 @@ class IO
   end
 
   def wait(*args)
+    if args.size == 2 && Integer === args[0] && (args[1].nil? || Numeric === args[1])
+      raise ArgumentError, "Events must be positive integer!" if args[0] <= 0
+      return args[0] & WRITABLE != 0 ? wait_writable(args[1]) && WRITABLE : wait_readable(args[1]) && READABLE
+    end
     timeout = args.find { |arg| arg.nil? || Float === arg || (Integer === arg && args.size == 1) }
     write = args.include?(:write) || args.include?(:w) || (args.size == 2 && Integer === args[0] && args[0] & 4 != 0)
     write ? wait_writable(timeout) : wait_readable(timeout)
@@ -438,12 +456,13 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             let v = give_bytes(mut vm, bytes, .Binary, buffer)
             if none { .Nil } else { v }
         },
-        .Readpartial | .ReadNonblock => {
+        .Readpartial | .ReadNonblock | .Sysread => {
             let size = vm.to_i64(first)?
             if size < 0 { fail vm.raise(Cls.ARGUMENT_ERROR, "negative length $size given") }
             let at = vm.file_to_read(me)?
             let buffer = vm.arg(args, 1)
             vm.check_byte_reading(at)?
+            if f is .Sysread && vm.input_ready(at) > 0 { fail vm.raise(Cls.IO_ERROR, "sysread for buffered IO") }
             if size == 0 { return give_bytes(mut vm, [], .Binary, buffer) }
             if vm.input_ready(at) == 0 {
                 if f is .ReadNonblock {
@@ -457,7 +476,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
                         fail u
                     }
                 }
-                if !vm.fill_file(at)? {
+                if !vm.fill_file(at, size.to_u64())? {
                     if f is .ReadNonblock && vm.named_or(args, "exception") is .False { return .Nil }
                     let _ = give_bytes(mut vm, [], .Binary, buffer)
                     fail vm.raise(Cls.EOF_ERROR, "end of file reached")
@@ -468,6 +487,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         },
         .Pread | .Pwrite => {
             let at = if f is .Pread { vm.file_to_read(me)? } else { vm.file_to_write(me)? }
+            if f is .Pread { vm.check_byte_reading(at)? }
             vm.flush_file(at)?
             let fd = vm.heap.files[at].fd
             let to = vm.to_i64(vm.arg(args, 1))?
@@ -579,6 +599,7 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         .Flush => {
             let at = vm.open_file(me)?
             vm.flush_file(at)?
+            vm.unread_input(at)
             me
         },
         .Fsync => {
@@ -599,38 +620,39 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         .Tell => {
             let at = vm.open_file(me)?
             vm.flush_file(at)?
-            let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.file_error(e, at) }
+            vm.unread_input(at, false)
+            let pos = Host.seek_file(vm.heap.files[at].fd, 0, 1) catch { e => fail vm.file_error_in(e, "rb_io_tell", at) }
             .Int(pos - vm.input_ready(at).to_i64())
         },
-        .Seek | .SysSeek => {
+        .Seek | .SetPos | .SysSeek => {
             let at = vm.open_file(me)?
-            if f is .SysSeek && vm.input_ready(at) > 0 { fail vm.raise(Cls.IO_ERROR, "sysseek for buffered IO") }
+            if f is .SysSeek && vm.input_ready(at) + vm.chars_ready(at) > 0 { fail vm.raise(Cls.IO_ERROR, "sysseek for buffered IO") }
             let how = vm.arg(args, 1)
             let from: i32 = if how is .Sym(s) {
                 match vm.symbols.text(s) {
                     "SET" => 0,
                     "CUR" => 1,
                     "END" => 2,
-                    _ => {
-                        let text = vm.symbols.text(s)
-                        fail vm.raise(Cls.ARGUMENT_ERROR, "unknown whence: $text")
-                    },
+                    _ => vm.to_i32(how)?.to_i32(),
                 }
             } else if how is .Nil { 0 } else { vm.to_i32(how)?.to_i32() }
             let offset = vm.to_i64(first)?
-            vm.flush_file(at)?
-            vm.drop_input(at)
-            let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.file_error(e, at) }
+            if f is .SysSeek && !vm.heap.files[at].output.is_empty() { vm.warn("sysseek for buffered IO")? }
+            if !(f is .SysSeek) {
+                vm.flush_file(at)?
+                vm.unread_input(at)
+            }
+            let pos = Host.seek_file(vm.heap.files[at].fd, offset, from) catch { e => fail vm.file_error_in(e, if f is .SysSeek { "rb_io_sysseek" } else { "io_setpos" }, at) }
             if f is .SysSeek { return .Int(pos) }
+            vm.drop_input(at)
             if pos == 0 && vm.heap.files[at].marked { let _ = vm.set_encoding_by_mark(at)? }
-            // `pos=` gives the position.
-            .Int(if args.count == 1 || from != 0 { if args.count == 2 && !(how is .Nil) { 0 } else { pos } } else { 0 })
+            .Int(if f is .SetPos { pos } else { 0 })
         },
         .Rewind => {
             let at = vm.open_file(me)?
             vm.flush_file(at)?
             vm.drop_input(at)
-            let _ = Host.seek_file(vm.heap.files[at].fd, 0, 0) catch { e => fail vm.file_error(e, at) }
+            let _ = Host.seek_file(vm.heap.files[at].fd, 0, 0) catch { e => fail vm.file_error_in(e, "io_setpos", at) }
             if vm.heap.files[at].marked { let _ = vm.set_encoding_by_mark(at)? }
             vm.heap.files[at].line = 0
             .Int(0)
@@ -695,12 +717,12 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
             me
         },
         .Inspect => {
-            let .File(at) = vm.heap.body(me) else { return vm.new_shown(vm.any_to_s(me)) }
+            let .File(at) = vm.heap.body(me) else { return vm.default_to_s(me) }
             let out: Vec<u8> = b"#<"
             out.push_bytes(vm.class_name(vm.class_of(me)))
             out.push(':')
             let open = vm.heap.files[at].fd >= 0 || vm.heap.files[at].write_fd >= 0
-            if !vm.heap.files[at].made { return vm.new_shown(vm.any_to_s(me)) }
+            if !vm.heap.files[at].made { return vm.default_to_s(me) }
             if !vm.heap.files[at].path.is_empty() { out.push_bytes(vm.heap.files[at].path) } else if open {
                 out.push_str("fd ")
                 out.push_i64(vm.heap.files[at].fd.to_i64())
@@ -740,11 +762,11 @@ pub fn IoFn.run(f: IoFn, mut vm: Vm, args: Args) -> Val needs { Host } fails { U
         .Wait => {
             let write = first is .Int(4)
             let at = vm.open_file(me)?
-            if !write && vm.input_ready(at) > 0 { return .True }
+            if !write && vm.has_free_input(at) { return .True }
             let reads: Vec<Val> = if write { [] } else { [me] }
             let writes: Vec<Val> = if write { [me] } else { [] }
             let ready = select(mut vm, reads, writes, vm.arg(args, 1))?
-            Val.bool(!(ready is .Nil))
+            if ready is .Nil { .Nil } else { me }
         },
     }
 }
@@ -784,13 +806,19 @@ priv fn give_bytes(mut vm: Vm, move bytes: Vec<u8>, encoding: ruby.text.Encoding
 priv fn next_line(mut vm: Vm, io: Val, given: [Val], chomp: bool) -> Val needs { Host } fails { Unwind } {
     let separator: Option<Vec<u8>> = .Some(b"\n")
     let default = vm.get_global(vm.symbols.intern("$$/"))
-    if vm.heap.body(default) is .String(_) { separator = .Some(vm.bytes_of(default)) } else if default is .Nil { separator = .None }
     let limit: i64 = -1
     let own_separator = Val.Undef
+    if vm.heap.body(default) is .String(_) {
+        separator = .Some(vm.bytes_of(default))
+        if !std.bytes.eq(vm.bytes_of(default), b"\n") { own_separator = default }
+    } else if default is .Nil { separator = .None }
     if given.len() > 0 {
         let v = given[0]
         let text = if v is .Nil { Val.Nil } else { vm.string_or_undef(v)? }
-        if text is .Nil { separator = .None } else if !(text is .Undef) {
+        if text is .Nil {
+            separator = .None
+            own_separator = .Undef
+        } else if !(text is .Undef) {
             separator = .Some(vm.bytes_of(text))
             own_separator = text
         } else { limit = vm.to_i64(v)? }
@@ -804,10 +832,17 @@ priv fn next_line(mut vm: Vm, io: Val, given: [Val], chomp: bool) -> Val needs {
         if own != encoding && (!ruby.text.is_ascii_text(vm.heap.strings[s].bytes, own) || !vm.heap.strings[s].bytes.is_empty() && !encoding.is_ascii_compatible()) {
             fail vm.raise(Cls.ARGUMENT_ERROR, "encoding mismatch: ${encoding.name()} IO with ${own.name()} RS")
         }
+        if separator is .Some(s) && encoding.min_length() > 1 && limit != 0 { vm.check_separator(s, encoding)? }
+    } else if encoding.min_length() > 1 && separator is .Some(s) {
+        let newline: Vec<u8> = []
+        for b in s { let _ = ruby.text.push_code(mut newline, b.to_u32(), encoding) }
+        separator = .Some(newline)
     }
     let simple = !converted && encoding.min_length() == 1
+    vm.heap.files[f].cut = false
     let .Some(line) = (if simple { vm.read_line(f, separator, limit)? } else { vm.read_text_line(f, separator, limit, chomp)? }) else { return .Nil }
-    if limit != 0 {
+    // A piece that ends at the limit is not a line.
+    if limit != 0 && !vm.heap.files[f].cut {
         vm.heap.files[f].line += 1
         vm.last_line_number = vm.heap.files[f].line
     }
@@ -829,7 +864,7 @@ priv fn select(mut vm: Vm, reads: [Val], writes: [Val], timeout: Val) -> Val nee
     let files: Vec<FileWait> = []
     for i in 0..reads.len() {
         let f = vm.file_to_read(reads[i])?
-        if vm.input_ready(f) > 0 { ready_reads.push(.Int(i.to_i64())) }
+        if vm.has_free_input(f) { ready_reads.push(.Int(i.to_i64())) }
         files.push(FileWait { fd: vm.heap.files[f].fd, write: false })
     }
     for v in writes { files.push(FileWait { fd: vm.heap.files[vm.file_to_write(v)?].target(), write: true }) }

@@ -202,7 +202,7 @@ priv const TRANSCODERS: [Transcoder; 202] = [
     Transcoder { from: 13, to: 14, root: 5789, unit: 1, max_output: 6, kind: .Same, plain: true }, // UTF8-DoCoMo to UTF8-KDDI
     Transcoder { from: 13, to: 15, root: 5797, unit: 1, max_output: 6, kind: .Same, plain: true }, // UTF8-DoCoMo to UTF8-SoftBank
     Transcoder { from: 13, to: 3, root: 5805, unit: 1, max_output: 4, kind: .Same, plain: true }, // UTF8-DoCoMo to UTF-8
-    Transcoder { from: 13, to: 18, root: 7016, unit: 1, max_output: 2, kind: .Same, plain: true }, // UTF8-DOCOMO to SJIS-DOCOMO
+    Transcoder { from: 13, to: 18, root: 7016, unit: 1, max_output: 2, kind: .Same, from_spelled: 103, plain: true }, // UTF8-DOCOMO to SJIS-DOCOMO
     Transcoder { from: 14, to: 13, root: 5831, unit: 1, max_output: 6, kind: .Same, plain: true }, // UTF8-KDDI to UTF8-DoCoMo
     Transcoder { from: 14, to: 15, root: 5857, unit: 1, max_output: 6, kind: .Same, plain: true }, // UTF8-KDDI to UTF8-SoftBank
     Transcoder { from: 14, to: 3, root: 5883, unit: 1, max_output: 8, kind: .Same, plain: true }, // UTF8-KDDI to UTF-8

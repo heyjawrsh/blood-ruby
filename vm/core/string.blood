@@ -609,6 +609,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let rest = vm.heap.strings[s].bytes.view_of()[n..].to_vec()
             if f is .DeletePrefix { return vm.heap.new_string(Cls.STRING, RString { bytes: rest, encoding: vm.heap.strings[s].encoding }) }
             if n == 0 { return .Nil }
+            vm.check_frozen(me)?
             vm.heap.strings[s].bytes = rest
             me
         },
@@ -642,6 +643,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                     vm.append(mut added, vm.to_str(v)?)?
                 }
             }
+            vm.check_frozen(me)?
             if added.encoding != vm.heap.strings[s].encoding {
                 let joined: Result<ruby.text.Encoding, ruby.num.RubyError> =
                     try ruby.text.join_encoding(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, added.bytes, added.encoding)
@@ -922,7 +924,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
                 if at < 0 { at += n }
                 return if at < 0 || at >= n { .Nil } else { vm.byte_slice(me, at.to_u64(), at.to_u64() + 1) }
             }
-            let .Some((at, n)) = vm.span(args, vm.heap.strings[s].bytes.len())? else { return .Nil }
+            let .Some((at, n)) = vm.string_span(s, args, false)? else { return .Nil }
             vm.byte_slice(me, at, at + n)
         },
         .Setbyte => {
@@ -956,16 +958,18 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let n = vm.heap.strings[s].bytes.len()
             if f is .DeleteSuffix { return vm.byte_slice(me, 0, n - part) }
             if part == 0 { return .Nil }
+            vm.check_frozen(me)?
             vm.heap.strings[s].bytes.truncate(n - part)
             me
         },
         .Split => string_split(mut vm, me, s, args)?,
         .Lines => {
+            // `to_str` can change the string, which does not count.
+            let bytes = vm.heap.strings[s].bytes.clone()
+            let encoding = vm.heap.strings[s].encoding
             let separator: Val = if other is .Nil { .Nil } else { vm.to_str(other)? }
             if separator is .Nil { return vm.new_array([vm.copy_literal(me)]) }
             let by = vm.text_of(separator)
-            let bytes = vm.heap.strings[s].bytes.clone()
-            let encoding = vm.heap.strings[s].encoding
             let plain = vm.is_line_separator(separator)
             // CRuby converts the line end, which fails for encodings that it cannot convert to.
             if plain && !encoding.is_ascii_compatible() && !bytes.is_empty() {
@@ -1006,6 +1010,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             }
             if f is .Chomp { return vm.byte_slice(me, 0, end) }
             if end == size { return .Nil }
+            vm.check_frozen(me)?
             vm.heap.strings[s].bytes.truncate(end)
             me
         },
@@ -1081,6 +1086,7 @@ pub fn StringFn.run(f: StringFn, mut vm: Vm, args: Args) -> Val needs { Host } f
             let index = vm.to_i64(other)?
             vm.check_frozen(me)?
             let v = vm.to_str(vm.arg(args, 1))?
+            vm.check_frozen(me)?
             let encoding = ruby.text.join_encoding(vm.heap.strings[s].bytes, vm.heap.strings[s].encoding, vm.bytes_of(v), vm.text_of(v).encoding) catch { e => fail vm.ruby_error(e) }
             let len = vm.heap.strings[s].char_count().to_i64()
             let at = if index < 0 { index + 1 + len } else { index }
@@ -1205,6 +1211,15 @@ priv fn normalize_error(mut vm: Vm, e: ruby.num.RubyError) -> Unwind {
     u
 }
 
+/// Whether the last character is a newline, for `puts` and `warn`.
+pub fn RString.ends_in_newline(s: RString) -> bool {
+    let n = s.bytes.len()
+    if n == 0 { return false }
+    let unit = s.encoding.min_length()
+    if unit == 1 { return s.bytes[n - 1] == '\n' }
+    ruby.text.char_at(s.bytes, (n - 1) / unit * unit, s.encoding) is .Some(('\n', _))
+}
+
 /// Length of the character at byte `at`: 1 for a byte that starts none.
 pub fn RString.char_len(s: RString, at: u64) -> u64 {
     if s.encoding is .Utf8 { return utf8_step(s.bytes, at) }
@@ -1322,9 +1337,25 @@ pub fn find_bytes(bytes: [u8], part: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+/// `Vm.span` for characters or bytes of a string. The methods that give the numbers can change the string.
+priv fn Vm.string_span(mut vm: Vm, s: u32, args: Args, chars: bool) -> Option<(u64, u64)> needs { Host } fails { Unwind } {
+    if args.count == 1 {
+        let .Some((start, count)) = vm.span(args, vm.heap.strings[s].length(chars))? else { return .None }
+        let now = vm.heap.strings[s].length(chars)
+        return if start > now { .None } else { .Some((start, std.num.min(count, now - start))) }
+    }
+    let start = vm.to_i64(vm.arg(args, 0))?
+    let count = vm.to_i64(vm.arg(args, 1))?
+    let now = vm.heap.strings[s].length(chars).to_i64()
+    if start < 0 { start += now }
+    if start < 0 || start > now || count < 0 { return .None }
+    .Some((start.to_u64(), std.num.min(count, now - start).to_u64()))
+}
+
+priv fn RString.length(s: RString, chars: bool) -> u64 { if chars { s.char_count() } else { s.bytes.len() } }
+
 priv fn string_slice(mut vm: Vm, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
     let first = vm.arg(args, 0)
-    let encoding = vm.heap.strings[s].encoding
     if vm.is_regexp(first) {
         let me = vm.recv(args)
         let m = vm.search_match(first, vm.subject(me), 0, .Forward)?
@@ -1344,19 +1375,19 @@ priv fn string_slice(mut vm: Vm, s: u32, args: Args) -> Val needs { Host } fails
             if i < 0 || i >= n { return .Nil }
             let at = vm.heap.strings[s].byte_at(i.to_u64())
             let size = vm.heap.strings[s].char_len(at)
-            return vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.view_of()[at..at + size].to_vec(), encoding })
+            return vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.view_of()[at..at + size].to_vec(), encoding: vm.heap.strings[s].encoding })
         }
     }
-    let .Some((start, count)) = vm.span(args, vm.heap.strings[s].char_count())? else { return .Nil }
+    let .Some((start, count)) = vm.string_span(s, args, true)? else { return .Nil }
     let from = vm.heap.strings[s].byte_at(start)
     let to = vm.heap.strings[s].byte_at(start + count)
-    vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.view_of()[from..to].to_vec(), encoding })
+    vm.heap.new_string(Cls.STRING, RString { bytes: vm.heap.strings[s].bytes.view_of()[from..to].to_vec(), encoding: vm.heap.strings[s].encoding })
 }
 
 priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Host } fails { Unwind } {
     let first = vm.arg(args, 0)
     let v = vm.arg(args, args.count - 1)
-    let with: Val = .Undef
+    let with = Val.Nil
     let from: u64 = 0
     let to: u64 = 0
     if vm.is_regexp(first) {
@@ -1372,16 +1403,17 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         }
         from = a
         to = b
-    } else if args.count == 2 && vm.heap.body(first) is .String(p) {
-        let .Some(at) = string_find(mut vm, s, first, 0, false)? else { fail vm.raise(Cls.INDEX_ERROR, "string not matched") }
-        from = at
-        to = at + vm.heap.strings[p].bytes.len()
+        with = vm.to_str(v)?
+        if to > vm.heap.strings[s].bytes.len() { fail vm.raise(Cls.RUNTIME_ERROR, "string modified") }
     } else {
-        let count = vm.heap.strings[s].char_count()
         let start: i64 = 0
         let n: i64 = 1
-        if args.count == 2 && vm.heap.body(first) is .Range(r) {
-            let span = vm.range_span(vm.heap.ranges[r], count)?
+        if args.count == 2 && vm.heap.body(first) is .String(p) {
+            let .Some(at) = string_find(mut vm, s, first, 0, false)? else { fail vm.raise(Cls.INDEX_ERROR, "string not matched") }
+            start = vm.heap.strings[s].chars_before(at).to_i64()
+            n = vm.heap.strings[p].char_count().to_i64()
+        } else if args.count == 2 && vm.heap.body(first) is .Range(r) {
+            let span = vm.range_span(vm.heap.ranges[r], vm.heap.strings[s].char_count())?
             let .Some((a, b)) = span else {
                 let text = vm.inspect_str(first)?
                 fail vm.raise(Cls.RANGE_ERROR, "$text out of range")
@@ -1391,20 +1423,20 @@ priv fn string_store(mut vm: Vm, me: Val, s: u32, args: Args) -> Val needs { Hos
         } else {
             start = vm.to_i64(first)?
             if args.count == 3 { n = vm.to_i64(vm.arg(args, 1))? }
-            vm.check_frozen(me)?
-            if n < 0 { fail vm.raise(Cls.INDEX_ERROR, "negative length $n") }
-            with = vm.to_str(v)?
-            string_check_encoding(mut vm, s, with)?
-            count = vm.heap.strings[s].char_count()
-            let original = start
-            if start < 0 { start += count.to_i64() }
-            if start < 0 || start > count.to_i64() { fail vm.raise(Cls.INDEX_ERROR, "index $original out of string") }
         }
+        vm.check_frozen(me)?
+        if n < 0 { fail vm.raise(Cls.INDEX_ERROR, "negative length $n") }
+        // This can run a method that changes the string, so its characters are counted after that.
+        with = vm.to_str(v)?
+        string_check_encoding(mut vm, s, with)?
+        let count = vm.heap.strings[s].char_count()
+        let original = start
+        if start < 0 { start += count.to_i64() }
+        if start < 0 || start > count.to_i64() { fail vm.raise(Cls.INDEX_ERROR, "index $original out of string") }
         from = vm.heap.strings[s].byte_at(start.to_u64())
         to = vm.heap.strings[s].byte_at(start.to_u64() + std.num.min(n.to_u64(), count - start.to_u64()))
     }
     vm.check_frozen(me)?
-    if with is .Undef { with = vm.to_str(v)? }
     string_check_encoding(mut vm, s, with)?
     let .String(p) = vm.heap.body(with) else { return .Nil }
     let replacement = vm.heap.strings[p]
@@ -1427,19 +1459,23 @@ priv fn string_cut_span(mut vm: Vm, me: Val, s: u32, args: Args) -> Option<(u64,
         if m is .Nil { return .None }
         let group: Option<u64> = if args.count == 2 { if vm.arg(args, 1) is .Int(n) && n < 0 && n + vm.match_count(m).to_i64() <= 0 { .None } else { match_index(mut vm, m, vm.arg(args, 1))? } } else { .Some(0) }
         // A group that took no part is empty, and not nothing.
-        return if group is .Some(g) { .Some(vm.match_group(m, g) ?? (0, 0)) } else { .None }
+        let .Some(g) = group else { return .None }
+        let (a, b) = vm.match_group(m, g) ?? (0, 0)
+        // The number of the group can come from a method that changes the string.
+        let now = vm.heap.strings[s].bytes.len()
+        return if a > now { .None } else { .Some((a, std.num.min(b, now))) }
     }
     if args.count == 1 && vm.heap.body(first) is .String(p) {
         if string_find(mut vm, s, first, 0, false)? is .Some(a) { return .Some((a, a + vm.heap.strings[p].bytes.len())) }
         return .None
     }
-    let count = vm.heap.strings[s].char_count()
     let span: Option<(u64, u64)> = .None
     if args.count == 1 && !(vm.heap.body(first) is .Range(_)) {
         let i = vm.to_i64(first)?
+        let count = vm.heap.strings[s].char_count()
         if i < 0 { i += count.to_i64() }
         if i >= 0 && i < count.to_i64() { span = .Some((i.to_u64(), 1)) }
-    } else { span = vm.span(args, count)? }
+    } else { span = vm.string_span(s, args, true)? }
     if span is .Some((a, n)) { .Some((vm.heap.strings[s].byte_at(a), vm.heap.strings[s].byte_at(a + n))) } else { .None }
 }
 
@@ -1657,7 +1693,7 @@ priv fn string_replacement(mut vm: Vm, s: u32, m: Val) -> Val needs { Host } fai
             if end >= source.len() { fail vm.raise(Cls.RUNTIME_ERROR, "invalid group name reference format") }
             let name = vm.new_string(source.view_of()[start..end].to_vec(), encoding)
             vm.root(name)
-            group = match_index(mut vm, m, name)?
+            group = match_index(mut vm, m, name, true)?
             at = end + size
             from = at
         } else if c == '`' || c == '\'' {
